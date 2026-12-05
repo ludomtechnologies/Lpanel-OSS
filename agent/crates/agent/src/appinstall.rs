@@ -210,6 +210,9 @@ pub(crate) fn database_update_pending(
     user: &str,
     db: &DbIdentity<'_>,
 ) -> Result<bool, ResponseError> {
+    if wordpress::core_update_pending(fs, user)? {
+        return Ok(true);
+    }
     Ok(Pending::load(fs, user)?.is_some_and(|pending| {
         !pending.committed
             && pending

@@ -111,6 +111,26 @@ pub(super) async fn require_php_boot_enablement(
     }
 }
 
+/// A successful USR2 exec means the old master has reaped its children.
+pub(crate) async fn drain_php(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    version: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let service = JournalService {
+        program: b"/usr/bin/systemctl".to_vec(),
+        unit: format!("php{version}-fpm.service"),
+        was_active: Some(true),
+        timeout: Duration::from_secs(10),
+    };
+    let pid = service
+        .php_master(runner, deadline)
+        .await?
+        .ok_or_else(|| ConfigError::ServiceInactive(service.unit.clone()))?;
+    service.reload_php(fs, runner, pid, deadline).await
+}
+
 impl JournalService {
     pub(super) async fn apply_php_switch(
         &self,

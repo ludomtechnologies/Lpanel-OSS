@@ -76,33 +76,42 @@ The optional `load_balanced` flag writes the first valid IPv4 address in
 `LPANEL_PRIVATE_IPS` to `DB_HOST` after setup through the local socket.
 The load-balancing deployment provides remote database connectivity.
 
-`appinstall.update` takes the same `site_id` object and installed `path`. An optional
-`app` value of `wordpress` or `joomla` requires that recipe at the target.
-`appinstall.set_schedule` also takes `schedule` set to `daily`, `weekly`,
-or `null` to disable. Daily and weekly updates first run after the selected
-interval. The timer rechecks the manifest under the configuration lock and
-holds that lock until launch. The agent downloads update archives as the site
-user, copies them to protected staging, and verifies them with WordPress.org's
-core archive checksum or plugin SHA-256 file manifest. The agent extracts the
-verified ZIPs with `unzip` in an isolated scope and verifies the extracted
-files before publication.
+The client lists installations through `GET /api/client/sites/{site_id}/apps`.
+WordPress management and administrator login use the returned opaque
+`installation_id`. Discovered IDs bind to the installation directory's device
+and inode. A replaced directory needs a fresh discovery.
 
-Each updated plugin directory and each core entry is exchanged atomically
-with its staged replacement. The core exchange preserves `wp-content` and
-`wp-config.php`. The transaction retains the old entries through
-`wp core update-db` and restores them if it fails or is interrupted. Recovery
-clears the WordPress updater lock as the site user. Suspension and deletion
-verify that the update scope has stopped, mark the install for repair, and
-continue. Only one WordPress update can run per hosting account.
+`GET /api/client/sites/{site_id}/wordpress/{installation_id}` inspects core and
+extensions without refreshing WordPress update transients or writing panel
+state. `POST /api/client/sites/{site_id}/wordpress` accepts the installation ID
+and a typed change, and returns a job tracked at `GET /api/client/jobs/{id}`.
+Requests are budgeted per account. Writes require CSRF and are audited.
 
-Clients can queue these operations at
-`POST /api/client/sites/{site_id}/wordpress/update` and
-`PUT /api/client/sites/{site_id}/wordpress/schedule`. These routes use the
-numeric site ID and default the request body's `path` to `/`. Both return
-a job that clients can track through `GET /api/client/jobs/{id}`. A client can
-have one outstanding update and one outstanding schedule change across all
-their sites. Identical requests reuse the existing job. A different request
-of the same kind receives HTTP 429 until the outstanding job finishes.
+WordPress installs made by the recipe disable WordPress's background updater.
+The manager reports native automatic updates on existing installs and can
+disable them. Lpanel stores its own daily update policies for minor core
+releases, all core releases, and individual plugins and themes in the panel
+database. Scheduled jobs use the same package verification and application
+path as manual jobs. Existing agent manifests with daily or weekly schedules
+continue to use the verified updater.
+
+The agent downloads archives as the site user, copies them to protected
+staging, and verifies the archives with WordPress.org checksums. It verifies
+the extracted tree before publication. Extension updates check the verified
+package headers against the site's PHP and WordPress versions. An active
+extension must pass a loopback front-page check before its replacement
+commits. A failed check restores the old extension files.
+
+Core updates support single-site installations on local PHP-FPM with a
+dedicated local transactional database. The agent enables maintenance and
+drains PHP-FPM requests before recording file identities and taking a database
+dump. The exchange retains the old files and preserves `wp-content` and
+`wp-config.php`. Commit requires an SQL-error-free database migration, WP-CLI
+core checksum verification, and a loopback front-page response from the new
+version. Recovery uses durable phases to finish a verified update or verify
+the rollback of both files and database before releasing maintenance. A
+root-owned per-account dump area retains backups while recovery needs them
+and sweeps abandoned dumps after seven days.
 
 ## Joomla
 

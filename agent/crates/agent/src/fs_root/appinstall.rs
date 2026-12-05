@@ -64,6 +64,10 @@ impl Identity {
             inode: meta.ino(),
         }
     }
+
+    pub(crate) fn device_inode(self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
 }
 
 pub(crate) struct Destination {
@@ -524,6 +528,11 @@ impl Workspace {
     pub(crate) fn sync_payload(&self, deadline: Instant) -> io::Result<()> {
         sync_tree(&self.payload()?, deadline, 0, true)?;
         self.directory.sync_all()
+    }
+
+    pub(crate) fn seal(&self) -> io::Result<()> {
+        self.directory
+            .set_permissions(fs::Permissions::from_mode(0o700))
     }
 
     pub(crate) fn sync_update_payload(&self, deadline: Instant) -> io::Result<()> {
@@ -1004,6 +1013,20 @@ pub(crate) fn read_app_metadata(
         return Err(io::Error::other("installed app version file is too large"));
     }
     Ok(contents)
+}
+
+pub(crate) fn read_app_header(directory: &File, name: &OsStr, owner: Owner) -> io::Result<Vec<u8>> {
+    let file = open_update_entry(directory, name)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing extension header file"))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || owner_of(&metadata) != owner || metadata.nlink() != 1 {
+        return Err(io::Error::other("invalid extension header file"));
+    }
+    let mut header = Vec::new();
+    File::open(directory_path(&file))?
+        .take(8192)
+        .read_to_end(&mut header)?;
+    Ok(header)
 }
 
 fn recovery_deadline() -> Instant {

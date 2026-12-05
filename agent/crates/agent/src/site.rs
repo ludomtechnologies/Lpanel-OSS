@@ -593,6 +593,9 @@ fn prepare_php_switch(
     if old.version == php {
         return Ok(None);
     }
+    if crate::appinstall::wordpress::core_update_pending(fs, user)? {
+        return Err(conflict("A WordPress core update or recovery is pending."));
+    }
     let new = render_php_pool(user, php)?;
     let mut txn = ConfigTxn::new(fs.clone());
     if graceful_php {

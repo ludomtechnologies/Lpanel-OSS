@@ -519,18 +519,23 @@ pub struct AppInstallTarget {
 pub struct AppInstallSelection {
     pub site_id: AppInstallSite,
     pub path: Option<String>,
+    pub installation_id: Option<String>,
 }
 
 pub fn appinstall_selection(
     params: &Map<String, Value>,
     passwd: &Path,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
-    require_path: bool,
+    require_target: bool,
 ) -> Result<AppInstallSelection, ResponseError> {
     let mut input: AppInstallSelection = serde_json::from_value(Value::Object(params.clone()))
         .map_err(|_| invalid("invalid installed app selection"))?;
-    if require_path != input.path.is_some() {
-        return Err(invalid("unexpected installed app path parameter"));
+    let targets = usize::from(input.path.is_some()) + usize::from(input.installation_id.is_some());
+    if targets != usize::from(require_target) {
+        return Err(invalid("unexpected installed app target"));
+    }
+    if let Some(id) = &input.installation_id {
+        wordpress_installation_id(id)?;
     }
     validate_app_site(
         &mut input.site_id,
@@ -546,6 +551,128 @@ pub fn appinstall_selection(
 pub enum WordPressSchedule {
     Daily,
     Weekly,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordPressExtension {
+    Plugin,
+    Theme,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WordPressAction {
+    Prepare {},
+    UpdateCore {
+        #[serde(default)]
+        minor_only: bool,
+    },
+    DisableNativeUpdates {},
+    Install {
+        kind: WordPressExtension,
+        slug: String,
+    },
+    Update {
+        kind: WordPressExtension,
+        slug: String,
+    },
+    Activate {
+        kind: WordPressExtension,
+        slug: String,
+    },
+    Deactivate {
+        slug: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordPressTarget {
+    pub site_id: AppInstallSite,
+    pub installation_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordPressManage {
+    #[serde(default)]
+    pub operation_id: Option<u64>,
+    pub site_id: AppInstallSite,
+    pub installation_id: String,
+    pub change: WordPressAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordPressJob {
+    pub site_id: AppInstallSite,
+    pub operation_id: u64,
+}
+
+pub fn wordpress_job(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<WordPressJob, ResponseError> {
+    let mut input: WordPressJob = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid wordpress.status parameters"))?;
+    validate_app_site(&mut input.site_id, "/", passwd, &read_env)?;
+    Ok(input)
+}
+
+pub fn wordpress_target(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<WordPressTarget, ResponseError> {
+    let mut input: WordPressTarget = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid wordpress.inspect parameters"))?;
+    validate_app_site(&mut input.site_id, "/", passwd, &read_env)?;
+    wordpress_installation_id(&input.installation_id)?;
+    Ok(input)
+}
+
+fn wordpress_installation_id(id: &str) -> Result<(), ResponseError> {
+    if id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "installation_id: expected a WordPress installation identifier",
+        ))
+    }
+}
+
+pub fn wordpress_slug(slug: &str) -> bool {
+    short_token(slug, 100, b"_-")
+        && slug.as_bytes()[0].is_ascii_alphanumeric()
+        && slug.bytes().all(|byte| !byte.is_ascii_uppercase())
+}
+
+pub fn wordpress_manage(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<WordPressManage, ResponseError> {
+    let mut input: WordPressManage = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid wordpress.manage parameters"))?;
+    validate_app_site(&mut input.site_id, "/", passwd, &read_env)?;
+    wordpress_installation_id(&input.installation_id)?;
+    match &input.change {
+        WordPressAction::Install { slug, .. }
+        | WordPressAction::Update { slug, .. }
+        | WordPressAction::Activate { slug, .. }
+        | WordPressAction::Deactivate { slug }
+            if !wordpress_slug(slug) =>
+        {
+            Err(invalid("slug: expected a WordPress extension identifier"))
+        }
+        _ => Ok(input),
+    }
 }
 
 #[derive(Deserialize)]

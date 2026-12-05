@@ -52,6 +52,9 @@ const PLUGIN_CHECKSUM_URL: &str =
 const CORE_ZIP: &[u8] = b"fixture core zip";
 const PLUGIN_FILE: &str = "litespeed-cache/litespeed-cache.php";
 const PLUGIN_ZIP: &[u8] = b"fixture plugin zip";
+const THEME_ZIP: &[u8] = b"fixture theme zip";
+const THEME_FILE: &str = "twentytwentyfive/style.css";
+const THEME_ZIP_URL: &str = "https://downloads.wordpress.org/theme/twentytwentyfive.1.5.zip";
 const PACKAGE_MANIFEST: &[u8] = b"fixture plugin manifest";
 const WORDPRESS_ARCHIVE_URL: &str = "https://fr.wordpress.org/wordpress-7.0-fr_FR.tar.gz";
 const LONG_WORDPRESS_PATH: &str = concat!(
@@ -112,6 +115,7 @@ enum Failure {
     LaravelLiveBoot,
     LaravelQueueRestart,
     WordPressLoginLint,
+    WordPressThemeChecksum,
     WordPressLoginGrant,
     WordPressArchiveChecksum,
     WordPressMissingChecksum,
@@ -121,6 +125,17 @@ enum Failure {
     UntrustedPluginOffer,
     MixedPluginOffers,
     DatabaseUpgradeTimeout,
+    WordPressDatabaseVersionMismatch,
+    WordPressMultisite,
+    WordPressFileExchange,
+    WordPressDrain,
+    WordPressDump,
+    WordPressSqlError,
+    WordPressCoreChecksum,
+    WordPressCoreHealth,
+    WordPressThemeHealth,
+    WordPressThemeRequiresPhp,
+    WordPressThemeRequiresCore,
     ExtractedPluginMismatch,
     CoreScopeUnsettled,
 }
@@ -141,6 +156,8 @@ struct Runner {
     expect_wordpress_schedule_lock: AtomicBool,
     wordpress_stop_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     wordpress_stopped: Notify,
+    wordpress_database_upgraded: AtomicBool,
+    wordpress_database: Mutex<Vec<u8>>,
     refuse_scope_stop: AtomicBool,
     failure: Failure,
     joomla_database: Mutex<Vec<u8>>,
@@ -240,6 +257,40 @@ impl CommandRunner for Runner {
                 stderr: Vec::new(),
             };
             match command.program.to_str().unwrap() {
+                "/usr/bin/curl" => {
+                    assert!(
+                        argv.contains(&"example.com:80:127.0.0.1")
+                            || argv.contains(&"example.com:443:127.0.0.1")
+                    );
+                    let token = command.stdin_bytes().unwrap();
+                    let path = if argv.last().unwrap().ends_with("/blog/") {
+                        "blog"
+                    } else {
+                        ""
+                    };
+                    let docroot = self.root.join(DOCROOT).join(path);
+                    let core_new =
+                        fs::read(docroot.join("index.php")).is_ok_and(|bytes| bytes == b"new core");
+                    let gate = self
+                        .root
+                        .join("etc/php/8.3/fpm/lpanel-wordpress-alice.maintenance");
+                    if token.is_empty() && gate.is_file() {
+                        output.stdout = b"HTTP/1.1 503 Service Unavailable\r\nX-Lpanel-WordPress-Maintenance: yes\r\n\r\n\n503".to_vec();
+                    } else if core_new && matches!(self.failure, Failure::WordPressCoreHealth)
+                        || token.is_empty()
+                            && matches!(self.failure, Failure::WordPressThemeHealth)
+                            && fs::read(docroot.join("wp-content/themes").join(THEME_FILE))
+                                .is_ok_and(|bytes| bytes == b"verified theme")
+                    {
+                        output.stdout = b"HTTP/1.1 500 Internal Server Error\r\n\r\n\n500".to_vec();
+                    } else {
+                        let version = if core_new { "7.1" } else { "7.0" };
+                        output.stdout = format!(
+                            "HTTP/1.1 200 OK\r\nX-Lpanel-WordPress-Version: {version}\r\n\r\n\n200"
+                        )
+                        .into_bytes();
+                    }
+                }
                 "/usr/bin/systemd-run"
                     if !argv.contains(&"--scope") && argv.contains(&"schedule:run") =>
                 {
@@ -328,7 +379,9 @@ impl CommandRunner for Runner {
                         if url.starts_with("https://api.wordpress.org/")
                             || url.starts_with("https://downloads.wordpress.org/")
                         {
-                            let may_download_as_site = url == CORE_ZIP_URL || url == PLUGIN_ZIP_URL;
+                            let may_download_as_site =
+                                [CORE_ZIP_URL, PLUGIN_ZIP_URL, THEME_ZIP_URL].contains(&url)
+                                    && !argv.contains(&"--head");
                             let vendor = argv.contains(&"--reuid=65534");
                             if may_download_as_site && !vendor {
                                 let owner = fs::metadata(self.root.join(DOCROOT))?;
@@ -346,9 +399,9 @@ impl CommandRunner for Runner {
                             assert_eq!(cwd, Path::new("/"));
                             if url.starts_with("https://api.wordpress.org/core/version-check/1.7/")
                             {
-                                assert_eq!(
-                                    url,
-                                    "https://api.wordpress.org/core/version-check/1.7/?version=7.0&locale=fr_FR"
+                                assert!(
+                                    url.ends_with("?version=7.0&locale=fr_FR")
+                                        || url.ends_with("?version=7.1&locale=fr_FR")
                                 );
                                 write!(
                                     file,
@@ -368,6 +421,32 @@ impl CommandRunner for Runner {
                                         "download_link": PLUGIN_ZIP_URL,
                                     })
                                 )?;
+                            } else if url.starts_with("https://api.wordpress.org/themes/info/1.2/")
+                            {
+                                write!(
+                                    file,
+                                    "{}",
+                                    json!({
+                                        "slug": "twentytwentyfive", "version": "1.5",
+                                        "download_link": THEME_ZIP_URL,
+                                    })
+                                )?;
+                            } else if url == THEME_ZIP_URL {
+                                if argv.contains(&"--head") {
+                                    assert!(vendor);
+                                    assert!(
+                                        argv.windows(2)
+                                            .any(|args| args == ["--max-filesize", "134217728"])
+                                    );
+                                    assert!(argv.contains(&"--fsize=16384:16384"));
+                                    writeln!(
+                                        file,
+                                        "Content-MD5: 1234567890abcdef1234567890abcdef"
+                                    )?;
+                                } else {
+                                    assert!(!vendor);
+                                    file.write_all(THEME_ZIP)?;
+                                }
                             } else if url == format!("{CORE_ZIP_URL}.sha1") {
                                 let sum = digest(&SHA1_FOR_LEGACY_USE_ONLY, CORE_ZIP);
                                 writeln!(file, "{}", HEXLOWER.encode(sum.as_ref()))?;
@@ -688,21 +767,57 @@ impl CommandRunner for Runner {
                             .unwrap();
                         assert!(fs::read_to_string(options)?.contains("user=alice_store"));
                         assert!(argv.iter().all(|arg| !arg.contains("fixture-db-password")));
+                        let database = if options.ends_with("/wordpress-db-options") {
+                            assert!(
+                                self.root
+                                    .join("etc/php/8.3/fpm/lpanel-wordpress-alice.maintenance")
+                                    .is_file()
+                            );
+                            if matches!(self.failure, Failure::WordPressDump) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                                return Ok(output);
+                            }
+                            assert!(
+                                self.root.join(DOCROOT).join(".maintenance").exists()
+                                    || self.root.join(DOCROOT).join("blog/.maintenance").exists()
+                            );
+                            if matches!(self.failure, Failure::WordPressFileExchange) {
+                                std::os::unix::fs::symlink(
+                                    "wp-config.php",
+                                    self.root.join(DOCROOT).join("wp-login.php"),
+                                )?;
+                            }
+                            &self.wordpress_database
+                        } else {
+                            &self.joomla_database
+                        };
                         command
                             .output_file()
                             .unwrap()
-                            .write_all(&self.joomla_database.lock().unwrap())?;
+                            .write_all(&database.lock().unwrap())?;
                     } else if argv.contains(&"/usr/bin/mariadb") {
                         assert!(argv.contains(&"--binary-mode"));
                         assert!(argv.iter().all(|arg| !arg.contains("fixture-db-password")));
-                        let dump = command.input_file().unwrap();
-                        assert_eq!(dump.metadata()?.mode() & 0o777, 0o600);
-                        let mut database = self.joomla_database.lock().unwrap();
-                        database.clear();
-                        if self.restore_blocked.load(Ordering::Relaxed) {
-                            output.status = ExitStatus::from_raw(1 << 8);
+                        let wordpress = argv
+                            .iter()
+                            .any(|arg| arg.ends_with("/wordpress-db-options"));
+                        let mut database = if wordpress {
+                            self.wordpress_database.lock().unwrap()
                         } else {
-                            (&*dump).read_to_end(&mut database)?;
+                            self.joomla_database.lock().unwrap()
+                        };
+                        if wordpress && argv.contains(&"--execute") {
+                            assert_eq!(database.as_slice(), b"56000\noriginal WordPress data");
+                            output.stdout = b"56000\n".to_vec();
+                        } else {
+                            let dump = command.input_file().unwrap();
+                            assert_eq!(dump.metadata()?.mode() & 0o777, 0o600);
+                            database.clear();
+                            if self.restore_blocked.load(Ordering::Relaxed) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            } else {
+                                (&*dump).read_to_end(&mut database)?;
+                            }
                         }
                     } else if argv.contains(&"/usr/bin/rm") {
                         fs::remove_dir(cwd.join(argv.last().unwrap()))?;
@@ -719,7 +834,10 @@ impl CommandRunner for Runner {
                                 fs::create_dir_all(root.join("wp-admin"))?;
                                 fs::create_dir_all(root.join("wp-content"))?;
                                 fs::write(root.join("index.php"), b"new core")?;
-                                fs::write(root.join("wp-includes/version.php"), b"new version")?;
+                                fs::write(
+                                    root.join("wp-includes/version.php"),
+                                    b"<?php\n$wp_version = '7.1';\n",
+                                )?;
                                 fs::write(root.join("wp-login.php"), b"new login")?;
                                 fs::write(
                                     root.join("wp-content/index.php"),
@@ -731,6 +849,19 @@ impl CommandRunner for Runner {
                                 let plugin = cwd.join("litespeed-cache");
                                 fs::create_dir(&plugin)?;
                                 fs::write(plugin.join("litespeed-cache.php"), b"new plugin")?;
+                            }
+                            THEME_ZIP => {
+                                fs::create_dir(cwd.join("twentytwentyfive"))?;
+                                let content: &[u8] = match self.failure {
+                                    Failure::WordPressThemeRequiresPhp => {
+                                        b"/*\n * Requires PHP: 9.4\n */"
+                                    }
+                                    Failure::WordPressThemeRequiresCore => {
+                                        b"/*\n * Requires at least: 8.2\n */"
+                                    }
+                                    _ => b"verified theme",
+                                };
+                                fs::write(cwd.join(THEME_FILE), content)?;
                             }
                             _ => panic!("unzip received an unverified archive"),
                         }
@@ -750,17 +881,28 @@ impl CommandRunner for Runner {
                                 br#"["index.php","wp-admin","wp-includes","wp-login.php"]"#
                                     .to_vec();
                         } else if argv[index + 4] == "extracted" {
-                            let core = fs::read(archive)? == CORE_ZIP;
+                            let bytes = fs::read(archive)?;
+                            let core = bytes == CORE_ZIP;
                             let path = Path::new(argv[index + 6]);
                             assert!(
                                 path.join(if core {
                                     "wordpress/index.php"
+                                } else if bytes == THEME_ZIP {
+                                    THEME_FILE
                                 } else {
                                     PLUGIN_FILE
                                 })
                                 .is_file()
                             );
                             if !core && matches!(self.failure, Failure::ExtractedPluginMismatch) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        } else if argv[index + 4] == "theme" {
+                            assert_eq!(fs::read(archive)?, THEME_ZIP);
+                            assert_eq!(argv[index + 6], "twentytwentyfive");
+                            assert_eq!(argv[index + 7], "1.5");
+                            assert_eq!(argv[index + 8], "1234567890abcdef1234567890abcdef");
+                            if matches!(self.failure, Failure::WordPressThemeChecksum) {
                                 output.status = ExitStatus::from_raw(1 << 8);
                             }
                         } else {
@@ -771,6 +913,13 @@ impl CommandRunner for Runner {
                                 output.status = ExitStatus::from_raw(1 << 8);
                             }
                         }
+                    } else if argv
+                        .iter()
+                        .any(|arg| arg.ends_with("/payload/wp-config.php"))
+                        && argv.contains(&"-l")
+                    {
+                        let path = argv.last().unwrap();
+                        assert!(fs::read_to_string(path)?.contains("AUTOMATIC_UPDATER_DISABLED"));
                     } else if argv.last() == Some(&"-l") {
                         self.check_php_config(&argv);
                         assert_eq!(
@@ -793,11 +942,10 @@ impl CommandRunner for Runner {
                         if cwd.join("routes/has-login").is_file() {
                             output.stdout = b"LPANEL_LARAVEL_LOGIN_READY\n".to_vec();
                         }
-                    } else if argv
-                        .last()
-                        .is_some_and(|arg| arg.contains("LPANEL_LOGIN_ISSUED"))
-                    {
+                    } else if argv.iter().any(|arg| arg.contains("LPANEL_LOGIN_ISSUED")) {
                         self.check_php_config(&argv);
+                        assert!(argv.contains(&"/opt/lpanel/tools/bin/wp"));
+                        assert!(argv.contains(&"eval"));
                         assert_eq!(cwd, self.root.join(DOCROOT).join("blog"));
                         let input: Value =
                             serde_json::from_slice(command.stdin_bytes().unwrap()).unwrap();
@@ -827,13 +975,60 @@ impl CommandRunner for Runner {
                             ["core", "download"] | ["core", "update"] | ["plugin", "install"] => {
                                 panic!("unexpected WP-CLI file update")
                             }
-                            ["eval", script] => {
-                                assert!(script.contains("delete_option('core_updater.lock')"));
-                                assert!(argv.contains(&"--skip-plugins"));
-                                assert_eq!(fs::read(cwd.join("index.php"))?, b"fixture");
+                            ["eval", script] if script.contains("WP_PLUGIN_DIR") => {}
+                            ["eval", "echo get_locale();"] => {
+                                output.stdout = b"fr_FR".to_vec();
+                            }
+                            ["eval", script] if script.contains("SHOW FULL TABLES") => {
+                                output.stdout =
+                                    if matches!(self.failure, Failure::WordPressMultisite) {
+                                        br#"{"multisite":true}"#.to_vec()
+                                    } else {
+                                        serde_json::to_vec(&json!({
+                                            "name": "alice_store",
+                                        "user": "alice_store",
+                                        "host": "localhost",
+                                            "prefix": "wp_",
+                                            "version": 56000,
+                                            "password": "fixture-db-password",
+                                        }))?
+                                    };
+                            }
+                            ["eval", script] if script.contains("auto_update_core_major") => {
+                                output.stdout = if fs::read_to_string(cwd.join("wp-config.php"))
+                                    .is_ok_and(|content| {
+                                        content.contains("AUTOMATIC_UPDATER_DISABLED")
+                                    }) {
+                                    b"\"off\"".to_vec()
+                                } else {
+                                    b"\"on\"".to_vec()
+                                };
+                            }
+                            ["eval", script] if script.starts_with("echo is_multisite()") => {
+                                if self.expect_wordpress_schedule_lock.load(Ordering::Relaxed) {
+                                    let fs = FsRoot::new(&self.root)?;
+                                    assert_eq!(
+                                        fs.lock_configuration().unwrap_err().kind(),
+                                        io::ErrorKind::WouldBlock
+                                    );
+                                }
+                                output.stdout =
+                                    if matches!(self.failure, Failure::WordPressMultisite) {
+                                        b"yes".to_vec()
+                                    } else {
+                                        b"no".to_vec()
+                                    };
+                            }
+                            ["eval", script] if script.contains("PHP_VERSION") => {
+                                output.stdout =
+                                    br#"{"php":"8.3.0","wordpress":"7.0","multisite":false}"#
+                                        .to_vec();
                             }
                             ["core", "verify-checksums"] => {
-                                if matches!(self.failure, Failure::WordPressFilesChecksum) {
+                                if matches!(self.failure, Failure::WordPressFilesChecksum)
+                                    || argv.contains(&"--version=7.1")
+                                        && matches!(self.failure, Failure::WordPressCoreChecksum)
+                                {
                                     output.status = ExitStatus::from_raw(1 << 8);
                                 }
                             }
@@ -859,6 +1054,18 @@ impl CommandRunner for Runner {
                                     fs::Permissions::from_mode(0o600),
                                 )?;
                             }
+                            ["config", "set"] if argv.contains(&"AUTOMATIC_UPDATER_DISABLED") => {
+                                if let Some(path) = argv
+                                    .iter()
+                                    .find_map(|arg| arg.strip_prefix("--config-file="))
+                                {
+                                    assert_ne!(path, cwd.join("wp-config.php").to_str().unwrap());
+                                    fs::write(
+                                        path,
+                                        b"<?php define('AUTOMATIC_UPDATER_DISABLED', true);",
+                                    )?;
+                                }
+                            }
                             ["core", "install"] => {
                                 assert_eq!(
                                     command.stdin_bytes().unwrap(),
@@ -866,16 +1073,18 @@ impl CommandRunner for Runner {
                                 );
                             }
                             ["core", "version"] => {
-                                if self.expect_wordpress_schedule_lock.load(Ordering::Relaxed) {
-                                    let fs = FsRoot::new(&self.root)?;
-                                    assert_eq!(
-                                        fs.lock_configuration().unwrap_err().kind(),
-                                        io::ErrorKind::WouldBlock
-                                    );
-                                }
-                                output.stdout = b"7.0\n".to_vec();
+                                output.stdout = if fs::read(cwd.join("index.php"))
+                                    .is_ok_and(|file| file == b"new core")
+                                {
+                                    b"7.1\n".to_vec()
+                                } else {
+                                    b"7.0\n".to_vec()
+                                };
                             }
-                            ["core", "update-db"] => {
+                            ["eval", script] if script.contains("LPANEL_MIGRATION_VERIFIED") => {
+                                assert!(script.contains("$wpdb->show_errors()"));
+                                assert!(script.contains("$wpdb->last_error"));
+                                assert!(argv.contains(&"--skip-plugins"));
                                 assert_eq!(fs::read(cwd.join("index.php"))?, b"new core");
                                 assert_eq!(
                                     fs::read(cwd.join("wp-content/index.php"))?,
@@ -883,8 +1092,20 @@ impl CommandRunner for Runner {
                                 );
                                 assert_eq!(fs::read(cwd.join("wp-config.php"))?, b"fixture");
                                 assert!(wordpress_record_path(&self.root).is_file());
+                                assert!(cwd.join(".maintenance").exists());
+                                assert!(argv.iter().any(|arg| arg.contains("is_multisite()")));
+                                *self.wordpress_database.lock().unwrap() =
+                                    b"partial WordPress migration".to_vec();
                                 let started = self.wordpress_update_started.lock().unwrap().take();
-                                if matches!(self.failure, Failure::CoreScopeUnsettled) {
+                                let migrated = self.wordpress_database_upgraded.swap(
+                                    !matches!(
+                                        self.failure,
+                                        Failure::WordPressDatabaseVersionMismatch
+                                    ),
+                                    Ordering::Relaxed,
+                                );
+                                if !migrated && matches!(self.failure, Failure::CoreScopeUnsettled)
+                                {
                                     self.cron_scope_active.store(true, Ordering::Relaxed);
                                     self.refuse_scope_stop.store(true, Ordering::Relaxed);
                                 }
@@ -893,15 +1114,49 @@ impl CommandRunner for Runner {
                                     started.send(()).unwrap();
                                     self.wordpress_stopped.notified().await;
                                 }
-                                if matches!(
-                                    self.failure,
-                                    Failure::DatabaseUpgradeTimeout | Failure::CoreScopeUnsettled
-                                ) {
+                                if !migrated
+                                    && matches!(
+                                        self.failure,
+                                        Failure::DatabaseUpgradeTimeout
+                                            | Failure::CoreScopeUnsettled
+                                    )
+                                {
                                     return Err(io::Error::new(
                                         io::ErrorKind::TimedOut,
                                         "database upgrade interrupted",
                                     ));
                                 }
+                                if self.wordpress_database_upgraded.load(Ordering::Relaxed) {
+                                    output.stdout = b"LPANEL_MIGRATION_VERIFIED\n".to_vec();
+                                } else {
+                                    output.status = ExitStatus::from_raw(1 << 8);
+                                }
+                                if matches!(self.failure, Failure::WordPressSqlError) {
+                                    output.stderr =
+                                        b"WordPress database error: duplicate key".to_vec();
+                                }
+                            }
+                            ["plugin", "list"]
+                                if !argv.contains(&"--update=available,unavailable") =>
+                            {
+                                output.stdout = serde_json::to_vec(&[json!({
+                                    "name": "litespeed-cache", "status": "inactive",
+                                    "version": "7.9.3", "update_version": "7.9.4", "auto_update": "off"
+                                })])?;
+                            }
+                            ["theme", "list"]
+                                if argv.contains(&"--update=available,unavailable") =>
+                            {
+                                output.stdout = serde_json::to_vec(&[json!({
+                                    "name": "twentytwentyfive", "update_version": "1.5",
+                                    "update_package": THEME_ZIP_URL
+                                })])?;
+                            }
+                            ["theme", "list"] => {
+                                output.stdout = serde_json::to_vec(&[json!({
+                                    "name": "twentytwentyfive", "status": "active",
+                                    "version": "1.4", "update_version": "1.5", "auto_update": "on"
+                                })])?;
                             }
                             ["plugin", "list"] => {
                                 let package =
@@ -1181,6 +1436,12 @@ impl CommandRunner for Runner {
                     output.stdout = b"enabled\n".to_vec();
                 }
                 "/usr/bin/systemctl" if argv[0] == "reload" => {
+                    if matches!(self.failure, Failure::WordPressDrain)
+                        && argv.last() == Some(&"php8.3-fpm.service")
+                    {
+                        output.status = ExitStatus::from_raw(1 << 8);
+                        return Ok(output);
+                    }
                     self.checking_new_project(true);
                     if matches!(self.failure, Failure::JoomlaPublish)
                         && self.root.join(DOCROOT).join("cms/update.php").exists()
@@ -1320,6 +1581,8 @@ impl Fixture {
             expect_wordpress_schedule_lock: AtomicBool::default(),
             wordpress_stop_gate: Mutex::default(),
             wordpress_stopped: Notify::new(),
+            wordpress_database_upgraded: AtomicBool::default(),
+            wordpress_database: Mutex::new(b"56000\noriginal WordPress data".to_vec()),
             refuse_scope_stop: AtomicBool::default(),
             failure,
             joomla_database: Mutex::new(b"original schema and rows".to_vec()),
@@ -2426,6 +2689,18 @@ impl Fixture {
             environment,
         )
         .await?;
+        if !self.at("etc/php/8.3/fpm/pool.d/lp-alice.conf").exists() {
+            add_php_pool(&self.ops.fs, "alice", "8.3");
+        }
+        fs::write(
+            self.at(&format!("proc/{}/maps", std::process::id())),
+            "address space",
+        )
+        .unwrap();
+        let root = self.at(DOCROOT).join(path.trim_start_matches('/'));
+        let version = root.join("wp-includes/version.php");
+        fs::write(&version, "<?php\n$wp_version = '7.0';\n").unwrap();
+        own_like(&version, &root).unwrap();
         if !environment.open_lite_speed {
             let plugins = self
                 .at(DOCROOT)
@@ -2499,12 +2774,16 @@ async fn wordpress_install_uses_verified_core_and_a_private_config() {
     );
     assert!(calls[1].iter().any(|arg| arg == "--dbhost=localhost"));
     assert_eq!(&calls[2][..4], &["config", "set", "FS_METHOD", "direct"]);
+    assert_eq!(
+        &calls[3][..4],
+        &["config", "set", "AUTOMATIC_UPDATER_DISABLED", "true"]
+    );
     assert!(
-        calls[3]
+        calls[4]
             .iter()
             .any(|arg| arg == "--url=http://example.com/")
     );
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     assert_eq!(
         fs::read(fixture.at(DOCROOT).join(LONG_WORDPRESS_PATH)).unwrap(),
         b"long filename fixture"
@@ -2570,14 +2849,20 @@ async fn wordpress_ols_install_and_updates_share_the_verified_scoped_commands() 
         .await
         .unwrap();
     let calls = fixture.wp_calls();
-    assert_eq!(&calls[4], &["plugin", "activate", "litespeed-cache"]);
-    assert_eq!(&calls[5][..4], &["config", "set", "DB_HOST", "10.0.0.5"]);
+    assert_eq!(&calls[5], &["plugin", "activate", "litespeed-cache"]);
+    assert_eq!(&calls[6][..4], &["config", "set", "DB_HOST", "10.0.0.5"]);
+    assert_eq!(
+        &calls[3][..4],
+        &["config", "set", "AUTOMATIC_UPDATER_DISABLED", "true"]
+    );
     assert!(
-        calls[3]
+        calls[4]
             .iter()
             .any(|arg| arg == "--url=http://example.com/blog")
     );
 
+    let root = fixture.at(DOCROOT).join("blog/wp-content/plugins");
+    fs::write(root.join(PLUGIN_FILE), b"old plugin").unwrap();
     let identity = || AppInstallSite {
         user: "alice".into(),
         domain: "example.com".into(),
@@ -2622,23 +2907,28 @@ async fn wordpress_ols_install_and_updates_share_the_verified_scoped_commands() 
         .expect_wordpress_schedule_lock
         .store(true, Ordering::Relaxed);
     schedule::tick_at(&fixture.ops, first - 1).await.unwrap();
-    assert_eq!(fixture.wp_calls().len(), 9);
+    assert_eq!(fixture.wp_calls().len(), 15);
     assert_eq!(fixture.cron_runs_in("home/bobby"), 0);
     schedule::tick_at(&fixture.ops, first + 2).await.unwrap();
     schedule::tick_at(&fixture.ops, first + 3).await.unwrap();
     assert_eq!(fixture.cron_runs_in("home/bobby"), 2);
     let calls = fixture.wp_calls();
-    for batch in [&calls[6..9], &calls[9..12]] {
-        assert_eq!(&batch[0][..2], &["core", "version"]);
-        assert_eq!(&batch[1][..2], &["core", "update-db"]);
-        assert_eq!(&batch[2][..2], &["plugin", "list"]);
+    {
+        let batch = &calls[7..15];
+        assert_eq!(&batch[1][..2], &["core", "version"]);
+        assert!(batch[2][1].contains("SHOW FULL TABLES"));
+        assert!(batch[3][1].contains("LPANEL_MIGRATION_VERIFIED"));
+        assert_eq!(&batch[4][..2], &["core", "verify-checksums"]);
+        assert_eq!(&batch[5][..2], &["plugin", "list"]);
+        assert!(batch[6][1].contains("PHP_VERSION"));
+        assert!(batch[7].iter().any(|arg| arg == "--skip-update-check"));
     }
 
     wordpress::set_target_schedule(&fixture.ops, schedule(None), deadline())
         .await
         .unwrap();
     schedule::tick_at(&fixture.ops, first + 1500).await.unwrap();
-    assert_eq!(fixture.wp_calls().len(), 12);
+    assert_eq!(fixture.wp_calls().len(), 20);
 }
 
 fn wordpress_identity() -> AppInstallSite {
@@ -2709,7 +2999,7 @@ async fn wordpress_schedule_restores_the_live_manifest_after_a_post_rename_error
     assert_eq!(fixture.manifest().encode().unwrap(), prior);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     schedule::tick_at(&fixture.ops, first).await.unwrap();
-    assert_eq!(fixture.wp_calls().len(), 7);
+    assert_eq!(fixture.wp_calls().len(), 13);
 }
 
 #[tokio::test]
@@ -2746,7 +3036,7 @@ async fn wordpress_timer_rechecks_a_schedule_disabled_before_launch() {
     .unwrap();
     resume.send(()).unwrap();
     tick.await.unwrap().unwrap();
-    assert_eq!(fixture.wp_calls().len(), 4);
+    assert_eq!(fixture.wp_calls().len(), 5);
 }
 
 async fn suspend_wordpress_account(ops: &Operations) -> Result<Value, ResponseError> {
@@ -2825,6 +3115,7 @@ async fn wordpress_applies_verified_plugins_even_when_another_offer_is_rejected(
         .await
         .unwrap();
     assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    assert_core_published(&fixture);
     let root = fixture.at(DOCROOT).join("wp-content/plugins");
     assert_eq!(fs::read(root.join(PLUGIN_FILE)).unwrap(), b"new plugin");
     assert!(!root.join("litespeed-cache/removed.php").exists());
@@ -2856,8 +3147,26 @@ fn assert_core_restored(fixture: &Fixture) {
     );
 }
 
+fn assert_wordpress_database_restored(fixture: &Fixture) {
+    assert_eq!(
+        fixture.runner.wordpress_database.lock().unwrap().as_slice(),
+        b"56000\noriginal WordPress data"
+    );
+}
+
+fn assert_core_published(fixture: &Fixture) {
+    let root = fixture.at(DOCROOT);
+    assert_eq!(fs::read(root.join("index.php")).unwrap(), b"new core");
+    assert!(root.join("wp-login.php").is_file());
+    assert_eq!(fs::read(root.join("wp-config.php")).unwrap(), b"fixture");
+    assert_eq!(
+        fs::read(root.join("wp-content/index.php")).unwrap(),
+        b"bundled content"
+    );
+}
+
 #[tokio::test]
-async fn wordpress_timeout_restores_the_core_before_returning() {
+async fn wordpress_timeout_restores_files_and_database() {
     let fixture = Fixture::new(Failure::DatabaseUpgradeTimeout);
     fixture
         .install_wordpress("/", &Default::default())
@@ -2865,18 +3174,19 @@ async fn wordpress_timeout_restores_the_core_before_returning() {
         .unwrap();
     assert!(manual_wordpress_update(&fixture.ops).await.is_err());
     assert_core_restored(&fixture);
+    assert_wordpress_database_restored(&fixture);
     assert!(
         wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
             .unwrap()
             .is_none()
     );
-    assert_eq!(&fixture.wp_calls().last().unwrap()[0], "eval");
+    assert!(fixture.wp_calls().last().unwrap()[1].contains("LPANEL_MIGRATION_VERIFIED"));
 }
 
 #[tokio::test]
 async fn wordpress_retries_core_recovery_after_shutdown_cannot_be_verified() {
     let fixture = Fixture::new(Failure::CoreScopeUnsettled);
-    fs::create_dir(fixture.at("etc/php")).unwrap();
+    fs::create_dir_all(fixture.at("etc/php")).unwrap();
     fixture
         .install_wordpress("/", &Default::default())
         .await
@@ -2901,6 +3211,7 @@ async fn wordpress_retries_core_recovery_after_shutdown_cannot_be_verified() {
     );
     wordpress::recover_interrupted(&restarted).await.unwrap();
     assert_core_restored(&fixture);
+    assert_wordpress_database_restored(&fixture);
     assert!(
         wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
             .unwrap()
@@ -2913,7 +3224,7 @@ async fn wordpress_retries_core_recovery_after_shutdown_cannot_be_verified() {
 async fn suspension_stops_manual_and_scheduled_wordpress_updates_before_proceeding() {
     for scheduled in [false, true] {
         let fixture = Fixture::new(Failure::None);
-        fs::create_dir(fixture.at("etc/php")).unwrap();
+        fs::create_dir_all(fixture.at("etc/php")).unwrap();
         fixture
             .install_wordpress("/", &Default::default())
             .await
@@ -2978,7 +3289,8 @@ async fn suspension_stops_manual_and_scheduled_wordpress_updates_before_proceedi
                 .1
         );
         resume.send(()).unwrap();
-        assert!(suspension.await.unwrap().is_ok());
+        fixture.runner.wordpress_stopped.notify_one();
+        suspension.await.unwrap().unwrap();
         assert_eq!(
             fs::read(fixture.at(DOCROOT).join("index.php")).unwrap(),
             b"new core"
@@ -2995,26 +3307,21 @@ async fn suspension_stops_manual_and_scheduled_wordpress_updates_before_proceedi
                 .unwrap()
                 .needs_repair
         );
-        assert!(
-            !update.is_finished(),
-            "suspension must not wait for the launcher"
-        );
-        fixture.runner.wordpress_stopped.notify_one();
         assert_eq!(update.await.unwrap().is_ok(), scheduled);
         assert_eq!(
             fixture.wp_calls().len(),
-            6,
+            9,
             "later update steps must not run"
         );
         wordpress::recover_interrupted(&fixture.ops).await.unwrap();
         assert_core_restored(&fixture);
+        assert_wordpress_database_restored(&fixture);
         assert!(
             wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
                 .unwrap()
-                .unwrap()
-                .needs_repair
+                .is_none()
         );
-        assert!(fixture.wp_calls().iter().all(|call| call[0] != "eval"));
+        assert_eq!(fixture.wp_calls().len(), 9);
         crate::account::dispatch(
             &fixture.ops,
             crate::account::Action::Unsuspend,
@@ -3026,6 +3333,7 @@ async fn suspension_stops_manual_and_scheduled_wordpress_updates_before_proceedi
         assert!(!fixture.runner.cron_scope_active.load(Ordering::Relaxed));
         wordpress::recover_interrupted(&fixture.ops).await.unwrap();
         assert_core_restored(&fixture);
+        assert_wordpress_database_restored(&fixture);
     }
 }
 
@@ -3038,7 +3346,7 @@ async fn wordpress_recovery_drift_allows_suspension_and_forced_deletion() {
         "1 0 8:1 / / rw - ext4 /dev/test rw\n",
     )
     .unwrap();
-    fs::create_dir(fixture.at("etc/php")).unwrap();
+    fs::create_dir_all(fixture.at("etc/php")).unwrap();
     fixture
         .install_wordpress("/", &Default::default())
         .await
@@ -3046,9 +3354,9 @@ async fn wordpress_recovery_drift_allows_suspension_and_forced_deletion() {
     assert!(manual_wordpress_update(&fixture.ops).await.is_err());
 
     let docroot = fixture.at(DOCROOT);
-    fs::rename(docroot.join("wp-content"), docroot.join("wp-content-moved")).unwrap();
-    fs::create_dir(docroot.join("wp-content")).unwrap();
-    fs::write(docroot.join("wp-content/tenant.txt"), b"tenant data").unwrap();
+    fs::rename(docroot.join("wp-admin"), docroot.join("wp-admin-moved")).unwrap();
+    fs::create_dir(docroot.join("wp-admin")).unwrap();
+    fs::write(docroot.join("wp-admin/tenant.txt"), b"tenant data").unwrap();
     fixture
         .runner
         .refuse_scope_stop
@@ -3062,7 +3370,7 @@ async fn wordpress_recovery_drift_allows_suspension_and_forced_deletion() {
             .needs_repair
     );
     assert_eq!(
-        fs::read(docroot.join("wp-content/tenant.txt")).unwrap(),
+        fs::read(docroot.join("wp-admin/tenant.txt")).unwrap(),
         b"tenant data"
     );
     suspend_wordpress_account(&fixture.ops).await.unwrap();
@@ -3087,7 +3395,7 @@ async fn wordpress_recovery_drift_allows_suspension_and_forced_deletion() {
 #[tokio::test]
 async fn suspension_fails_closed_if_an_interrupted_wordpress_scope_cannot_stop() {
     let fixture = Fixture::new(Failure::None);
-    fs::create_dir(fixture.at("etc/php")).unwrap();
+    fs::create_dir_all(fixture.at("etc/php")).unwrap();
     fixture
         .install_wordpress("/", &Default::default())
         .await
@@ -3096,7 +3404,7 @@ async fn suspension_fails_closed_if_an_interrupted_wordpress_scope_cannot_stop()
     let app = fixture.manifest();
     let site = schedule::active_site(fs, &app).unwrap();
     let home = Workspace::create(fs, &database::new_operation_lock().unwrap(), site.owner).unwrap();
-    wordpress::UpdateRecord::new(fs, &app, &site, &home)
+    wordpress::UpdateRecord::new(fs, &app, &site, &home, false, None)
         .unwrap()
         .store(fs, "alice")
         .unwrap();
@@ -4812,7 +5120,17 @@ async fn installed_app_inventory_reads_live_versions_and_ignores_symlinked_metad
 }
 
 async fn launch_app(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
-    let params = json!({"site_id": {"user": "alice", "domain": "example.com"}, "path": path});
+    let target = state::read(
+        &fixture.ops.fs,
+        &state::install_file("alice", "example.com", path),
+    )
+    .unwrap();
+    let mut params = json!({"site_id": {"user": "alice", "domain": "example.com"}});
+    if let Some(app) = target.filter(|app| app.wordpress.is_some()) {
+        params["installation_id"] = json!(app.id);
+    } else {
+        params["path"] = json!(path);
+    }
     super::login(
         &fixture.ops,
         params.as_object().unwrap(),
@@ -5313,13 +5631,740 @@ async fn wordpress_login_issues_unique_https_grants_using_only_the_digest_in_its
         .filter(|command| {
             command
                 .args
-                .last()
-                .and_then(|arg| arg.to_str())
-                .is_some_and(|arg| arg.contains("LPANEL_LOGIN_ISSUED"))
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("LPANEL_LOGIN_ISSUED"))
         })
         .collect::<Vec<_>>();
     assert_eq!(granted.len(), 2);
     let payload: Value = serde_json::from_slice(granted[0].stdin_bytes().unwrap()).unwrap();
     assert_eq!(payload["digest"], expected);
     assert!(!String::from_utf8_lossy(granted[0].stdin_bytes().unwrap()).contains(token));
+}
+
+fn wordpress_request(installation_id: &str, change: Value) -> Map<String, Value> {
+    json!({
+        "site_id": {"user": "alice", "domain": "example.com"},
+        "installation_id": installation_id,
+        "change": change,
+    })
+    .as_object()
+    .unwrap()
+    .clone()
+}
+
+async fn detected_wordpress(fixture: &Fixture) -> Value {
+    inventory::list(
+        &fixture.ops,
+        json!({"site_id": {"user": "alice", "domain": "example.com"}})
+            .as_object()
+            .unwrap(),
+        Instant::now() + Duration::from_secs(30),
+        system_domains,
+    )
+    .await
+    .unwrap()
+}
+
+fn write_manual_wordpress(root: &Path, owner_dir: &Path) {
+    for subdir in [
+        "",
+        "wp-includes",
+        "wp-admin",
+        "wp-content",
+        "wp-content/plugins",
+        "wp-content/themes",
+    ] {
+        let directory = root.join(subdir);
+        fs::create_dir_all(&directory).unwrap();
+        own_like(&directory, owner_dir).unwrap();
+    }
+    for (path, content) in [
+        ("wp-includes/version.php", "<?php\n$wp_version = '7.0';\n"),
+        ("wp-load.php", "<?php // fixture"),
+    ] {
+        let path = root.join(path);
+        fs::write(&path, content).unwrap();
+        own_like(&path, owner_dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wordpress_manager_discovers_account_owned_installs_and_scopes_wp_cli() {
+    let fixture = Fixture::new(Failure::None);
+    let docroot = fixture.at(DOCROOT);
+    write_manual_wordpress(&docroot, &docroot);
+    write_manual_wordpress(&docroot.join("blog"), &docroot);
+    let outside = fixture.at("outside");
+    write_manual_wordpress(&outside, &docroot);
+    std::os::unix::fs::symlink(outside, docroot.join("escaped")).unwrap();
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    let identity = json!({"site_id": {"user": "alice", "domain": "example.com"}});
+    let manager = &fixture.ops;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let detected = detected_wordpress(&fixture).await;
+    let apps = detected.as_array().unwrap();
+    assert_eq!(apps.len(), 2);
+    for (app, path) in apps.iter().zip(["/", "/blog"]) {
+        assert_eq!(app["app"], "wordpress");
+        assert_eq!(app["path"], path);
+        assert_eq!(app["version"], "7.0");
+        assert_eq!(app["discovered"], true);
+    }
+    let blog = apps[1]["installation_id"].as_str().unwrap();
+    assert_ne!(apps[0]["installation_id"], blog);
+    let discover = json!({"site_id": identity["site_id"], "installation_id": blog});
+    let before = wordpress::manager::inspect(
+        manager,
+        discover.as_object().unwrap(),
+        deadline,
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(before["ready"], false);
+
+    let tools = fixture.at("opt/lpanel/tools");
+    fs::create_dir_all(tools.join("wp-cli/2.12.0")).unwrap();
+    fs::create_dir_all(tools.join("bin")).unwrap();
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            "/opt/lpanel/tools/wp-cli/2.12.0/wp.phar",
+            b"stub",
+            0o755,
+            site::agent_owner(),
+        )
+        .unwrap();
+    std::os::unix::fs::symlink("2.12.0", tools.join("wp-cli/current")).unwrap();
+    std::os::unix::fs::symlink("../wp-cli/current/wp.phar", tools.join("bin/wp")).unwrap();
+    let details = wordpress::manager::inspect(
+        manager,
+        discover.as_object().unwrap(),
+        deadline,
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(details["ready"], true);
+    assert_eq!(details["native_updates"], "on");
+    assert_eq!(details["plugins"][0]["name"], "litespeed-cache");
+    assert_eq!(details["plugins"][0]["auto_update"], "off");
+    assert_eq!(details["themes"][0]["auto_update"], "on");
+
+    for change in [
+        json!({"action": "activate", "kind": "theme", "slug": "twentytwentyfive"}),
+        json!({"action": "deactivate", "slug": "litespeed-cache"}),
+    ] {
+        wordpress::manager::manage(
+            manager,
+            &wordpress_request(blog, change),
+            deadline,
+            system_domains,
+        )
+        .await
+        .unwrap();
+    }
+
+    for (id, slug, code) in [
+        ("11".repeat(16), "litespeed-cache", ErrorCode::NotFound),
+        (blog.to_owned(), "--all", ErrorCode::Validation),
+        (
+            blog.to_owned(),
+            "https://example.net/archive.zip",
+            ErrorCode::Validation,
+        ),
+    ] {
+        let error = wordpress::manager::manage(
+            manager,
+            &wordpress_request(
+                &id,
+                json!({
+                    "action": "activate", "kind": "plugin", "slug": slug,
+                }),
+            ),
+            deadline,
+            system_domains,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&error.code),
+            std::mem::discriminant(&code)
+        );
+    }
+    let calls = fixture.runner.calls.lock().unwrap();
+    let invocations: Vec<_> = calls
+        .iter()
+        .filter(|command| {
+            command
+                .args
+                .iter()
+                .any(|arg| arg == "/opt/lpanel/tools/bin/wp")
+        })
+        .collect();
+    assert_eq!(invocations.len(), 5);
+    let owner = fs::metadata(&docroot).unwrap();
+    for command in &invocations {
+        for expected in [
+            format!("--reuid={}", owner.uid()),
+            format!("--regid={}", owner.gid()),
+            "--url=https://example.com/blog".into(),
+            "/usr/bin/php8.3".into(),
+        ] {
+            assert!(
+                command.args.iter().any(|arg| arg == expected.as_str()),
+                "{command:?}"
+            );
+        }
+    }
+    assert!(invocations.iter().any(|command| {
+        command
+            .args
+            .windows(3)
+            .any(|args| args == ["theme", "activate", "twentytwentyfive"])
+    }));
+    assert!(
+        invocations
+            .iter()
+            .all(|command| !command.args.iter().any(|arg| arg == "auto-updates"))
+    );
+    assert!(
+        invocations
+            .iter()
+            .filter(|command| command.args.iter().any(|arg| arg == "list"))
+            .all(|command| command.args.iter().any(|arg| arg == "--skip-update-check"))
+    );
+}
+
+#[tokio::test]
+async fn wordpress_manager_rejects_paths_stale_ids_and_invalid_auto_update_settings() {
+    let fixture = Fixture::new(Failure::None);
+    let root = fixture.at(DOCROOT);
+    let blog = root.join("blog");
+    write_manual_wordpress(&blog, &root);
+    let apps = detected_wordpress(&fixture).await;
+    let id = apps[0]["installation_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let site = json!({"user": "alice", "domain": "example.com"});
+    let path_request = json!({"site_id": site, "path": "/blog"});
+    assert!(matches!(
+        wordpress::manager::inspect(
+            &fixture.ops,
+            path_request.as_object().unwrap(),
+            deadline,
+            system_domains
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Validation
+    ));
+    assert!(matches!(
+        login::login(
+            &fixture.ops,
+            path_request.as_object().unwrap(),
+            deadline,
+            system_domains
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    ));
+    assert!(matches!(
+        super::update_target(
+            &fixture.ops,
+            validate::AppInstallTarget {
+                site_id: wordpress_identity(),
+                path: "/blog".into(),
+                app: None
+            },
+            deadline,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    ));
+    let mut path_manage = wordpress_request(id, json!({"action": "update_core"}));
+    path_manage.insert("path".into(), json!("/blog"));
+    assert!(matches!(
+        wordpress::manager::manage(&fixture.ops, &path_manage, deadline, system_domains)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Validation
+    ));
+    for change in [
+        json!({"action": "core_auto_updates", "mode": "nightly"}),
+        json!({"action": "core_auto_updates", "mode": "off", "slug": "sample"}),
+        json!({"action": "auto_updates", "kind": "plugin", "slug": "--all", "enabled": true}),
+        json!({"action": "auto_updates", "kind": "theme", "slug": "sample", "enabled": "true"}),
+    ] {
+        assert!(matches!(
+            wordpress::manager::manage(
+                &fixture.ops,
+                &wordpress_request(id, change),
+                deadline,
+                system_domains
+            )
+            .await
+            .unwrap_err()
+            .code,
+            ErrorCode::Validation
+        ));
+    }
+    fs::rename(&blog, root.join("old_blog")).unwrap();
+    write_manual_wordpress(&blog, &root);
+    assert!(matches!(
+        wordpress::manager::manage(
+            &fixture.ops,
+            &wordpress_request(id, json!({"action": "update_core"})),
+            deadline,
+            system_domains,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    ));
+    assert!(fixture.wp_calls().is_empty());
+}
+
+#[tokio::test]
+async fn wordpress_login_resolves_a_discovered_installation_id() {
+    let fixture = Fixture::new(Failure::None);
+    let docroot = fixture.at(DOCROOT);
+    let blog = docroot.join("blog");
+    write_manual_wordpress(&blog, &docroot);
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    enable_app_tls(&fixture);
+    let apps = detected_wordpress(&fixture).await;
+    let request = json!({
+        "site_id": {"user": "alice", "domain": "example.com"},
+        "installation_id": apps[0]["installation_id"],
+    });
+    let grant = login::login(
+        &fixture.ops,
+        request.as_object().unwrap(),
+        Instant::now() + Duration::from_secs(30),
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(grant["app"], "wordpress");
+    assert_eq!(grant["path"], "/blog");
+    assert!(database::valid_operation_lock(
+        grant["token"].as_str().unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn wordpress_manager_theme_publication_requires_the_archive_checksum() {
+    for failure in [
+        Failure::None,
+        Failure::WordPressThemeChecksum,
+        Failure::WordPressThemeHealth,
+        Failure::WordPressThemeRequiresPhp,
+        Failure::WordPressThemeRequiresCore,
+    ] {
+        let fixture = Fixture::new(failure);
+        let docroot = fixture.at(DOCROOT);
+        write_manual_wordpress(&docroot, &docroot);
+        add_php_pool(&fixture.ops.fs, "alice", "8.3");
+        fs::write(
+            fixture.at(&format!("proc/{}/maps", std::process::id())),
+            "address space",
+        )
+        .unwrap();
+        let themes = docroot.join("wp-content/themes");
+        fs::create_dir(themes.join("twentytwentyfive")).unwrap();
+        fs::write(themes.join(THEME_FILE), b"old theme").unwrap();
+        let apps = detected_wordpress(&fixture).await;
+        let result = wordpress::manager::manage(
+            &fixture.ops,
+            &wordpress_request(
+                apps[0]["installation_id"].as_str().unwrap(),
+                json!({"action": "update", "kind": "theme", "slug": "twentytwentyfive"}),
+            ),
+            Instant::now() + Duration::from_secs(30),
+            system_domains,
+        )
+        .await;
+        if !matches!(failure, Failure::None) {
+            let error = result.unwrap_err();
+            match failure {
+                Failure::WordPressThemeHealth => {
+                    assert!(error.message.contains("local health check"))
+                }
+                Failure::WordPressThemeRequiresPhp => {
+                    assert!(error.message.contains("requires PHP 9.4"))
+                }
+                Failure::WordPressThemeRequiresCore => {
+                    assert!(error.message.contains("requires WordPress 8.2"))
+                }
+                _ => (),
+            }
+            assert_eq!(fs::read(themes.join(THEME_FILE)).unwrap(), b"old theme");
+        } else {
+            result.unwrap();
+            assert_eq!(
+                fs::read(themes.join(THEME_FILE)).unwrap(),
+                b"verified theme"
+            );
+        }
+        assert!(!wordpress_record_path(fixture.root.path()).exists());
+    }
+}
+
+#[tokio::test]
+async fn wordpress_manager_recovers_a_manual_core_update_without_an_install_manifest() {
+    let fixture = Fixture::new(Failure::DatabaseUpgradeTimeout);
+    let docroot = fixture.at(DOCROOT);
+    write_manual_wordpress(&docroot, &docroot);
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    fs::write(
+        fixture.at(&format!("proc/{}/maps", std::process::id())),
+        "address space",
+    )
+    .unwrap();
+    for (name, content) in [
+        ("index.php", "fixture"),
+        ("wp-config.php", "fixture"),
+        ("wp-content/index.php", "bundled content"),
+    ] {
+        let file = docroot.join(name);
+        fs::write(&file, content).unwrap();
+        own_like(&file, &docroot).unwrap();
+    }
+    let apps = detected_wordpress(&fixture).await;
+    let result = wordpress::manager::manage(
+        &fixture.ops,
+        &wordpress_request(
+            apps[0]["installation_id"].as_str().unwrap(),
+            json!({"action": "update_core"}),
+        ),
+        Instant::now() + Duration::from_secs(30),
+        system_domains,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(fs::read(docroot.join("index.php")).unwrap(), b"fixture");
+    assert!(!docroot.join(".maintenance").exists());
+    assert!(!docroot.join("wp-login.php").exists());
+    assert_wordpress_database_restored(&fixture);
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+    assert!(
+        state::read(
+            &fixture.ops.fs,
+            &state::install_file("alice", "example.com", "/")
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(fixture.wp_calls().last().unwrap()[1].contains("LPANEL_MIGRATION_VERIFIED"));
+}
+
+#[tokio::test]
+async fn wordpress_rolls_back_when_migration_cannot_be_verified() {
+    let fixture = Fixture::new(Failure::WordPressDatabaseVersionMismatch);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    assert_core_restored(&fixture);
+    assert_wordpress_database_restored(&fixture);
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+    assert_eq!(
+        fixture
+            .wp_calls()
+            .iter()
+            .filter(|call| call[1].contains("LPANEL_MIGRATION_VERIFIED"))
+            .count(),
+        1
+    );
+    assert!(fixture.wp_calls().iter().all(|call| call[0] != "plugin"));
+}
+
+#[tokio::test]
+async fn wordpress_refuses_a_changed_core_entry_before_exchange_or_migration() {
+    let fixture = Fixture::new(Failure::WordPressFileExchange);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let root = fixture.at(DOCROOT);
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    assert_eq!(fs::read(root.join("index.php")).unwrap(), b"fixture");
+    assert_eq!(fs::read(root.join("wp-login.php")).unwrap(), b"fixture");
+    assert_wordpress_database_restored(&fixture);
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+
+    fs::remove_file(root.join("wp-login.php")).unwrap();
+    wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+    assert_core_restored(&fixture);
+    assert_wordpress_database_restored(&fixture);
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+    assert!(
+        fixture
+            .wp_calls()
+            .iter()
+            .all(|call| !call[1].contains("LPANEL_MIGRATION_VERIFIED"))
+    );
+}
+
+#[tokio::test]
+async fn wordpress_uses_recovery_to_retry_a_failed_database_restore() {
+    let fixture = Fixture::new(Failure::WordPressDatabaseVersionMismatch);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    fixture
+        .runner
+        .restore_blocked
+        .store(true, Ordering::Relaxed);
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    assert!(wordpress_record_path(fixture.root.path()).exists());
+    assert_eq!(
+        fs::read(fixture.at(DOCROOT).join("index.php")).unwrap(),
+        b"fixture"
+    );
+    assert!(fixture.at(DOCROOT).join(".maintenance").exists());
+    fixture
+        .runner
+        .restore_blocked
+        .store(false, Ordering::Relaxed);
+    wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+    assert_core_restored(&fixture);
+    assert_wordpress_database_restored(&fixture);
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+}
+
+#[tokio::test]
+async fn wordpress_rejects_multisite_before_exchanging_core_files() {
+    let fixture = Fixture::new(Failure::WordPressMultisite);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let error = manual_wordpress_update(&fixture.ops).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(error.message.contains("Multisite"));
+    assert_core_restored(&fixture);
+    assert_wordpress_database_restored(&fixture);
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+    assert!(
+        fixture
+            .wp_calls()
+            .iter()
+            .all(|call| !call[1].contains("LPANEL_MIGRATION_VERIFIED"))
+    );
+}
+
+#[tokio::test]
+async fn wordpress_manager_rejects_a_directory_swap_after_id_resolution() {
+    let fixture = Fixture::new(Failure::None);
+    let root = fixture.at(DOCROOT);
+    let blog = root.join("blog");
+    write_manual_wordpress(&blog, &root);
+    let apps = detected_wordpress(&fixture).await;
+    let id = apps[0]["installation_id"].as_str().unwrap();
+    let mut request = wordpress_request(
+        id,
+        json!({"action": "activate", "kind": "plugin", "slug": "sample"}),
+    );
+    request.insert("operation_id".into(), json!(42));
+    let status = json!({"site_id": request["site_id"], "operation_id": 42});
+    let (at_scope_probe, started) = oneshot::channel();
+    let (resume, after_swap) = oneshot::channel();
+    *fixture.runner.wordpress_probe_gate.lock().unwrap() = Some((at_scope_probe, after_swap));
+    let ops = fixture.ops.clone();
+    let update = tokio::spawn(async move {
+        wordpress::manager::manage(
+            &ops,
+            &request,
+            Instant::now() + Duration::from_secs(10),
+            system_domains,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let reply =
+        wordpress::manager::status(&fixture.ops, status.as_object().unwrap(), system_domains)
+            .unwrap();
+    assert_eq!(reply["state"], "pending");
+    fs::rename(&blog, root.join("old_blog")).unwrap();
+    write_manual_wordpress(&blog, &root);
+    resume.send(()).unwrap();
+    let error = update.await.unwrap().unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(fixture.wp_calls().is_empty());
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+}
+
+#[tokio::test]
+async fn wordpress_core_update_restores_maintenance_files_and_database_at_each_failure() {
+    for failure in [
+        Failure::WordPressDrain,
+        Failure::WordPressDump,
+        Failure::WordPressSqlError,
+        Failure::WordPressCoreChecksum,
+        Failure::WordPressCoreHealth,
+    ] {
+        let fixture = Fixture::new(failure);
+        fixture
+            .install_wordpress("/", &Default::default())
+            .await
+            .unwrap();
+        let result = manual_wordpress_update(&fixture.ops).await;
+        assert!(result.is_err());
+        assert_core_restored(&fixture);
+        assert_wordpress_database_restored(&fixture);
+        assert!(
+            !fixture
+                .at("etc/php/8.3/fpm/lpanel-wordpress-alice.maintenance")
+                .exists()
+        );
+        let called_migration = fixture
+            .wp_calls()
+            .iter()
+            .any(|args| args[1].contains("LPANEL_MIGRATION_VERIFIED"));
+        assert_eq!(
+            called_migration,
+            !matches!(failure, Failure::WordPressDrain | Failure::WordPressDump)
+        );
+        assert!(!wordpress_record_path(fixture.root.path()).exists());
+    }
+}
+
+#[tokio::test]
+async fn wordpress_returns_a_committed_receipt_after_recovering_a_verified_update() {
+    use crate::fs_root::TransactionWrite;
+
+    let fixture = Fixture::new(Failure::None);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let receipt = fixture.at("var/lib/lpanel-agent/wordpress-updates/receipt-alice.json");
+    fixture
+        .ops
+        .fs
+        .durable_private_directory(Path::new("/var/lib/lpanel-agent/wordpress-updates"))
+        .unwrap();
+    fs::create_dir(&receipt).unwrap();
+    fixture.ops.fs.on_transaction_write(|path, operation| {
+        if operation == TransactionWrite::Remove
+            && path.ends_with("lpanel-wordpress-alice.maintenance")
+        {
+            return Err(io::Error::other("interrupted maintenance release"));
+        }
+        Ok(())
+    });
+    let id = fixture.manifest().id;
+    let mut request = wordpress_request(&id, json!({"action":"update_core"}));
+    request.insert("operation_id".into(), json!(42));
+    let status = json!({"site_id": request["site_id"], "operation_id": 42});
+    let status = || {
+        wordpress::manager::status(&fixture.ops, status.as_object().unwrap(), system_domains)
+            .unwrap()
+    };
+    assert!(
+        wordpress::manager::manage(
+            &fixture.ops,
+            &request,
+            Instant::now() + Duration::from_secs(30),
+            system_domains,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(status()["state"], "pending");
+    fixture.ops.fs.on_transaction_write(|_, _| Ok(()));
+    fs::remove_dir(&receipt).unwrap();
+    wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+    assert_eq!(status()["state"], "committed");
+    assert_core_published(&fixture);
+    assert!(
+        !fixture
+            .at("etc/php/8.3/fpm/lpanel-wordpress-alice.maintenance")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn wordpress_reaps_expired_dumps_when_the_installation_directory_was_lost() {
+    let fixture = Fixture::new(Failure::WordPressDatabaseVersionMismatch);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    fixture
+        .runner
+        .restore_blocked
+        .store(true, Ordering::Relaxed);
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    let dir = fixture.at("var/lib/lpanel-agent/wordpress-dumps/alice");
+    assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+    let dump = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let file = fs::File::open(&dump).unwrap();
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 86400))
+        .unwrap();
+    wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+    assert!(dump.exists(), "the still-recoverable journal owns its dump");
+
+    let root = fixture.at(DOCROOT);
+    fs::rename(&root, fixture.at("lost-wordpress")).unwrap();
+    fs::create_dir(&root).unwrap();
+    own_like(&root, &fixture.at("lost-wordpress")).unwrap();
+    wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+    assert!(!dump.exists());
+    assert!(!wordpress_record_path(fixture.root.path()).exists());
+    assert!(
+        !fixture
+            .at("etc/php/8.3/fpm/lpanel-wordpress-alice.maintenance")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn wordpress_disables_native_updates_by_validating_and_publishing_the_config() {
+    let fixture = Fixture::new(Failure::None);
+    let docroot = fixture.at(DOCROOT);
+    write_manual_wordpress(&docroot, &docroot);
+    let config = docroot.join("wp-config.php");
+    fs::write(&config, "<?php // fixture").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    own_like(&config, &docroot).unwrap();
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    let apps = detected_wordpress(&fixture).await;
+    wordpress::manager::manage(
+        &fixture.ops,
+        &wordpress_request(
+            apps[0]["installation_id"].as_str().unwrap(),
+            json!({"action":"disable_native_updates"}),
+        ),
+        Instant::now() + Duration::from_secs(30),
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("AUTOMATIC_UPDATER_DISABLED")
+    );
+    assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o600);
+    assert!(fixture.wp_calls().iter().all(|argv| {
+        !argv
+            .iter()
+            .any(|arg| arg == "auto-updates" || arg == "option")
+    }));
 }

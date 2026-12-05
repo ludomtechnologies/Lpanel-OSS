@@ -17,6 +17,8 @@ _OPERATION_TIMEOUTS = {
     "tools.ensure": 180.0,
     "appinstall.run": 245.0,
     "appinstall.update": 430.0,
+    "wordpress.inspect": 45.0,
+    "wordpress.manage": 210.0,
     "appinstall.set_queue_worker": 180.0,
     "runtime.manage": 125.0,
     "account.suspend": 180.0,

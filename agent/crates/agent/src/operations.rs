@@ -186,6 +186,27 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             std::env::var(name)
         }))
     }),
+    ("wordpress.inspect", |ops, params, deadline| {
+        Box::pin(appinstall::wordpress::manager::inspect(
+            ops,
+            params,
+            deadline,
+            |name| std::env::var(name),
+        ))
+    }),
+    ("wordpress.status", |ops, params, _| {
+        Box::pin(async move {
+            appinstall::wordpress::manager::status(ops, params, |name| std::env::var(name))
+        })
+    }),
+    ("wordpress.manage", |ops, params, deadline| {
+        Box::pin(appinstall::wordpress::manager::manage(
+            ops,
+            params,
+            deadline,
+            |name| std::env::var(name),
+        ))
+    }),
     ("appinstall.set_schedule", |ops, params, deadline| {
         Box::pin(crate::appinstall::wordpress::set_schedule(
             ops, params, deadline,

@@ -1,12 +1,17 @@
+mod core_database;
+mod fpm_gate;
+mod health;
+pub(crate) mod manager;
 mod packages;
 mod recovery;
 
 use std::{
     env,
     ffi::OsString,
-    fs::File,
-    io,
+    fs::{File, Permissions},
+    io::{self, Write},
     net::Ipv4Addr,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Output,
     sync::Arc,
@@ -23,7 +28,7 @@ use serde_json::{Map, Value, json};
 use tokio::{task::spawn_blocking, time::Instant};
 
 use super::{
-    Pending, ScopedCommand, check_deadline, check_download_identity, fs_error,
+    Pending, ScopedCommand, check_deadline, check_download_identity, fs_error, inventory,
     schedule::{self, LaunchLocks, run_scope, schedule_busy},
     state::Installed,
 };
@@ -33,24 +38,38 @@ use crate::{
     database,
     fs_root::{
         FsRoot, Owner, SiteDocroot,
-        appinstall::{Workspace, move_update_entry, open_directory, open_update_entry},
+        appinstall::{Identity, Workspace, move_update_entry, open_directory, open_update_entry},
     },
     operations::{Operations, timed_out},
 };
 use packages::{PluginOffer, Vendor};
-use recovery::Publication;
 pub(super) use recovery::UpdateRecord;
+use recovery::{CorePhase, CoreUpdate, Publication};
 
 const WP: &str = "/opt/lpanel/tools/bin/wp";
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const SCOPE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
-const CLEAR_CORE_LOCK: &str = r#"
-delete_option('core_updater.lock');
-if (get_option('core_updater.lock', false) !== false) {
-    WP_CLI::error('could not clear WordPress core updater lock');
+const MIGRATE_DATABASE: &str = r#"
+global $wpdb, $wp_db_version;
+require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+$wpdb->show_errors();
+$wpdb->suppress_errors(false);
+$failed = false;
+// wpdb resets last_error for each query, even if core suppresses the output.
+$check = static function ($query) use ($wpdb, &$failed) {
+    $failed = $failed || $wpdb->last_error !== '';
+    return $query;
+};
+add_filter('query', $check, PHP_INT_MAX);
+wp_upgrade();
+$version = (int) __get_option('db_version');
+if ($failed || $wpdb->last_error !== '' || $version <= 0 || $version !== (int) $wp_db_version) {
+    WP_CLI::error('The WordPress database upgrade returned SQL errors or is incomplete.');
 }
+echo "LPANEL_MIGRATION_VERIFIED\n";
 "#;
+const MAINTENANCE: &str = ".maintenance";
 
 #[derive(Default)]
 pub(super) struct InstallEnvironment {
@@ -247,6 +266,23 @@ pub(super) fn check_update_recovery(
     Ok(())
 }
 
+pub(crate) fn core_update_pending(fs: &FsRoot, user: &str) -> Result<bool, ResponseError> {
+    Ok(UpdateRecord::load(fs, user)?
+        .and_then(|record| record.publication)
+        .is_some_and(|publication| publication.core))
+}
+
+pub(crate) fn check_rebuild(fs: &FsRoot) -> Result<(), ResponseError> {
+    for user in recovery::pending_accounts(fs)? {
+        if core_update_pending(fs, &user)? {
+            return Err(update_conflict(
+                "A WordPress core update or recovery is pending.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn run_update(
     ops: &Operations,
     site: &SiteDocroot,
@@ -254,6 +290,34 @@ pub(super) async fn run_update(
     unit: &str,
     account: Flock<File>,
     config: Option<Flock<File>>,
+) -> Result<(), ResponseError> {
+    run_wordpress(
+        ops,
+        site,
+        app,
+        unit,
+        LaunchLocks { account, config },
+        Work::ExistingUpdate,
+    )
+    .await
+}
+
+enum Work {
+    ExistingUpdate,
+    Manage {
+        change: validate::WordPressAction,
+        expected_root: Option<Identity>,
+        operation_id: Option<u64>,
+    },
+}
+
+async fn run_wordpress(
+    ops: &Operations,
+    site: &SiteDocroot,
+    app: &Installed,
+    unit: &str,
+    locks: LaunchLocks,
+    work: Work,
 ) -> Result<(), ResponseError> {
     let fs = &ops.fs;
     check_download_identity(site.owner)?;
@@ -268,9 +332,17 @@ pub(super) async fn run_update(
     let workspace =
         Workspace::create(fs, &database::new_operation_lock()?, site.owner).map_err(fs_error)?;
     let prepare = || {
-        let workdir = schedule::workdir(fs, site, app)?;
         let home = workspace.path("home").map_err(fs_error)?;
-        let record = UpdateRecord::new(fs, app, site, &workspace)?;
+        let expected_root = match work {
+            Work::Manage { expected_root, .. } => expected_root,
+            Work::ExistingUpdate => None,
+        };
+        let manager_cli = matches!(work, Work::Manage { .. });
+        let mut record = UpdateRecord::new(fs, app, site, &workspace, manager_cli, expected_root)?;
+        if let Work::Manage { operation_id, .. } = work {
+            record.operation_id = operation_id;
+        }
+        let workdir = schedule::workdir(fs, site, app)?;
         record.store(fs, &app.user)?;
         Ok((workdir, home, record))
     };
@@ -291,17 +363,34 @@ pub(super) async fn run_update(
         workdir,
         home,
         deadline: Instant::now() + UPDATE_TIMEOUT,
-        launch: Some(account),
-        config,
+        launch: Some(locks.account),
+        config: locks.config,
+        maintenance_config: None,
         unsettled: false,
         record,
+        workspace,
     };
-    let result = update.apply().await;
-    let cleanup = update.finish().await;
+    let managed = matches!(work, Work::Manage { .. });
+    let result = match work {
+        Work::ExistingUpdate => update.apply().await,
+        Work::Manage {
+            change,
+            expected_root,
+            ..
+        } => update.manage(change, expected_root.is_some()).await,
+    };
+    let cleanup = update.finish(result.is_ok()).await;
     if let Err(error) = &cleanup {
         tracing::warn!(user = %app.user, error = %error.message, "WordPress update cleanup is pending");
     }
-    result.and(cleanup)
+    match cleanup {
+        Ok(true) if managed => Ok(()),
+        Ok(_) => result,
+        Err(_) if update.record.operation_id.is_some() => {
+            Err(update_conflict("WordPress update recovery is pending."))
+        }
+        Err(error) => result.and(Err(error)),
+    }
 }
 
 struct Update<'a> {
@@ -314,8 +403,22 @@ struct Update<'a> {
     deadline: Instant,
     launch: Option<Flock<File>>,
     config: Option<Flock<File>>,
+    maintenance_config: Option<ConfigGuard>,
     unsettled: bool,
     record: UpdateRecord,
+    workspace: Workspace,
+}
+
+enum Package<'a> {
+    Core {
+        current: &'a str,
+        version: &'a str,
+        locale: &'a str,
+    },
+    Plugin(&'a PluginOffer),
+    Theme {
+        replace: bool,
+    },
 }
 
 impl Update<'_> {
@@ -327,34 +430,9 @@ impl Update<'_> {
             .ok_or_else(not_installed)?
             .locale
             .clone();
-        let current = self
-            .run_wp(wp(["core", "version", "--skip-plugins", "--skip-themes"]))
-            .await?;
-        let current = std::str::from_utf8(&current.stdout)
-            .map_err(|error| fs_error(io::Error::other(error)))?
-            .trim();
-        let mut vendor = Vendor::new(self.ops, self.deadline)?;
-        if let Some(entries) = vendor.core(self, current, &locale).await? {
-            self.apply_package(&mut vendor, entries, None).await?;
-        }
-        drop(vendor);
+        self.update_core(&locale, false).await?;
 
-        let offer = self
-            .run_wp(wp([
-                "plugin",
-                "list",
-                "--update=available",
-                "--format=json",
-                "--fields=name,file,update_version,update_package",
-                "--skip-themes",
-            ]))
-            .await?;
-        let plugins: Vec<PluginOffer> = serde_json::from_slice(&offer.stdout).map_err(|_| {
-            ResponseError::new(
-                ErrorCode::CommandFailed,
-                "invalid WordPress plugin update list",
-            )
-        })?;
+        let plugins = self.plugin_offers().await?;
         let owner = self.site.owner;
         let mut rejected = None;
         let mut seen = std::collections::HashSet::new();
@@ -374,8 +452,12 @@ impl Update<'_> {
             };
             match result {
                 Ok(()) => {
-                    self.apply_package(&mut vendor, vec![plugin.name.clone()], Some(&plugin))
-                        .await?;
+                    self.apply_package(
+                        &mut vendor,
+                        vec![plugin.name.clone()],
+                        Package::Plugin(&plugin),
+                    )
+                    .await?;
                 }
                 Err(error) if matches!(error.code, ErrorCode::CommandFailed) => {
                     rejected.get_or_insert(error);
@@ -386,23 +468,100 @@ impl Update<'_> {
         rejected.map_or(Ok(()), Err)
     }
 
+    async fn update_core(&mut self, locale: &str, minor_only: bool) -> Result<(), ResponseError> {
+        let multisite = self
+            .run_wp(wp([
+                "eval",
+                "echo is_multisite() ? 'yes' : 'no';",
+                "--skip-plugins",
+                "--skip-themes",
+            ]))
+            .await?;
+        if multisite.stdout != b"no" {
+            return Err(update_conflict(
+                "WordPress Multisite core updates are unsupported.",
+            ));
+        }
+        let current = self
+            .run_wp(wp(["core", "version", "--skip-plugins", "--skip-themes"]))
+            .await?;
+        let current = std::str::from_utf8(&current.stdout)
+            .map_err(|error| fs_error(io::Error::other(error)))?
+            .trim();
+        let mut vendor = Vendor::new(self.ops, self.deadline)?;
+        if let Some((entries, version)) = vendor.core(self, current, locale, minor_only).await? {
+            self.apply_package(
+                &mut vendor,
+                entries,
+                Package::Core {
+                    current,
+                    version: &version,
+                    locale,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn plugin_offers(&mut self) -> Result<Vec<PluginOffer>, ResponseError> {
+        let offer = self
+            .run_wp(wp([
+                "plugin",
+                "list",
+                "--update=available,unavailable",
+                "--format=json",
+                "--fields=name,file,update_version,update_package",
+                "--skip-themes",
+            ]))
+            .await?;
+        serde_json::from_slice(&offer.stdout).map_err(|_| {
+            ResponseError::new(
+                ErrorCode::CommandFailed,
+                "invalid WordPress plugin update list",
+            )
+        })
+    }
+
     async fn apply_package(
         &mut self,
         vendor: &mut Vendor<'_>,
         entries: Vec<String>,
-        plugin: Option<&PluginOffer>,
+        package: Package<'_>,
     ) -> Result<(), ResponseError> {
         let fs = &self.ops.fs;
         let user = &self.app.user;
+        let core = matches!(package, Package::Core { .. });
+        let php_version = if core {
+            if InstallEnvironment::from_env().open_lite_speed {
+                return Err(update_conflict(
+                    "Core updates require a local PHP-FPM site.",
+                ));
+            }
+            Some(crate::site::active_app_php_version(fs, user)?)
+        } else {
+            None
+        };
+        let workspace = Workspace::open(fs, &self.record.home)
+            .map_err(fs_error)?
+            .ok_or_else(missing_publication)?;
+
         let launch = self.take_launch(self.deadline).await?;
-        let core = plugin.is_none();
-        let live = self.record.directory(fs, self.app, self.site, core)?;
+        let themes = matches!(package, Package::Theme { .. });
+        let replace = match package {
+            Package::Core { .. } => false,
+            Package::Plugin(plugin) => plugin.file.is_some(),
+            Package::Theme { replace } => replace,
+        };
+        let live = self
+            .record
+            .directory(fs, self.app, self.site, core, themes)?;
         let payload = vendor.workspace.payload().map_err(fs_error)?;
-        let staged = if let Some(plugin) = plugin {
-            let plugin_file = plugin
-                .file
-                .as_deref()
-                .and_then(|file| file.split_once('/'))
+        let staged = if let Package::Plugin(plugin) = package
+            && let Some(file) = plugin.file.as_deref()
+        {
+            let plugin_file = file
+                .split_once('/')
                 .ok_or_else(|| update_conflict("WordPress plugin main file is missing"))?
                 .1;
             for parent in [&live, &payload] {
@@ -416,25 +575,171 @@ impl Update<'_> {
                 }
             }
             payload
-        } else {
+        } else if core {
             open_directory(&payload, Path::new("wordpress")).map_err(fs_error)?
+        } else {
+            payload
         };
-        let tree = ConfigTxn::prepare_app_tree(&staged, &live, entries, !core).map_err(fs_error)?;
+        let core_versions = match package {
+            Package::Core {
+                current,
+                version,
+                locale,
+            } => Some((current, version, locale)),
+            _ => None,
+        };
+        self.launch = Some(launch);
+        let active_extension = !core
+            && replace
+            && self
+                .extension_preflight(&staged, &entries[0], &package)
+                .await?;
+        let active_php = if active_extension && !InstallEnvironment::from_env().open_lite_speed {
+            Some(crate::site::active_app_php_version(fs, user)?)
+        } else {
+            None
+        };
+        let launch = self.take_launch(self.deadline).await?;
+        let tree = ConfigTxn::prepare_app_tree(&staged, &live, entries.clone(), replace)
+            .map_err(fs_error)?;
+        if !core && !replace && !tree.adds_only() {
+            return Err(update_conflict("WordPress extension is already installed"));
+        }
+        let health_token = core.then(database::new_operation_lock).transpose()?;
         let publication = Publication {
             stage: vendor.workspace.id().to_owned(),
             core,
+            themes,
+            configuration: false,
+            active_php: active_php.clone(),
             tree,
+            database: if let Some(token) = &health_token {
+                let marker = self.workspace.staging_file(MAINTENANCE).map_err(fs_error)?;
+                (&marker)
+                    .write_all(health::maintenance(token).as_bytes())
+                    .map_err(fs_error)?;
+                marker
+                    .set_permissions(Permissions::from_mode(0o644))
+                    .map_err(fs_error)?;
+                marker.sync_all().map_err(fs_error)?;
+                self.workspace.sync_staging().map_err(fs_error)?;
+                let staging = File::open(self.workspace.root_path(".")).map_err(fs_error)?;
+                let maintenance = ConfigTxn::prepare_app_tree(
+                    &staging,
+                    &live,
+                    vec![MAINTENANCE.to_owned()],
+                    false,
+                )
+                .map_err(fs_error)?;
+                if !maintenance.adds_only() {
+                    return Err(update_conflict("WordPress is already in maintenance mode"));
+                }
+                Some(CoreUpdate {
+                    maintenance,
+                    backup: None,
+                    phase: CorePhase::Preparing,
+                    previous_version: core_versions.map(|(current, _, _)| current.to_owned()),
+                    php_version: php_version.clone(),
+                    health_token: health_token.clone(),
+                })
+            } else {
+                None
+            },
         };
+        self.record.committed = false;
         self.record.publication = Some(publication);
-        // Keep both trees if storing a journal fails after its rename.
+        {
+            // An already-running panel database operation must finish first.
+            // New operations see the durable core journal before using the DB.
+            let _database = if core {
+                Some(self.ops.lock_account_database(user, self.deadline).await?)
+            } else {
+                None
+            };
+            self.record.store(fs, user)?;
+        }
         vendor.retain = true;
-        self.record.store(fs, user)?;
+        let launch = if let Some(php_version) = &php_version {
+            let maintenance_stage = File::open(self.workspace.root_path(".")).map_err(fs_error)?;
+            self.core_publication()?
+                .maintenance
+                .publish(&maintenance_stage, &live)
+                .map_err(fs_error)?;
+            self.maintenance_config = Some(
+                ConfigGuard::acquire(
+                    fs,
+                    self.ops.runner.as_ref(),
+                    self.deadline,
+                    &self.ops.recovery,
+                )
+                .await
+                .map_err(config_error)?,
+            );
+            if crate::site::active_app_php_version(fs, user)? != *php_version {
+                return Err(update_conflict("The account PHP-FPM version changed."));
+            }
+            let config = self
+                .maintenance_config
+                .as_ref()
+                .ok_or_else(missing_publication)?;
+            fpm_gate::arm(
+                fs,
+                php_version,
+                user,
+                health_token.as_deref().ok_or_else(missing_publication)?,
+            )?;
+            fpm_gate::install_and_drain(self.ops, php_version, user, self.deadline, config).await?;
+            health::verify_gate(self.ops, self.app, self.deadline).await?;
+            self.launch = Some(launch);
+            // Recheck database identity and layout only after in-flight PHP drains.
+            let backup = self.prepare_core_database(&workspace).await?;
+            self.backup_core_database(&workspace, &backup).await?;
+            let launch = self.take_launch(self.deadline).await?;
+            let live = self
+                .record
+                .directory(fs, self.app, self.site, true, false)?;
+            let core = self
+                .record
+                .publication
+                .as_mut()
+                .and_then(|publication| publication.database.as_mut())
+                .ok_or_else(missing_publication)?;
+            if inventory::wordpress_version(&live, self.site.owner).as_deref()
+                != core.previous_version.as_deref()
+            {
+                return Err(update_conflict(
+                    "WordPress core changed before the snapshot.",
+                ));
+            }
+            // Capture original file identities after admission is closed and
+            // old workers have exited. Exchange retains those exact inodes.
+            let tree =
+                ConfigTxn::prepare_app_tree(&staged, &live, entries, false).map_err(fs_error)?;
+            core.backup = Some(backup);
+            core.maintenance
+                .verify(&maintenance_stage, &live)
+                .map_err(fs_error)?;
+            // The new files can be loaded by a concurrent web request as
+            // soon as the exchange begins. Arm database rollback first.
+            self.record
+                .publication
+                .as_mut()
+                .ok_or_else(missing_publication)?
+                .tree = tree;
+            self.core_phase(CorePhase::Updating)?;
+            launch
+        } else {
+            launch
+        };
         let publication = self
             .record
             .publication
             .as_ref()
             .ok_or_else(missing_publication)?;
         let tree = publication.tree.clone();
+        let live = self
+            .record
+            .directory(fs, self.app, self.site, core, themes)?;
         let source = staged.try_clone().map_err(fs_error)?;
         let (launch, published) = spawn_blocking(move || (launch, tree.publish(&source, &live)))
             .await
@@ -444,16 +749,67 @@ impl Update<'_> {
             .tree
             .verify(
                 &staged,
-                &self.record.directory(fs, self.app, self.site, core)?,
+                &self
+                    .record
+                    .directory(fs, self.app, self.site, core, themes)?,
             )
             .map_err(fs_error)?;
 
-        let _launch = if core {
+        let _launch = if let Some((_, version, locale)) = core_versions {
             self.launch = Some(launch);
-            self.run_wp(wp(["core", "update-db", "--skip-plugins", "--skip-themes"]))
+            let guard = self
+                .core_publication()?
+                .backup
+                .as_ref()
+                .ok_or_else(missing_publication)?
+                .migration_guard();
+            let output = self
+                .run_wp(wp([
+                    "eval",
+                    MIGRATE_DATABASE,
+                    "--skip-plugins",
+                    "--skip-themes",
+                    &guard,
+                ]))
                 .await?;
-            self.take_launch(self.deadline).await?
+            if output.stdout != b"LPANEL_MIGRATION_VERIFIED\n" || !output.stderr.is_empty() {
+                return Err(update_conflict(
+                    "The WordPress database upgrade reported errors.",
+                ));
+            }
+            self.run_wp(wp([
+                "core",
+                "verify-checksums",
+                &format!("--version={version}"),
+                &format!("--locale={locale}"),
+                "--skip-plugins",
+                "--skip-themes",
+            ]))
+            .await?;
+            let launch = self.take_launch(self.deadline).await?;
+            // Replace the PHP opcode cache before probing the new front page.
+            fpm_gate::drain(
+                self.ops,
+                php_version.as_deref().ok_or_else(missing_publication)?,
+                self.deadline,
+            )
+            .await?;
+            health::check(
+                self.ops,
+                self.app,
+                version,
+                health_token.as_deref(),
+                self.deadline,
+            )
+            .await?;
+            launch
         } else {
+            if active_extension {
+                if let Some(php) = &active_php {
+                    fpm_gate::drain(self.ops, php, self.deadline).await?;
+                }
+                health::check(self.ops, self.app, "", None, self.deadline).await?;
+            }
             launch
         };
         let publication = self
@@ -465,21 +821,80 @@ impl Update<'_> {
             .tree
             .verify(
                 &staged,
-                &self.record.directory(fs, self.app, self.site, core)?,
+                &self
+                    .record
+                    .directory(fs, self.app, self.site, core, themes)?,
             )
             .map_err(fs_error)?;
+        if core {
+            let live = self
+                .record
+                .directory(fs, self.app, self.site, true, false)?;
+            let maintenance_stage = File::open(self.workspace.root_path(".")).map_err(fs_error)?;
+            self.core_publication()?
+                .maintenance
+                .verify(&maintenance_stage, &live)
+                .map_err(fs_error)?;
+            self.core_phase(CorePhase::Verified)?;
+            self.core_publication()?
+                .maintenance
+                .rollback(&maintenance_stage, &live)
+                .map_err(fs_error)?;
+            fpm_gate::release(
+                fs,
+                php_version.as_deref().ok_or_else(missing_publication)?,
+                user,
+            )?;
+        }
+        self.record.committed = true;
         let committed = self.record.publication.take();
         if let Err(error) = self.record.store(fs, user) {
             self.record.publication = committed;
-            self.record.store(fs, user)?;
             return Err(error);
         }
         vendor.retain = false;
         Ok(())
     }
 
+    fn core_publication(&self) -> Result<&CoreUpdate, ResponseError> {
+        self.record
+            .publication
+            .as_ref()
+            .and_then(|publication| publication.database.as_ref())
+            .ok_or_else(missing_publication)
+    }
+
+    fn core_phase(&mut self, phase: CorePhase) -> Result<(), ResponseError> {
+        self.record
+            .publication
+            .as_mut()
+            .and_then(|publication| publication.database.as_mut())
+            .ok_or_else(missing_publication)?
+            .phase = phase;
+        self.record.store(&self.ops.fs, &self.app.user)
+    }
+
     async fn run_wp(&mut self, argv: Vec<OsString>) -> Result<Output, ResponseError> {
         let launch = self.take_launch(self.deadline).await?;
+        let live = self
+            .record
+            .directory(&self.ops.fs, self.app, self.site, true, false)?;
+        if let Some(core) = self
+            .record
+            .publication
+            .as_ref()
+            .and_then(|publication| publication.database.as_ref())
+            && core.phase == CorePhase::Updating
+        {
+            let staged = File::open(self.workspace.root_path(".")).map_err(fs_error)?;
+            core.maintenance.verify(&staged, &live).map_err(fs_error)?;
+        }
+        let argv = manager::bound_argv(argv, self.record.root);
+        let argv = if self.record.manager_cli {
+            manager::site_argv(&self.ops.fs, self.app, argv)?
+        } else {
+            argv
+        };
         let command = wp_command(&self.workdir, &self.home, self.site.owner, argv);
         run_scope(
             command,
@@ -496,10 +911,7 @@ impl Update<'_> {
         .await
     }
 
-    async fn run_scoped(
-        &mut self,
-        command: ScopedCommand<'static>,
-    ) -> Result<Output, ResponseError> {
+    async fn run_scoped(&mut self, command: ScopedCommand<'_>) -> Result<Output, ResponseError> {
         let launch = self.take_launch(self.deadline).await?;
         run_scope(
             command,
@@ -519,6 +931,12 @@ impl Update<'_> {
     async fn take_launch(&mut self, deadline: Instant) -> Result<Flock<File>, ResponseError> {
         let launch = match self.launch.take() {
             Some(launch) => launch,
+            None if self.maintenance_config.is_some() => {
+                // A lifecycle writer may need the configuration lock after
+                // stopping a scope. Yield it by aborting the update.
+                schedule::lock_account_for_launch(&self.ops.fs, &self.app.user)
+                    .map_err(schedule_busy)?
+            }
             None => {
                 schedule::lock_account_for_next_phase(&self.ops.fs, &self.app.user, deadline)
                     .await?
@@ -534,8 +952,9 @@ impl Update<'_> {
         Ok(launch)
     }
 
-    async fn finish(&mut self) -> Result<(), ResponseError> {
+    async fn finish(&mut self, succeeded: bool) -> Result<bool, ResponseError> {
         drop(self.config.take());
+        drop(self.maintenance_config.take());
         let deadline = Instant::now() + RECOVERY_TIMEOUT;
         let launch = match self.launch.take() {
             Some(launch) => launch,
@@ -547,7 +966,7 @@ impl Update<'_> {
         let fs = &self.ops.fs;
         let user = &self.app.user;
         let Some(record) = UpdateRecord::load(fs, user)? else {
-            return Ok(());
+            return Ok(false);
         };
         if record.needs_repair {
             // A lifecycle operation already took ownership. Let it finish
@@ -563,11 +982,14 @@ impl Update<'_> {
             recover_update(self.ops, user, record, launch, deadline).await
         } else {
             let home = Workspace::open(fs, &record.home).map_err(fs_error)?;
+            let committed = record.committed || succeeded;
+            record.receipt(fs, user, committed)?;
+            core_database::remove_dump(fs, user, &record.home)?;
             fs.remove_file(&recovery::record(user)).map_err(fs_error)?;
             if let Some(home) = home {
                 discard(home.into());
             }
-            Ok(())
+            Ok(committed)
         }
     }
 }
@@ -620,127 +1042,216 @@ pub(super) async fn interrupt(
     Ok(())
 }
 
+fn recovery_target(
+    fs: &FsRoot,
+    user: &str,
+    record: &UpdateRecord,
+) -> Result<Option<(Installed, SiteDocroot, bool)>, ResponseError> {
+    let (owner, suspended) = match crate::account::ready_account(fs, user) {
+        Ok(account) => account,
+        Err(error) if matches!(error.code, ErrorCode::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let site = SiteDocroot {
+        user: user.to_owned(),
+        domain: record.domain.clone(),
+        owner,
+        web_gid: crate::account::web_group(fs)?,
+    };
+    let app = match record.external_site {
+        Some(identity) => Some(inventory::external_wordpress(&site, identity, &record.path)),
+        None => super::state::read(
+            fs,
+            &super::state::install_file(user, &record.domain, &record.path),
+        )?,
+    };
+    let Some(app) = app.filter(|app| app.id == record.install && app.wordpress.is_some()) else {
+        return Ok(None);
+    };
+    if !record.still_bound(fs, &app, &site)? {
+        return Ok(None);
+    }
+    if !suspended {
+        match crate::site::active_app_site(fs, user, &record.domain) {
+            Ok(_) => (),
+            Err(error) if matches!(error.code, ErrorCode::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some((app, site, suspended)))
+}
+
 async fn recover_update(
     ops: &Operations,
     user: &str,
     mut record: UpdateRecord,
     launch: Flock<File>,
     deadline: Instant,
-) -> Result<(), ResponseError> {
+) -> Result<bool, ResponseError> {
     let fs = &ops.fs;
     let unit = schedule::site_unit(user, &record.domain);
     if !record.needs_repair {
         record.needs_repair = true;
         record.store(fs, user)?;
     }
+    let committed = record.committed
+        || record
+            .publication
+            .as_ref()
+            .and_then(|publication| publication.database.as_ref())
+            .is_some_and(|core| core.phase == CorePhase::Verified);
     let home = Workspace::open(fs, &record.home).map_err(fs_error)?;
-    let app = super::state::read(
-        fs,
-        &super::state::install_file(user, &record.domain, &record.path),
-    )?
-    .filter(|app| app.id == record.install && app.wordpress.is_some());
-    let Some(app) = app else {
+    let target = recovery_target(fs, user, &record)?;
+    let Some((app, site, suspended)) = target else {
+        if let Some(php) = record
+            .publication
+            .as_ref()
+            .and_then(|p| p.database.as_ref())
+            .and_then(|core| core.php_version.as_deref())
+        {
+            fpm_gate::release(fs, php, user)?;
+        }
+        record.receipt(fs, user, record.committed)?;
         if record.publication.is_some() {
             record.park(fs, user)?;
         } else {
             fs.remove_file(&recovery::record(user)).map_err(fs_error)?;
         }
+        core_database::remove_dump(fs, user, &record.home)?;
         drop(launch);
-        if let Some(home) = home {
+        if record.publication.is_none()
+            && let Some(home) = home
+        {
             discard(home.into());
         }
-        return Ok(());
+        return Ok(record.committed);
     };
-    let (owner, suspended) = crate::account::ready_account(fs, user)?;
-    let site = if suspended {
-        SiteDocroot {
-            user: user.to_owned(),
-            domain: app.domain.clone(),
-            owner,
-            web_gid: crate::account::web_group(fs)?,
-        }
+    let _config = if record
+        .publication
+        .as_ref()
+        .is_some_and(|p| p.database.is_some())
+    {
+        Some(
+            ConfigGuard::acquire(fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                .await
+                .map_err(config_error)?,
+        )
     } else {
-        schedule::active_site(fs, &app)?
+        None
     };
-    let (launch, stage) = if let Some(publication) = &record.publication {
+    let stage = if let Some(publication) = &record.publication {
         let workspace = Workspace::open(fs, &publication.stage)
             .map_err(fs_error)?
             .ok_or_else(missing_publication)?;
-        let live = record.directory(fs, &app, &site, publication.core)?;
+        let live = record.directory(
+            fs,
+            &app,
+            &site,
+            publication.core || publication.configuration,
+            publication.themes,
+        )?;
         let staged = publication.staging_tree(&workspace)?;
-        let tree = publication.tree.clone();
-        let (launch, restored) = spawn_blocking(move || (launch, tree.rollback(&staged, &live)))
-            .await
-            .map_err(|error| fs_error(error.into()))?;
-        restored.map_err(fs_error)?;
-        (launch, Some(workspace))
-    } else {
-        (launch, None)
-    };
-    let _launch = if record
-        .publication
-        .as_ref()
-        .is_some_and(|publication| publication.core)
-    {
-        if suspended {
-            // File rollback is safe while suspended. The database lock
-            // cleanup waits until the site may run PHP again.
-            return Ok(());
-        }
-        let home_path = home
+        let mut file_restore = Ok(());
+        if publication
+            .database
             .as_ref()
-            .ok_or_else(missing_publication)?
-            .path("home")
-            .map_err(fs_error)?;
-        let workdir = schedule::workdir(fs, &site, &app)?;
-        let command = wp_command(
-            &workdir,
-            &home_path,
-            site.owner,
-            wp(["eval", CLEAR_CORE_LOCK, "--skip-plugins", "--skip-themes"]),
-        );
-        // A lifecycle operation can set this flag again while clearing the
-        // database lock. That cancellation must keep the repair journal.
-        record.needs_repair = false;
-        record.store(fs, user)?;
-        let mut unsettled = false;
-        let result = run_scope(
-            command,
-            ops,
-            &unit,
-            user,
-            deadline,
-            LaunchLocks {
-                account: launch,
-                config: None,
-            },
-            &mut unsettled,
-        )
-        .await;
-        let launch = schedule::lock_account_for_next_phase(fs, user, deadline).await?;
-        if UpdateRecord::load(fs, user)?.is_none_or(|current| current.needs_repair) {
-            return Ok(());
+            .is_none_or(|core| core.phase.requires_rollback())
+        {
+            let tree = publication.tree.clone();
+            file_restore = spawn_blocking(move || tree.rollback(&staged, &live))
+                .await
+                .map_err(|error| fs_error(error.into()))?
+                .map_err(fs_error);
         }
-        if let Err(error) = result {
-            record.needs_repair = true;
-            record.store(fs, user)?;
-            return Err(error);
+        if let Some(core) = &publication.database {
+            let home = home.as_ref().ok_or_else(missing_publication)?;
+            if core.phase.requires_rollback() {
+                let backup = core.backup.as_ref().ok_or_else(missing_publication)?;
+                // Hold the account lock to keep lifecycle changes from
+                // interrupting the restore between import and verification.
+                let mut unsettled = false;
+                backup
+                    .restore(
+                        home,
+                        site.owner,
+                        core_database::open_dump(fs, user, &record.home, home)?,
+                    )?
+                    .run(ops, deadline, &unit, &mut unsettled)
+                    .await?;
+                let output = backup
+                    .verify(home, site.owner)?
+                    .run(ops, deadline, &unit, &mut unsettled)
+                    .await?;
+                backup.verify_restore(&output.stdout)?;
+                file_restore?;
+                if let Some(version) = &core.previous_version {
+                    let live = record.directory(fs, &app, &site, true, false)?;
+                    if inventory::wordpress_version(&live, site.owner).as_ref() != Some(version) {
+                        return Err(update_conflict(
+                            "The previous WordPress version could not be verified.",
+                        ));
+                    }
+                    if !suspended {
+                        let php = crate::site::active_app_php_version(fs, user)?;
+                        fpm_gate::drain(ops, &php, deadline).await?;
+                        health::check(ops, &app, version, core.health_token.as_deref(), deadline)
+                            .await?;
+                    }
+                }
+                record
+                    .publication
+                    .as_mut()
+                    .and_then(|publication| publication.database.as_mut())
+                    .ok_or_else(missing_publication)?
+                    .phase = CorePhase::Restored;
+                record.store(fs, user)?;
+            }
+            let maintenance = record
+                .publication
+                .as_ref()
+                .and_then(|publication| publication.database.as_ref())
+                .ok_or_else(missing_publication)?;
+            let maintenance_stage = File::open(home.root_path(".")).map_err(fs_error)?;
+            let live = record.directory(fs, &app, &site, true, false)?;
+            maintenance
+                .maintenance
+                .rollback(&maintenance_stage, &live)
+                .map_err(fs_error)?;
+            if let Some(version) = &maintenance.php_version {
+                fpm_gate::release(fs, version, user)?;
+            }
+        } else if publication.core {
+            file_restore?;
+            // An older journal has no database backup. Keep its evidence for
+            // repair after restoring the displaced files.
+            record.park(fs, user)?;
+            return Ok(false);
+        } else {
+            file_restore?;
+            if let Some(php) = &publication.active_php
+                && !suspended
+            {
+                fpm_gate::drain(ops, php, deadline).await?;
+                health::check(ops, &app, "", None, deadline).await?;
+            }
         }
-        launch
+        Some(workspace)
     } else {
-        launch
+        None
     };
+    record.receipt(fs, user, committed)?;
+    core_database::remove_dump(fs, user, &record.home)?;
     fs.remove_file(&recovery::record(user)).map_err(fs_error)?;
     // The staging inodes are no longer needed once the repair is durable.
     // Release lifecycle operations before deleting trees from disk.
-    drop(_launch);
+    drop(launch);
     if let Some(stage) = stage {
         discard(stage.into());
     }
     if let Some(home) = home {
         discard(home.into());
     }
-    Ok(())
+    Ok(committed)
 }
 
 pub(super) async fn recover_interrupted(ops: &Operations) -> Result<(), ResponseError> {
@@ -771,14 +1282,16 @@ pub(super) async fn recover_interrupted(ops: &Operations) -> Result<(), Response
             let Some(record) = UpdateRecord::load(fs, &user)? else {
                 return Ok(());
             };
-            recover_update(ops, &user, record, launch, deadline).await
+            recover_update(ops, &user, record, launch, deadline)
+                .await
+                .map(|_| ())
         }
         .await;
         if let Err(error) = result {
             tracing::warn!(%user, error = %error.message, "WordPress recovery is pending");
         }
     }
-    Ok(())
+    core_database::sweep(fs, std::time::SystemTime::now())
 }
 
 fn discard(workspace: Arc<Workspace>) {

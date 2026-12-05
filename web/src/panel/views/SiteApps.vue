@@ -2,7 +2,7 @@
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
 import JobProgress from '../../shared/components/JobProgress.vue'
@@ -10,6 +10,7 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { appLabels } from '../../shared/quick-apps'
 import { useAction, useResource } from '../../shared/resource'
 import { useClientApi, type ClientSchema } from '../api'
+import WordPressManager from '../components/WordPressManager.vue'
 
 const props = defineProps<{ site: ClientSchema['SiteView']; active: boolean }>()
 const api = useClientApi()
@@ -21,6 +22,8 @@ const { busy, run } = useAction()
 const jobId = ref('')
 const updating = ref(false)
 const loginFallback = ref<{ url: string; note: string }>()
+const wordpressId = ref('')
+const wordpressApp = computed(() => data.value?.find(app => app.installation_id === wordpressId.value))
 
 function update(app: ClientSchema['InstalledApp']) {
   if (!props.active || updating.value) return
@@ -41,7 +44,10 @@ function login(app: ClientSchema['InstalledApp']) {
   if (!props.active || !props.site.ssl_enabled) return
   return run(async (signal) => {
     loginFallback.value = undefined
-    const { url, note } = await api.appLogin(props.site.id, app.path, signal)
+    const selection = app.installation_id
+      ? { installation_id: app.installation_id }
+      : { path: app.path }
+    const { url, note } = await api.appLogin(props.site.id, selection, signal)
     if (signal.aborted) return
     const target = new globalThis.URL(url)
     if (target.host !== props.site.domain || target.username || target.password || target.protocol !== 'https:') {
@@ -71,7 +77,8 @@ function login(app: ClientSchema['InstalledApp']) {
           <td class="mono" role="cell" data-label="Path">{{ app.path }}</td>
           <td role="cell" data-label="Version">{{ app.version ?? 'Unknown' }}</td>
           <td role="cell" data-label="Actions"><RowActions :label="`Actions for ${appLabels[app.app]}`">
-            <button type="button" :disabled="busy || updating || !active" @click="update(app)">Update</button>
+            <button v-if="app.installation_id" type="button" :disabled="busy || !active" @click="wordpressId = app.installation_id">Manage WordPress</button>
+            <button v-if="app.app !== 'wordpress'" type="button" :disabled="busy || updating || !active" @click="update(app)">Update</button>
             <button type="button" :disabled="busy || !active || !site.ssl_enabled" @click="login(app)">Log in as admin</button>
           </RowActions></td>
         </tr>
@@ -83,4 +90,9 @@ function login(app: ClientSchema['InstalledApp']) {
     {{ loginFallback.note }} <a :href="loginFallback.url">Open site</a>
   </p>
   <JobProgress v-if="jobId" :key="jobId" :job-id="jobId" :load-job="job" @settled="updated" />
+  <WordPressManager
+    v-if="active && wordpressApp"
+    :key="wordpressId" :site-id="site.id" :path="wordpressApp.path" :installation-id="wordpressId"
+    @close="wordpressId = ''" @settled="refresh"
+  />
 </template>

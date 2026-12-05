@@ -55,6 +55,23 @@ impl ConfigTxn {
         Ok(tree)
     }
 
+    pub(crate) fn prepare_wordpress_config(staged: &File, live: &File) -> io::Result<AppTree> {
+        let name = "wp-config.php";
+        for directory in [staged, live] {
+            let file = open_update_entry(directory, name.as_ref())?.ok_or_else(changed)?;
+            if !file.metadata()?.is_file() {
+                return Err(changed());
+            }
+        }
+        let tree = AppTree {
+            parent: Identity::of(&live.metadata()?),
+            entries: vec![Exchange::prepare(staged, live, name.into(), false)?],
+            bootstrap: None,
+        };
+        tree.validate()?;
+        Ok(tree)
+    }
+
     pub(crate) fn prepare_laravel_app_tree(staged: &File, live: &File) -> io::Result<AppTree> {
         let mut tree = Self::prepare_app_tree(
             staged,
@@ -109,6 +126,10 @@ impl Exchange {
 }
 
 impl AppTree {
+    pub(crate) fn adds_only(&self) -> bool {
+        self.entries.iter().all(|entry| entry.before.is_none())
+    }
+
     pub(crate) fn is_laravel_dependencies(&self) -> bool {
         let names = self.entries.iter().map(|entry| entry.name.as_str());
         self.entries.iter().all(|entry| entry.before.is_some())
@@ -128,7 +149,17 @@ impl AppTree {
                 .eq(["packages.php", "services.php"])
     }
 
+    pub(crate) fn is_wordpress_config(&self) -> bool {
+        self.bootstrap.is_none()
+            && matches!(
+                self.entries.as_slice(), [entry] if entry.name == "wp-config.php" && entry.before.is_some()
+            )
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.is_wordpress_config() {
+            return Ok(());
+        }
         let mut names = std::collections::HashSet::new();
         if self.entries.is_empty()
             || self.entries.len() > 256
@@ -147,9 +178,9 @@ impl AppTree {
         self.check_parent(live)?;
         for entry in &self.entries {
             self.with_entry(staged, live, entry, |staged, live, name| {
-                if identity(live, name)? != entry.before
-                    || identity(staged, name)? != Some(entry.after)
-                {
+                let current = identity(live, name)?;
+                let saved = identity(staged, name)?;
+                if current != entry.before || saved != Some(entry.after) {
                     return Err(changed());
                 }
                 move_update_entry(staged, live, name, entry.before.is_some())
@@ -312,5 +343,33 @@ mod tests {
         assert_eq!(fs::read(live.join("index.php")).unwrap(), b"old");
         assert!(!live.join("wp-login.php").exists());
         assert_eq!(fs::read(live.join("readme.html")).unwrap(), b"tenant edit");
+    }
+
+    #[test]
+    fn core_rollback_can_resume_after_an_interrupted_exchange() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged");
+        let live = root.path().join("live");
+        fs::create_dir(&staged).unwrap();
+        fs::create_dir(&live).unwrap();
+        for name in ["index.php", "wp-login.php"] {
+            fs::write(staged.join(name), b"new").unwrap();
+        }
+        fs::write(live.join("index.php"), b"old").unwrap();
+        let stage = File::open(&staged).unwrap();
+        let destination = File::open(&live).unwrap();
+        let tree = ConfigTxn::prepare_app_tree(
+            &stage,
+            &destination,
+            vec!["index.php".into(), "wp-login.php".into()],
+            false,
+        )
+        .unwrap();
+        move_update_entry(&stage, &destination, OsStr::new("index.php"), true).unwrap();
+        tree.rollback(&stage, &destination).unwrap();
+        tree.rollback(&stage, &destination).unwrap();
+        assert_eq!(fs::read(live.join("index.php")).unwrap(), b"old");
+        assert!(!live.join("wp-login.php").exists());
+        assert_eq!(fs::read(staged.join("index.php")).unwrap(), b"new");
     }
 }

@@ -161,6 +161,7 @@ async fn apply(
         .map_err(|error| fs_error(error.into()))?;
         let (result, prepared) = report_site_rules_health(&ops, planned).await?;
         if let Some(txn) = prepared {
+            crate::appinstall::wordpress::check_rebuild(&ops.fs)?;
             txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
                 .await
                 .map_err(|error| match error {

@@ -430,6 +430,19 @@ class MailSettings(Base):
     job_id: Mapped[int]
 
 
+class WordPressUpdateRule(Base):
+    __tablename__ = "wordpress_update_rules"
+
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+    installation_id: Mapped[str] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    slug: Mapped[str] = mapped_column(primary_key=True)
+    mode: Mapped[str]
+    next_run_at: Mapped[datetime] = mapped_column(index=True)
+
+
 class SiteName(Base):
     __tablename__ = "site_names"
     __table_args__ = (

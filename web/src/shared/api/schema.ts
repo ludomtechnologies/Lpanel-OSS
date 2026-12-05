@@ -2429,24 +2429,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/client/sites/{site_id}/wordpress/schedule": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Schedule */
-        put: operations["schedule_api_client_sites__site_id__wordpress_schedule_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/client/sites/{site_id}/wordpress/update": {
+    "/api/client/sites/{site_id}/wordpress": {
         parameters: {
             query?: never;
             header?: never;
@@ -2455,8 +2438,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Update */
-        post: operations["update_api_client_sites__site_id__wordpress_update_post"];
+        /** Manage */
+        post: operations["manage_api_client_sites__site_id__wordpress_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{site_id}/wordpress/{installation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect */
+        get: operations["inspect_api_client_sites__site_id__wordpress__installation_id__get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3918,6 +3918,13 @@ export interface components {
              * @enum {string}
              */
             app: "wordpress" | "joomla" | "laravel";
+            /**
+             * Discovered
+             * @default false
+             */
+            discovered?: boolean;
+            /** Installation Id */
+            installation_id?: string | null;
             /** Path */
             path: string;
             /** Version */
@@ -5270,16 +5277,6 @@ export interface components {
             /** Updater Running */
             updater_running: boolean | null;
         };
-        /** UpdateSchedule */
-        UpdateSchedule: {
-            /**
-             * Path
-             * @default /
-             */
-            path?: string;
-            /** Schedule */
-            schedule: ("daily" | "weekly") | null;
-        };
         /** UpdateStatus */
         UpdateStatus: {
             /** Auto Update */
@@ -5296,14 +5293,6 @@ export interface components {
             message: string;
             /** State */
             state: string;
-        };
-        /** UpdateTarget */
-        UpdateTarget: {
-            /**
-             * Path
-             * @default /
-             */
-            path?: string;
         };
         /** UptimeReport */
         UptimeReport: {
@@ -5383,6 +5372,119 @@ export interface components {
              * Format: password
              */
             token: string;
+        };
+        /** WordPressCoreAutoUpdates */
+        WordPressCoreAutoUpdates: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "core_auto_updates";
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "minor" | "all";
+        };
+        /** WordPressDeactivatePlugin */
+        WordPressDeactivatePlugin: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "deactivate";
+            /** Slug */
+            slug: string;
+        };
+        /** WordPressExtensionAction */
+        WordPressExtensionAction: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "activate" | "install" | "update";
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "plugin" | "theme";
+            /** Slug */
+            slug: string;
+        };
+        /** WordPressExtensionAutoUpdates */
+        WordPressExtensionAutoUpdates: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "auto_updates";
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "plugin" | "theme";
+            /** Slug */
+            slug: string;
+        };
+        /** WordPressExtensionView */
+        WordPressExtensionView: {
+            /**
+             * Auto Update
+             * @enum {string}
+             */
+            auto_update: "on" | "off";
+            /** Name */
+            name: string;
+            /**
+             * Scheduled
+             * @default false
+             */
+            scheduled?: boolean;
+            /** Status */
+            status: string;
+            /** Update Version */
+            update_version: string;
+            /** Version */
+            version: string;
+        };
+        /** WordPressInventory */
+        WordPressInventory: {
+            /**
+             * Core Auto Updates
+             * @default off
+             * @enum {string}
+             */
+            core_auto_updates?: "off" | "minor" | "all";
+            /** Native Updates */
+            native_updates: ("on" | "off") | null;
+            /** Plugins */
+            plugins: components["schemas"]["WordPressExtensionView"][];
+            /** Ready */
+            ready: boolean;
+            /** Themes */
+            themes: components["schemas"]["WordPressExtensionView"][];
+        };
+        /** WordPressManagementRequest */
+        WordPressManagementRequest: {
+            /** Change */
+            change: components["schemas"]["WordPressSimpleAction"] | components["schemas"]["WordPressExtensionAction"] | components["schemas"]["WordPressDeactivatePlugin"] | components["schemas"]["WordPressCoreAutoUpdates"] | components["schemas"]["WordPressExtensionAutoUpdates"];
+            /** Installation Id */
+            installation_id: string;
+        };
+        /** WordPressSimpleAction */
+        WordPressSimpleAction: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "disable_native_updates" | "prepare" | "update_core";
+        };
+        /** WordPressTarget */
+        WordPressTarget: {
+            /** Installation Id */
+            installation_id: string;
         };
     };
     responses: never;
@@ -10048,7 +10150,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AppTarget"];
+                "application/json": components["schemas"]["AppTarget"] | components["schemas"]["WordPressTarget"];
             };
         };
         responses: {
@@ -10514,7 +10616,7 @@ export interface operations {
             };
         };
     };
-    schedule_api_client_sites__site_id__wordpress_schedule_put: {
+    manage_api_client_sites__site_id__wordpress_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -10525,7 +10627,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["UpdateSchedule"];
+                "application/json": components["schemas"]["WordPressManagementRequest"];
             };
         };
         responses: {
@@ -10535,7 +10637,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JobView"];
+                    "application/json": components["schemas"]["AppUpdateJob"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -10546,31 +10657,35 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
-    update_api_client_sites__site_id__wordpress_update_post: {
+    inspect_api_client_sites__site_id__wordpress__installation_id__get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
+                installation_id: string;
                 site_id: number | string;
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UpdateTarget"];
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JobView"];
+                    "application/json": components["schemas"]["WordPressInventory"];
                 };
             };
             /** @description Validation Error */
@@ -10581,6 +10696,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

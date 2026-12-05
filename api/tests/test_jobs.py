@@ -559,7 +559,7 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
         calls.append((op, params))
         identity = params["site_id"]
         assert isinstance(identity, dict)
-        if op == wordpress.UPDATE:
+        if op == wordpress.MANAGE:
             if identity["user"] == "tenant":
                 first_started.set()
             else:
@@ -577,37 +577,22 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
             CSRF_HEADER: "csrf",
         }
 
+    body = {"installation_id": "12" * 16, "change": {"action": "update_core"}}
+    other_url = f"/api/client/sites/{other_site_id}/wordpress"
     with TestClient(app, base_url=f"https://{settings.panel_domain}") as client:
-        assert (
-            client.post(f"{url}/update", json={}, headers=headers("other")).status_code
-            == 404
-        )
-        assert (
-            client.put(
-                f"{url}/schedule", json={"schedule": None}, headers=headers("other")
-            ).status_code
-            == 404
-        )
+        assert client.post(url, json=body, headers=headers("other")).status_code == 404
         no_csrf = {"Cookie": headers("owner")["Cookie"]}
-        assert client.post(f"{url}/update", json={}, headers=no_csrf).status_code == 403
-        assert (
-            client.put(
-                f"{url}/schedule", json={"schedule": "daily"}, headers=no_csrf
-            ).status_code
-            == 403
-        )
+        assert client.post(url, json=body, headers=no_csrf).status_code == 403
         assert (
             client.post(
-                f"{url}/update", json={"path": "/../other"}, headers=headers("owner")
+                url, json={**body, "path": "/other"}, headers=headers("owner")
             ).status_code
             == 422
         )
         try:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 requests = [
-                    pool.submit(
-                        client.post, f"{url}/update", json={}, headers=headers("owner")
-                    )
+                    pool.submit(client.post, url, json=body, headers=headers("owner"))
                     for _ in range(4)
                 ]
                 updates = [request.result(timeout=5) for request in requests]
@@ -615,59 +600,34 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
             assert len({update.json()["id"] for update in updates}) == 1
             manual = updates[0]
             assert first_started.wait(5)
-            running = client.post(f"{url}/update", json={}, headers=headers("owner"))
-            assert running.status_code == 202
-            assert running.json()["id"] == manual.json()["id"]
-            assert running.json()["status"] == "running"
+            running = client.post(url, json=body, headers=headers("owner"))
+            assert running.json() == manual.json()
             assert (
                 client.post(
-                    f"{url}/update", json={"path": "/blog"}, headers=headers("owner")
-                ).status_code
-                == 429
-            )
-            assert (
-                client.post(
-                    f"/api/client/sites/{same_site_id}/wordpress/update",
-                    json={},
+                    url,
+                    json={**body, "installation_id": "34" * 16},
                     headers=headers("owner"),
                 ).status_code
                 == 429
             )
-            scheduled = client.put(
-                f"{url}/schedule",
-                json={"path": "/blog", "schedule": "weekly"},
-                headers=headers("owner"),
-            )
-            assert scheduled.status_code == 202
-            same_schedule = client.put(
-                f"{url}/schedule",
-                json={"path": "/blog", "schedule": "weekly"},
-                headers=headers("owner"),
-            )
-            assert same_schedule.status_code == 202
-            assert same_schedule.json()["id"] == scheduled.json()["id"]
             assert (
-                client.put(
-                    f"{url}/schedule",
-                    json={"path": "/blog", "schedule": "daily"},
+                client.post(
+                    f"/api/client/sites/{same_site_id}/wordpress",
+                    json=body,
                     headers=headers("owner"),
                 ).status_code
                 == 429
             )
-            other_url = f"/api/client/sites/{other_site_id}/wordpress/update"
-            other = client.post(other_url, json={}, headers=headers("other"))
+            other = client.post(other_url, json=body, headers=headers("other"))
             assert other.status_code == 202
-            duplicate = client.post(other_url, json={}, headers=headers("other"))
-            assert duplicate.status_code == 202
-            assert duplicate.json()["id"] == other.json()["id"]
+            assert (
+                client.post(other_url, json=body, headers=headers("other")).json()
+                == other.json()
+            )
             assert other_started.wait(5)
         finally:
             finish_jobs.set()
-        for response, token in (
-            (manual, "owner"),
-            (scheduled, "owner"),
-            (other, "other"),
-        ):
+        for response, token in ((manual, "owner"), (other, "other")):
             job_path = f"/api/client/jobs/{response.json()['id']}"
             deadline = monotonic() + 5
             while monotonic() < deadline:
@@ -680,29 +640,25 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
             else:
                 pytest.fail("The WordPress job did not finish.")
 
-    identity = {"user": "tenant", "domain": "customer.example.net"}
-    expected = [
-        (wordpress.UPDATE, {"site_id": identity, "path": "/", "app": "wordpress"}),
-        (
-            wordpress.SET_SCHEDULE,
-            {"site_id": identity, "path": "/blog", "schedule": "weekly"},
-        ),
-        (
-            wordpress.UPDATE,
-            {
-                "site_id": {"user": "othertenant", "domain": "other.example.net"},
-                "path": "/",
-                "app": "wordpress",
-            },
-        ),
-    ]
-    assert len(calls) == len(expected)
-    assert all(call in calls for call in expected)
+    assert len(calls) == 2
+    for (op, params), response, user, domain in zip(
+        calls,
+        (manual, other),
+        ("tenant", "othertenant"),
+        ("customer.example.net", "other.example.net"),
+        strict=True,
+    ):
+        assert op == wordpress.MANAGE
+        assert params == {
+            "site_id": {"user": user, "domain": domain},
+            "operation_id": int(response.json()["id"]),
+            **body,
+        }
     with Session(engine) as db:
         entries = db.scalars(
             select(AuditLog).where(AuditLog.action == "job.enqueue")
         ).all()
-        assert [entry.user_id for entry in entries] == [owner_id, owner_id, other_id]
+        assert [entry.user_id for entry in entries] == [owner_id, other_id]
 
 
 def test_enqueue_rolls_back_if_audit_fails(settings: Settings) -> None:

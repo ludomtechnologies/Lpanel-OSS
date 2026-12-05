@@ -53,7 +53,7 @@ pub(crate) use app_tree::AppTree;
 pub(crate) mod php_host;
 pub use mail::recover_mail_on_start;
 mod php_switch;
-pub(crate) use php_switch::managed_php_probe;
+pub(crate) use php_switch::{drain_php, managed_php_probe};
 mod php_unit;
 pub(crate) mod queue;
 mod rebuild_php;
@@ -4404,7 +4404,7 @@ fn php_socket_name(user: &str) -> String {
     }
 }
 
-async fn wait_for_service(deadline: Instant) -> bool {
+pub(crate) async fn wait_for_service(deadline: Instant) -> bool {
     sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
     Instant::now() < deadline
 }

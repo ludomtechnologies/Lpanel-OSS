@@ -72,7 +72,33 @@ async fn ensure_tools(ops: &Operations, deadline: Instant) -> Result<Value, Resp
             return use_installed(ops, failures, deadline).await;
         }
     };
-    let [wp, composer] = &releases;
+    publish_releases(ops, deadline, &releases).await?;
+    Ok(tool_versions(&releases))
+}
+
+pub(crate) fn wordpress_ready(fs: &FsRoot) -> bool {
+    Tool::WpCli.installed(fs).is_ok()
+}
+
+pub(crate) async fn ensure_wordpress(
+    ops: &Operations,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if wordpress_ready(&ops.fs) {
+        return Ok(());
+    }
+    let _lock = INSTALL_LOCK
+        .try_lock()
+        .map_err(|_| ResponseError::new(ErrorCode::Conflict, "tool installation is in progress"))?;
+    let release = release_feed(ops, Tool::WpCli, deadline).await?;
+    publish_releases(ops, deadline, &[release]).await
+}
+
+async fn publish_releases(
+    ops: &Operations,
+    deadline: Instant,
+    releases: &[Release],
+) -> Result<(), ResponseError> {
     let fs = ops.fs.clone();
     let mut stage = on_disk(move || {
         let root = fs.ensure_public_directory(Path::new(TOOLS))?;
@@ -83,20 +109,24 @@ async fn ensure_tools(ops: &Operations, deadline: Instant) -> Result<Value, Resp
     })
     .await?;
 
-    let wp_phar = if wp.needs_phar(&ops.fs)? {
-        Some(download_wp(ops, stage.path(), &wp.version, deadline).await?)
-    } else {
-        None
-    };
-    let composer_phar = if composer.needs_phar(&ops.fs)? {
-        Some(install_composer(ops, &mut stage, &composer.version, deadline).await?)
-    } else {
-        None
-    };
+    let mut phars = Vec::new();
+    for release in releases {
+        phars.push(if release.needs_phar(&ops.fs)? {
+            Some(match release.tool {
+                Tool::WpCli => download_wp(ops, stage.path(), &release.version, deadline).await?,
+                Tool::Composer => {
+                    install_composer(ops, &mut stage, &release.version, deadline).await?
+                }
+            })
+        } else {
+            None
+        });
+    }
+    let releases = releases.to_vec();
     let fs = ops.fs.clone();
     let releases = on_disk(move || {
         let _stage = stage;
-        for (release, phar) in releases.iter().zip([wp_phar, composer_phar]) {
+        for (release, phar) in releases.iter().zip(phars) {
             release.stage_release(&fs, phar.as_deref(), deadline)?;
         }
         fs.ensure_public_directory(&Path::new(TOOLS).join("bin"))?;
@@ -111,7 +141,7 @@ async fn ensure_tools(ops: &Operations, deadline: Instant) -> Result<Value, Resp
     // are versioned files. No current transaction refers to a download stage.
     reclaim_stages(ops, deadline).await?;
     let fs = ops.fs.clone();
-    let (txn, releases) = on_disk(move || {
+    let txn = on_disk(move || {
         let mut txn = ConfigTxn::new(fs.clone());
         for release in &releases {
             let tool = release.tool;
@@ -119,13 +149,12 @@ async fn ensure_tools(ops: &Operations, deadline: Instant) -> Result<Value, Resp
             txn.stage_tool_link(&tool.bin(), tool.bin_target())?;
             txn.test(tool.version_command(&fs)?);
         }
-        Ok((txn, releases))
+        Ok(txn)
     })
     .await?;
     txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
         .await
-        .map_err(config_error)?;
-    Ok(tool_versions(&releases))
+        .map_err(config_error)
 }
 
 async fn reclaim_stages(ops: &Operations, deadline: Instant) -> Result<(), ResponseError> {
@@ -331,6 +360,7 @@ pub(crate) fn valid_backup(backup: &Backup) -> bool {
     valid_link_target(backup.path(), target)
 }
 
+#[derive(Clone)]
 struct Release {
     tool: Tool,
     version: String,

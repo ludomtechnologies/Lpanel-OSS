@@ -54,14 +54,24 @@ pub(crate) async fn login(
         validate::appinstall_selection(params, &fs.system_path("/etc/passwd"), read_env, true)?;
     let user = &input.site_id.user;
     let domain = &input.site_id.domain;
-    let path = input.path.as_deref().ok_or_else(inventory::missing)?;
     let _account = schedule::lock_account_for_launch(fs, user).map_err(schedule::schedule_busy)?;
     let _site = schedule::lock_site_job(fs, user, domain).map_err(schedule::schedule_busy)?;
     let config = fs
         .lock_configuration_for_read()
         .map_err(schedule::schedule_busy)?;
-    let install = state::read(fs, &state::install_file(user, domain, path))?
-        .ok_or_else(inventory::missing)?;
+    let (install, discovered) = if let Some(id) = &input.installation_id {
+        let (site, _) = crate::site::active_app_site(fs, user, domain)?;
+        inventory::wordpress_by_id(fs, &site, id, deadline)?
+    } else {
+        let path = input.path.as_deref().ok_or_else(inventory::missing)?;
+        let install = state::read(fs, &state::install_file(user, domain, path))?
+            .ok_or_else(inventory::missing)?;
+        if install.wordpress.is_some() {
+            return Err(inventory::missing());
+        }
+        (install, None)
+    };
+    let path = &install.path;
     let site = schedule::active_site(fs, &install)?;
     let app = inventory::app_name(fs, &install)?.ok_or_else(inventory::missing)?;
     if !inventory::https(fs, domain)? {
@@ -86,6 +96,14 @@ pub(crate) async fn login(
     let root = app_root(install.project.as_deref(), install.base.as_deref());
     let directory = site.app_directory(fs, path, &root).map_err(fs_error)?;
     let identity = Identity::of(&directory.metadata().map_err(fs_error)?);
+    if let Some(discovered) = &discovered
+        && discovered.identity != identity
+    {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "WordPress installation directory changed.",
+        ));
+    }
     drop(config);
     if !schedule::scope_idle(ops, &unit).await {
         return Err(ResponseError::new(
@@ -150,7 +168,10 @@ pub(crate) async fn login(
     let issue = |request: &Value| {
         let bytes = serde_json::to_vec(request).map_err(|error| fs_error(error.into()))?;
         Ok(command(
-            vec!["-r".into(), ISSUE.into()],
+            wordpress::manager::bound_argv(
+                wordpress::manager::login_command(domain, path, ISSUE),
+                identity,
+            ),
             Some(Zeroizing::new(bytes)),
         ))
     };
@@ -216,7 +237,11 @@ pub(crate) async fn login(
         }
         return Err(error);
     }
-    Ok(json!({"app": app, "https": true, "token": token}))
+    let mut response = json!({"app": app, "https": true, "token": token});
+    if input.installation_id.is_some() {
+        response["path"] = json!(path);
+    }
+    Ok(response)
 }
 
 fn safe_error(error: ResponseError, message: &str) -> ResponseError {

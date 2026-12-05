@@ -114,9 +114,19 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id } }, body: { path }, signal,
       }))
     },
-    async appLogin(id: number, path: string, signal: AbortSignal) {
+    async appLogin(id: number, body: ClientSchema['AppTarget'] | ClientSchema['WordPressTarget'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites/{id}/apps/login', {
-        params: { path: { id } }, body: { path }, cache: 'no-store', signal,
+        params: { path: { id } }, body, cache: 'no-store', signal,
+      }))
+    },
+    async wordpress(site_id: number, installation_id: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{site_id}/wordpress/{installation_id}', {
+        params: { path: { site_id, installation_id } }, signal,
+      }))
+    },
+    async manageWordPress(site_id: number, body: ClientSchema['WordPressManagementRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{site_id}/wordpress', {
+        params: { path: { site_id } }, body, signal,
       }))
     },
     async createSite(body: ClientSchema['ClientSiteCreate'], signal: AbortSignal) {

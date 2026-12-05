@@ -9,7 +9,7 @@ use std::{
 };
 
 use data_encoding::HEXLOWER;
-use lpanel_proto::{ErrorCode, ResponseError};
+use lpanel_proto::{ErrorCode, ResponseError, validate};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::{task::spawn_blocking, time::Instant};
@@ -30,7 +30,7 @@ use crate::{
 
 const PACKAGE_CHECKS: &str = include_str!("../../../recipes/wordpress-packages.php");
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
-const PLUGIN_INFO: &str = "https://api.wordpress.org/plugins/info/1.2/?action=plugin_information&request%5Bslug%5D=litespeed-cache";
+const HEAD_LIMIT: u64 = 16 * 1024;
 
 #[derive(Deserialize)]
 struct Offers {
@@ -46,7 +46,7 @@ struct Offer {
 }
 
 #[derive(Deserialize)]
-struct PluginInfo {
+struct ExtensionInfo {
     slug: String,
     version: String,
     download_link: String,
@@ -63,21 +63,7 @@ pub(super) struct PluginOffer {
 impl PluginOffer {
     fn url(&self) -> Result<&str, ResponseError> {
         let url = self.update_package.as_deref().ok_or_else(unverified)?;
-        if self.name.is_empty()
-            || self.name.len() > 100
-            || !self.name.as_bytes()[0].is_ascii_lowercase()
-                && !self.name.as_bytes()[0].is_ascii_digit()
-            || !self.name.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte)
-            })
-            || self.update_version.is_empty()
-            || self.update_version.len() > 64
-            || !self.update_version.as_bytes()[0].is_ascii_alphanumeric()
-            || !self
-                .update_version
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
-        {
+        if !validate::wordpress_slug(&self.name) || !package_version(&self.update_version) {
             return Err(unverified());
         }
         if let Some(file) = &self.file
@@ -131,15 +117,22 @@ impl<'a> Vendor<'a> {
         update: &mut Update<'_>,
         installed: &str,
         locale: &str,
-    ) -> Result<Option<Vec<String>>, ResponseError> {
+        minor_only: bool,
+    ) -> Result<Option<(Vec<String>, String)>, ResponseError> {
         let current = release_version(installed).ok_or_else(unverified)?;
         let feed = format!(
             "https://api.wordpress.org/core/version-check/1.7/?version={installed}&locale={locale}"
         );
         let offers: Offers = self.metadata(&feed).await?;
         let Some(offer) = offers.offers.iter().find(|offer| {
-            offer.locale == locale && matches!(offer.response.as_str(), "upgrade" | "latest")
+            offer.locale == locale
+                && (matches!(offer.response.as_str(), "upgrade" | "latest")
+                    || minor_only && offer.response == "autoupdate")
+                && (!minor_only || same_series(installed, &offer.version))
         }) else {
+            if minor_only {
+                return Ok(None);
+            }
             // An up-to-date site can receive just the en_US latest offer.
             if offers.offers.iter().any(|offer| {
                 offer.locale == "en_US"
@@ -195,27 +188,92 @@ impl<'a> Vendor<'a> {
         vendor_readable(&source)?;
         let entries = self.inspect(&["core"]).await?;
         self.extract("wordpress", update.site.owner).await?;
-        Ok(Some(
+        Ok(Some((
             serde_json::from_slice(&entries).map_err(|_| unverified())?,
-        ))
+            offer.version.clone(),
+        )))
     }
 
     pub async fn litespeed(&mut self, owner: Owner) -> Result<(), ResponseError> {
-        let info: PluginInfo = self.metadata(PLUGIN_INFO).await?;
-        if info.slug != "litespeed-cache" {
+        let offer = self.plugin_info("litespeed-cache").await?;
+        self.plugin(None, owner, &offer).await
+    }
+
+    pub async fn plugin_info(&mut self, slug: &str) -> Result<PluginOffer, ResponseError> {
+        let info = self.extension_info("plugins", "plugin", slug).await?;
+        Ok(PluginOffer {
+            name: info.slug,
+            file: None,
+            update_version: info.version,
+            update_package: Some(info.download_link),
+        })
+    }
+
+    async fn extension_info(
+        &mut self,
+        section: &str,
+        kind: &str,
+        slug: &str,
+    ) -> Result<ExtensionInfo, ResponseError> {
+        if !validate::wordpress_slug(slug) {
             return Err(unverified());
         }
-        self.plugin(
-            None,
-            owner,
-            &PluginOffer {
-                name: info.slug,
-                file: None,
-                update_version: info.version,
-                update_package: Some(info.download_link),
-            },
-        )
-        .await
+        let info: ExtensionInfo = self.metadata(&format!(
+            "https://api.wordpress.org/{section}/info/1.2/?action={kind}_information&request%5Bslug%5D={slug}"
+        )).await?;
+        if info.slug != slug || !package_version(&info.version) {
+            return Err(unverified());
+        }
+        Ok(info)
+    }
+
+    pub async fn theme(
+        &mut self,
+        update: &mut Update<'_>,
+        slug: &str,
+        offer: Option<(&str, &str)>,
+    ) -> Result<(), ResponseError> {
+        let info = self.extension_info("themes", "theme", slug).await?;
+        let url = format!(
+            "https://downloads.wordpress.org/theme/{slug}.{}.zip",
+            info.version
+        );
+        if info.download_link != url
+            || offer.is_some_and(|(version, package)| version != info.version || package != url)
+        {
+            return Err(unverified());
+        }
+
+        // The WordPress.org archive endpoint publishes its hexadecimal MD5 in
+        // Content-MD5. Fetch it independently of the account's archive download.
+        let mut head = self.workspace.staging_file("headers").map_err(fs_error)?;
+        let mut command = fetch_command(
+            &url,
+            head.try_clone().map_err(fs_error)?,
+            ARCHIVE_LIMIT,
+            VENDOR_DOWNLOAD_OWNER,
+            false,
+        );
+        command.argv.insert(2, "--head".into());
+        // Curl applies its size check to Content-Length even for HEAD.
+        if let Some((_, file_limit)) = &mut command.output {
+            *file_limit = HEAD_LIMIT;
+        }
+        command
+            .run(self.ops, self.deadline, &self.unit, &mut self.unsettled)
+            .await?;
+        head.rewind().map_err(fs_error)?;
+        let headers = std::io::read_to_string(head.take(HEAD_LIMIT + 1)).map_err(fs_error)?;
+        if headers.len() as u64 > HEAD_LIMIT {
+            return Err(unverified());
+        }
+        let checksum = theme_checksum(&headers).ok_or_else(unverified)?;
+
+        let source = self.source(Some(update), &url).await?;
+        vendor_readable(&source)?;
+        self.inspect(&["theme", slug, &info.version, checksum])
+            .await?;
+        self.extract("", update.site.owner).await
     }
 
     pub async fn plugin(
@@ -398,6 +456,28 @@ impl<'a> Vendor<'a> {
     }
 }
 
+fn package_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version.as_bytes()[0].is_ascii_alphanumeric()
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+}
+
+fn theme_checksum(headers: &str) -> Option<&str> {
+    let mut checksums = headers.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-md5")
+            .then_some(value.trim())
+    });
+    let checksum = checksums.next()?;
+    (checksums.next().is_none()
+        && checksum.len() == 32
+        && checksum.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(checksum)
+}
+
 impl Drop for Vendor<'_> {
     fn drop(&mut self) {
         if !self.unsettled && !self.retain {
@@ -411,7 +491,7 @@ fn vendor_readable(file: &File) -> Result<(), ResponseError> {
         .map_err(fs_error)
 }
 
-fn release_version(value: &str) -> Option<Vec<u32>> {
+pub(super) fn release_version(value: &str) -> Option<Vec<u32>> {
     if value.len() > 32 {
         return None;
     }
@@ -439,4 +519,8 @@ fn unverified() -> ResponseError {
         ErrorCode::CommandFailed,
         "WordPress vendor package could not be verified",
     )
+}
+
+fn same_series(installed: &str, offered: &str) -> bool {
+    offered.split('.').take(2).eq(installed.split('.').take(2))
 }

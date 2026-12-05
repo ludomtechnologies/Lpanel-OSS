@@ -1,13 +1,10 @@
 // The agent runs this helper as the site user and passes the digest over stdin.
+global $wpdb;
 $input = json_decode(stream_get_contents(STDIN), true, 32, JSON_THROW_ON_ERROR);
-$_SERVER['HTTP_HOST'] = parse_url($input['origin'], PHP_URL_HOST);
-$_SERVER['REQUEST_URI'] = $input['path'] . 'wp-login.php';
-$_SERVER['HTTPS'] = 'on';
-require getcwd() . '/wp-load.php';
 
 $site = wp_parse_url(get_option('siteurl'));
 if (!is_array($site)
-    || strcasecmp($site['host'] ?? '', $_SERVER['HTTP_HOST']) !== 0
+    || strcasecmp($site['host'] ?? '', parse_url($input['origin'], PHP_URL_HOST)) !== 0
     || rtrim($site['path'] ?? '', '/') . '/' !== $input['path']
     || isset($site['port']) || isset($site['user'])
     || WPMU_PLUGIN_DIR !== ABSPATH . 'wp-content/mu-plugins') {
