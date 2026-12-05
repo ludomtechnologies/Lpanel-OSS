@@ -2750,7 +2750,7 @@ async fn parked_domains_reserve_names_and_render_separate_redirects() {
     assert!(site.contains("server_name example.com alias.test;"));
     assert!(site.contains(&format!("root {DOCROOT};")));
     assert!(pointer.contains("server_name parked.test;"));
-    assert!(pointer.contains("return 301 http://example.com$request_uri;"));
+    assert!(pointer.contains("return 302 http://example.com$request_uri;"));
     assert!(pointer.contains("location ^~ /.well-known/acme-challenge/"));
     assert!(!pointer.contains("fastcgi_pass"));
     assert!(matches!(
@@ -2780,7 +2780,7 @@ async fn parked_domains_reserve_names_and_render_separate_redirects() {
     .unwrap();
     let (_, pointer) = suspended.contents.split_once(POINTERS_MARKER).unwrap();
     assert!(pointer.contains("return 503"));
-    assert!(!pointer.contains("return 301"));
+    assert!(!pointer.contains("return 302"));
 
     let state = json!({"dry_run": true, "accounts": [{"user":"alice", "suspended":false}],
     "sites": [

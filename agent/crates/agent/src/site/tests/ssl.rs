@@ -543,7 +543,7 @@ async fn tls_parked_domains_share_the_certificate_and_survive_alias_only_edits()
     let (_, pointer) = config.split_once(POINTERS_MARKER).unwrap();
     assert!(pointer.contains("server_name parked.test;"));
     assert!(pointer.contains("ssl_certificate /etc/lpanel/ssl/example.com/fullchain.pem;"));
-    assert!(pointer.contains("return 301 https://example.com$request_uri;"));
+    assert!(pointer.contains("return 302 https://example.com$request_uri;"));
     assert_eq!(
         *issuer.orders.lock().unwrap(),
         [

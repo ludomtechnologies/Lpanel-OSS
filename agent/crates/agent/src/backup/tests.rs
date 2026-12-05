@@ -247,6 +247,7 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
             sites: vec![validate::BackupSite {
                 domain: "alice.example.net".into(),
                 aliases: vec!["www.alice.example.net".into()],
+                pointers: vec!["parked.example.net".into()],
                 php_version: "8.3".into(),
                 ssl_enabled: true,
             }],
@@ -280,6 +281,9 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
             .contains("triggers, routines, events")
     );
     let store = self::store(root.path());
+    let mut archive = open_tar(store.open_archive(91, ID).unwrap(), deadline).unwrap();
+    let saved = read_manifest(&mut archive.entries().unwrap().raw(true)).unwrap();
+    assert_eq!(saved.account.sites[0].pointers, ["parked.example.net"]);
     let select = |db| {
         extract(
             &store,

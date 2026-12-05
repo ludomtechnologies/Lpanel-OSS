@@ -40,6 +40,8 @@ pub struct BackupDatabase {
 pub struct BackupSite {
     pub domain: String,
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointers: Vec<String>,
     pub php_version: String,
     pub ssl_enabled: bool,
 }
@@ -111,7 +113,10 @@ pub fn backup_create(
         if site.aliases.len() > 256 {
             return Err(invalid("too many backup site aliases"));
         }
-        for alias in &site.aliases {
+        if site.pointers.len() > 256 {
+            return Err(invalid("too many backup parked domains"));
+        }
+        for alias in site.aliases.iter().chain(&site.pointers) {
             domain(alias)?;
         }
         php_version_name(&site.php_version)?;

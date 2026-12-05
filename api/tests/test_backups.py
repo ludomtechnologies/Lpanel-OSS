@@ -29,6 +29,7 @@ from lpanel.models import (
     Database,
     Job,
     Setting,
+    Site,
 )
 from lpanel.routers.client import backups as download_routes
 from lpanel.services import backup_targets, backups, jobs
@@ -106,6 +107,15 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
 
     monkeypatch.setattr(backups, "_upload", upload)
     with Session(engine) as db, db.begin():
+        db.add(
+            Site(
+                account_id=1,
+                domain="alice.example.test",
+                aliases=["alias.example.test"],
+                pointers=["parked.example.test"],
+                php_version="8.3",
+            )
+        )
         db.add(Database(id=3, account_id=1, name="alice_blog", db_user="alice_writer"))
         db.add(
             Database(id=4, account_id=1, name="alice_events", db_user="alice_events")
@@ -189,6 +199,15 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     assert create["op"] == "backup.create"
     assert create["params"]["account_uid"] == 1200
     assert create["params"]["disk_mb"] > 0
+    assert create["params"]["sites"] == [
+        {
+            "domain": "alice.example.test",
+            "aliases": ["alias.example.test"],
+            "pointers": ["parked.example.test"],
+            "php_version": "8.3",
+            "ssl_enabled": False,
+        }
+    ]
     assert create["params"]["databases"] == [
         {"id": 3, "name": "alice_blog", "db_user": "alice_writer"},
         {"id": 4, "name": "alice_events", "db_user": "alice_events"},

@@ -727,6 +727,7 @@ def _create_params(db: Session, account: Account) -> dict[str, JsonValue]:
             {
                 "domain": item.domain,
                 "aliases": list[JsonValue](item.aliases),
+                "pointers": list[JsonValue](item.pointers),
                 "php_version": item.php_version,
                 "ssl_enabled": item.ssl_enabled,
             }

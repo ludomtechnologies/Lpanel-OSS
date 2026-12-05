@@ -276,7 +276,7 @@ fn quota_vhost_uses_the_reserved_address_and_account_log() {
     assert!(parked.contains("server_name parked.example.com;"));
     assert!(parked.contains("^(?:parked[.]example[.]com)$"));
     assert!(parked.contains("limit_rate $lpanel_bandwidth_rate;"));
-    assert!(parked.contains("return 301 https://example.com$request_uri;"));
+    assert!(parked.contains("return 302 https://example.com$request_uri;"));
 
     let suspended =
         render_vhost_for_quota(&fixture.fs, "alice", DOMAIN, attachments(), true, quota)
