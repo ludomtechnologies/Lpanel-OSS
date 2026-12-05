@@ -1,0 +1,13 @@
+[Unit]
+Description=Lpanel private web terminal listener
+# Activation verifies this listener before restarting the API out of maintenance.
+
+[Socket]
+ListenStream=/run/lpanel-terminal/connection
+DirectoryMode=0755
+SocketMode=0660
+SocketUser=root
+SocketGroup=lpanel
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=16

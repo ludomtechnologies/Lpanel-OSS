@@ -360,7 +360,7 @@ const starter: AdminSchema['AdminPlanView'] = {
   id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
   period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
   disk_mb: 1024, mail_quota_mb: null, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
-  max_domain_attachments: 10,
+  max_domain_attachments: 10, ssh_enabled: false,
   max_db_user_connections: 20, max_cron_jobs: 5, is_public: true, laravel_limits: null, revision: 0,
 }
 
@@ -665,6 +665,7 @@ test.each([
       case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
       case '/api/admin/tools/phpmyadmin/update': return Response.json({ job_id: '42' }, { status: 202 })
       case '/api/admin/tools/php-versions': return Response.json(phpCatalog)
+      case '/api/admin/tools/ssh': return Response.json({ available: true, enabled: false, recovery_pending: false, pending_job_id: null })
       case '/api/admin/jobs/42': {
         const result = firstJob ? job : { ...job, status: error ? 'failed' : 'ok', error }
         firstJob = false

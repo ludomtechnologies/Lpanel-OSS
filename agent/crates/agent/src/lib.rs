@@ -43,6 +43,7 @@ mod postgresql;
 mod rebuild;
 mod resource_usage;
 mod site;
+pub mod ssh;
 mod system_info;
 pub mod templates;
 mod tools;
@@ -257,6 +258,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "ftp.configure"
         | "mail.configure_spam"
         | "waf.enable" => php_versions::PACKAGE_TIMEOUT,
+        "ssh.enable" => ssh::component::TIMEOUT,
         "ftp.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "system.rebuild"
             if request

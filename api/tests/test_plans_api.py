@@ -180,6 +180,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "mail_quota_mb": None,
             "laravel_limits": None,
             "runtime_limits": None,
+            "ssh_enabled": False,
             "revision": 0,
         }
         path = f"{ADMIN_PLANS}/{plan['id']}"

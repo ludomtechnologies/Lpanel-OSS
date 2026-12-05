@@ -39,6 +39,7 @@ from lpanel.services import (
     php_versions,
     phpmyadmin,
     postgresql,
+    ssh,
     ssl,
     system,
     waf,
@@ -86,6 +87,7 @@ def create_app(
         ),
         phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
         phpmyadmin.CHECK: phpmyadmin.run_check,
+        ssh.ENABLE: partial(ssh.enable_component, agent),
         php_versions.MANAGE: partial(
             php_versions.run_job, agent, engine, database_path
         ),
@@ -138,6 +140,7 @@ def create_app(
                     ftp.CONFIGURE: 1,
                     postgresql.ENABLE: 1,
                     waf.ENABLE: 1,
+                    ssh.ENABLE: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
                     mail_spam.CONFIGURE: 1,

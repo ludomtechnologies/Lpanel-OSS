@@ -2,6 +2,7 @@
 import PhpVersions from './PhpVersions.vue'
 import FtpSettings from './FtpSettings.vue'
 import ModSecurity from './ModSecurity.vue'
+import SshComponent from './SshComponent.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
@@ -93,5 +94,6 @@ function changeAutoUpdate(event: globalThis.Event) {
     <PhpVersions />
     <FtpSettings />
     <ModSecurity />
+    <SshComponent />
   </section>
 </template>

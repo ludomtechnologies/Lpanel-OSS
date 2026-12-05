@@ -41,6 +41,17 @@ PMA_EXCHANGE_PATH = "/api/internal/phpmyadmin/exchange"
 PMA_EXCHANGE_SOCKET = "/run/lpanel-pma/exchange.sock"
 
 
+def from_panel_proxy(scope: Scope, path: Path) -> bool:
+    return scope.get("server") == (str(path), None) and scope.get("client") is None
+
+
+def proxy_ip(headers: Headers) -> str:
+    forwarded = headers.getlist("x-real-ip")
+    if len(forwarded) != 1 or "%" in forwarded[0]:
+        raise ValueError("Invalid proxy IP")
+    return str(ip_address(forwarded[0]))
+
+
 def require_signups_open(engine: Engine) -> JSONResponse | None:
     with Session(engine) as db:
         if site_settings.signups_open(db):
@@ -106,6 +117,21 @@ class PanelIngress:
         self.engine = engine
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            if self.maintenance:
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            if self.proxy_socket is not None:
+                try:
+                    if not from_panel_proxy(scope, self.proxy_socket):
+                        raise ValueError("Panel proxy required")
+                    address = proxy_ip(Headers(scope=scope))
+                except ValueError:
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                scope = {**scope, "client": (address, 0), "scheme": "wss"}
+            await self.app(scope, receive, send)
+            return
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -133,19 +159,13 @@ class PanelIngress:
                 return
         elif self.proxy_socket is not None:
             # Uvicorn reports the Unix listener as (path, None), with no IP peer.
-            if (
-                scope.get("server") == (str(self.proxy_socket), None)
-                and scope.get("client") is None
-            ):
-                forwarded = headers.getlist("x-real-ip")
+            if from_panel_proxy(scope, self.proxy_socket):
                 try:
-                    if len(forwarded) != 1 or "%" in forwarded[0]:
-                        raise ValueError
-                    address = ip_address(forwarded[0])
+                    address = proxy_ip(headers)
                 except ValueError:
                     await self.reject(scope, receive, send, 400, "Invalid proxy IP.")
                     return
-                scope = {**scope, "client": (str(address), 0), "scheme": "https"}
+                scope = {**scope, "client": (address, 0), "scheme": "https"}
                 if path.startswith("/api/admin/firewall"):
                     peers = headers.getlist("x-lpanel-ingress-ip")
                     if len(peers) == 1 and "%" not in peers[0]:

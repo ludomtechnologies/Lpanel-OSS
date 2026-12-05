@@ -32,7 +32,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0059"
+HEAD_REVISION = "0061"
 runner = CliRunner()
 
 
@@ -78,9 +78,23 @@ def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    def run(app: FastAPI, *, host: str, port: int, proxy_headers: bool) -> None:
+    def run(
+        app: FastAPI,
+        *,
+        host: str,
+        port: int,
+        proxy_headers: bool,
+        ws: str,
+        ws_max_size: int,
+        ws_per_message_deflate: bool,
+    ) -> None:
         assert (host, port) == ("::1", 8091)
         assert proxy_headers is False
+        assert (ws, ws_max_size, ws_per_message_deflate) == (
+            "wsproto",
+            16 * 1024 + 1,
+            False,
+        )
         assert app.state.settings.admin_domain == "admin.example.com"
         assert app.state.settings.smtp_port == 2525
         assert app.state.settings.auto_update is False
@@ -138,6 +152,8 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "account_backup_schedules",
             "wordpress_update_rules",
             "remote_backup_copies",
+            "terminal_owner_budgets",
+            "account_ssh_keys",
             "account_id_sequence",
             "pending_account_creates",
             "account_create_fences",

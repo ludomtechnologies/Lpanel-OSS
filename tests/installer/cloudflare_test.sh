@@ -430,6 +430,11 @@ for role in panel admin; do
 done
 grep -Fxq '    add_header Referrer-Policy "$lpanel_panel_referrer_policy" always;' "$panel_conf"
 grep -Fxq '    add_header Content-Security-Policy "$lpanel_client_csp" always;' "$panel_conf"
+grep -Fxq 'map $request_uri $lpanel_terminal_csp {' "$default_conf"
+grep -F '    ~^/terminal(?:[?]|$) ' "$default_conf" |
+  grep -Fq "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://$PANEL;"
+grep -Fxq '    default $lpanel_terminal_csp;' "$default_conf"
+grep -Fxq '        proxy_set_header Upgrade $http_upgrade;' "$panel_conf"
 for csp_conf in "$admin_conf" "$default_conf"; do
   grep -Fq "default-src 'none'; script-src 'self'; style-src 'self';" "$csp_conf"
   grep -Fq "frame-ancestors 'none'" "$csp_conf"

@@ -430,6 +430,9 @@ impl AccountOperation<'_> {
             txn.set_login_expiry(expiry);
         }
         let ftp_changed = state_changed && crate::ftp::stage_suspension(fs, &mut txn, self.user)?;
+        if suspended {
+            crate::ssh::drain(fs, self.ops.runner.as_ref(), self.user, self.deadline).await?;
+        }
         if update_expiry || config_changed || ftp_changed {
             self.apply(txn).await?;
         }
@@ -560,6 +563,7 @@ impl AccountOperation<'_> {
             provisioning_home,
             !provisioning_home && home_exists,
         ));
+        crate::ssh::drain(fs, self.ops.runner.as_ref(), self.user, self.deadline).await?;
         self.apply(txn).await?;
         Ok(lock)
     }

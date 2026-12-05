@@ -389,6 +389,17 @@ impl FsRoot {
         self.target(&path)?.write_atomic(bytes, mode, owner)
     }
 
+    pub(crate) fn copy_atomic(
+        &self,
+        path: &Path,
+        source: &mut File,
+        mode: u32,
+        owner: Owner,
+    ) -> io::Result<()> {
+        self.target(&file_path(path)?)?
+            .write_atomic(source, mode, owner)
+    }
+
     pub(crate) fn replace_atomic_with_rollback(
         &self,
         path: &Path,

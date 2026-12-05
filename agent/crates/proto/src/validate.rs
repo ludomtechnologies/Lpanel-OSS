@@ -305,6 +305,10 @@ pub fn php_list_params(params: &Map<String, Value>) -> Result<(), ResponseError>
     empty_params(params, "php.list takes no parameters")
 }
 
+pub fn ssh_component_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "the SSH component operation takes no parameters")
+}
+
 pub fn php_enable_source_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "php.enable_source takes no parameters")
 }

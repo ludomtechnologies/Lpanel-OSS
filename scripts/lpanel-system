@@ -255,7 +255,7 @@ EOF
 }
 
 panel_csp() {
-  printf '%s' "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+  printf '%s' "default-src 'none'; script-src 'self'; style-src 'self'${1:-}; img-src 'self' data:; font-src 'self'; connect-src 'self'${2:-}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
 }
 
 proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY_SETTINGS]
@@ -348,8 +348,12 @@ map \$uri \$lpanel_panel_referrer_policy {
     /phpmyadmin/lpanel-signon.php no-referrer;
     ~^/phpmyadmin(?:/|\$) same-origin;
 }
-map \$uri \$lpanel_client_csp {
+map \$request_uri \$lpanel_terminal_csp {
     default "$(panel_csp)";
+    ~^/terminal(?:[?]|\$) "$(panel_csp " 'unsafe-inline'" " wss://$PANEL")";
+}
+map \$uri \$lpanel_client_csp {
+    default \$lpanel_terminal_csp;
     ~^/phpmyadmin(?:/|\$) "";
 }
 map \$server_name \$lpanel_pma_service { default phpmyadmin; }

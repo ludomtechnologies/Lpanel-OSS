@@ -1625,6 +1625,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/tools/ssh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Component Status */
+        get: operations["component_status_api_admin_tools_ssh_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/tools/ssh/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enable Component */
+        post: operations["enable_component_api_admin_tools_ssh_enable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/tools/waf": {
         parameters: {
             query?: never;
@@ -3306,6 +3340,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/ssh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Keys */
+        get: operations["list_keys_api_client_ssh_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/ssh/{account_id}/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add Key */
+        post: operations["add_key_api_client_ssh__account_id__keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/ssh/{account_id}/keys/{key_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke Key */
+        delete: operations["revoke_key_api_client_ssh__account_id__keys__key_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/traffic/sites": {
         parameters: {
             query?: never;
@@ -3579,6 +3664,8 @@ export interface components {
             slug: string;
             /** Sort Order */
             sort_order: number;
+            /** Ssh Enabled */
+            ssh_enabled: boolean;
         };
         /** AdminSiteSettingsView */
         AdminSiteSettingsView: {
@@ -4152,6 +4239,17 @@ export interface components {
             /** Username */
             username: string | null;
         };
+        /** ComponentView */
+        ComponentView: {
+            /** Available */
+            available: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Recovery Pending */
+            recovery_pending: boolean;
+        };
         /** CronJob */
         CronJob: {
             /** Args */
@@ -4596,6 +4694,11 @@ export interface components {
         EmailRequest: {
             /** Email */
             email: string;
+        };
+        /** EnableAccepted */
+        EnableAccepted: {
+            /** Job Id */
+            job_id: string;
         };
         /** ErrorPageRule */
         ErrorPageRule: {
@@ -6049,6 +6152,11 @@ export interface components {
              * @default 0
              */
             sort_order?: number;
+            /**
+             * Ssh Enabled
+             * @default false
+             */
+            ssh_enabled?: boolean;
         };
         /** PlanOrder */
         PlanOrder: {
@@ -6133,6 +6241,8 @@ export interface components {
             slug?: string;
             /** Sort Order */
             sort_order?: number;
+            /** Ssh Enabled */
+            ssh_enabled?: boolean;
         };
         /** PolicyEdit */
         PolicyEdit: {
@@ -6898,6 +7008,44 @@ export interface components {
             host: string | null;
             /** Revision */
             revision: number;
+        };
+        /** SshAccountView */
+        SshAccountView: {
+            /** Available */
+            available: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Id */
+            id: string;
+            /** Keys */
+            keys: components["schemas"]["SshKeyView"][];
+            /** Username */
+            username: string;
+        };
+        /** SshKeyInput */
+        SshKeyInput: {
+            /** Label */
+            label: string;
+            /** Public Key */
+            public_key: string;
+        };
+        /** SshKeyView */
+        SshKeyView: {
+            /** Fingerprint */
+            fingerprint: string;
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+        };
+        /** SshView */
+        SshView: {
+            /** Accounts */
+            accounts: components["schemas"]["SshAccountView"][];
+            /** Host */
+            host: string;
+            /** Port */
+            port: number;
         };
         /** SystemHealth */
         SystemHealth: {
@@ -10797,6 +10945,46 @@ export interface operations {
             };
         };
     };
+    component_status_api_admin_tools_ssh_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComponentView"];
+                };
+            };
+        };
+    };
+    enable_component_api_admin_tools_ssh_enable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnableAccepted"];
+                };
+            };
+        };
+    };
     component_api_admin_tools_waf_get: {
         parameters: {
             query?: never;
@@ -14470,6 +14658,91 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UptimeReport"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_keys_api_client_ssh_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshView"];
+                };
+            };
+        };
+    };
+    add_key_api_client_ssh__account_id__keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SshKeyInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshKeyView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_key_api_client_ssh__account_id__keys__key_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+                key_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

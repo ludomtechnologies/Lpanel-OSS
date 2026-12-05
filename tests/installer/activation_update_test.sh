@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 test_root="$(mktemp -d)"
 trap 'rm -rf -- "$test_root"' EXIT
 export ACTIVATION_TEST_ROOT="$test_root"
-ACTIVATION_TEST_PYTHON="$(command -v python3)"
+ACTIVATION_TEST_PYTHON="${ACTIVATION_TEST_PYTHON:-$(command -v python3)}"
 export ACTIVATION_TEST_PYTHON
 export PATH="$test_root/bin:$PATH"
 prefix="$test_root/opt"
@@ -36,7 +36,7 @@ printf '104.16.0.0/13\n2606:4700::/32\n' >"$test_root/var/lpanel/cloudflare-ips.
 for release in "$old" "$new"; do
   mkdir -p "$release"/{bin,api/wheels,web/admin,web/panel,web/landing,scripts,packaging/systemd/panel,venv/bin}
   touch "$release"/{bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
-  printf '#!/usr/bin/env bash\n[[ "$1" == retire-firewall || "$1" == restore-firewall ]]\n' >"$release/bin/lpanel-agent"
+  printf '#!/usr/bin/env bash\n[[ "$1" == retire-firewall || "$1" == restore-firewall || "$1" == ssh-component-release ]]\n' >"$release/bin/lpanel-agent"
   chmod +x "$release/bin/lpanel-agent"
   printf '%s\n' "${release##*/}" >"$release/VERSION"
   printf '1\n' >"$release/SCHEMA"
@@ -54,6 +54,7 @@ for release in "$old" "$new"; do
       -e "s|^DNS_DIRECTORY=.*|DNS_DIRECTORY=$test_root/etc/powerdns/lpanel|" \
       -e "s|^WAF_DIRECTORY=.*|WAF_DIRECTORY=$test_root/etc/nginx/lpanel|" \
       -e "s|^SYSTEMD_RUNTIME_DIR=.*|SYSTEMD_RUNTIME_DIR=$test_root/run/systemd/system|" \
+      -e "s|^TERMINAL_SOCKET=.*|TERMINAL_SOCKET=$test_root/run/terminal.sock|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
       -e "s|/usr/bin/unzip|$test_root/bin/unzip|g" \
@@ -131,6 +132,10 @@ install -m 0755 /dev/null "$test_root/bin/nft"
 sed -i '/^# lpanel-panel-firewall-v1$/d; /lpanel-panel-firewall.service$/d' "$old/packaging/systemd/panel/lpanel-agent.service"
 cp "$ROOT/packaging/systemd/panel/lpanel-panel-firewall.service" "$new/packaging/systemd/panel/"
 cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
+cp "$ROOT/packaging/systemd/panel/"lpanel-ssh{.slice,.socket,@.service,-verify.socket} "$new/packaging/systemd/panel/"
+cp -a "$ROOT/packaging/ssh" "$new/packaging/"
+sed -i 's/ lpanel-terminal\.socket//g' "$old/packaging/systemd/panel/lpanel-api.service" \
+  "$new/packaging/systemd/panel/lpanel-api.service"
 sed -i '/^Requires=lpanel-phpmyadmin-exchange.socket$/d; /^Sockets=lpanel-phpmyadmin-exchange.socket$/d' \
   "$old/packaging/systemd/panel/lpanel-api.service"
 cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1,hosted-runtime-unit-v1,hosted-domain-pointers-v1} "$new/packaging/"
@@ -420,6 +425,17 @@ case "$*" in
           rm -f -- "$ACTIVATION_TEST_ROOT/$enablement/$unit" ;;
         start|restart)
           [[ -f "$file" ]]
+          if [[ "$unit" == lpanel-terminal.socket ]]; then
+            if [[ "$action" == restart ]]; then rm -f -- "$active"; fi
+            if [[ ! -f "$active" ]]; then
+              if [[ -e "$ACTIVATION_TEST_ROOT/terminal-inactive" ||
+                    ( -e "$ACTIVATION_TEST_ROOT/terminal-fail-rebind" &&
+                      -e "$ACTIVATION_TEST_ROOT/terminal-binds" ) ]]; then
+                exit 1
+              fi
+              cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION" >>"$ACTIVATION_TEST_ROOT/terminal-binds"
+            fi
+          fi
           if [[ "$unit" == lpanel-agent.service ]] &&
               grep -Fxq 'Requires=lpanel-panel-firewall.service' "$file" &&
               [[ ! -f "$ACTIVATION_TEST_ROOT/active/lpanel-panel-firewall.service" ]]; then
@@ -455,6 +471,9 @@ case "$*" in
               [[ -f "$ACTIVATION_TEST_ROOT/pma-group" ]]
               [[ -f "$ACTIVATION_TEST_ROOT/systemd/lpanel-phpmyadmin-exchange.socket" ]]
               touch "$ACTIVATION_TEST_ROOT/active/lpanel-phpmyadmin-exchange.socket"
+            fi
+            if grep -Eq '^Wants=.*\blpanel-terminal\.socket\b' "$file"; then
+              systemctl start lpanel-terminal.socket || true
             fi
             if [[ -f "$ACTIVATION_TEST_ROOT/expect-db-absent" ]]; then
               db="$ACTIVATION_TEST_ROOT/var/lpanel/panel.db"
@@ -493,6 +512,10 @@ PY
               printf '{"state":"restricted","code":"suspended"}\n' >"$ACTIVATION_TEST_ROOT/etc/license-status.json.new"
               mv -T "$ACTIVATION_TEST_ROOT/etc/license-status.json.new" "$ACTIVATION_TEST_ROOT/etc/license-status.json"
             ) 5<"$ACTIVATION_TEST_ROOT/var/lpanel-agent/license"
+          fi
+          if [[ "$unit" == lpanel-api.service ]] &&
+              grep -Fxq 'PartOf=lpanel-api.service' "$ACTIVATION_TEST_ROOT/systemd/lpanel-terminal.socket" 2>/dev/null; then
+            rm -f -- "$ACTIVATION_TEST_ROOT/active/lpanel-terminal.socket"
           fi
           if [[ "$unit" != lpanel-added.timer || ! -f "$ACTIVATION_TEST_ROOT/stuck-timer" ]]; then
             rm -f -- "$active"
@@ -728,6 +751,155 @@ update() {
 activation_result="$test_root/activation-result"
 mkdir -m 0700 "$state" "$state/transactions"
 
+if [[ "${1:-}" == --terminal-* ]]; then
+  scenario="${1#--terminal-}"
+  units="$new/packaging/systemd/panel"
+  cp "$ROOT/packaging/systemd/panel/"lpanel-terminal{.socket,@.service,.slice} "$units/"
+  cp "$ROOT/packaging/systemd/panel/lpanel-api.service" "$units/"
+  case "$scenario" in
+    invalid-unit) sed -i '/^ExecStart=/d' "$units/lpanel-terminal@.service" ;;
+    inactive) touch "$test_root/terminal-inactive" ;;
+    lost-on-api-stop)
+      sed -i '/^Description=/a PartOf=lpanel-api.service' "$units/lpanel-terminal.socket" ;;
+    replacement-failed)
+      old_units="$old/packaging/systemd/panel"
+      cp "$units/"lpanel-terminal{.socket,@.service,.slice} "$old_units/"
+      sed -i 's/^After=.*/& lpanel-terminal.socket/; s/^Wants=.*/& lpanel-terminal.socket/' "$old_units/lpanel-api.service"
+      printf '# Previous listener\n' >>"$old_units/lpanel-terminal.socket"
+      cp "$old_units/"lpanel-terminal{.socket,@.service,.slice} "$old_units/lpanel-api.service" "$test_root/systemd/"
+      touch "$test_root/active/lpanel-terminal.socket" ;;
+    worker-failed) cp "$units/lpanel-ssh.socket" "$test_root/systemd/" ;;
+    worker-ready)
+      mkdir "$state/ssh"
+      touch "$state/ssh/sshd_config"
+      install -m 0755 /dev/null "$state/ssh/busybox" ;;
+    listener-broken|listener-ready) ;;
+    *) exit 1 ;;
+  esac
+  case "$scenario" in
+    listener-ready|worker-ready|worker-failed)
+      # Any stop followed by another bind models a failure to start the live listener.
+      touch "$test_root/terminal-fail-rebind"
+      python3 - "$test_root/run/terminal.sock" "$scenario" <<'PY' &
+import socket
+import sys
+
+path, scenario = sys.argv[1:]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    listener.settimeout(90)
+    listener.bind(path)
+    listener.listen()
+    with listener.accept()[0] as worker:
+        worker.settimeout(5)
+        assert worker.recv(1) == (b"" if scenario == "listener-ready" else b"\x00")
+        if scenario == "worker-ready":
+            worker.sendall(b"lpanel-terminal-v1\n")
+PY
+      terminal_server=$!
+      trap 'kill "$terminal_server" 2>/dev/null || true; rm -rf -- "$test_root"' EXIT
+      for ((attempt=0; attempt<100; attempt++)); do
+        if [[ -S "$test_root/run/terminal.sock" ]]; then break; fi
+        sleep 0.01
+      done
+      [[ -S "$test_root/run/terminal.sock" ]] ;;
+  esac
+  touch "$test_root/nginx-lua-enabled" "$test_root/proxy-group"
+  ln -s "$old/scripts/lpanel-system" "$test_root/usr/local/sbin/lpanel-system"
+  "$old/scripts/lpanel-system" render
+  output="$test_root/terminal-output"
+  if activate "$new" >"$output" 2>&1; then
+    [[ "$scenario" == listener-ready || "$scenario" == worker-ready ]] || { cat "$output"; exit 1; }
+    [[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'after update' ]]
+    [[ -f "$test_root/active/lpanel-terminal.socket" &&
+       "$(cat "$test_root/terminal-binds")" == 1.2.4 ]]
+  else
+    case "$scenario" in
+      invalid-unit|lost-on-api-stop)
+        grep -Fq 'web terminal units failed verification or the listener did not start' "$output" ;;
+      inactive) grep -Fq 'web terminal listener did not start' "$output" ;;
+      listener-broken|replacement-failed) grep -Fq 'web terminal listener probe failed' "$output" ;;
+      worker-failed) grep -Fq 'web terminal worker probe failed' "$output" ;;
+      *) cat "$output"; exit 1 ;;
+    esac
+    [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
+    [[ ! -e "$test_root/api-loaded-guard" ]]
+    if [[ "$scenario" == replacement-failed ]]; then
+      [[ -f "$test_root/active/lpanel-terminal.socket" &&
+         "$(cat "$test_root/terminal-binds")" == $'1.2.4\n1.2.3' ]]
+      cmp "$old_units/lpanel-terminal.socket" "$test_root/systemd/lpanel-terminal.socket"
+    else
+      [[ ! -e "$test_root/active/lpanel-terminal.socket" &&
+         ! -e "$test_root/systemd/lpanel-terminal.socket" &&
+         ! -e "$test_root/systemd/lpanel-terminal@.service" &&
+         ! -e "$test_root/systemd/lpanel-terminal.slice" ]]
+    fi
+  fi
+  if [[ -n "${terminal_server:-}" ]]; then wait "$terminal_server"; fi
+  printf 'Web terminal release scenario passed (%s)\n' "$scenario"
+  exit 0
+fi
+
+if [[ "${1:-}" == --ssh-* ]]; then
+  scenario="${1#--ssh-}"
+  socket=lpanel-ssh.socket
+  socket_file="$test_root/systemd/$socket"
+  mkdir -p "$state/ssh"
+  printf 'previous SSH component\n' >"$socket_file"
+  touch "$test_root/enabled/$socket"
+  if [[ "$scenario" != enabled-stopped ]]; then touch "$test_root/active/$socket"; fi
+  printf 'candidate SSH component\n' >>"$new/packaging/systemd/panel/$socket"
+  printf '%s\n' "$scenario" >"$test_root/ssh-scenario"
+  cat >"$new/bin/lpanel-agent" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == retire-firewall || "$1" == restore-firewall ]]; then exit 0; fi
+[[ "$*" == ssh-component-release ]]
+root="$ACTIVATION_TEST_ROOT"
+state="$root/var/lpanel-agent/ssh"
+socket=lpanel-ssh.socket
+scenario="$(cat "$root/ssh-scenario")"
+[[ "$(cat "$root/opt/current/VERSION")" == 1.2.4 ]]
+[[ -f "$root/active/lpanel-api.service" && ! -e "$root/api-loaded-guard" ]]
+[[ -f "$root/enabled/$socket" && "$(cat "$root/systemd/$socket")" == 'previous SSH component' ]]
+printf '%s\n' "$*" >>"$root/ssh.calls"
+case "$scenario" in
+  failed)
+    [[ -f "$root/active/$socket" ]]
+    printf 'Authenticated SSH verification failed. Previous component restored.\n' >"$state/health"
+    exit 1 ;;
+  enabled-stopped)
+    [[ ! -e "$root/active/$socket" ]] ;;
+  healthy)
+    [[ -f "$root/active/$socket" ]] ;;
+  *) exit 1 ;;
+esac
+printf 'candidate SSH component\n' >"$root/systemd/$socket"
+STUB
+  chmod +x "$new/bin/lpanel-agent"
+  touch "$test_root/nginx-lua-enabled" "$test_root/proxy-group"
+  ln -s "$old/scripts/lpanel-system" "$test_root/usr/local/sbin/lpanel-system"
+  "$old/scripts/lpanel-system" render
+  LPANEL_ACTIVATION_RESULT="$activation_result" activate "$new" >"$test_root/ssh-output" 2>&1 ||
+    { cat "$test_root/ssh-output"; exit 1; }
+  [[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'after update' ]]
+  [[ "$(cat "$test_root/ssh.calls")" == ssh-component-release ]]
+  [[ -f "$test_root/enabled/$socket" ]]
+  case "$scenario" in
+    failed)
+      grep -Fq 'jailed SSH needs attention; the panel release is active' "$test_root/ssh-output"
+      grep -Fq 'Previous component restored.' "$state/ssh/health"
+      [[ ! -e "$activation_result" && "$(cat "$socket_file")" == 'previous SSH component' ]]
+      [[ -f "$test_root/active/$socket" ]] ;;
+    enabled-stopped)
+      [[ ! -e "$test_root/active/$socket" && ! -e "$state/ssh/health" ]]
+      [[ "$(cat "$socket_file")" == 'candidate SSH component' ]] ;;
+    healthy)
+      [[ -f "$test_root/active/$socket" && ! -e "$state/ssh/health" ]]
+      [[ "$(cat "$socket_file")" == 'candidate SSH component' ]] ;;
+  esac
+  printf 'Jailed SSH release scenario passed (%s)\n' "$scenario"
+  exit 0
+fi
 # A legacy install gets both settings only after a verified service restart.
 postfix_main="$test_root/etc/postfix/main.cf"
 postfix_backup="$state/transactions/system-postfix.restart"
@@ -1109,6 +1281,7 @@ cmp "$test_root/systemd/lpanel-phpmyadmin-storage.service" "$new/packaging/syste
 cmp "$test_root/systemd/lpanel-phpmyadmin-storage-rollback.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage-rollback.service"
 exchange_unit="$test_root/systemd/lpanel-phpmyadmin-exchange.socket"
 cmp "$exchange_unit" "$new/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket"
+[[ ! -e "$test_root/systemd/lpanel-ssh.slice" ]]
 for setting in 'ListenStream=/run/lpanel-pma/exchange.sock' 'SocketUser=root' 'SocketGroup=lpanel-pma' 'SocketMode=0660'; do
   grep -Fxq "$setting" "$exchange_unit"
 done
@@ -1965,7 +2138,7 @@ if update --rollback --restore-db >"$test_root/post-commit-output" 2>&1; then ex
 jq -e '.state == "needs_attention" and .current == "1.2.3"' "$test_root/var/lpanel/update-status.json" >/dev/null
 
 # A failed command exit after the durable decision must retain the selected
-# database. The API remains in maintenance until recovery finishes.
+# database. The API remains gated until recovery finishes.
 rm "$test_root/fail-api-after-commit" "$test_root/api-write-accepted"
 touch "$test_root/fail-commit-exit"
 if update --rollback --restore-db >"$test_root/commit-output" 2>&1; then exit 1; fi
@@ -1976,6 +2149,12 @@ grep -Fq 'could not finish the nginx commit' "$test_root/commit-output"
 [[ ! -e "$prefix/releases/.pending-update" ]]
 jq -e '.state == "needs_attention" and .current == "1.2.4"' "$test_root/var/lpanel/update-status.json" >/dev/null
 
+for scenario in invalid-unit inactive lost-on-api-stop listener-broken replacement-failed listener-ready worker-failed worker-ready; do
+  bash "$0" "--terminal-$scenario"
+done
+for scenario in enabled-stopped failed healthy; do
+  bash "$0" "--ssh-$scenario"
+done
 for scenario in boot-migration rollback rollback-verified downgrade crash-before crash-after retirement-interrupted; do
   PATH="${PATH#"$test_root/bin:"}" bash "${BASH_SOURCE[0]}" "--firewall-$scenario"
 done

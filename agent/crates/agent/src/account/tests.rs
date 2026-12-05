@@ -1266,6 +1266,47 @@ async fn expiry_changes_only_on_state_transitions_and_restores_host_policy() {
 }
 
 #[tokio::test]
+async fn suspension_drains_only_its_ssh_connections_and_requires_them_to_stop() {
+    let fixture = Fixture::new([0, 0, 0]);
+    fixture.create().await;
+    let alice = "lpanel-ssh@0-127.0.0.1:2222-127.0.0.1:40001.service";
+    let bob = "lpanel-ssh@1-127.0.0.1:2222-127.0.0.1:40002.service";
+    for (unit, owner) in [(alice, "alice"), (bob, "bob")] {
+        let marker = fixture
+            .path("/run/lpanel-ssh-sessions")
+            .join(unit)
+            .join("account");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, owner).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let cgroup = fixture.path("/sys/fs/cgroup/lpanel.slice/lpanel-ssh.slice");
+    let events = |unit| cgroup.join(unit).join("cgroup.events");
+    for unit in [alice, bob] {
+        fs::create_dir_all(events(unit).parent().unwrap()).unwrap();
+        fs::write(events(unit), "populated 1\nfrozen 0\n").unwrap();
+    }
+    let before = fs::read(fixture.path(RECORD)).unwrap();
+    let user = json!({"user": "alice"});
+    let reply = fixture.call("account.suspend", user.clone()).await;
+    assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
+    assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), before);
+
+    fs::write(events(alice), "populated 0\nfrozen 0\n").unwrap();
+    let reply = fixture.call("account.suspend", user).await;
+    assert_eq!(reply["result"]["suspended"], true, "{reply}");
+    assert_eq!(
+        fs::read_to_string(events(bob)).unwrap(),
+        "populated 1\nfrozen 0\n"
+    );
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 3);
+    for call in &calls[1..] {
+        assert_eq!(call, &["/usr/bin/systemctl", "stop", "--", alice]);
+    }
+}
+
+#[tokio::test]
 async fn repeated_suspend_reasserts_login_lock_and_preserves_saved_expiry() {
     let fixture = Fixture::new([0]);
     fixture.create().await;

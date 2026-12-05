@@ -31,7 +31,11 @@ export default defineConfig(({ mode }) => ({
         return { publicDir: fileURLToPath(new URL('./src/shared/public/', import.meta.url)) }
       },
       generateBundle() {
-        const licenses = { Inter: '@fontsource-variable/inter', Lucide: '@lucide/vue' }
+        const licenses: Record<string, string> = { Inter: '@fontsource-variable/inter', Lucide: '@lucide/vue' }
+        for (const id of this.getModuleIds()) {
+          if (id.includes('/node_modules/@xterm/xterm/')) licenses['xterm'] = '@xterm/xterm'
+          if (id.includes('/node_modules/@xterm/addon-fit/')) licenses['xterm-fit'] = '@xterm/addon-fit'
+        }
         for (const [name, dependency] of Object.entries(licenses)) {
           this.emitFile({
             type: 'asset',

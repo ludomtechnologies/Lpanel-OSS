@@ -533,17 +533,23 @@ def find_session(
     if not token:
         return None
     with db.begin():
-        row = db.execute(
-            select(LoginSession, User)
-            .join(User, LoginSession.user_id == User.id)
-            .where(
-                LoginSession.token_hash == token_hash(token),
-                LoginSession.expires_at > utcnow(),
-                User.status == "active",
-                User.role == role,
-            )
-        ).one_or_none()
-        return (row[0], row[1]) if row else None
+        return find_session_in_transaction(db, role, token)
+
+
+def find_session_in_transaction(
+    db: Session, role: Role, token: str
+) -> tuple[LoginSession, User] | None:
+    row = db.execute(
+        select(LoginSession, User)
+        .join(User, LoginSession.user_id == User.id)
+        .where(
+            LoginSession.token_hash == token_hash(token),
+            LoginSession.expires_at > utcnow(),
+            User.status == "active",
+            User.role == role,
+        )
+    ).one_or_none()
+    return (row[0], row[1]) if row else None
 
 
 def logout(db: Session, session: LoginSession, ip: str) -> None:

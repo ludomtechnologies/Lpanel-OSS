@@ -594,9 +594,16 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
             .join(Account, Site.account_id == Account.id)
             .order_by(Site.id)
         )
-        for user, domain, php, aliases, pointers, protected, rules, waf_policy in db.execute(
-            sites
-        ).yield_per(1000):
+        for (
+            user,
+            domain,
+            php,
+            aliases,
+            pointers,
+            protected,
+            rules,
+            waf_policy,
+        ) in db.execute(sites).yield_per(1000):
             entry: dict[str, JsonValue] = {
                 "user": user,
                 "domain": domain,

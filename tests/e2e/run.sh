@@ -259,7 +259,7 @@ prepare_browser() {
 bootstrap() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends ca-certificates curl jq openssl minisign \
+  apt-get install -y -qq --no-install-recommends ca-certificates curl jq openssl minisign openssh-server \
     iproute2 pebble dnsmasq-base certbot python3 python3-aiosmtpd python3-venv
 
   stage_media
@@ -563,6 +563,8 @@ main() {
     /usr/bin/python3 "$here/scenarios.py" approval
   run_step database 'Create a MariaDB database and enforce the one-database plan limit' 'client_login approval' \
     /usr/bin/python3 "$here/scenarios.py" database
+  run_step jailed_ssh 'Verify key authorization, jailed access, and revocation' 'client_login approval' \
+    /usr/bin/python3 "$here/scenarios.py" jailed-ssh
   run_step security 'No listener on TCP 8090 or phpMyAdmin on the admin domain' install security_checks
   run_step unsigned_update 'Updater refuses unsigned media by default' install unsigned_update
   run_step update 'Update from release N to N+1' install update_release

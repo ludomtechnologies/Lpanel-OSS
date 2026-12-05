@@ -1,0 +1,12 @@
+[Unit]
+Description=Lpanel root-only jailed SSH verification listener
+
+[Socket]
+ListenStream=/run/lpanel-ssh-verify/connection
+DirectoryMode=0700
+SocketMode=0600
+SocketUser=root
+SocketGroup=root
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=1

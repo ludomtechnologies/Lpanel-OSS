@@ -229,6 +229,71 @@ pub(crate) async fn source_policy(
     .await
 }
 
+pub(crate) async fn fetch_distribution_package(
+    ops: &Operations,
+    package: &'static str,
+    directory: &Path,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let host = PhpHost::from(ops);
+    let platform = distribution(&ops.fs)
+        .ok_or_else(|| conflict("Distribution packages are unavailable on this host."))?;
+    apt_output(
+        &host,
+        APT_GET,
+        &["--error-on=any", "update"],
+        deadline,
+        "Refresh APT package indexes",
+    )
+    .await?;
+    let policy = source_policy(&host, deadline).await?;
+    let official = official_indexes(&policy, &platform);
+    let offers = apt_output(
+        &host,
+        APT_CACHE,
+        &["madison", package],
+        deadline,
+        "Find the optional distribution package",
+    )
+    .await?;
+    let version = package_offers(&offers)
+        .filter(|(name, _, index)| *name == package && official.contains(index))
+        .find_map(|(_, version, _)| valid_package_version(version).then_some(version))
+        .ok_or_else(|| {
+            conflict("The optional package is unavailable in the distribution repositories.")
+        })?;
+    if package_offers(&offers).any(|(name, found, index)| {
+        name == package
+            && found == version
+            && index.ends_with(" Packages")
+            && !official.contains(index)
+    }) {
+        return Err(conflict(
+            "The selected package revision is also offered by a third-party repository.",
+        ));
+    }
+    let command = apt_command(
+        APT_GET,
+        [
+            "-o",
+            "APT::Sandbox::User=root",
+            "download",
+            "--",
+            &format!("{package}={version}"),
+        ],
+        Duration::from_secs(60),
+    )
+    .working_directory(directory.to_owned());
+    run_checked(
+        &host,
+        command,
+        deadline,
+        "Download the optional distribution package",
+    )
+    .await?;
+    Ok(())
+}
+
 async fn catalog(
     ops: &PhpHost<'_>,
     platform: &Distribution,

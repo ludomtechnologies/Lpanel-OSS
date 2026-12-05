@@ -12,6 +12,7 @@
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 # lpanel-dns-db-restore-v1
 # lpanel-dns-cluster-v1
+# lpanel-jailed-ssh-component-v1
 #
 #   lpanel-activate [--first-install] [--node-install-dir DIR] [--force] /opt/lpanel/releases/X.Y.Z
 #   lpanel-activate --rollback [--restore-db]
@@ -43,6 +44,8 @@ API_SWITCH_GUARD="$SYSTEMD_DIR/lpanel-api.service.d/50-lpanel-db-rollback.conf"
 API_LEGACY_DROPIN="$SYSTEMD_DIR/lpanel-api.service.d/40-lpanel-legacy-api.conf"
 API_MAINTENANCE_ENV="$ETC/activation-maintenance.env"
 NODE_LEGACY_DROPIN="$SYSTEMD_DIR/lpanel-node.service.d/40-lpanel-health.conf"
+TERMINAL_SOCKET=/run/lpanel-terminal/connection
+terminal_units=(lpanel-terminal.socket lpanel-terminal@.service lpanel-terminal.slice)
 
 log()  { printf '[lpanel-activate] %s\n' "$*"; }
 blocked_result() {
@@ -289,6 +292,15 @@ build_venv() {
   [[ -x "$venv/bin/lpanel" ]] || die "the lpanel CLI was not installed into the venv"
 }
 
+release_has_terminal() {
+  local units="$1/packaging/systemd/panel" unit
+  [[ -n "$1" ]] || return 1
+  for unit in "${terminal_units[@]}"; do
+    if [[ -e "$units/$unit" || -L "$units/$unit" ]]; then return 0; fi
+  done
+  grep -Eq '^Wants=.*\blpanel-terminal\.socket\b' "$units/lpanel-api.service"
+}
+
 check_local_panel() (
   local r="$1" f scratch
   for f in bin/lpanel-agent bin/uv api/python/bin/python3 scripts/lpanel-system scripts/lpanel-update; do
@@ -298,6 +310,11 @@ check_local_panel() (
            packaging/systemd/panel/lpanel-update.timer; do
     [[ -f "$r/$f" && -s "$r/$f" ]] || die "release is missing $f"
   done
+  if release_has_terminal "$r"; then
+    for f in "${terminal_units[@]/#/packaging/systemd/panel/}"; do
+      [[ -f "$r/$f" && -s "$r/$f" ]] || die "release is missing $f"
+    done
+  fi
   [[ -d "$r/api/wheels" && -n "$(find "$r/api/wheels" -maxdepth 1 -type f -name '*.whl' -size +0c -print -quit)" ]] ||
     die "release has no non-empty wheels"
   [[ ! -e "$r/venv" && ! -L "$r/venv" ]] || die "release contains a prebuilt virtual environment"
@@ -1047,6 +1064,7 @@ snapshot_units() {
       [[ -n "$release" ]] || continue
       for file in "$release/packaging/systemd/$ROLE"/*."$suffix"; do
         [[ -f "$file" ]] || continue
+        [[ "${file##*/}" == lpanel-ssh* ]] && continue
         snapshot_unit "${file##*/}" || return 1
       done
     done
@@ -1207,7 +1225,7 @@ install_units() (
   for f in "$r/packaging/systemd/$ROLE"/*.{service,timer,socket,slice}; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
-    if retired_panel_unit "$name"; then continue; fi
+    if retired_panel_unit "$name" || [[ "$name" == lpanel-ssh* ]]; then continue; fi
     unit="$f"
     if [[ "$ROLE" == panel && "$MYSQL_UNIT" == mysql.service &&
           ( "$name" == lpanel-agent.service || "$name" == lpanel-phpmyadmin-cleanup.service ) ]]; then
@@ -1233,6 +1251,7 @@ install_units() (
   fi
   return 0
 )
+
 
 install_links() {
   local driver_link="$recovery_driver"
@@ -1356,6 +1375,56 @@ health_check() {
   done
   log "health check failed for $want"
   return 1
+}
+
+stop_terminal_listener() {
+  local state
+  state="$(unit_activity lpanel-terminal.socket)" || return 1
+  if [[ "$state" != stopped ]]; then
+    systemctl stop lpanel-terminal.socket &&
+      [[ "$(unit_activity lpanel-terminal.socket)" == stopped ]] || return 1
+  fi
+}
+
+verify_terminal() {
+  local release="$1" unit probe=listener
+  if ! release_has_terminal "$release"; then return 0; fi
+  for unit in "${terminal_units[@]}"; do
+    if [[ ! -s "$release/packaging/systemd/panel/$unit" ]] ||
+        ! same_unit_file "$release/packaging/systemd/panel/$unit" "$SYSTEMD_DIR/$unit"; then
+      log "could not verify installed web terminal unit $unit"
+      return 1
+    fi
+  done
+  if ! systemd-analyze verify --man=no --recursive-errors=no "${terminal_units[@]/#/$SYSTEMD_DIR/}" ||
+     ! systemctl is-active --quiet lpanel-terminal.socket; then
+    log "web terminal units failed verification or the listener did not start"
+    return 1
+  fi
+  if [[ -e "$SYSTEMD_DIR/lpanel-ssh.socket" || -L "$SYSTEMD_DIR/lpanel-ssh.socket" ||
+        -e "$AGENT_STATE/ssh/sshd_config" || -L "$AGENT_STATE/ssh/sshd_config" ||
+        -e "$AGENT_STATE/ssh/busybox" || -L "$AGENT_STATE/ssh/busybox" ]]; then
+    probe=worker
+  fi
+  if ! as_service_user /usr/bin/python3 -I - "$TERMINAL_SOCKET" "$probe" <<'PY'
+import socket
+import sys
+
+path, probe = sys.argv[1:]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    listener.settimeout(5)
+    listener.connect(path)
+    if probe == "worker":
+        listener.sendall(b"\x00")
+        reply = b"lpanel-terminal-v1\n"
+        with listener.makefile("rb") as response:
+            if response.read(len(reply)) != reply:
+                sys.exit("Unexpected web terminal startup response")
+PY
+  then
+    log "web terminal $probe probe failed"
+    return 1
+  fi
 }
 
 prune_releases() {
@@ -1669,6 +1738,9 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if [[ "$ROLE" == panel ]]; then
       if [[ $api_held -eq 1 ]]; then quiesce_target_api || die "could not stop the maintenance API"; fi
       restore_waf_link || die "could not restore the WAF include link"
+      if [[ $services_attempted -eq 1 ]] && release_has_terminal "$new"; then
+        stop_terminal_listener || die "could not stop the candidate web terminal listener"
+      fi
       if nginx_render_pending; then
         "$driver/scripts/lpanel-system" recover-nginx || die "nginx recovery is pending"
       fi
@@ -1832,6 +1904,12 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       return 1
     fi
     hold_api || { rollback_now; return 1; }
+    if { release_has_terminal "$old" || release_has_terminal "$new"; } &&
+        ! stop_terminal_listener; then
+      log "could not stop the previous web terminal listener"
+      rollback_now
+      return 1
+    fi
     if ! mail_release_compatible "$old" "$new" "$rollback_backup"; then
       log "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery"
       rollback_now
@@ -1923,6 +2001,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   services_attempted=1
   if ! start_services; then rollback_now; return 1; fi
   if [[ "$ROLE" == panel ]]; then
+    if release_has_terminal "$new" && ! systemctl start lpanel-terminal.socket; then
+      log "web terminal listener did not start"
+      rollback_now
+      return 1
+    fi
     if ! { touch -- "$unit_backup/api-permitted" &&
            systemctl start lpanel-api && health_check "$new_ver" maintenance &&
            "$driver/scripts/lpanel-system" render "$new_ver" --defer-commit &&
@@ -1954,8 +2037,10 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     return 1
   fi
   if [[ "$ROLE" == panel ]]; then
-    # The renderer's durable journal decision is the last pre-commit write.
-    if [[ "$(api_main_pid)" != "$ready_pid" ]]; then
+    # Probe the socket after stopping the maintenance API so the listener
+    # has to survive the handoff before the renderer records the decision.
+    if [[ "$(api_main_pid)" != "$ready_pid" ]] ||
+       ! quiesce_target_api || ! verify_terminal "$new"; then
       rollback_now
       return 1
     fi
@@ -1974,13 +2059,22 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   deciding=0
   if [[ "$ROLE" == panel ]]; then
     preserve_units=1
-    if ! { "$recovery_driver/scripts/lpanel-system" recover-nginx && quiesce_target_api && release_api &&
+    if ! { "$recovery_driver/scripts/lpanel-system" recover-nginx && release_api &&
            systemctl start lpanel-api && health_check "$new_ver" &&
            "$driver/scripts/lpanel-system" check-panel-api "$new_ver" &&
            [[ "$(api_main_pid)" == "$ready_pid" ]]; }; then
       die "activation committed; the target API needs attention"
     fi
+    if release_has_terminal "$new" && ! systemctl is-active --quiet lpanel-terminal.socket; then
+      die "activation committed; the web terminal listener needs attention"
+    fi
     preserve_units=0
+    # The candidate agent owns SSH assets and recovery. Keep the SSH
+    # transaction outside the panel's release decision in either direction.
+    if grep -Fxq '# lpanel-jailed-ssh-component-v1' "$new/scripts/lpanel-activate" &&
+        ! "$new/bin/lpanel-agent" ssh-component-release; then
+      log "jailed SSH needs attention; the panel release is active"
+    fi
     "$driver/scripts/lpanel-system" install-certbot-hook ||
       die "activation committed; Certbot deploy hook installation needs attention"
     "$driver/scripts/lpanel-system" update-postfix-tls ||

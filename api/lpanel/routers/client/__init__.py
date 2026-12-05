@@ -21,6 +21,8 @@ from lpanel.routers.client import (
     orders,
     resources,
     runtime,
+    ssh,
+    terminal,
     waf,
     webdav,
     wordpress,
@@ -58,6 +60,8 @@ router.include_router(ftp.router)
 router.include_router(webdav.router)
 router.include_router(git_repositories.router)
 router.include_router(activity.client_router)
+router.include_router(ssh.router)
+router.include_router(terminal.router)
 
 
 class ClientProfileView(BaseModel):
