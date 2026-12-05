@@ -7,6 +7,7 @@ export const adminSections = [
   { path: '/orders', name: 'orders', meta: { label: 'Orders' }, component: () => import('./views/OrdersView.vue') },
   { path: '/plans', name: 'plans', meta: { label: 'Plans' }, component: () => import('./views/PlansView.vue') },
   { path: '/accounts', name: 'accounts', meta: { label: 'Accounts' }, props: { section: 'accounts' }, component: () => import('./views/DirectoryView.vue') },
+  { path: '/disk-usage', name: 'disk-usage', meta: { label: 'Disk usage' }, component: () => import('../shared/views/DiskUsageView.vue') },
   { path: '/sites', name: 'sites', meta: { label: 'Sites' }, component: () => import('./views/SitesView.vue') },
   { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
   { path: '/dns', name: 'dns', meta: { label: 'DNS' }, component: () => import('../shared/views/DnsView.vue') },
@@ -21,6 +22,7 @@ export const adminSections = [
   { path: '/license', name: 'license', meta: { label: 'License' }, component: () => import('./views/LicenseView.vue') },
   { path: '/settings', name: 'settings', meta: { label: 'Settings' }, component: () => import('./views/SettingsView.vue') },
   { path: '/audit-log', name: 'audit-log', meta: { label: 'Audit log' }, props: { section: 'audit-log' }, component: () => import('./views/DirectoryView.vue') },
+  { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
   { path: '/jobs', name: 'jobs', meta: { label: 'Jobs' }, props: { section: 'jobs' }, component: () => import('./views/DirectoryView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]
 

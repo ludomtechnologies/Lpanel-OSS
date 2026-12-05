@@ -7,6 +7,7 @@ const icons = {
   home: LayoutDashboard,
   sites: Globe,
   files: Folder,
+  'disk-usage': Database,
   dns: Globe,
   apps: Boxes,
   databases: Database,
@@ -17,17 +18,18 @@ const icons = {
   mail: Mail,
   backups: Database,
   profile: UserRound,
+  'login-logs': ShieldCheck,
   upgrade: ArrowUpCircle,
 }
 
 export const groups: NavigationGroup[] = [
   {
     label: 'Workspace',
-    items: clientRoutes.filter(({ name }) => name !== 'profile' && name !== 'upgrade').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.filter(({ name }) => name !== 'profile' && name !== 'upgrade' && name !== 'login-logs').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
   {
     label: 'Account',
-    items: clientRoutes.filter(({ name }) => name === 'profile' || name === 'upgrade').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.filter(({ name }) => name === 'profile' || name === 'upgrade' || name === 'login-logs').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
 ]
 

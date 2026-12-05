@@ -19,6 +19,7 @@ mod guard;
 mod hosted_runtime;
 pub use hosted_runtime::launch as launch_hosted_app;
 mod license;
+mod login_events;
 mod mail;
 mod monitoring;
 mod operations;

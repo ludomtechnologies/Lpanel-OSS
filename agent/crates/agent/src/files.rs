@@ -47,6 +47,7 @@ mod archive;
 #[cfg(test)]
 mod tests;
 mod tree;
+pub(crate) mod usage;
 
 static MANAGE_WORKERS: Semaphore = Semaphore::const_new(4);
 static UPLOADS: Semaphore = Semaphore::const_new(4);
@@ -58,6 +59,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 enum Work {
     Request(Action),
     Cleanup(tree::PendingDelete),
+    Usage,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -286,7 +288,6 @@ pub fn worker(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
     setresuid(uid, uid, uid)?;
     prctl::set_dumpable(false)?;
     umask(Mode::from_bits_truncate(0o077));
-    confine([(&home, ACCOUNT_FILE_ACCESS)])?;
     let memory_limit = 192 * 1024 * 1024;
     setrlimit(Resource::RLIMIT_AS, memory_limit, memory_limit)?;
 
@@ -299,6 +300,12 @@ pub fn worker(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
         return Err(io::Error::other("invalid worker request").into());
     }
     let work: Work = serde_json::from_slice(&header)?;
+    let access = if matches!(work, Work::Usage) {
+        ACCOUNT_FILE_READ
+    } else {
+        ACCOUNT_FILE_ACCESS
+    };
+    confine([(&home, access)])?;
     if matches!(work, Work::Request(Action::WriteText { .. })) {
         let mut signals = SigSet::empty();
         signals.add(Signal::SIGIO);
@@ -338,6 +345,10 @@ fn execute_work(
                 cleanup: None,
             })
         }
+        Work::Usage => Ok(WorkResult {
+            value: serde_json::to_value(usage::scan(home).map_err(io_error)?).map_err(internal)?,
+            cleanup: None,
+        }),
     }
 }
 

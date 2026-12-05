@@ -62,6 +62,7 @@ pub(crate) struct Operations {
     pub(crate) runtime_inventory: Arc<Mutex<Option<hosted_runtime::CachedInventory>>>,
     pub(crate) guard: Arc<guard::Scanner>,
     pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) disk_usage: Arc<crate::files::usage::Cache>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -92,6 +93,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             validate::monitoring_sample_params(params)?;
             Ok(json!(&*ops.metrics.read().await))
         })
+    }),
+    ("account.disk_usage", |ops, params, deadline| {
+        Box::pin(crate::files::usage::measure(ops, params, deadline))
+    }),
+    ("system.login_events", |ops, params, deadline| {
+        Box::pin(crate::login_events::read(ops, params, deadline))
     }),
     ("system.rebuild", |ops, params, deadline| {
         Box::pin(rebuild::dispatch(ops, params, deadline))
@@ -533,6 +540,7 @@ impl Operations {
             runtime_inventory: Arc::default(),
             guard: Arc::default(),
             guard_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            disk_usage: Arc::default(),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

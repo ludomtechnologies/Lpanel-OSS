@@ -100,7 +100,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0042\n"
+    assert heads.stdout == "0044\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -124,6 +124,8 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "email_tokens",
             "pending_signups",
             "auth_attempts",
+            "login_events",
+            "login_journal_checkpoint",
             "nodes",
             "node_join_tokens",
             "node_join_receipts",
@@ -204,8 +206,8 @@ def test_migrate_from_live_fix_node_release(db_path: Path) -> None:
     assert db.current_revision(db_url) == "0032"
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert scripts.get_heads() == ["0042"]
-    assert db.current_revision(db_url) == "0042"
+    assert scripts.get_heads() == ["0044"]
+    assert db.current_revision(db_url) == "0044"
     with db.create_db_engine(db_url, mode="ro").connect() as connection:
         assert connection.exec_driver_sql("SELECT * FROM nodes").one() == original_node
 
@@ -227,7 +229,7 @@ def test_migrate_from_either_0025_schema(db_path: Path, lane_revision: str) -> N
 
     for _ in range(2):
         assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("SELECT kind FROM jobs").fetchall() == [("test",)]
         assert "max_db_user_connections" in {
@@ -266,7 +268,7 @@ def test_migrate_from_app_wizard_lane(
 
     db.migrate(db_url)
     db.migrate(db_url)
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT app_install_credential FROM jobs"
@@ -332,7 +334,7 @@ def test_migrate_backfills_provisioned_disk_from_completed_receipts(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update FROM phpmyadmin_update WHERE id = 1"
@@ -357,7 +359,7 @@ def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) ->
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT last_id FROM account_id_sequence"
@@ -393,7 +395,7 @@ def test_migrate_from_legacy_panel_settings_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT value FROM settings WHERE key = 'signups_open'"
@@ -420,7 +422,7 @@ def test_migrate_phpmyadmin_signon_and_schedule_lanes(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM phpmyadmin_tokens"
@@ -440,7 +442,7 @@ def test_migrate_from_legacy_client_resources_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         tables = {
             name
@@ -464,7 +466,7 @@ def test_migrate_from_legacy_rebuild_dispatch_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT boot_id, deadline_ns FROM rebuild_dispatch WHERE id = 1"
@@ -505,7 +507,7 @@ def test_migrate_from_legacy_phpmyadmin_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update, next_check_at FROM phpmyadmin_update WHERE id = 1"
@@ -550,7 +552,7 @@ def test_migrate_from_legacy_signup_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("""
             SELECT provision_error, json_extract(plan_snapshot, '$.slug'), upgrade_account_id
@@ -586,7 +588,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0042"
+    assert db.current_revision(db_url) == "0044"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"

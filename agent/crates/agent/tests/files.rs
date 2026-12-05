@@ -124,6 +124,61 @@ async fn spawn_agent(root: &Path, socket: &Path, users: &[(&str, u32)]) -> tokio
 }
 
 #[tokio::test]
+async fn disk_usage_runs_as_the_account_and_caches_by_home_identity() {
+    if !geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir_in("/run").unwrap();
+    let root = dir.path();
+    let socket = root.join("agent.sock");
+    let mut server = spawn_agent(root, &socket, &[("alice", OWNER), ("bob", OTHER)]).await;
+    let home = root.join("home/alice");
+    let foreign = root.join("home/bob/private");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("bob-secret"), b"foreign").unwrap();
+    symlink(&foreign, home.join("outside")).unwrap();
+    let unreadable = home.join("root-only");
+    fs::create_dir(&unreadable).unwrap();
+    fs::write(unreadable.join("root-secret"), b"inaccessible").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(home.join("web")).unwrap();
+
+    async fn measure(socket: &Path, params: Value) -> Value {
+        let mut stream = BufReader::new(UnixStream::connect(socket).await.unwrap());
+        let frame = json!({"id": "usage", "op": "account.disk_usage", "params": params});
+        stream
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        response(&mut stream).await
+    }
+
+    let request = json!({"user": "alice"});
+    let first = measure(&socket, request.clone()).await;
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["result"]["scan"]["complete"], false);
+    assert_eq!(first["result"]["scan"]["total"]["inodes"], 4);
+    assert!(!first.to_string().contains("root-secret"));
+    assert!(!first.to_string().contains("bob-secret"));
+    fs::write(home.join("new"), b"new file").unwrap();
+    assert_eq!(measure(&socket, request.clone()).await, first);
+    let bob = measure(&socket, json!({"user": "bob"})).await;
+    assert_eq!(bob["result"]["scan"]["total"]["inodes"], 3);
+    assert_eq!(bob["result"]["scan"]["complete"], true);
+    assert_eq!(
+        measure(&socket, json!({"user": "alice", "path": "../bob"})).await["error"]["code"],
+        "validation"
+    );
+
+    fs::rename(&home, root.join("home/oldalice")).unwrap();
+    fs::create_dir(&home).unwrap();
+    chown(&home, Some(OWNER), Some(OWNER)).unwrap();
+    let replacement = measure(&socket, request).await;
+    assert_eq!(replacement["result"]["scan"]["total"]["inodes"], 1);
+    server.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn agent_activates_only_complete_transfers_and_uses_account_credentials() {
     if !geteuid().is_root() {
         return;

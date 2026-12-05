@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 
 from pydantic import JsonValue
 from sqlalchemy import (
@@ -15,6 +16,7 @@ from sqlalchemy import (
     insert,
     inspect,
     select,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
 
@@ -169,6 +171,64 @@ class AuthAttempt(Base):
     scope: Mapped[str]
     subject: Mapped[str]
     attempted_at: Mapped[datetime] = mapped_column(index=True)
+
+
+class LoginEvent(Base):
+    __tablename__ = "login_events"
+    __table_args__ = (
+        Index("ix_login_events_time", "occurred_at", "id"),
+        Index("ix_login_events_user_time", "user_id", "occurred_at", "id"),
+        Index(
+            "ix_login_events_retention",
+            "user_id",
+            "success",
+            "occurred_at",
+            "id",
+            sqlite_where=text("aggregate_day IS NULL"),
+        ),
+        Index(
+            "ix_login_events_aggregate",
+            "aggregate_day",
+            "source",
+            "aggregate_key",
+            unique=True,
+            sqlite_where=text("aggregate_day IS NOT NULL"),
+        ),
+        Index(
+            "ix_login_events_throttle_time",
+            "throttle_bucket",
+            "occurred_at",
+            sqlite_where=text("throttle_bucket IS NOT NULL"),
+        ),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
+    )
+    principal: Mapped[str | None]
+    source: Mapped[Literal["panel", "ssh", "ftp", "mail"]] = mapped_column(String)
+    external: Mapped[bool]
+    occurred_at: Mapped[datetime]
+    ip: Mapped[str | None]
+    success: Mapped[bool]
+    two_factor_used: Mapped[bool | None]
+    journal_cursor: Mapped[str | None] = mapped_column(unique=True)
+    throttle_bucket: Mapped[str | None]
+    throttle_scope: Mapped[Literal["ip", "pair"] | None] = mapped_column(String)
+    aggregate_day: Mapped[date | None]
+    aggregate_key: Mapped[str | None]
+    first_seen_at: Mapped[datetime | None]
+    attempt_count: Mapped[int] = mapped_column(server_default="1")
+
+
+class LoginJournalCheckpoint(Base):
+    __tablename__ = "login_journal_checkpoint"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    cursor: Mapped[str]
+    updated_at: Mapped[datetime]
 
 
 class PhpMyAdminUpdate(Base):

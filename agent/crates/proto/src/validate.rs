@@ -49,6 +49,24 @@ pub fn monitoring_sample_params(params: &Map<String, Value>) -> Result<(), Respo
     empty_params(params, "monitoring.sample requires an empty params object")
 }
 
+pub fn journal_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= 512
+        && cursor
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'=' | b';' | b'-' | b'_'))
+}
+
+pub fn login_event_params(params: &Map<String, Value>) -> Result<Option<&str>, ResponseError> {
+    match params.get("cursor") {
+        None if params.is_empty() => Ok(None),
+        Some(Value::String(cursor)) if params.len() == 1 && journal_cursor(cursor) => {
+            Ok(Some(cursor))
+        }
+        _ => Err(invalid("expected only an optional journal cursor")),
+    }
+}
+
 #[derive(Default, Serialize)]
 pub struct RebuildState {
     pub accounts: Vec<RebuildAccount>,
