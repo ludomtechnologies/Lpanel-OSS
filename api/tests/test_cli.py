@@ -32,7 +32,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0052"
+HEAD_REVISION = "0054"
 runner = CliRunner()
 
 
@@ -153,6 +153,7 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "site_domain_assignments",
             "client_operation_budgets",
             "databases",
+            "dns_replicas",
             "dns_zones",
             "phpmyadmin_tokens",
             "sqlite_sequence",

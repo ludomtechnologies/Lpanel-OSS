@@ -1,0 +1,7 @@
+[Unit]
+Description=Check serving leases for Lpanel DNS replicas
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=10s
+AccuracySec=1s

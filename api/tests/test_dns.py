@@ -264,7 +264,7 @@ def test_dns_expansion_checks_license_per_record_set(
         raise PermissionError("license restricted")
 
     with Session(engine) as db:
-        existing = dns.zone_view(dns.get_zone(db, DOMAIN, 2))
+        existing = dns.zone_view(dns.get_zone(db, DOMAIN, 2), settings)
         db.rollback()
         # Overall record count drops, but the apex A record set gains a member.
         addresses = [record for record in existing.records if record.type == "A"]
@@ -758,3 +758,235 @@ def test_site_mutations_fence_dns_dispatch_and_reserve_names_until_withdrawal(
             assert len(fake_agent.calls) == 2
 
     asyncio.run(exercise())
+
+
+def test_dnssec_authorization_rollover_and_delayed_zone_withdrawal(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed(settings, engine)
+    now = 1_800_000_000
+    monkeypatch.setattr(dns, "time", lambda: now)
+    while publication := dns.claim(engine, settings):
+        dns.finish(engine, publication, dns.DnsReceipt(serial=1))
+    ds = f"{DOMAIN}. IN DS 12345 13 2 {'A' * 64}"
+    url = f"{ADMIN_ZONES}/{DOMAIN}/dnssec"
+    enable = {"action": "enable", "revision": 1}
+
+    async def exercise() -> None:
+        nonlocal now
+        async with fake_agent.serve(), browser(settings) as browser_client:
+            client_headers = {**CLIENT_HEADERS, "Host": settings.panel_domain}
+            own_url = f"{CLIENT_ZONES}/{DOMAIN}"
+            assert (
+                await browser_client.put(
+                    url,
+                    headers={**ADMIN_HEADERS, "Host": settings.panel_domain},
+                    json=enable,
+                )
+            ).status_code == 403
+            assert (
+                await browser_client.put(
+                    url, headers={**ADMIN_HEADERS, "X-CSRF-Token": ""}, json=enable
+                )
+            ).status_code == 403
+            assert (
+                await browser_client.put(
+                    f"{own_url}/dnssec", headers=client_headers, json=enable
+                )
+            ).status_code == 404
+            assert (await browser_client.put(url, json=enable)).status_code == 503
+
+            settings.dnssec_enabled = True
+            enabled = await browser_client.put(url, json=enable)
+            assert enabled.status_code == 200
+            assert enabled.json()["dnssec"]["enabled"] is True
+            assert enabled.json()["dnssec"]["ds"] is None
+            assert (await browser_client.put(url, json=enable)).status_code == 409
+            assert not fake_agent.calls
+
+            job = dns.claim(engine, settings)
+            assert job is not None and job.domain == DOMAIN
+            assert job.params["dnssec"] == {"action": "enable"}
+            with pytest.raises(ValueError, match="DNSSEC receipt"):
+                dns.finish(engine, job, dns.DnsReceipt(serial=2))
+
+            next_at = now + 90 * 86400
+            signed = dns.DnssecReceipt(ds=ds, next_at=next_at)
+            fake_agent.queue_result(
+                {"serial": 2, "dnssec": signed.model_dump(mode="json")}
+            )
+            receipt = await asyncio.to_thread(
+                dns.publish, engine, AgentClient(fake_agent.socket_path), settings, job
+            )
+            dns.finish(engine, job, receipt)
+            assert fake_agent.dns_authorizations == [job.params["ownership_generation"]]
+
+            view = (await browser_client.get(own_url, headers=client_headers)).json()
+            assert view["dnssec"]["ds"] is None
+            assert (
+                view["dnssec"]["ds_available_at"] == now + dns.DNSKEY_CACHE_SECONDS + 1
+            )
+            now = view["dnssec"]["ds_available_at"]
+            view = (await browser_client.get(own_url, headers=client_headers)).json()
+            assert view["dnssec"]["ds"] == ds
+            assert view["dnssec"]["next_rollover_at"] == next_at
+            assert (
+                await browser_client.get(
+                    f"{CLIENT_ZONES}/{OTHER}", headers=client_headers
+                )
+            ).status_code == 404
+            assert dns.claim(engine, settings) is None
+            now = next_at
+            rollover = dns.claim(engine, settings)
+            assert rollover is not None and rollover.revision == job.revision
+            assert rollover.params["dnssec"] == {"action": "enable"}
+            dns.finish(
+                engine,
+                rollover,
+                dns.DnsReceipt(
+                    serial=3,
+                    dnssec=signed.model_copy(update={"next_at": now + 2 * 86400}),
+                ),
+            )
+
+            with Session(engine) as db, db.begin():
+                db.delete(db.get_one(Site, 1))
+            dns.reconcile_inventory(engine, settings)
+            # The alias is unsigned and can withdraw immediately.
+            alias = dns.claim(engine, settings)
+            assert (
+                alias is not None
+                and alias.domain == ALIAS
+                and alias.params["records"] is None
+            )
+            dns.finish(engine, alias, dns.DnsReceipt(serial=None))
+            assert dns.claim(engine, settings) is None
+            retiring = (await browser_client.get(f"{ADMIN_ZONES}/{DOMAIN}")).json()
+            assert (
+                retiring["status"] == "withdrawing" and retiring["dnssec"]["ds"] == ds
+            )
+            disable = {"action": "disable", "revision": retiring["revision"]}
+            assert (await browser_client.put(url, json=disable)).status_code == 422
+            response = await browser_client.put(
+                url, json={**disable, "previous_ds_ttl": 3 * 86400}
+            )
+            assert response.status_code == 200
+            safe_at = response.json()["dnssec"]["disable_at"]
+            assert safe_at == now + 3 * 86400 + 1
+            assert response.json()["dnssec"]["ds"] is None
+            now = safe_at - 1
+            assert dns.claim(engine, settings) is None
+            now = safe_at
+            withdrawal = dns.claim(engine, settings)
+            assert withdrawal is not None and withdrawal.domain == DOMAIN
+            assert withdrawal.params["dnssec"] == {
+                "action": "disable",
+                "after": safe_at,
+            }
+            assert withdrawal.params["records"] is None
+            dns.finish(engine, withdrawal, dns.DnsReceipt(serial=None))
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        zone = db.get_one(DnsZone, DOMAIN)
+        assert dns.withdrawn(zone)
+        assert not zone.dnssec_may_be_signed
+        assert zone.dnssec_disable_at is None and zone.dnssec_next_at is None
+        assert db.scalars(select(AuditLog.action).order_by(AuditLog.id)).all() == [
+            "dns.dnssec_enable",
+            "dns.dnssec_disable",
+        ]
+
+
+@pytest.mark.parametrize("domain", [DOMAIN, ALIAS])
+@pytest.mark.parametrize("dispatch", ["queued", "cancelled", "unconfirmed"])
+def test_dnssec_withdrawal_waits_only_after_a_signing_claim(
+    settings: Settings,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    domain: str,
+    dispatch: str,
+) -> None:
+    seed(settings, engine)
+    settings.dnssec_enabled = True
+    now = 1_800_000_000
+    cutoff = 100_000_000_000
+    monkeypatch.setattr(dns, "time", lambda: now)
+    monkeypatch.setattr(dns, "monotonic_ns", lambda: cutoff)
+    while publication := dns.claim(engine, settings):
+        dns.finish(engine, publication, dns.DnsReceipt(serial=1))
+
+    with Session(engine) as db:
+        dns.change_dnssec(
+            db, domain, dns.DnssecEnable(action="enable", revision=1), 1, None, settings
+        )
+
+    if dispatch == "cancelled":
+        with Session(engine) as db:
+            cancelled = dns.change_dnssec(
+                db,
+                domain,
+                dns.DnssecDisable(action="disable", revision=2, previous_ds_ttl=0),
+                1,
+                None,
+                settings,
+            )
+        assert cancelled.dnssec.disable_at is None
+    elif dispatch == "unconfirmed":
+        signing = dns.claim(engine, settings)
+        assert signing is not None and signing.domain == domain
+        assert signing.params["dnssec"] == {"action": "enable"}
+        # The worker loses its reply and the dispatch lease expires.
+        dns.finish(engine, signing, None)
+        cutoff = signing.deadline_ns
+
+    with Session(engine) as db, db.begin():
+        zone = db.get_one(DnsZone, domain)
+        assert zone.published is not None and "dnssec" not in zone.published
+        site = db.get_one(Site, 1)
+        if domain == ALIAS:
+            site.aliases = []
+        else:
+            db.delete(site)
+    dns.reconcile_inventory(engine, settings)
+
+    if domain == DOMAIN:
+        alias = dns.claim(engine, settings)
+        assert alias is not None and alias.domain == ALIAS
+        dns.finish(engine, alias, dns.DnsReceipt(serial=None))
+
+    if dispatch == "unconfirmed":
+        assert dns.claim(engine, settings) is None
+        with Session(engine) as db:
+            revision = db.get_one(DnsZone, domain).revision
+        with Session(engine) as db:
+            disabled = dns.change_dnssec(
+                db,
+                domain,
+                dns.DnssecDisable(
+                    action="disable", revision=revision, previous_ds_ttl=0
+                ),
+                1,
+                None,
+                settings,
+            )
+        safe_at = disabled.dnssec.disable_at
+        assert safe_at == now + dns.MIN_DS_WAIT + 1
+        now = safe_at - 1
+        assert dns.claim(engine, settings) is None
+        now = safe_at
+
+    withdrawal = dns.claim(engine, settings)
+    assert withdrawal is not None and withdrawal.domain == domain
+    assert withdrawal.params["records"] is None
+    if dispatch == "unconfirmed":
+        assert withdrawal.params["dnssec"] == {"action": "disable", "after": now}
+    else:
+        assert "dnssec" not in withdrawal.params
+    dns.finish(engine, withdrawal, dns.DnsReceipt(serial=None))
+    dns.reconcile_inventory(engine, settings)
+    with Session(engine) as db:
+        assert db.get(DnsZone, domain) is None

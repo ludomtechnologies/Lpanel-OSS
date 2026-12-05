@@ -1502,6 +1502,22 @@ assert_rollback_blocked 'untrusted PowerDNS path'
 cmp "$test_root/db-with-dns" "$db"
 [[ ! -e "$prefix/releases/.pending-update" ]]
 mv -Tf "$dns_dir/empty-registry" "$dns_dir/named.conf"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE dns_replicas (domain TEXT)")
+    db.execute("INSERT INTO dns_replicas VALUES ('removed.customer.test')")
+PY
+assert_rollback_blocked 'DNS replicas still reserve hosted domains'
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TABLE dns_replicas")
+PY
 [[ ! -e "$test_root/firewall-retired" ]]
 update --rollback --restore-db
 [[ -f "$test_root/firewall-retired" ]]

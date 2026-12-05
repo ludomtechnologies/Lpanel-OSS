@@ -19,7 +19,7 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column, relationship
 
 from lpanel.site_names import namespace_entries, pending_names
 
@@ -90,6 +90,47 @@ class DnsZone(Base):
     retry_at: Mapped[float] = mapped_column(default=0.0)
     boot_id: Mapped[str | None]
     deadline_ns: Mapped[int] = mapped_column(default=0)
+    dnssec_enabled: Mapped[bool] = mapped_column(default=False, server_default="0")
+    dnssec_may_be_signed: Mapped[bool] = mapped_column(
+        default=False, server_default="0"
+    )
+    dnssec_disable_at: Mapped[int | None]
+    dnssec_next_at: Mapped[int | None]
+    replicas: Mapped[list["DnsReplica"]] = relationship(passive_deletes=True)
+
+
+class DnsReplica(Base):
+    __tablename__ = "dns_replicas"
+
+    domain: Mapped[str] = mapped_column(
+        ForeignKey("dns_zones.domain", ondelete="RESTRICT"), primary_key=True
+    )
+    node_id: Mapped[str] = mapped_column(
+        ForeignKey("nodes.id", ondelete="RESTRICT"), primary_key=True, index=True
+    )
+    nameserver: Mapped[str]
+    generation: Mapped[int] = mapped_column(default=0)
+    serial: Mapped[int | None]
+    served_nameservers: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    retry_at: Mapped[float] = mapped_column(default=0.0)
+    advertisement_epoch: Mapped[int | None]
+    removal_epoch: Mapped[int | None]
+    retire_at: Mapped[float | None]
+    lag_deadline: Mapped[float | None]
+    lease_until: Mapped[int | None]
+    possible_nameservers: Mapped[dict[str, int] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    dnskeys: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    signature_expires_at: Mapped[int | None]
+    dnskey_seen_at: Mapped[dict[str, int] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    error: Mapped[str | None]
+    signing_ds: Mapped[str | None]
+    ds_available_at: Mapped[int | None]
 
 
 class User(Base):

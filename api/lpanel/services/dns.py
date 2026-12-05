@@ -8,20 +8,20 @@ from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
 from time import monotonic_ns, time
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from sqlalchemy import String, and_, func, inspect, or_, select, text, type_coerce
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm import Session, defer, selectinload
 from sqlalchemy.sql import ColumnElement, Select
 
 from lpanel.agent import BOOT_ID_PATH, AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import Account, DnsZone, Setting, Site
-from lpanel.services import client_budgets
+from lpanel.models import Account, DnsReplica, DnsZone, Setting, Site
+from lpanel.services import client_budgets, dns_cluster
 from lpanel.services.audit import audit
 from lpanel.site_names import domain_key, pending_names, proper_suffixes, stored_name
 
@@ -30,6 +30,8 @@ MAX_RECORDS = 100
 TEMPLATE_KEY = "dns_zone_template"
 DISPATCH_SECONDS = 15
 RETRY_SECONDS = 60
+MIN_DS_WAIT = 48 * 60 * 60
+DNSKEY_CACHE_SECONDS = dns_cluster.DNSKEY_CACHE_SECONDS
 
 
 class DnsRecord(BaseModel):
@@ -51,6 +53,42 @@ class DnsChange(DnsRecords):
     revision: int = Field(strict=True, ge=1, le=2**53 - 1)
 
 
+class DnssecEnable(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["enable"]
+    revision: int = Field(strict=True, ge=1, le=2**53 - 1)
+
+
+class DnssecDisable(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["disable"]
+    revision: int = Field(strict=True, ge=1, le=2**53 - 1)
+    previous_ds_ttl: int = Field(strict=True, ge=0, le=2**31 - 1)
+
+
+DnssecChange = Annotated[DnssecEnable | DnssecDisable, Field(discriminator="action")]
+
+
+class DnssecReceipt(BaseModel):
+    ds: str = Field(
+        pattern=r"^[a-z0-9.-]+\. IN DS [0-9]{1,5} 13 2 [0-9A-F]{64}$", max_length=350
+    )
+    next_at: int = Field(strict=True, ge=1, le=2**53 - 1)
+    rollover_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class DnssecView(BaseModel):
+    available: bool
+    enabled: bool
+    disable_at: int | None
+    ds: str | None
+    ds_available_at: int | None
+    next_rollover_at: int | None
+    failed: bool
+
+
 class DnsZoneSummary(BaseModel):
     domain: str
     status: Literal["published", "pending", "failed", "withdrawing", "withdrawn"]
@@ -60,11 +98,13 @@ class DnsZoneView(DnsZoneSummary):
     nameservers: list[str]
     revision: int
     records: list[DnsRecord]
+    dnssec: DnssecView
     record_limit: int = MAX_RECORDS
 
 
 class DnsReceipt(BaseModel):
     serial: int | None = Field(ge=0, le=2**32 - 1, strict=True)
+    dnssec: DnssecReceipt | None = None
 
 
 class DnsPublished(DnsRecords):
@@ -74,6 +114,7 @@ class DnsPublished(DnsRecords):
 
 class DnsAdminZoneView(DnsZoneView):
     published: DnsPublished | None
+    replicas: list[dns_cluster.ReplicaView] = Field(default_factory=list)
 
 
 class DnsTemplateView(DnsRecords):
@@ -113,6 +154,23 @@ def require_enabled(settings: Settings) -> list[str]:
     if not settings.dns_enabled:
         raise DnsUnavailable("Authoritative DNS is disabled on this server.")
     return nameservers(settings)
+
+
+def publication_members(
+    db: Session, settings: Settings, primary: list[str]
+) -> dict[str, str] | None:
+    try:
+        targets = dns_cluster.members(settings, primary)
+        dns_cluster.check_members(db, targets)
+    except dns_cluster.ClusterConfiguration:
+        return None
+    return targets
+
+
+def protected_nameservers(db: Session, settings: Settings) -> list[str]:
+    primary = nameservers(settings)
+    targets = publication_members(db, settings, primary)
+    return [*primary, *(targets or {}).values()]
 
 
 def read_template(db: Session, settings: Settings) -> DnsTemplateView:
@@ -171,22 +229,54 @@ def summarize(zone: DnsZone) -> DnsZoneSummary:
     return DnsZoneSummary(domain=zone.domain, status=status)
 
 
-def zone_view(zone: DnsZone) -> DnsZoneView:
+def zone_view(zone: DnsZone, settings: Settings) -> DnsZoneView:
+    signed = zone.published.get("dnssec") if zone.published else None
+    verified = (
+        DnssecReceipt.model_validate(signed)
+        if signed is not None
+        and zone.dnssec_enabled
+        and (zone.published_revision == zone.revision or zone.retiring)
+        else None
+    )
+    ready_at = dns_cluster.ds_ready_at(zone, verified.ds) if verified else None
+    waiting = ready_at is not None and ready_at > time()
     return DnsZoneView(
         **summarize(zone).model_dump(),
         nameservers=zone.nameservers,
         revision=zone.revision,
         records=RECORDS.validate_python(zone.records),
+        dnssec=DnssecView(
+            available=settings.dnssec_enabled,
+            enabled=zone.dnssec_enabled,
+            disable_at=zone.dnssec_disable_at,
+            ds=verified.ds
+            if verified and ready_at is not None and not waiting
+            else None,
+            ds_available_at=ready_at if waiting else None,
+            next_rollover_at=verified.next_at if verified else None,
+            failed=zone.failed
+            and (zone.dnssec_enabled or zone.dnssec_disable_at is not None),
+        ),
     )
 
 
-def admin_zone_view(zone: DnsZone) -> DnsAdminZoneView:
+def admin_zone_view(zone: DnsZone, settings: Settings) -> DnsAdminZoneView:
     published = (
-        DnsPublished.model_validate(zone.published)
+        DnsPublished.model_validate(
+            {
+                field: value
+                for field, value in zone.published.items()
+                if field in {"serial", "nameservers", "records"}
+            }
+        )
         if zone.published is not None
         else None
     )
-    return DnsAdminZoneView(**zone_view(zone).model_dump(), published=published)
+    return DnsAdminZoneView(
+        **zone_view(zone, settings).model_dump(),
+        published=published,
+        replicas=dns_cluster.replica_views(zone, settings),
+    )
 
 
 def admin_zones(db: Session, after: str | None) -> Sequence[DnsZone]:
@@ -224,6 +314,7 @@ def withdrawn(zone: DnsZone) -> bool:
         zone.retiring
         and zone.published_revision == zone.revision
         and zone.published is None
+        and not zone.replicas
     )
 
 
@@ -282,6 +373,7 @@ def reserves_names(
                     ~DnsZone.retiring,
                     DnsZone.published_revision != DnsZone.revision,
                     DnsZone.published.is_not(None),
+                    DnsZone.replicas.any(),
                 ),
             )
             .limit(1)
@@ -380,7 +472,56 @@ def change_zone(
             zone.records = records
             enqueue(zone)
         audit(db, "dns.change", f"dns:{domain}", user_id=owner_id, ip=ip)
-        return zone_view(zone)
+        return zone_view(zone, settings)
+
+
+def change_dnssec(
+    db: Session,
+    domain: str,
+    data: DnssecEnable | DnssecDisable,
+    user_id: int,
+    ip: str | None,
+    settings: Settings,
+) -> DnsAdminZoneView:
+    with write_transaction(db):
+        zone = get_zone(db, domain)
+        if data.revision != zone.revision:
+            raise ZoneConflict("The zone changed. Reload it before saving.")
+        if isinstance(data, DnssecEnable):
+            if not settings.dnssec_enabled:
+                raise DnsUnavailable("DNSSEC is unavailable on this server.")
+            if not settings.dns_cluster_signed and (
+                zone.replicas or dns_cluster.members(settings)
+            ):
+                raise DnsUnavailable(
+                    "Configure signed DNS replication before enabling DNSSEC."
+                )
+            if zone.retiring or zone.published is None or zone.dnssec_enabled:
+                raise ZoneConflict("Only a published zone can start DNSSEC signing.")
+            require_authority(db, zone, settings)
+            zone.dnssec_enabled = True
+            zone.dnssec_disable_at = None
+        else:
+            if not zone.dnssec_enabled:
+                raise ZoneConflict("This zone has no DNSSEC signing to disable.")
+            # The administrator confirms removal from the registrar. Round the
+            # wait up so it never elapses before a full previous DS TTL.
+            zone.dnssec_enabled = False
+            zone.dnssec_disable_at = (
+                int(time()) + 1 + max(MIN_DS_WAIT, data.previous_ds_ttl)
+                if zone.dnssec_may_be_signed
+                else None
+            )
+        enqueue(zone)
+        audit(
+            db,
+            f"dns.dnssec_{data.action}",
+            f"dns:{domain}",
+            user_id=user_id,
+            ip=ip,
+            details={"disable_at": zone.dnssec_disable_at},
+        )
+    return admin_zone_view(zone, settings)
 
 
 def change_template(
@@ -413,6 +554,7 @@ class Authority:
         self.wildcards: dict[str, set[int]] = {}
         self.trailing_wildcards: set[int] = set()
         self.protected = set(servers)
+        self.protected.update(db.scalars(select(DnsReplica.nameserver).distinct()))
         self.protected.update(
             stored_name(name)
             for name in (
@@ -518,6 +660,7 @@ def reserved_zones(db: Session) -> ZoneSet:
                 ~DnsZone.retiring,
                 DnsZone.published_revision != DnsZone.revision,
                 DnsZone.published.is_not(None),
+                DnsZone.replicas.any(),
             )
         )
     ):
@@ -526,7 +669,7 @@ def reserved_zones(db: Session) -> ZoneSet:
 
 
 def require_authority(db: Session, zone: DnsZone, settings: Settings) -> None:
-    authority = Authority(db, settings, nameservers(settings))
+    authority = Authority(db, settings, protected_nameservers(db, settings))
     if not authority.can_publish(zone) or reserved_zones(db).overlaps(zone.domain):
         raise ZoneConflict("This account cannot currently publish the DNS zone.")
 
@@ -534,12 +677,19 @@ def require_authority(db: Session, zone: DnsZone, settings: Settings) -> None:
 def reconcile_inventory(engine: Engine, settings: Settings) -> None:
     with Session(engine) as db, write_transaction(db):
         template = read_template(db, settings)
-        authority = Authority(db, settings, template.nameservers)
+        targets = publication_members(db, settings, template.nameservers)
+        if targets is None:
+            logger.warning(
+                "DNS cluster configuration is invalid; membership changes paused"
+            )
+        authority = Authority(
+            db, settings, [*template.nameservers, *(targets or {}).values()]
+        )
         existing = {
             zone.domain: zone
             for zone in db.scalars(
                 select(DnsZone).options(
-                    defer(DnsZone.records), defer(DnsZone.published)
+                    defer(DnsZone.records), selectinload(DnsZone.replicas)
                 )
             )
         }
@@ -558,6 +708,13 @@ def reconcile_inventory(engine: Engine, settings: Settings) -> None:
                 selected.add(name)
 
         for zone in existing.values():
+            for replica in zone.replicas:
+                if (
+                    targets is not None
+                    and replica.node_id not in targets
+                    and replica.retry_at > time() + dns_cluster.VERIFY_SECONDS / 2
+                ):
+                    replica.retry_at = 0
             same_owner = authority.hosts.get(zone.domain) == Host(
                 zone.site_id, zone.account_id, zone.owner_user_id
             )
@@ -569,14 +726,39 @@ def reconcile_inventory(engine: Engine, settings: Settings) -> None:
             should_publish = same_owner and zone.domain in selected.domains
             if not should_publish and not zone.retiring:
                 zone.retiring = True
+                if not zone.dnssec_may_be_signed:
+                    zone.dnssec_enabled = False
                 enqueue(zone)
+            if (
+                should_publish
+                and targets is not None
+                and dns_cluster.reserve_targets(zone, targets)
+                and settings.dns_cluster_signed
+                and zone.dnssec_may_be_signed
+            ):
+                # Run the existing signing transaction once to authorize local
+                # snapshot export for zones signed before the cluster was enabled.
+                enqueue(zone)
+            if targets is not None:
+                desired = dns_cluster.zone_nameservers(
+                    zone, template.nameservers, targets
+                )
+            else:
+                # Pause membership changes, but allow serving receipts to age out.
+                desired = dns_cluster.zone_nameservers(
+                    zone,
+                    template.nameservers,
+                    {
+                        row.node_id: row.nameserver
+                        for row in zone.replicas
+                        if row.nameserver in zone.nameservers
+                    },
+                )
             if should_publish and (
-                removed
-                or not zone.retiring
-                and zone.nameservers != template.nameservers
+                removed or not zone.retiring and zone.nameservers != desired
             ):
                 zone.retiring = False
-                zone.nameservers = template.nameservers
+                zone.nameservers = desired
                 enqueue(zone)
         for name in sorted(selected.domains - existing.keys()):
             host = authority.hosts[name]
@@ -613,6 +795,8 @@ def ownership_generation(zone: DnsZone) -> str:
                 zone.owner_user_id,
                 zone.revision,
                 zone.retiring,
+                zone.dnssec_enabled,
+                zone.dnssec_disable_at,
                 zone.boot_id,
                 zone.deadline_ns,
             ]
@@ -624,15 +808,24 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
     boot_id = BOOT_ID_PATH.read_text().strip()
     with Session(engine) as db, write_transaction(db):
         cutoff = monotonic_ns()
+        now = time()
+        ds_wait_elapsed = DnsZone.dnssec_disable_at <= now
         pending = or_(
             DnsZone.revision != DnsZone.published_revision,
             and_(DnsZone.retiring, DnsZone.published.is_not(None)),
+            and_(DnsZone.dnssec_enabled, DnsZone.dnssec_next_at <= now),
+            ds_wait_elapsed,
         )
         candidates = db.execute(
             select(DnsZone.domain, DnsZone.retiring)
             .where(
                 pending,
-                DnsZone.retry_at <= time(),
+                DnsZone.retry_at <= now,
+                or_(
+                    ~DnsZone.retiring,
+                    ~DnsZone.dnssec_may_be_signed,
+                    and_(~DnsZone.dnssec_enabled, ds_wait_elapsed),
+                ),
                 or_(
                     DnsZone.boot_id.is_(None),
                     DnsZone.boot_id != boot_id,
@@ -641,7 +834,7 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
             )
             .order_by(DnsZone.retiring.desc(), DnsZone.retry_at, DnsZone.domain)
         )
-        authority = Authority(db, settings, nameservers(settings))
+        authority = Authority(db, settings, protected_nameservers(db, settings))
         reservations = reserved_zones(db)
         for domain, retiring in candidates:
             zone = db.get(DnsZone, domain)
@@ -649,6 +842,26 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
             if not retiring and (
                 not authority.can_publish(zone) or reservations.overlaps(domain)
             ):
+                continue
+            rollover_id = dns_cluster.published_rollover_id(zone.published or {})
+            complete_rollover = (
+                zone.dnssec_enabled
+                and not retiring
+                and rollover_id is not None
+                and zone.dnssec_next_at is not None
+                and zone.dnssec_next_at <= now
+                and dns_cluster.rollover_can_complete(zone, rollover_id, now)
+            )
+            if (
+                zone.dnssec_enabled
+                and not retiring
+                and rollover_id is not None
+                and not complete_rollover
+                and zone.published_revision == zone.revision
+                and not (zone.published or {}).get("rollover_completion_pending")
+            ):
+                # A blocked rollover must leave both keys active and allow other
+                # zones and pending edits to continue publishing.
                 continue
             zone.boot_id = boot_id
             zone.deadline_ns = monotonic_ns() + DISPATCH_SECONDS * 10**9
@@ -659,6 +872,30 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
             )
             params["dispatch_deadline_ns"] = zone.deadline_ns
             params["ownership_generation"] = ownership_generation(zone)
+            if not retiring and zone.published is not None:
+                # Remember names we may advertise even if the primary's reply is lost.
+                dns_cluster.mark_advertisement(zone, zone.nameservers, zone.deadline_ns)
+                zone.published = dict(zone.published)
+                if zone.published.get("nameservers") != params["nameservers"]:
+                    zone.published["nameservers_unverified"] = True
+                if complete_rollover:
+                    # A lost receipt may leave the agent ahead of the panel. A
+                    # later enable can recover the live receipt without retiring a key.
+                    zone.published["rollover_completion_pending"] = True
+            if zone.dnssec_enabled and not retiring:
+                # Commit this with the lease before the RPC can reach PowerDNS.
+                # An interrupted dispatch may never return a receipt.
+                zone.dnssec_may_be_signed = True
+                params["dnssec"] = (
+                    {"action": "complete_rollover", "rollover_id": rollover_id}
+                    if complete_rollover
+                    else {"action": "enable"}
+                )
+            elif zone.dnssec_disable_at is not None:
+                params["dnssec"] = {
+                    "action": "disable",
+                    "after": zone.dnssec_disable_at,
+                }
             return Publication(
                 zone.domain, zone.revision, zone.deadline_ns, boot_id, params
             )
@@ -685,7 +922,26 @@ def publish(
                 return False
             if zone.retiring:
                 return True
-            authority = Authority(db, settings, nameservers(settings))
+            signing = job.params.get("dnssec")
+            if (
+                isinstance(signing, dict)
+                and signing.get("action") == "complete_rollover"
+            ):
+                rollover_id = signing.get("rollover_id")
+                if not isinstance(
+                    rollover_id, str
+                ) or not dns_cluster.rollover_can_complete(zone, rollover_id, time()):
+                    return False
+            now = time()
+            nameservers = job.params["nameservers"]
+            assert isinstance(nameservers, list)
+            if any(
+                row.nameserver in nameservers
+                and not dns_cluster.ReplicaState(zone, row, now).fresh
+                for row in zone.replicas
+            ):
+                return False
+            authority = Authority(db, settings, protected_nameservers(db, settings))
             return authority.can_publish(zone) and not reserved_zones(db).overlaps(
                 zone.domain
             )
@@ -700,6 +956,21 @@ def finish(engine: Engine, job: Publication, receipt: DnsReceipt | None) -> None
         job.params["records"] is None
     ):
         raise ValueError("DNS receipt does not match the desired operation")
+    if receipt is not None:
+        keys = receipt.dnssec
+        requested = job.params.get("dnssec")
+        if (
+            keys is not None
+            and (
+                receipt.serial is None
+                or not keys.ds.startswith(f"{job.domain}. IN DS ")
+            )
+        ) or (
+            isinstance(requested, dict)
+            and requested.get("action") in ("enable", "complete_rollover")
+            and keys is None
+        ):
+            raise ValueError("DNSSEC receipt does not match the desired operation")
     with Session(engine) as db, write_transaction(db):
         zone = db.get(DnsZone, job.domain)
         if zone is None or (zone.boot_id, zone.deadline_ns) != (
@@ -708,18 +979,63 @@ def finish(engine: Engine, job: Publication, receipt: DnsReceipt | None) -> None
         ):
             return
         if receipt is not None:
+            previously_published = zone.published or {}
+            servers = job.params["nameservers"]
+            assert isinstance(servers, list)
+            dns_cluster.primary_verified(
+                db, zone, previously_published, servers, receipt.serial, job.deadline_ns
+            )
             zone.published_revision = job.revision
             zone.published = (
                 None
                 if receipt.serial is None
                 else {
                     "serial": receipt.serial,
-                    "nameservers": job.params["nameservers"],
+                    "nameservers": servers,
                     "records": job.params["records"],
                 }
             )
+            if receipt.dnssec is not None and zone.published is not None:
+                zone.dnssec_may_be_signed = True
+                zone.published["dnssec"] = receipt.dnssec.model_dump(
+                    mode="json", exclude_none=True
+                )
+                rollover_id = receipt.dnssec.rollover_id
+                if rollover_id is not None:
+                    same_rollover = rollover_id == dns_cluster.published_rollover_id(
+                        previously_published
+                    )
+                    ready_at = previously_published.get("rollover_ready_at")
+                    if not same_rollover or not isinstance(ready_at, int):
+                        ready_at = int(time()) + dns_cluster.ZSK_OVERLAP_SECONDS + 1
+                    zone.published["rollover_ready_at"] = ready_at
+                previous_keys = previously_published.get("dnssec")
+                ready_at = previously_published.get("ds_available_at")
+                if (
+                    not isinstance(previous_keys, dict)
+                    or previous_keys.get("ds") != receipt.dnssec.ds
+                    or not isinstance(ready_at, int)
+                ):
+                    ready_at = int(time()) + DNSKEY_CACHE_SECONDS + 1
+                zone.published["ds_available_at"] = ready_at
+            zone.dnssec_next_at = receipt.dnssec.next_at if receipt.dnssec else None
             zone.deadline_ns = 0
+            if previously_published.get(
+                "serial"
+            ) != receipt.serial or dns_cluster.published_rollover_id(
+                previously_published
+            ) != dns_cluster.published_rollover_id(zone.published or {}):
+                for replica in zone.replicas:
+                    replica.retry_at = 0
         if zone.revision == job.revision:
+            if (
+                receipt is not None
+                and receipt.dnssec is None
+                and zone.dnssec_disable_at is not None
+                and time() >= zone.dnssec_disable_at
+            ):
+                zone.dnssec_may_be_signed = False
+                zone.dnssec_disable_at = None
             zone.failed = receipt is None
             zone.retry_at = time() + RETRY_SECONDS if receipt is None else 0
 

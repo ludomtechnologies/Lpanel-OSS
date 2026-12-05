@@ -44,7 +44,10 @@ class Settings(BaseSettings):
     license_token_file: Path = Path("/etc/lpanel/license.token")
     license_dev: str = "0"
     dns_enabled: bool = False
+    dnssec_enabled: bool = False
     dns_nameservers: str = ""
+    dns_cluster_nodes: str = ""
+    dns_cluster_signed: bool = False
     dns_ipv4: str = ""
     dns_ipv6: str = ""
     node_pki: Path = Path("/etc/lpanel/pki")

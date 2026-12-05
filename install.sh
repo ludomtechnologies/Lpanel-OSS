@@ -2036,6 +2036,15 @@ select_activation_driver() {
     ACTIVATE_INSTALLED=1
     return 0
   fi
+  if [[ -L "$PREFIX/current" ]] &&
+     grep -Fxq '# lpanel-dns-cluster-v1' "$PREFIX/current/scripts/lpanel-activate" &&
+     ! grep -Fxq '# lpanel-dns-cluster-v1' "$UNPACKED/scripts/lpanel-activate"; then
+    [[ -x /usr/local/sbin/lpanel-activate ]] &&
+      grep -Fxq '# lpanel-dns-cluster-v1' /usr/local/sbin/lpanel-activate ||
+      die "installed activator cannot preserve DNS clustering state"
+    ACTIVATE_INSTALLED=1
+    return 0
+  fi
   if grep -Fxq '# lpanel-maintenance-switch-v1' "$UNPACKED/scripts/lpanel-activate" 2>/dev/null; then
     return 0
   fi

@@ -25,6 +25,7 @@ from lpanel.services import (
     client_budgets,
     database_quota,
     dns,
+    dns_cluster,
     ftp,
     git_repositories,
     guard,
@@ -187,6 +188,9 @@ def create_app(
         )
         node_worker = asyncio.create_task(node_health.run(engine, settings, stop))
         dns_worker = asyncio.create_task(dns.run(engine, agent, settings, stop))
+        dns_replication = asyncio.create_task(
+            dns_cluster.run(engine, agent, settings, stop)
+        )
         git_recovery = asyncio.create_task(
             git_repositories.run_deployment_recovery(
                 engine, recovery_agent, database_path, stop
@@ -208,7 +212,8 @@ def create_app(
         finally:
             stop.set()
             dns_worker.cancel()
-            await asyncio.gather(dns_worker, return_exceptions=True)
+            dns_replication.cancel()
+            await asyncio.gather(dns_worker, dns_replication, return_exceptions=True)
             backup_remote.cancel()
             # Give the current job time to finish. Cancellation closes the
             # active RPC and leaves the running job for startup reconciliation.

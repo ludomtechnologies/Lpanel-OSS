@@ -597,6 +597,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("dns.export", |ops, params, deadline| {
+        Box::pin(dns::replica::export(ops, params, deadline))
+    }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,

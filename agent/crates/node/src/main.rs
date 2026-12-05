@@ -37,8 +37,27 @@ async fn health(State(version): State<String>) -> Json<Health> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if !env::args_os().skip(1).eq(["serve"]) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: lpanel-node serve").into());
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["serve"] => {}
+        ["dns-expire", mode @ ("live" | "offline")] => {
+            lpanel_agent::DnsReplicaService::expire_from_env(*mode == "offline")
+                .await
+                .map_err(|error| io::Error::other(error.message))?;
+            return Ok(());
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: lpanel-node serve | dns-expire live|offline",
+            )
+            .into());
+        }
     }
 
     let listen: SocketAddr = match env::var("LPANEL_NODE_HEALTH_LISTEN") {
@@ -68,7 +87,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let remote = TcpListener::bind(address.parse::<SocketAddr>()?).await?;
             tokio::try_join!(
                 axum::serve(listener, local).into_future(),
-                heartbeat::serve(remote, tls, version),
+                heartbeat::serve(
+                    remote,
+                    tls,
+                    version,
+                    lpanel_agent::DnsReplicaService::from_env()?
+                ),
             )?;
         }
         Err(env::VarError::NotPresent) => axum::serve(listener, local).await?,

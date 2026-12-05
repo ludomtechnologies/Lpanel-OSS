@@ -1,0 +1,6 @@
+[Unit]
+Description=Stop the dedicated PowerDNS replica listener after an expiry check fails
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --no-block stop pdns.service

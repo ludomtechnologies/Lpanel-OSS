@@ -10,6 +10,7 @@ use super::{invalid, normalize_domain, take_dispatch_deadline};
 use crate::{ErrorCode, ResponseError};
 
 pub const MAX_RECORDS: usize = 100;
+pub const MAX_REPLICA_BYTES: usize = 1024 * 1024;
 // Leave room for headers and authority records within a DNS TCP message.
 const MAX_OWNER_TXT_WIRE_BYTES: usize = 60 * 1024;
 
@@ -78,6 +79,117 @@ pub fn zone_domain(value: &str) -> Result<String, ResponseError> {
     Ok(normalized)
 }
 
+pub fn replica_owner(value: &str, domain: &str) -> Option<String> {
+    if value == format!("{domain}.") {
+        return Some(value.to_owned());
+    }
+    let relative = value
+        .strip_suffix('.')?
+        .strip_suffix(domain)?
+        .strip_suffix('.')?;
+    owner(relative, domain)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplicaFields {
+    node_id: String,
+    generation: u64,
+    serial: Option<u32>,
+    lease_until: Option<u64>,
+    #[serde(default)]
+    signatures: Vec<SignatureRecord>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureRecord {
+    pub owner: String,
+    pub ttl: u32,
+    pub kind: u16,
+    pub hex: String,
+}
+
+pub struct Replica {
+    pub domain: String,
+    pub node_id: String,
+    pub generation: u64,
+    pub zone: Option<(Zone, u32)>,
+    pub lease_until: Option<u64>,
+    pub signatures: Vec<SignatureRecord>,
+}
+
+pub fn replica(params: &Map<String, Value>) -> Result<Replica, ResponseError> {
+    let mut fields = params.clone();
+    let mut input = Map::new();
+    for field in [
+        "node_id",
+        "generation",
+        "serial",
+        "lease_until",
+        "signatures",
+    ] {
+        if let Some(value) = fields.remove(field) {
+            input.insert(field.to_owned(), value);
+        }
+    }
+    let ReplicaFields {
+        node_id,
+        generation,
+        serial,
+        lease_until,
+        signatures,
+    } = serde_json::from_value(Value::Object(input))
+        .map_err(|_| invalid("invalid DNS replica fields"))?;
+    let (domain, zone, deadline) = self::params(&fields)?;
+    if deadline.is_some()
+        || generation == 0
+        || generation > i64::MAX as u64
+        || !node_id.strip_prefix("nd_").is_some_and(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        || serial.is_some() != zone.is_some()
+        || serial.is_some() != lease_until.is_some()
+        || lease_until.is_some_and(|until| until == 0 || until > u64::from(u32::MAX))
+        || (serial.is_none() && !signatures.is_empty())
+        || signatures.len() > MAX_RECORDS * 4 + 64
+        || signatures.iter().any(|record| {
+            !matches!(record.kind, 46 | 48)
+                || record.ttl > 86_400
+                || record.hex.len() > 700
+                || record.hex.len() % 2 != 0
+                || !record.hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || replica_owner(&record.owner, &domain).as_deref() != Some(record.owner.as_str())
+                || (record.kind == 48 && record.owner != format!("{domain}."))
+        })
+    {
+        return Err(invalid("invalid DNS replica snapshot"));
+    }
+    Ok(Replica {
+        domain,
+        node_id,
+        generation,
+        zone: zone.zip(serial),
+        lease_until,
+        signatures,
+    })
+}
+
+pub fn replica_export(params: &Map<String, Value>) -> Result<(String, u32), ResponseError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Export {
+        domain: String,
+        serial: u32,
+    }
+    let Export { domain, serial } = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("expected DNS export domain and serial"))?;
+    Ok((zone_domain(&domain)?, serial))
+}
+
 pub fn take_ownership_generation(params: &mut Map<String, Value>) -> Result<String, ResponseError> {
     match params.remove("ownership_generation") {
         Some(Value::String(value))
@@ -90,6 +202,39 @@ pub fn take_ownership_generation(params: &mut Map<String, Value>) -> Result<Stri
         }
         _ => Err(invalid("invalid DNS ownership generation")),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Dnssec {
+    Enable {},
+    Disable { after: u64 },
+    CompleteRollover { rollover_id: String },
+}
+
+pub fn take_dnssec(params: &mut Map<String, Value>) -> Result<Option<Dnssec>, ResponseError> {
+    params
+        .remove("dnssec")
+        .map(|value| {
+            let request =
+                serde_json::from_value(value).map_err(|_| invalid("invalid DNSSEC action"))?;
+            match &request {
+                Dnssec::Disable { after } if *after == 0 || *after > (1 << 53) - 1 => {
+                    return Err(invalid("invalid DNSSEC withdrawal time"));
+                }
+                Dnssec::CompleteRollover { rollover_id }
+                    if rollover_id.len() != 64
+                        || !rollover_id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+                {
+                    return Err(invalid("invalid DNSSEC rollover ID"));
+                }
+                _ => {}
+            }
+            Ok(request)
+        })
+        .transpose()
 }
 
 pub fn params(
@@ -378,6 +523,47 @@ mod tests {
 
     fn record(name: &str, kind: &str, value: &str) -> Value {
         json!({"name": name, "type": kind, "ttl": 300, "value": value})
+    }
+
+    #[test]
+    fn dnssec_rejects_fields_outside_the_requested_action() {
+        let mut params = Map::from_iter([("dnssec".into(), json!({"action": "enable"}))]);
+        assert!(matches!(
+            take_dnssec(&mut params),
+            Ok(Some(Dnssec::Enable {}))
+        ));
+
+        let mut params =
+            Map::from_iter([("dnssec".into(), json!({"action": "disable", "after": 123}))]);
+        assert!(matches!(
+            take_dnssec(&mut params),
+            Ok(Some(Dnssec::Disable { after: 123 }))
+        ));
+
+        let id = "a".repeat(64);
+        let mut params = Map::from_iter([(
+            "dnssec".into(),
+            json!({"action": "complete_rollover", "rollover_id": id}),
+        )]);
+        assert!(matches!(
+            take_dnssec(&mut params),
+            Ok(Some(Dnssec::CompleteRollover { rollover_id })) if rollover_id == id
+        ));
+
+        for request in [
+            json!({"action": "enable", "after": 123}),
+            json!({"action": "enable", "rollover_id": id}),
+            json!({"action": "enable", "extra": true}),
+            json!({"action": "disable", "after": 123, "extra": true}),
+            json!({"action": "complete_rollover"}),
+            json!({"action": "complete_rollover", "rollover_id": "A".repeat(64)}),
+        ] {
+            let mut params = Map::from_iter([("dnssec".into(), request)]);
+            assert!(matches!(
+                take_dnssec(&mut params).unwrap_err().code,
+                ErrorCode::Validation
+            ));
+        }
     }
 
     #[test]

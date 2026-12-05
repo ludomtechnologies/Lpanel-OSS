@@ -1,8 +1,14 @@
 use std::{io, path::Path, sync::Arc, time::Duration};
 
-use axum::{Router, routing::get};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    routing::{get, post},
+};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use lpanel_agent::DnsReplicaService;
+use lpanel_proto::{ErrorCode, Request, Response, ResponseError, validate::dns::MAX_REPLICA_BYTES};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig,
     SignatureScheme,
@@ -18,6 +24,7 @@ use tokio_rustls::TlsAcceptor;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_CONNECTIONS: usize = 32;
 
 #[derive(Debug)]
@@ -88,10 +95,19 @@ pub(crate) async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     version: String,
+    dns: Option<DnsReplicaService>,
 ) -> io::Result<()> {
+    if let Some(service) = dns.clone() {
+        tokio::spawn(async move { service.recover().await });
+    }
     let app = Router::new()
         .route("/v1/heartbeat", get(super::health))
-        .with_state(version);
+        .with_state(version)
+        .route(
+            "/v1/ops",
+            post(operation).layer(DefaultBodyLimit::max(MAX_REPLICA_BYTES)),
+        )
+        .with_state(dns);
     let capacity = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (socket, _) = listener.accept().await?;
@@ -102,17 +118,34 @@ pub(crate) async fn serve(
         let service = TowerToHyperService::new(app.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = timeout(CONNECTION_TIMEOUT, async {
-                if let Ok(stream) = acceptor.accept(socket).await {
-                    let _ = http1::Builder::new()
+            if let Ok(Ok(stream)) = timeout(CONNECTION_TIMEOUT, acceptor.accept(socket)).await {
+                let _ = timeout(
+                    REQUEST_TIMEOUT,
+                    http1::Builder::new()
                         .keep_alive(false)
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                }
-            })
-            .await;
+                        .serve_connection(TokioIo::new(stream), service),
+                )
+                .await;
+            }
         });
     }
+}
+
+async fn operation(
+    State(dns): State<Option<DnsReplicaService>>,
+    Json(request): Json<Request>,
+) -> Json<Response> {
+    let result = match (request.op.as_str(), dns) {
+        ("dns.replicate", Some(service)) => service.replicate(&request.params).await,
+        _ => Err(ResponseError::new(
+            ErrorCode::NotFound,
+            "node operation is unavailable",
+        )),
+    };
+    Json(match result {
+        Ok(receipt) => Response::success(request.id, receipt),
+        Err(error) => Response::failure(Some(request.id), error),
+    })
 }
 
 #[cfg(test)]
@@ -162,6 +195,7 @@ mod tests {
         address: SocketAddr,
         ca: &str,
         identity: Option<(String, String)>,
+        http_request: &[u8],
     ) -> io::Result<String> {
         let mut roots = RootCertStore::empty();
         roots
@@ -183,18 +217,16 @@ mod tests {
                 TcpStream::connect(address).await?,
             )
             .await?;
-        stream
-            .write_all(
-                b"GET /v1/heartbeat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
+        stream.write_all(http_request).await?;
         let mut response = String::new();
         stream.read_to_string(&mut response).await?;
         Ok(response)
     }
 
     #[tokio::test]
-    async fn heartbeat_requires_the_panel_certificate_and_common_name() {
+    async fn node_routes_require_the_panel_certificate_and_common_name() {
+        const HEARTBEAT: &[u8] =
+            b"GET /v1/heartbeat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let pki = tempfile::tempdir().unwrap();
         let (pem, issuer) = ca();
         let (_, other_issuer) = ca();
@@ -209,7 +241,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let tls = load_tls(pki.path()).unwrap();
-        let server = tokio::spawn(serve(listener, tls, "1.2.3-beta.1".into()));
+        let server = tokio::spawn(serve(listener, tls, "1.2.3-beta.1".into(), None));
         for denied in [
             None,
             Some(leaf(
@@ -223,12 +255,29 @@ mod tests {
                 ExtendedKeyUsagePurpose::ClientAuth,
             )),
         ] {
-            assert!(request(address, &pem, denied).await.is_err());
+            assert!(request(address, &pem, denied, HEARTBEAT).await.is_err());
         }
         let panel = leaf(&issuer, "lpanel-panel", ExtendedKeyUsagePurpose::ClientAuth);
-        let response = request(address, &pem, Some(panel)).await.unwrap();
+        let response = request(address, &pem, Some(panel.clone()), HEARTBEAT)
+            .await
+            .unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
         assert!(response.ends_with(r#"{"status":"ok","version":"1.2.3-beta.1"}"#));
+        let request_body = r#"{"id":"dns","op":"dns.replicate","params":{}}"#;
+        let operation = format!(
+            "POST /v1/ops HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request_body}",
+            request_body.len(),
+        );
+        assert!(
+            request(address, &pem, None, operation.as_bytes())
+                .await
+                .is_err()
+        );
+        let response = request(address, &pem, Some(panel), operation.as_bytes())
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains(r#""code":"not_found""#));
         server.abort();
     }
 }

@@ -25,6 +25,7 @@ from lpanel.routers.dependencies import (
 )
 from lpanel.services import dns
 from lpanel.services.client_budgets import RateLimited
+from lpanel.services.dns_cluster import ClusterConfiguration
 from lpanel.site_names import domain_key
 
 admin_router = APIRouter(prefix="/dns")
@@ -41,7 +42,7 @@ class DnsZonePage(BaseModel):
 def dns_errors() -> Iterator[None]:
     try:
         yield
-    except dns.DnsUnavailable as error:
+    except (dns.DnsUnavailable, ClusterConfiguration) as error:
         raise HTTPException(503, str(error)) from None
     except dns.ZoneMissing as error:
         raise HTTPException(404, str(error)) from None
@@ -84,8 +85,25 @@ def list_dns_zones(
 @admin_router.get("/zones/{domain}")
 def get_dns_zone(domain: DnsDomain, request: Request, db: Db) -> dns.DnsAdminZoneView:
     with dns_errors():
-        dns.require_enabled(get_settings(request))
-        return dns.admin_zone_view(dns.get_zone(db, canonical_domain(domain)))
+        settings = get_settings(request)
+        dns.require_enabled(settings)
+        return dns.admin_zone_view(dns.get_zone(db, canonical_domain(domain)), settings)
+
+
+@admin_router.put("/zones/{domain}/dnssec")
+def put_dnssec(
+    domain: DnsDomain,
+    data: dns.DnssecChange,
+    request: Request,
+    db: Db,
+    user: Annotated[User, Depends(require_admin)],
+) -> dns.DnsAdminZoneView:
+    with dns_errors():
+        settings = get_settings(request)
+        dns.require_enabled(settings)
+        return dns.change_dnssec(
+            db, canonical_domain(domain), data, user.id, client_ip(request), settings
+        )
 
 
 @admin_router.get("/template")
@@ -125,8 +143,11 @@ def get_own_dns_zone(
     domain: DnsDomain, request: Request, db: Db, client: Client
 ) -> dns.DnsZoneView:
     with dns_errors():
-        dns.require_enabled(get_settings(request))
-        return dns.zone_view(dns.get_zone(db, canonical_domain(domain), client.id))
+        settings = get_settings(request)
+        dns.require_enabled(settings)
+        return dns.zone_view(
+            dns.get_zone(db, canonical_domain(domain), client.id), settings
+        )
 
 
 @client_router.put(

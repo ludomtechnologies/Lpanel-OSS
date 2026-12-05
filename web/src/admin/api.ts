@@ -18,6 +18,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async dnsZone(domain: string, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/dns/zones/{domain}', { params: { path: { domain } }, signal }))
     },
+    async changeDnssec(domain: string, body: AdminSchema['DnssecEnable'] | AdminSchema['DnssecDisable'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/dns/zones/{domain}/dnssec', { params: { path: { domain } }, body, signal }))
+    },
     async dnsTemplate(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/dns/template', { signal }))
     },

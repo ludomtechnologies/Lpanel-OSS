@@ -11,6 +11,7 @@
 # lpanel-percona-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 # lpanel-dns-db-restore-v1
+# lpanel-dns-cluster-v1
 #
 #   lpanel-activate [--first-install] [--node-install-dir DIR] [--force] /opt/lpanel/releases/X.Y.Z
 #   lpanel-activate --rollback [--restore-db]
@@ -270,6 +271,12 @@ else
     ((10#${BASH_REMATCH[2]} > 0 && 10#${BASH_REMATCH[2]} < 1024)) ||
     die "node health must use a privileged loopback port"
   HEALTH_URL="http://$HEALTH_LISTEN/health"
+  if [[ "${LPANEL_NODE_DNS_ENABLED:-false}" == true || -e "$DNS_DIRECTORY/replicas" ]]; then
+    script_dir="$(dirname -- "$(readlink -f -- "$0")")"
+    # shellcheck source=scripts/lpanel-update-lock
+    . "$script_dir/lpanel-update-lock"
+    lock_panel_config acquire || die "node DNS configuration cannot be changed"
+  fi
 fi
 
 current_dir()  { readlink -e "$PREFIX/current" 2>/dev/null || true; }
@@ -542,8 +549,35 @@ except OSError as error:
 PY
 }
 
+dns_replica_generation() {
+  as_service_user /usr/bin/python3 -I - "$DB_FILE" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    sys.exit(0)
+with sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True) as db:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'dns_replicas'").fetchone():
+        if db.execute("SELECT 1 FROM dns_replicas LIMIT 1").fetchone():
+            sys.exit("DNS replicas still reserve hosted domains")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'settings'").fetchone():
+        result = db.execute("SELECT value FROM settings WHERE key = 'dns_replica_generation'").fetchone()
+        if result:
+            value = json.loads(result[0])
+            if type(value) is not int or value < 0:
+                sys.exit("invalid DNS replica generation")
+            print(value)
+PY
+}
+
 restore_activation_db() {
-  local backup="$1" dns_storage="${2:-unchanged}" input=/dev/null directory
+  local backup="$1" dns_storage="${2:-unchanged}" input=/dev/null directory dns_generation=""
+  if [[ "$dns_storage" == empty ]]; then
+    dns_generation="$(dns_replica_generation)" || return 1
+  fi
   if [[ -n "$backup" ]]; then
     trusted_backup "$backup" || return 1
     input="$backup"
@@ -565,6 +599,7 @@ import tempfile
 target = Path(sys.argv[1])
 install_backup = sys.argv[2] == "yes"
 dns_storage = sys.argv[3]
+dns_generation = sys.argv[4]
 paths = [target] + [target.with_name(target.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
 stage = Path(tempfile.mkdtemp(prefix=".lpanel-restore-", dir=target.parent))
 directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -593,6 +628,16 @@ try:
             # switch. The backup receipts describe a different point in time.
             # Invalidate them in the staged database before it can go live.
             with closing(sqlite3.connect(replacement)) as connection, connection:
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE name = ?", ("dns_replicas",)).fetchone():
+                    connection.execute("DELETE FROM dns_replicas")
+                if dns_generation and connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = ?", ("settings",)
+                ).fetchone():
+                    connection.execute("""INSERT INTO settings(key, value)
+                        VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                        WHERE CAST(settings.value AS INTEGER) < CAST(excluded.value AS INTEGER)""",
+                        ("dns_replica_generation", dns_generation))
                 if connection.execute("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
                                       ("table", "dns_zones")).fetchone():
                     connection.execute("""UPDATE dns_zones
@@ -639,7 +684,7 @@ finally:
     os.close(directory)
     if not keep_stage:
         shutil.rmtree(stage, ignore_errors=True)
-' "$DB_FILE" "${backup:+yes}" "$dns_storage" <"$input"
+' "$DB_FILE" "${backup:+yes}" "$dns_storage" "$dns_generation" <"$input"
 }
 
 api_guard_loaded() {
@@ -1291,7 +1336,9 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate" &&
      { [[ "$ROLE" != panel ]] || grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$new/scripts/lpanel-activate"; } &&
      { grep -Fxq '# lpanel-dns-db-restore-v1' "$new/scripts/lpanel-activate" ||
-       ! grep -Fxq '# lpanel-dns-db-restore-v1' "$driver/scripts/lpanel-activate"; }; then
+       ! grep -Fxq '# lpanel-dns-db-restore-v1' "$driver/scripts/lpanel-activate"; } &&
+     { grep -Fxq '# lpanel-dns-cluster-v1' "$new/scripts/lpanel-activate" ||
+       ! grep -Fxq '# lpanel-dns-cluster-v1' "$driver/scripts/lpanel-activate"; }; then
     driver="$new"
   fi
   recovery_driver="$driver"
@@ -1323,6 +1370,16 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
 
   check_layout "$ROLE" "$new"
+  if [[ "$ROLE" == node && -d "$DNS_DIRECTORY/replicas" ]]; then
+    local first_zone
+    first_zone="$(find "$DNS_DIRECTORY/zones" -mindepth 1 -maxdepth 1 -print -quit)" ||
+      die "could not verify managed DNS replicas"
+    if [[ -n "$first_zone" ]]; then
+      [[ -z "$node_install_dir" ]] &&
+        grep -Fxq '# lpanel-dns-cluster-v1' "$new/scripts/lpanel-activate" ||
+        die "withdraw managed DNS replicas before re-enrolling this node or switching to this release"
+    fi
+  fi
   if [[ -L "$PREFIX/previous" ]]; then
     previous_link="$(readlink -- "$PREFIX/previous")" || die "could not read the previous release link"
   elif [[ -e "$PREFIX/previous" ]]; then
@@ -1373,7 +1430,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
     if [[ $ROLLBACK -eq 1 ]]; then
       if [[ $RESTORE_DB -eq 1 ]]; then
-        check_dns_db_restore ||
+        check_dns_db_restore && dns_replica_generation >/dev/null ||
           die "database restore blocked until managed DNS zones are withdrawn and PowerDNS storage is verified empty"
         [[ -f "$BACKUP_DIR/last-switch-db" && ! -L "$BACKUP_DIR/last-switch-db" ]] &&
           mapfile -t saved_marker <"$BACKUP_DIR/last-switch-db" && [[ ${#saved_marker[@]} -eq 1 ]] ||

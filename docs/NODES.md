@@ -134,6 +134,8 @@ Base URL `https://<address>:7443`, mutual TLS only. It uses the same JSON envelo
 | `GET /v1/apps/{id}/logs?follow=1` | Streamed build and runtime logs (server-sent events) |
 | `GET http://127.0.0.1:743/health` | Local-only `{"status":"ok","version":"X.Y.Z"}` for the updater's health check |
 
+R3.3 uses `POST /v1/ops` with `dns.replicate` on nodes enrolled in the DNS cluster. See [DNS clustering](DNS.md#dns-clustering) for setup and withdrawal.
+
 ## How client apps will work (M11)
 
 1. **Create app:** the client picks a name, a node (or "auto": the online node with the most free memory that the plan allows), and a domain. Framework is auto-detected or chosen.

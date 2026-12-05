@@ -44,5 +44,5 @@ def remove_server(
     db: Db,
     user: Admin,
 ) -> Response:
-    nodes.remove_node(db, node_id, user.id, client_ip(request))
+    nodes.remove_node(db, node_id, user.id, client_ip(request), get_settings(request))
     return Response(status_code=204)
