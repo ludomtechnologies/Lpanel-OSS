@@ -31,9 +31,11 @@ use crate::{
 const JAILS: &str = "/run/lpanel-ssh";
 pub(crate) mod component;
 mod sessions;
+mod terminal;
 mod tool;
 mod verification;
 pub(crate) use sessions::drain;
+pub use terminal::serve_terminal;
 
 const BUSYBOX: &str = "/var/lib/lpanel-agent/ssh/busybox";
 const CLI: &str = "/opt/lpanel/current/venv/bin/lpanel";
@@ -65,6 +67,9 @@ pub fn serve_connection() -> io::Result<()> {
             return Err(io::Error::other("SSH component recovery is pending"));
         }
         sessions::Connection::Public => (),
+        sessions::Connection::Terminal => {
+            return Err(io::Error::other("SSH requires an SSH connection unit"));
+        }
     }
     let tool = fs.open_trusted_file(Path::new(BUSYBOX), 0o022)?;
     if tool.metadata()?.mode() & 0o111 == 0 {
@@ -91,7 +96,8 @@ pub async fn authorize(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
     require_isolation()?;
     let fs = FsRoot::new("/")?;
-    if sessions::verify_connection(&fs)? == sessions::Connection::Verification {
+    let connection = sessions::verify_connection(&fs)?;
+    if connection == sessions::Connection::Verification {
         if user != verification::USER {
             return Ok(());
         }
@@ -106,7 +112,7 @@ pub async fn authorize(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         populate_jail(&fs, user, &home, Some(&proof), bind)?;
         return writeln!(io::stdout().lock(), "restrict {key}");
     }
-    if validate::account_name(user).is_err() {
+    if connection != sessions::Connection::Public || validate::account_name(user).is_err() {
         return Ok(());
     }
     let owner = {

@@ -1,0 +1,159 @@
+<script setup lang="ts">
+/* global AbortController, HTMLElement, MessageEvent, ResizeObserver, TextEncoder, WebSocket, window */
+import { FitAddon } from '@xterm/addon-fit'
+import { Terminal } from '@xterm/xterm'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+
+import { responseData, usePanelApi } from '../../shared/api/panel'
+import EmptyState from '../../shared/components/EmptyState.vue'
+import PageHeader from '../../shared/components/PageHeader.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
+import { useResource } from '../../shared/resource'
+import { useClientApi } from '../api'
+import { sendTerminalInput, terminalProtocol, terminalSize, terminalUrl } from '../terminal'
+import '@xterm/xterm/css/xterm.css'
+
+const api = useClientApi()
+const { client } = usePanelApi()
+const { data, pending, error, refresh } = useResource(api.sshAccounts, 'Could not load hosting accounts.')
+const accountId = ref('')
+const account = computed(() => data.value?.accounts.find((candidate) => candidate.id === accountId.value))
+const container = ref<HTMLElement>()
+const active = ref(false)
+const status = ref('')
+const encoder = new TextEncoder()
+let connection: WebSocket | undefined
+let request: AbortController | undefined
+let emulator: Terminal | undefined
+let observer: ResizeObserver | undefined
+
+watch(data, (inventory) => {
+  if (!inventory?.accounts.some(({ id }) => id === accountId.value)) {
+    accountId.value = inventory?.accounts.find(({ enabled, available }) => enabled && available)?.id
+      ?? inventory?.accounts[0]?.id ?? ''
+  }
+})
+
+watch(accountId, () => {
+  if (active.value) disconnect()
+  observer?.disconnect()
+  emulator?.dispose()
+  observer = undefined
+  emulator = undefined
+  status.value = ''
+})
+
+function disconnect() {
+  request?.abort()
+  request = undefined
+  const socket = connection
+  connection = undefined
+  socket?.close()
+  emulator?.blur()
+  active.value = false
+  status.value = 'Disconnected.'
+}
+
+async function connect() {
+  const selected = account.value
+  if (!selected?.enabled || !selected.available || active.value || !container.value) return
+
+  const controller = new AbortController()
+  request = controller
+  active.value = true
+  status.value = 'Connecting…'
+  observer?.disconnect()
+  emulator?.dispose()
+  try {
+    const url = terminalUrl(window.location.origin, selected.id)
+    const { csrf_token } = responseData(await client.GET('/api/auth/csrf', { signal: controller.signal }))
+    if (controller.signal.aborted || !container.value) return
+    const terminal = new Terminal({ cursorBlink: true, scrollback: 1000, screenReaderMode: true })
+    emulator = terminal
+    const fit = new FitAddon()
+    terminal.loadAddon(fit)
+    terminal.open(container.value)
+    terminal.parser.registerOscHandler(8, () => true)
+    observer = new ResizeObserver(() => fit.fit())
+    observer.observe(container.value)
+
+    const socket = new WebSocket(url, [terminalProtocol, `csrf.${csrf_token}`])
+    connection = socket
+    socket.binaryType = 'arraybuffer'
+    terminal.onData((input) => sendTerminalInput(socket, encoder.encode(input)))
+    terminal.onBinary((input) => sendTerminalInput(socket, Uint8Array.from(input, (char) => char.charCodeAt(0))))
+    terminal.onResize(({ cols, rows }) => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(terminalSize(cols, rows))
+    })
+    socket.onopen = () => {
+      if (connection !== socket) return
+      status.value = 'Connected.'
+      fit.fit()
+      socket.send(terminalSize(terminal.cols, terminal.rows))
+      terminal.focus()
+    }
+    socket.onmessage = ({ data: bytes }: MessageEvent<ArrayBuffer>) => {
+      if (connection !== socket) return
+      terminal.write(new Uint8Array(bytes), () => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(new Uint8Array([2]))
+      })
+    }
+    socket.onclose = (event) => {
+      if (connection !== socket) return
+      connection = undefined
+      active.value = false
+      terminal.blur()
+      status.value = event.reason || 'Could not keep the terminal connected.'
+    }
+  } catch {
+    if (controller.signal.aborted) return
+    observer?.disconnect()
+    emulator?.dispose()
+    observer = undefined
+    emulator = undefined
+    active.value = false
+    status.value = 'Could not connect to the web terminal.'
+  } finally {
+    if (request === controller) request = undefined
+  }
+}
+
+onBeforeUnmount(() => {
+  disconnect()
+  observer?.disconnect()
+  emulator?.dispose()
+})
+</script>
+
+<template>
+  <section>
+    <PageHeader title="Web terminal" description="Open a jailed shell for your hosting account." />
+    <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
+      <EmptyState v-if="!data?.accounts.length" title="You have no hosting accounts." />
+      <div v-else class="surface terminal-panel">
+        <div class="terminal-controls">
+          <label class="field">Hosting account
+            <select v-model="accountId" :disabled="active">
+              <option v-for="entry in data.accounts" :key="entry.id" :value="entry.id">{{ entry.username }}</option>
+            </select>
+          </label>
+          <button v-if="active" type="button" @click="disconnect">Disconnect</button>
+          <button v-else class="primary" type="button" :disabled="!account?.enabled || !account.available" @click="connect">Connect</button>
+        </div>
+        <p v-if="account && !account.available">The terminal is unavailable for this account.</p>
+        <p v-else-if="account && !account.enabled">Your hosting plan does not include terminal access.</p>
+        <p v-else>One terminal per account, up to two across your accounts. Idle sessions close after five minutes.</p>
+        <p v-if="status" role="status">{{ status }}</p>
+        <div ref="container" class="terminal-screen" aria-label="Hosting account terminal" />
+      </div>
+    </ResourceState>
+  </section>
+</template>
+
+<style scoped>
+.terminal-panel { display: grid; gap: 1rem; min-width: 0; padding: 1rem; }
+.terminal-controls { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+.terminal-controls .field { flex: 1 1 12rem; max-width: 24rem; }
+.terminal-panel p { margin: 0; }
+.terminal-screen { height: min(60vh, 36rem); min-height: 14rem; min-width: 0; overflow: hidden; border-radius: .4rem; padding: .75rem; background: #000; }
+</style>

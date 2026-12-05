@@ -4,7 +4,7 @@ from typing import Literal
 
 from sqlalchemy.orm import Session
 
-from lpanel.models import ClientOperationBudget
+from lpanel.models import ClientOperationBudget, TerminalOwnerBudget
 
 Operation = Literal[
     "sites",
@@ -18,6 +18,7 @@ Operation = Literal[
     "dns",
     "mail",
     "mail_usage",
+    "terminal",
 ]
 # (rolling window in seconds, maximum dispatches)
 LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
@@ -32,7 +33,9 @@ LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
     "runtime_status": ((60, 30),),
     "mail": ((60, 4), (3600, 20)),
     "mail_usage": ((60, 30), (3600, 120)),
+    "terminal": ((60, 4), (3600, 24)),
 }
+TERMINAL_OWNER_LIMITS = ((60, 6), (3600, 60))
 
 
 class RateLimited(Exception):
@@ -41,15 +44,11 @@ class RateLimited(Exception):
         self.retry_after = retry_after
 
 
-def reserve(db: Session, account_id: int, operation: Operation) -> None:
-    """Reserve an attempt inside the caller's SQLite write transaction."""
-    now = time()
-    limits = LIMITS[operation]
-    budget = db.get(ClientOperationBudget, (account_id, operation))
+def _check_limits(
+    attempts: list[float], limits: tuple[tuple[int, int], ...], now: float
+) -> list[float]:
     cutoff = now - max(window for window, _ in limits)
-    recent = sorted(
-        attempt for attempt in (budget.attempts if budget else []) if attempt > cutoff
-    )
+    recent = sorted(attempt for attempt in attempts if attempt > cutoff)
     retry_at = now
     for window, limit in limits:
         in_window = [attempt for attempt in recent if attempt > now - window]
@@ -60,11 +59,40 @@ def reserve(db: Session, account_id: int, operation: Operation) -> None:
             "Shared-resource operation limit reached. Retry later.",
             ceil(retry_at - now),
         )
+    return [*recent, now]
+
+
+def reserve(
+    db: Session, account_id: int, operation: Operation, *, check_only: bool = False
+) -> None:
+    """Check the account budget, or charge it inside a SQLite write transaction."""
+    budget = db.get(ClientOperationBudget, (account_id, operation))
+    attempts = _check_limits(
+        budget.attempts if budget else [], LIMITS[operation], time()
+    )
+    if check_only:
+        return
     if budget is None:
         db.add(
             ClientOperationBudget(
-                account_id=account_id, operation=operation, attempts=[now]
+                account_id=account_id, operation=operation, attempts=attempts
             )
         )
     else:
-        budget.attempts = [*recent, now]
+        budget.attempts = attempts
+
+
+def reserve_terminal(
+    db: Session, account_id: int, user_id: int, *, check_only: bool = False
+) -> None:
+    owner = db.get(TerminalOwnerBudget, user_id)
+    attempts = _check_limits(
+        owner.attempts if owner else [], TERMINAL_OWNER_LIMITS, time()
+    )
+    reserve(db, account_id, "terminal", check_only=check_only)
+    if check_only:
+        return
+    if owner is None:
+        db.add(TerminalOwnerBudget(user_id=user_id, attempts=attempts))
+    else:
+        owner.attempts = attempts

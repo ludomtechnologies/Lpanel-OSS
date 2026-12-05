@@ -1104,6 +1104,12 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from R7.5 security review) P3: Retire the port 2222 listener when rolling back to a release without R7.5.
 - (from R7.5 security review) P3: Add a security-update path for the private BusyBox copy.
 - (from R7.5 security review) P3: Show listener status separately from key management in the client panel.
+- (from R12.2 checks) Update the existing transitive web tooling dependency `minimatch` to address GHSA-3924-r96c-gp9w.
+- (from R12.2 checks) Exercise browser PTY startup and teardown through the live nginx and systemd units on a provisioned VM.
+- (from R12.2 security review) P3: Stop and remove the terminal socket, service template and slice on manual rollback to a release that predates the browser terminal.
+- (from R12.2 security review) P3: Keep automatic terminal emulator replies from extending the keyboard and mouse inactivity deadline.
+- (from R12.2 security review) P3: Record terminal launch outcomes alongside the pre-launch audit entry so failed launches are distinguishable from started shells.
+- (from Claude review R12.2) P3: Terminals share 192 MiB and 50% of one CPU, with a 128 MiB cap per terminal. One tenant can slow other tenants' terminals or cause their termination under memory pressure. This follows the accepted R7.5 SSH design. Consider per-account sub-slices.
 
 ## MR2 — Feature roadmap, remaining items (owner 2026-12-04: "start all of them"; spam = rspamd; no MongoDB)
 
@@ -1142,5 +1148,5 @@ Do not implement another task's feature to satisfy a dependency: use the interfa
 - [ ] **R11.1 PostgreSQL server and databases**: optional PostgreSQL component (admin enables; local socket, per-account roles, no superuser, CONNECT revoked from PUBLIC), client PostgreSQL databases/users with per-plan limits, backups included in R2.1. Done when: agent tests with fakes, isolation tests, API + web tests, fullcheck passes.
 - [ ] **R11.2 Percona Server option**: admin can choose Percona Server for MySQL instead of MariaDB on new installs (installer flag) with the same database features; existing installs keep MariaDB (documented, no automatic migration). Done when: installer tests for both engines, feature parity tests with fakes, fullcheck passes.
 - [ ] **R12.1 Git repositories and deploy**: client Git repositories (bare repos in home, SSH and HTTPS clone where enabled), deploy keys, deploy to a site path on push or on demand with a validated deploy script run as the account user. Done when: agent tests, confinement tests, API + web tests, fullcheck passes.
-- [ ] **R12.2 Web terminal** *(after R7.5)*: browser terminal for clients inside the R7.5 jail (websocket through the API with session + CSRF/Origin checks, per-account concurrency and idle limits, no admin shell). Write a security review section into docs first. Done when: auth/origin/limit tests, jail reuse tests, fullcheck passes.
+- [x] **R12.2 Web terminal** *(after R7.5)*: browser terminal for clients inside the R7.5 jail (websocket through the API with session + CSRF/Origin checks, per-account concurrency and idle limits, no admin shell). Write a security review section into docs first. Done when: auth/origin/limit tests, jail reuse tests, fullcheck passes.
 - [ ] **R12.3 Plugin system design**: design document for Lpanel plugins (hooks/filters, UI extension points, packaging, signing, permissions, isolation, update path) with the threat model; no implementation. Done when: docs/PLUGINS.md reviewed and implementation tasks proposed in PLAN.md Follow-ups.

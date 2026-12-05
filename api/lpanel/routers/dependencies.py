@@ -7,6 +7,7 @@ from typing import Annotated, Literal, cast
 from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from starlette.requests import HTTPConnection
 
 from lpanel.agent import AgentClient
 from lpanel.config import Settings
@@ -21,7 +22,7 @@ CSRF_COOKIE = "__Host-lpanel-csrf"
 CSRF_HEADER = "X-CSRF-Token"
 
 
-def get_settings(request: Request) -> Settings:
+def get_settings(request: HTTPConnection) -> Settings:
     return cast(Settings, request.app.state.settings)
 
 
@@ -46,7 +47,7 @@ def get_db(request: Request) -> Iterator[Session]:
 Db = Annotated[Session, Depends(get_db)]
 
 
-def get_agent(request: Request) -> AgentClient:
+def get_agent(request: HTTPConnection) -> AgentClient:
     return cast(AgentClient, request.app.state.agent)
 
 
@@ -60,7 +61,7 @@ def get_database_path(request: Request) -> Path:
 DatabasePath = Annotated[Path, Depends(get_database_path)]
 
 
-def has_host(request: Request, domain: str) -> bool:
+def has_host(request: HTTPConnection, domain: str) -> bool:
     return bool(domain) and [
         host.lower() for host in request.headers.getlist("host")
     ] == [domain.lower()]
@@ -75,7 +76,7 @@ def require_auth_host(request: Request) -> Role:
     raise HTTPException(403, "This host cannot serve authentication requests.")
 
 
-def client_ip(request: Request) -> str:
+def client_ip(request: HTTPConnection) -> str:
     try:
         address = ip_address(request.client.host if request.client else "")
     except ValueError:
@@ -89,18 +90,21 @@ def client_ip(request: Request) -> str:
 
 
 def check_csrf(request: Request, session_token: str | None = None) -> None:
-    cookie = request.cookies.get(CSRF_COOKIE)
     headers = request.headers.getlist(CSRF_HEADER)
-    if (
-        not cookie
-        or len(headers) != 1
-        or not compare_digest(cookie.encode(), headers[0].encode())
-        or (
-            session_token is not None
-            and not compare_digest(cookie.encode(), session_token.encode())
-        )
-    ):
+    if len(headers) != 1 or not valid_csrf(request, headers[0], session_token):
         raise HTTPException(403, "Invalid CSRF token.")
+
+
+def valid_csrf(request: HTTPConnection, token: str, session_token: str | None) -> bool:
+    cookie = request.cookies.get(CSRF_COOKIE)
+    return bool(
+        cookie
+        and compare_digest(cookie.encode(), token.encode())
+        and (
+            session_token is None
+            or compare_digest(cookie.encode(), session_token.encode())
+        )
+    )
 
 
 def require_csrf(request: Request) -> None:

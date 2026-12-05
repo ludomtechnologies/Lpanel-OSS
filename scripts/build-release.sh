@@ -147,6 +147,11 @@ step "scripts + packaging"
 for unit in lpanel-cloudflare-ips.service lpanel-cloudflare-ips.timer; do
   [[ -f "$ROOT/packaging/systemd/panel/$unit" ]] || { echo "missing Cloudflare unit $unit" >&2; exit 1; }
 done
+if grep -Eq '^Wants=.*\blpanel-terminal\.socket\b' "$ROOT/packaging/systemd/panel/lpanel-api.service"; then
+  for unit in lpanel-terminal.socket lpanel-terminal@.service lpanel-terminal.slice; do
+    [[ -s "$ROOT/packaging/systemd/panel/$unit" ]] || { echo "missing web terminal unit $unit" >&2; exit 1; }
+  done
+fi
 cp -a "$ROOT/scripts" "$STAGE/scripts"
 rm -f "$STAGE/scripts/build-release.sh"
 chmod 0755 "$STAGE/scripts/"lpanel-*

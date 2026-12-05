@@ -1,0 +1,8 @@
+[Unit]
+Description=Lpanel jailed web terminal resource budget
+
+[Slice]
+CPUQuota=50%
+MemoryHigh=160M
+MemoryMax=192M
+MemorySwapMax=0

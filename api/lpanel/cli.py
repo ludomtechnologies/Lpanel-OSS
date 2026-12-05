@@ -42,6 +42,7 @@ from lpanel.services import (
     ssh,
     ssl,
     system,
+    terminal,
 )
 from lpanel.services import doctor as diagnostics
 from lpanel.services.admin import create_admin, reset_password
@@ -243,12 +244,26 @@ def serve() -> None:
         if not host or not port.isascii() or not port.isdecimal() or int(port) > 65535:
             raise typer.BadParameter("LPANEL_API_LISTEN must be a host and port")
         host = host.removeprefix("[").removesuffix("]")
-        uvicorn.run(application, host=host, port=int(port), proxy_headers=False)
+        uvicorn.run(
+            application,
+            host=host,
+            port=int(port),
+            proxy_headers=False,
+            ws="wsproto",
+            ws_max_size=terminal.MAX_MESSAGE,
+            ws_per_message_deflate=False,
+        )
         return
     if not proxy_path.is_absolute():
         raise typer.BadParameter("LPANEL_API_PROXY_SOCKET must be an absolute path")
 
-    config = uvicorn.Config(application, proxy_headers=False)
+    config = uvicorn.Config(
+        application,
+        proxy_headers=False,
+        ws="wsproto",
+        ws_max_size=terminal.MAX_MESSAGE,
+        ws_per_message_deflate=False,
+    )
     with ExitStack() as stack:
         proxy = stack.enter_context(socket.socket(socket.AF_UNIX))
         listeners = [proxy]

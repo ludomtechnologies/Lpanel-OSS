@@ -3,7 +3,7 @@ use std::{
     os::unix::{fs::symlink, process::ExitStatusExt},
     pin::Pin,
     process::{ExitStatus, Output},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use super::*;
@@ -214,6 +214,34 @@ fn host() -> (tempfile::TempDir, FsRoot) {
         fs.write_atomic(path, bytes, 0o644, agent_owner()).unwrap();
     }
     (temp, fs)
+}
+
+#[tokio::test]
+async fn status_requires_installed_and_enabled_component() {
+    let (_temp, fs) = host();
+    fs.write_atomic(unit_path(SOCKET), b"unit", 0o644, agent_owner())
+        .unwrap();
+    write(&fs, CONFIG, b"config", 0o600).unwrap();
+    write(&fs, BUSYBOX, b"tool", 0o755).unwrap();
+    let runner = Arc::new(Runner::new(&fs, Failure::None, ACTIVE));
+    let ops = Operations::new(fs.clone(), runner.clone(), Default::default());
+    let deadline = Instant::now() + TIMEOUT;
+
+    assert_eq!(
+        status(&ops, &Map::new(), deadline).await.unwrap()["enabled"],
+        true
+    );
+    runner.service.lock().unwrap().public.boot = Enablement::Disabled;
+    assert_eq!(
+        status(&ops, &Map::new(), deadline).await.unwrap()["enabled"],
+        false
+    );
+    runner.service.lock().unwrap().public = ACTIVE;
+    std::fs::remove_file(fs.system_path(CONFIG)).unwrap();
+    assert_eq!(
+        status(&ops, &Map::new(), deadline).await.unwrap()["enabled"],
+        false
+    );
 }
 
 fn install_previous(fs: &FsRoot) {

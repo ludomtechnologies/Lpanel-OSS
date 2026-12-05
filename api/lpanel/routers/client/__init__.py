@@ -20,6 +20,7 @@ from lpanel.routers.client import (
     resources,
     runtime,
     ssh,
+    terminal,
     wordpress,
 )
 from lpanel.routers.dependencies import (
@@ -50,6 +51,7 @@ router.include_router(monitoring.router)
 router.include_router(mail_router)
 router.include_router(backups.router)
 router.include_router(ssh.router)
+router.include_router(terminal.router)
 
 
 class ClientProfileView(BaseModel):

@@ -341,12 +341,17 @@ guard_path() {
 }
 
 stop_units() {
-  local unit row state failed=0
+  local unit row state failed=0 skip_inactive=0
+  if [[ "${1:-}" == --skip-inactive ]]; then
+    skip_inactive=1
+    shift
+  fi
   for unit in "$@"; do
     row="$(systemctl list-units --all --plain --full --no-legend --no-pager -- "$unit")" || return 1
+    read -r _ _ state _ <<<"$row"
+    if [[ "$skip_inactive" == 1 && ( -z "$row" || "$state" == inactive ) ]]; then continue; fi
     if [[ -n "$row" ]] || exists "$SYSTEMD_DIR/$unit"; then
       systemctl stop -- "$unit" || failed=1
-      read -r _ _ state _ <<<"$row"
       if [[ "$state" == failed ]]; then systemctl reset-failed -- "$unit" || failed=1; fi
       if systemctl is-active --quiet -- "$unit"; then
         printf '[lpanel-uninstall] ERROR: %s is still active\n' "$unit" >&2
@@ -400,6 +405,8 @@ for filename, condition in zip(entries, entries, strict=True):
 sync_directory(systemd_dir)
 PY
   systemctl daemon-reload || failed=1
+  # The guards block new terminal starts. Close the listener before draining its slice.
+  stop_units --skip-inactive "${terminal_units[@]}" || failed=1
   stop_units "${timers[@]}" "${services[@]}" || failed=1
   (( failed == 0 ))
 }
@@ -783,7 +790,7 @@ main() {
   local purge_paths=() node_app_dirs=()
   local data_dirs=("$PREFIX") timers=(lpanel-update.timer)
   local services=(lpanel-update.service lpanel-update-manual.service)
-  local agent_unit=() storage_rollback=() firewall_unit=()
+  local terminal_units=() agent_unit=() storage_rollback=() firewall_unit=()
   local links=(sbin/lpanel-update sbin/lpanel-activate)
   while (( $# )); do
     case "$1" in
@@ -849,7 +856,8 @@ main() {
         lpanel-phpmyadmin-exchange.socket lpanel-ssh.socket lpanel-ssh-verify.socket lpanel-ssh.slice lpanel-sshverify.slice lpanel-api.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
         lpanel-phpmyadmin-update.service)
-      unit_templates=(lpanel-ssh@.service lpanel-ssh-verify@.service)
+      terminal_units=(lpanel-terminal.socket lpanel-terminal.slice)
+      unit_templates=(lpanel-ssh@.service lpanel-ssh-verify@.service lpanel-terminal@.service)
       agent_unit=(lpanel-agent.service)
       storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
       firewall_unit=(lpanel-panel-firewall.service)
@@ -869,8 +877,9 @@ main() {
       ;;
     *) die "unknown Lpanel role: $role" ;;
   esac
-  local units=("${timers[@]}" "${services[@]}" "${unit_templates[@]}" "${agent_unit[@]}" "${storage_rollback[@]}" "${firewall_unit[@]}")
-  guarded_units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}")
+  local units=("${timers[@]}" "${services[@]}" "${terminal_units[@]}" "${unit_templates[@]}"
+    "${agent_unit[@]}" "${storage_rollback[@]}" "${firewall_unit[@]}")
+  guarded_units=("${timers[@]}" "${services[@]}" "${terminal_units[@]}" "${agent_unit[@]}")
   if [[ "$purge" == 1 ]]; then
     data_dirs=("$VAR" "$AGENT_STATE/update-backups" "$PREFIX")
     # Installer directories, activator/system runtime state, and generated nginx logs.
@@ -878,7 +887,8 @@ main() {
       "$ROOT/run/"lpanel{,-api,-nginx,-pma,-update.live} "$PMA_SOCKET" "$CREDENTIALS"
       "$ROOT/var/log/nginx/"lpanel-{account,author,panel,admin,landing}.{access,error}.log*)
     if [[ "$role" == panel ]]; then
-      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains" "$ROOT/run/"lpanel-ssh{,-sessions,-verify})
+      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains"
+        "$ROOT/run/"lpanel-ssh{,-sessions,-verify} "$ROOT/run/lpanel-terminal")
     else
       node_app_dirs=("$NGINX_DIR/lpanel/apps" "$ROOT/srv/lpanel-apps")
     fi

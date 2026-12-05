@@ -121,6 +121,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::ssh::authorize(env::args_os().skip(2)).await?;
             return Ok(());
         }
+        Some(action) if action == "terminal-serve" => {
+            let user = User::from_name(DEFAULT_ALLOWED_USER)?
+                .ok_or_else(|| io::Error::other("terminal API user does not exist"))?;
+            lpanel_agent::ssh::serve_terminal(user.uid.as_raw()).await?;
+            return Ok(());
+        }
         Some(action) if action == "files-worker" => {
             lpanel_agent::files::worker(env::args().skip(2))?;
             return Ok(());

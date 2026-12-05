@@ -1,0 +1,29 @@
+[Unit]
+Description=Lpanel jailed web terminal connection
+PartOf=lpanel-terminal.socket
+CollectMode=inactive-or-failed
+ConditionFileIsExecutable=/var/lib/lpanel-agent/ssh/busybox
+
+[Service]
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+ExecStart=/usr/bin/unshare --pid --fork --kill-child -- /opt/lpanel/current/bin/lpanel-agent terminal-serve
+Slice=lpanel-terminal.slice
+RuntimeDirectory=lpanel-ssh-sessions/%n
+RuntimeDirectoryMode=0700
+PrivateMounts=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+PrivateDevices=yes
+TemporaryFileSystem=/run/lpanel-ssh:mode=0755,nosuid,nodev,size=4M
+NoNewPrivileges=yes
+RestrictNamespaces=pid
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+TasksMax=64
+MemoryMax=128M
+KillMode=control-group
+TimeoutStopSec=3s
+RuntimeMaxSec=1h

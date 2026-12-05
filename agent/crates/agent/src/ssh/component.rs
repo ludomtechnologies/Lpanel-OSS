@@ -90,10 +90,11 @@ pub(crate) async fn status(
     let pending = recovery_pending(&ops.fs).map_err(fs_error)?;
     let enabled = available
         && !pending
+        && exists(&ops.fs, CONFIG, 0o077).map_err(fs_error)?
+        && exists(&ops.fs, BUSYBOX, 0o022).map_err(fs_error)?
         && listener(&ops.fs, ops.runner.as_ref(), deadline)
             .await?
-            .is_some_and(|state| state.active && state.boot == Enablement::Enabled)
-        && exists(&ops.fs, BUSYBOX, 0o022).map_err(fs_error)?;
+            .is_some_and(|state| state.active && state.boot == Enablement::Enabled);
     Ok(json!({"available": available, "enabled": enabled, "recovery_pending": pending}))
 }
 

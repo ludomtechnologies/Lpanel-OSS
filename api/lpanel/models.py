@@ -617,6 +617,15 @@ class ClientOperationBudget(Base):
     attempts: Mapped[list[float]] = mapped_column(JSON)
 
 
+class TerminalOwnerBudget(Base):
+    __tablename__ = "terminal_owner_budgets"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    attempts: Mapped[list[float]] = mapped_column(JSON)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 

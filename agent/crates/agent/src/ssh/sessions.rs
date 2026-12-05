@@ -6,6 +6,7 @@ use std::{
 };
 
 use lpanel_proto::{ErrorCode, ResponseError, validate};
+use nix::fcntl::{Flock, FlockArg};
 use tokio::time::Instant;
 
 use crate::{
@@ -17,6 +18,7 @@ use crate::{
 const RUNTIME: &str = "/run/lpanel-ssh-sessions";
 const SLICE: &str = "/lpanel.slice/lpanel-ssh.slice";
 const VERIFICATION_SLICE: &str = "/lpanel.slice/lpanel-sshverify.slice";
+const TERMINAL_SLICE: &str = "/lpanel.slice/lpanel-terminal.slice";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MEMORY_MAX: u64 = 192 * 1024 * 1024;
 
@@ -24,16 +26,31 @@ const MEMORY_MAX: u64 = 192 * 1024 * 1024;
 pub(super) enum Connection {
     Public,
     Verification,
+    Terminal,
+}
+
+impl Connection {
+    fn slice(self) -> &'static str {
+        match self {
+            Self::Public => SLICE,
+            Self::Verification => VERIFICATION_SLICE,
+            Self::Terminal => TERMINAL_SLICE,
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Public => "lpanel-ssh@",
+            Self::Verification => "lpanel-ssh-verify@",
+            Self::Terminal => "lpanel-terminal@",
+        }
+    }
 }
 
 pub(super) fn verify_connection(fs: &FsRoot) -> io::Result<Connection> {
     let (connection, unit) = current_unit(fs)?;
     fs.trusted_directory(&Path::new(RUNTIME).join(unit))?;
-    let slice = match connection {
-        Connection::Public => SLICE,
-        Connection::Verification => VERIFICATION_SLICE,
-    };
-    verify_budget(fs, slice)?;
+    verify_budget(fs, connection.slice())?;
     Ok(connection)
 }
 
@@ -70,6 +87,30 @@ pub(super) fn enroll(fs: &FsRoot, user: &str) -> io::Result<()> {
             "only public SSH connections enroll an account",
         ));
     }
+    enroll_unit(fs, user, &unit)
+}
+
+// Hold the shared runtime directory lock while checking and publishing a
+// terminal marker. The service runtime directory preserves the slot until all
+// of the unit's processes have been stopped, including after API failure.
+pub(super) fn enroll_terminal(fs: &FsRoot, user: &str) -> io::Result<bool> {
+    let (connection, unit) = current_unit(fs)?;
+    if connection != Connection::Terminal {
+        return Err(io::Error::other("not a web terminal connection unit"));
+    }
+    let runtime = fs.trusted_directory(Path::new(RUNTIME))?;
+    let _lock = Flock::lock(runtime, FlockArg::LockExclusive).map_err(|(_, error)| error)?;
+    if enrolled_units(fs, user, &[Connection::Terminal])?
+        .iter()
+        .any(|(other, _)| other != &unit)
+    {
+        return Ok(false);
+    }
+    enroll_unit(fs, user, &unit)?;
+    Ok(true)
+}
+
+fn enroll_unit(fs: &FsRoot, user: &str, unit: &str) -> io::Result<()> {
     let directory = Path::new(RUNTIME).join(unit);
     fs.trusted_directory(&directory)?;
     let marker = directory.join("account");
@@ -86,18 +127,15 @@ pub(super) fn enroll(fs: &FsRoot, user: &str) -> io::Result<()> {
 fn current_unit(fs: &FsRoot) -> io::Result<(Connection, String)> {
     let cgroup = fs::read_to_string(fs.system_path("/proc/self/cgroup"))?;
     let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"));
-    for (slice, prefix, connection) in [
-        (SLICE, "lpanel-ssh@", Connection::Public),
-        (
-            VERIFICATION_SLICE,
-            "lpanel-ssh-verify@",
-            Connection::Verification,
-        ),
+    for connection in [
+        Connection::Public,
+        Connection::Verification,
+        Connection::Terminal,
     ] {
         if let Some(unit) = path
-            .and_then(|path| path.strip_prefix(slice))
+            .and_then(|path| path.strip_prefix(connection.slice()))
             .and_then(|path| path.strip_prefix('/'))
-            .filter(|unit| named_unit(unit, prefix))
+            .filter(|unit| named_unit(unit, connection.prefix()))
         {
             return Ok((connection, unit.to_owned()));
         }
@@ -105,10 +143,6 @@ fn current_unit(fs: &FsRoot) -> io::Result<(Connection, String)> {
     Err(io::Error::other(
         "SSH connection is outside its systemd slice",
     ))
-}
-
-fn valid_unit(unit: &str) -> bool {
-    named_unit(unit, "lpanel-ssh@")
 }
 
 fn named_unit(unit: &str, prefix: &str) -> bool {
@@ -129,7 +163,8 @@ pub(crate) async fn drain(
     user: &str,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    let units = enrolled_units(fs, user).map_err(session_error)?;
+    let units = enrolled_units(fs, user, &[Connection::Public, Connection::Terminal])
+        .map_err(session_error)?;
     if units.is_empty() {
         return Ok(());
     }
@@ -137,14 +172,14 @@ pub(crate) async fn drain(
         runner,
         Command::new("/usr/bin/systemctl", Duration::from_secs(10))
             .args(["stop", "--"])
-            .args(&units),
+            .args(units.iter().map(|(unit, _)| unit)),
         deadline,
-        "Stop the account's jailed SSH connections",
+        "Stop the account's jailed connections",
     )
     .await?;
-    for unit in units {
+    for (unit, connection) in units {
         let events = Path::new(CGROUP_ROOT)
-            .join(SLICE.trim_start_matches('/'))
+            .join(connection.slice().trim_start_matches('/'))
             .join(unit)
             .join("cgroup.events");
         match read(fs, &events, 0o022) {
@@ -154,7 +189,7 @@ pub(crate) async fn drain(
             Ok(_) => {
                 return Err(ResponseError::new(
                     ErrorCode::CommandFailed,
-                    "The account's jailed SSH connections are still running.",
+                    "The account's jailed connections are still running.",
                 ));
             }
         }
@@ -162,7 +197,11 @@ pub(crate) async fn drain(
     Ok(())
 }
 
-fn enrolled_units(fs: &FsRoot, user: &str) -> io::Result<Vec<String>> {
+fn enrolled_units(
+    fs: &FsRoot,
+    user: &str,
+    connections: &[Connection],
+) -> io::Result<Vec<(String, Connection)>> {
     let directory = Path::new(RUNTIME);
     let names = match fs.protected_names(directory) {
         Ok(names) => names,
@@ -171,11 +210,17 @@ fn enrolled_units(fs: &FsRoot, user: &str) -> io::Result<Vec<String>> {
     };
     let mut units = Vec::new();
     for name in names {
-        let Some(unit) = name.to_str().filter(|unit| valid_unit(unit)) else {
+        let Some(unit) = name.to_str() else {
+            continue;
+        };
+        let Some(connection) = connections
+            .iter()
+            .find(|connection| named_unit(unit, connection.prefix()))
+        else {
             continue;
         };
         match read(fs, &directory.join(unit).join("account"), 0o077) {
-            Ok(owner) if owner == user => units.push(unit.to_owned()),
+            Ok(owner) if owner == user => units.push((unit.to_owned(), *connection)),
             Ok(owner) if validate::account_name(&owner).is_ok() => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
@@ -263,7 +308,43 @@ mod tests {
         enroll(&fs, "alice").unwrap();
         enroll(&fs, "alice").unwrap();
         assert!(enroll(&fs, "bobby").is_err());
-        assert_eq!(enrolled_units(&fs, "alice").unwrap(), [unit]);
-        assert!(enrolled_units(&fs, "bobby").unwrap().is_empty());
+        let connections = [Connection::Public, Connection::Terminal];
+        assert_eq!(
+            enrolled_units(&fs, "alice", &connections).unwrap(),
+            [(unit.into(), Connection::Public)]
+        );
+        assert!(
+            enrolled_units(&fs, "bobby", &connections)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn terminal_slot_is_per_account_and_follows_unit_lifetime() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        fs::create_dir_all(fs.system_path("/proc/self")).unwrap();
+        let cgroup = fs.system_path("/proc/self/cgroup");
+        let unit_a = "lpanel-terminal@0-1.service";
+        let unit_b = "lpanel-terminal@1-1.service";
+        for unit in [unit_a, unit_b] {
+            fs::create_dir_all(fs.system_path(RUNTIME).join(unit)).unwrap();
+        }
+        fs::write(&cgroup, format!("0::{TERMINAL_SLICE}/{unit_a}\n")).unwrap();
+        assert!(enroll_terminal(&fs, "alice").unwrap());
+        assert!(enroll(&fs, "alice").is_err());
+        fs::write(&cgroup, format!("0::{TERMINAL_SLICE}/{unit_b}\n")).unwrap();
+        assert!(!enroll_terminal(&fs, "alice").unwrap());
+        assert!(enroll_terminal(&fs, "bobby").unwrap());
+        let connections = [Connection::Public, Connection::Terminal];
+        assert_eq!(
+            enrolled_units(&fs, "alice", &connections).unwrap(),
+            [(unit_a.into(), Connection::Terminal)]
+        );
+        fs::remove_dir_all(fs.system_path(RUNTIME).join(unit_a)).unwrap();
+        fs::remove_dir_all(fs.system_path(RUNTIME).join(unit_b)).unwrap();
+        fs::create_dir_all(fs.system_path(RUNTIME).join(unit_b)).unwrap();
+        assert!(enroll_terminal(&fs, "alice").unwrap());
     }
 }
