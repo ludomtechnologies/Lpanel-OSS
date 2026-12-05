@@ -29,9 +29,9 @@ from starlette.requests import ClientDisconnect
 from lpanel.routers.account_errors import account_errors
 from lpanel.routers.dependencies import (
     Agent,
-    Authenticated,
     DatabasePath,
     Db,
+    PanelUser,
     client_ip,
 )
 from lpanel.services import files
@@ -124,10 +124,10 @@ FileChange = Annotated[
 
 
 @router.get("/accounts")
-def list_file_accounts(current: Authenticated, db: Db) -> list[FileAccountView]:
+def list_file_accounts(user: PanelUser, db: Db) -> list[FileAccountView]:
     return [
         FileAccountView(id=str(account.id), username=account.username)
-        for account in files.list_accounts(db, current[1])
+        for account in files.list_accounts(db, user)
     ]
 
 
@@ -135,7 +135,7 @@ def list_file_accounts(current: Authenticated, db: Db) -> list[FileAccountView]:
 def browse_files(
     account_id: AccountFileId,
     request: Request,
-    current: Authenticated,
+    user: PanelUser,
     db: Db,
     agent: Agent,
     database_path: DatabasePath,
@@ -148,7 +148,7 @@ def browse_files(
             agent,
             database_path,
             account_id,
-            current[1],
+            user,
             client_ip(request),
             {"action": "browse", "path": path, "after": after},
         )
@@ -163,7 +163,7 @@ def read_file_text(
     account_id: AccountFileId,
     request: Request,
     response: Response,
-    current: Authenticated,
+    user: PanelUser,
     db: Db,
     agent: Agent,
     database_path: DatabasePath,
@@ -175,7 +175,7 @@ def read_file_text(
             agent,
             database_path,
             account_id,
-            current[1],
+            user,
             client_ip(request),
             {"action": "read_text", "path": path},
         )
@@ -188,9 +188,8 @@ def read_file_text(
 
 
 def download_reservation(
-    account_id: AccountFileId, current: Authenticated, db: Db
+    account_id: AccountFileId, user: PanelUser, db: Db
 ) -> Iterator[files.DownloadReservation]:
-    user = current[1]
     with account_errors(), db.begin():
         files.require_active_account(
             db, account_id, user.id if user.role == "client" else None
@@ -234,7 +233,7 @@ def decode_download(result: dict[str, JsonValue]) -> bytes:
 def download_file(
     account_id: AccountFileId,
     request: Request,
-    current: Authenticated,
+    user: PanelUser,
     db: Db,
     agent: Agent,
     database_path: DatabasePath,
@@ -250,7 +249,7 @@ def download_file(
                 agent,
                 database_path,
                 account_id,
-                current[1],
+                user,
                 client_ip(request),
                 {"action": "download", "path": path},
             )
@@ -275,7 +274,7 @@ def change_files(
     account_id: AccountFileId,
     change: FileChange,
     request: Request,
-    current: Authenticated,
+    user: PanelUser,
     db: Db,
     agent: Agent,
     database_path: DatabasePath,
@@ -287,7 +286,7 @@ def change_files(
             agent,
             database_path,
             account_id,
-            current[1],
+            user,
             client_ip(request),
             params,
             mutate=True,
@@ -318,7 +317,7 @@ async def upload_chunks(request: Request, size: int) -> AsyncIterator[bytes]:
 async def upload_file(
     account_id: AccountFileId,
     request: Request,
-    current: Authenticated,
+    user: PanelUser,
     db: Db,
     agent: Agent,
     database_path: DatabasePath,
@@ -337,7 +336,7 @@ async def upload_file(
             agent,
             database_path,
             account_id,
-            current[1],
+            user,
             client_ip(request),
             {"action": "upload", "path": path, "size": size},
             mutate=True,

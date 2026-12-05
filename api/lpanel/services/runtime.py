@@ -80,17 +80,20 @@ class AppLogs(BaseModel):
     text: str
 
 
-class RedisConnection(BaseModel):
+class RedisStatus(BaseModel):
     socket: str
     username: str
-    password: str
     memory_mb: int
+
+
+class RedisConnection(RedisStatus):
+    password: str
 
 
 class SiteRuntime(BaseModel):
     apps: list[AppView]
     redis_enabled: bool
-    redis: RedisConnection | None
+    redis: RedisConnection | RedisStatus | None
 
 
 @dataclass(frozen=True)
@@ -180,7 +183,13 @@ def _site_params(
 
 
 def site_runtime(
-    db: Session, agent: AgentClient, database_path: Path, site_id: int, user_id: int
+    db: Session,
+    agent: AgentClient,
+    database_path: Path,
+    site_id: int,
+    user_id: int,
+    *,
+    include_redis_password: bool,
 ) -> SiteRuntime:
     with db.begin():
         _, account_id, _ = _site_params(db, site_id, user_id, active=False)
@@ -201,10 +210,15 @@ def site_runtime(
             TypeAdapter(list[AppView]),
             response_timeout=STATUS_RESPONSE_TIMEOUT,
         )
+        redis_type: TypeAdapter[RedisStatus | None] = (
+            TypeAdapter(RedisConnection | None)
+            if include_redis_password
+            else TypeAdapter(RedisStatus | None)
+        )
         redis = _call(
             agent,
             {**params, "action": "cache_status"},
-            TypeAdapter(RedisConnection | None),
+            redis_type,
             response_timeout=STATUS_RESPONSE_TIMEOUT,
         )
         return SiteRuntime(apps=apps, redis_enabled=enabled, redis=redis)

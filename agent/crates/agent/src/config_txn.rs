@@ -4404,7 +4404,7 @@ fn php_socket_name(user: &str) -> String {
     }
 }
 
-async fn wait_for_service(deadline: Instant) -> bool {
+pub(crate) async fn wait_for_service(deadline: Instant) -> bool {
     sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
     Instant::now() < deadline
 }

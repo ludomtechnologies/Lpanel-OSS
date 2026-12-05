@@ -15,6 +15,7 @@ from sqlalchemy import (
     insert,
     inspect,
     select,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
 
@@ -129,6 +130,25 @@ class Session(Base):
     ip: Mapped[str]
     user_agent: Mapped[str]
     expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str]
+    name: Mapped[str]
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    scopes: Mapped[dict[str, str]] = mapped_column(JSON)
+    allowed_ips: Mapped[list[str]] = mapped_column(JSON)
+    created_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+    last_used_at: Mapped[datetime | None]
+    rate_window: Mapped[int] = mapped_column(default=0)
+    rate_count: Mapped[int] = mapped_column(default=0)
 
 
 class EmailToken(Base):
@@ -604,6 +624,14 @@ class ClientOperationBudget(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_log"
+    __table_args__ = (
+        Index(
+            "ix_audit_log_api_key_reads",
+            "user_id",
+            "id",
+            sqlite_where=text("action = 'api_key.read'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int | None] = mapped_column(

@@ -14,7 +14,7 @@ from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelApiHeaders, PanelIngress
-from lpanel.routers import admin, auth, client, nodes, public
+from lpanel.routers import admin, api_keys, auth, client, nodes, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse
 from lpanel.routers.guard import GuardRequestLimits
@@ -33,6 +33,7 @@ from lpanel.services import (
     ssl,
     wordpress,
 )
+from lpanel.services.api_keys import SourceLimiter
 from lpanel.services.auth import run_credential_cleanup
 from lpanel.services.jobs import JobHandler, run_worker
 from lpanel.services.monitoring import metrics, uptime
@@ -198,7 +199,9 @@ def create_app(
     app.state.phpmyadmin_launches = LaunchLimiter()
     app.state.guard_request_limits = GuardRequestLimits()
     app.state.backup_downloads = backups.DownloadLimiter()
+    app.state.api_key_sources = {"admin": SourceLimiter(), "client": SourceLimiter()}
     app.include_router(auth.router)
+    app.include_router(api_keys.router)
     app.include_router(admin.router)
     app.include_router(client.router)
     app.include_router(public.router)

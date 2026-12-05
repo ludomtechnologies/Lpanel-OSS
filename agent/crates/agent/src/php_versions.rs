@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use crate::{
     account::config_error,
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
-    config_txn::{ConfigGuard, ConfigTxn, managed_php_probe, php_host},
+    config_txn::{ConfigGuard, ConfigTxn, managed_php_probe, php_host, wait_for_service},
     fs_root::FsRoot,
     operations::Operations,
     phpmyadmin,
@@ -37,6 +37,7 @@ const REPOSITORY_KEY: &str = include_str!("../templates/php-sury-signing-key.asc
 const PREFERENCES: &[u8] = b"Package: php[0-9]* php-common\nPin: release o=deb.sury.org\nPin-Priority: 100\n\nPackage: *\nPin: release o=deb.sury.org\nPin-Priority: -1\n";
 const APT_CACHE: &str = "/usr/bin/apt-cache";
 const APT_GET: &str = "/usr/bin/apt-get";
+const PACKAGE_ROLLBACK_SETTLE_TIME: Duration = Duration::from_millis(250);
 const BASE_PACKAGES: &[&str] = &[
     "fpm", "cli", "mysql", "curl", "gd", "mbstring", "xml", "zip", "intl", "bcmath",
 ];
@@ -631,9 +632,17 @@ impl Snapshot {
         deadline: Instant,
     ) -> Result<(), ResponseError> {
         if let Some((before, plan)) = &self.packages {
-            // A killed APT/systemctl client can leave a systemd job in flight.
-            // Both the live rollback and startup recovery retry this check.
-            UnitState::read(host, &self.version, deadline).await?;
+            // Give a job left by a killed APT/systemctl client a short chance
+            // to finish under the configuration lock before deferring recovery.
+            let settle_deadline = deadline.min(Instant::now() + PACKAGE_ROLLBACK_SETTLE_TIME);
+            while UnitState::read_if_no_job(host, &self.version, deadline)
+                .await?
+                .is_none()
+            {
+                if !wait_for_service(settle_deadline).await {
+                    return Err(interrupted());
+                }
+            }
             plan.rollback(host, before, deadline).await?;
         }
         Ok(())
@@ -782,6 +791,16 @@ impl UnitState {
         version: &str,
         deadline: Instant,
     ) -> Result<Self, ResponseError> {
+        Self::read_if_no_job(ops, version, deadline)
+            .await?
+            .ok_or_else(interrupted)
+    }
+
+    async fn read_if_no_job(
+        ops: &PhpHost<'_>,
+        version: &str,
+        deadline: Instant,
+    ) -> Result<Option<Self>, ResponseError> {
         let unit = format!("php{version}-fpm.service");
         let command = Command::new("/usr/bin/systemctl", Duration::from_secs(10)).args([
             "show",
@@ -793,7 +812,7 @@ impl UnitState {
         let output = run_checked(ops, command, deadline, "Read PHP-FPM service state").await?;
         let output = std::str::from_utf8(&output.stdout).map_err(|_| interrupted())?;
         let property = |key: &str| output.lines().find_map(|line| line.strip_prefix(key));
-        let (Some(load), Some(active), Some(boot), Some("" | "0")) = (
+        let (Some(load), Some(active), Some(boot), Some(job)) = (
             property("LoadState="),
             property("ActiveState="),
             property("UnitFileState="),
@@ -801,6 +820,9 @@ impl UnitState {
         ) else {
             return Err(interrupted());
         };
+        if !matches!(job, "" | "0") {
+            return Ok(None);
+        }
         if !matches!(load, "loaded" | "not-found")
             || !matches!(active, "active" | "inactive" | "failed")
             || !matches!(boot, "" | "disabled" | "enabled" | "generated")
@@ -809,11 +831,11 @@ impl UnitState {
                 "PHP-FPM has a service state that cannot be restored safely.",
             ));
         }
-        Ok(Self {
+        Ok(Some(Self {
             load: load.to_owned(),
             active: active.to_owned(),
             boot: boot.to_owned(),
-        })
+        }))
     }
 
     async fn snapshot(

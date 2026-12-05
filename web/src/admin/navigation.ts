@@ -25,6 +25,7 @@ const icons = {
   updates: ArrowUpCircle,
   license: KeyRound,
   settings: Settings,
+  'api-keys': KeyRound,
   'audit-log': Activity,
   jobs: ListChecks,
   guard: ShieldCheck,
@@ -44,7 +45,7 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 export const groups = [
   group('Workspace', ['home', 'clients', 'accounts', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
   group('Commerce', ['orders', 'plans', 'license']),
-  group('Operations', ['servers', 'guard', 'monitoring', 'tools', 'firewall', 'updates', 'settings', 'audit-log', 'jobs']),
+  group('Operations', ['servers', 'guard', 'monitoring', 'tools', 'firewall', 'updates', 'settings', 'api-keys', 'audit-log', 'jobs']),
 ]
 
 export const actions: Command[] = [

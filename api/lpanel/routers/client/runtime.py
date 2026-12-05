@@ -11,6 +11,7 @@ from lpanel.routers.dependencies import (
     DatabasePath,
     Db,
     LicenseRestrictionResponse,
+    PanelAuth,
     client_ip,
     require_license_active,
 )
@@ -28,10 +29,22 @@ def installed_runtimes(_user: Client, agent: Agent) -> runtime.RuntimeInventory:
 
 @router.get("/sites/{id}/runtime", responses={429: RATE_LIMITED})
 def site_runtime(
-    id: SiteId, user: Client, db: Db, agent: Agent, database_path: DatabasePath
+    id: SiteId,
+    user: Client,
+    auth: PanelAuth,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
 ) -> runtime.SiteRuntime:
     with site_errors(), client_budget_errors():
-        return runtime.site_runtime(db, agent, database_path, id, user.id)
+        return runtime.site_runtime(
+            db,
+            agent,
+            database_path,
+            id,
+            user.id,
+            include_redis_password=auth.access == "full",
+        )
 
 
 @router.post(

@@ -1419,6 +1419,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/api-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Keys */
+        get: operations["list_keys_api_auth_api_keys_get"];
+        put?: never;
+        /** Create Key */
+        post: operations["create_key_api_auth_api_keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/api-keys/{key_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke Key */
+        delete: operations["revoke_key_api_auth_api_keys__key_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/confirm-order": {
         parameters: {
             query?: never;
@@ -2785,6 +2820,70 @@ export interface components {
             php_version: string;
             /** Ssl Enabled */
             ssl_enabled: boolean;
+        };
+        /** ApiKeyArea */
+        ApiKeyArea: {
+            /**
+             * Area
+             * @enum {string}
+             */
+            area: "accounts" | "apps" | "audit" | "backups" | "databases" | "dns" | "files" | "firewall" | "guard" | "identity" | "jobs" | "mail" | "monitoring" | "orders" | "plans" | "servers" | "sites" | "system";
+            /** Permissions */
+            permissions: ("read" | "full")[];
+        };
+        /** ApiKeyCreate */
+        ApiKeyCreate: {
+            /** Allowed Ips */
+            allowed_ips?: string[];
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Name */
+            name: string;
+            /** Scopes */
+            scopes: {
+                [key: string]: "read" | "full";
+            };
+        };
+        /** ApiKeyCreated */
+        ApiKeyCreated: {
+            metadata: components["schemas"]["ApiKeyView"];
+            /** Token */
+            token: string;
+        };
+        /** ApiKeyInventory */
+        ApiKeyInventory: {
+            /** Areas */
+            areas: components["schemas"]["ApiKeyArea"][];
+            /** Keys */
+            keys: components["schemas"]["ApiKeyView"][];
+        };
+        /** ApiKeyView */
+        ApiKeyView: {
+            /** Allowed Ips */
+            allowed_ips: string[];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Id */
+            id: string;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** Name */
+            name: string;
+            /** Scopes */
+            scopes: {
+                [key: string]: "read" | "full";
+            };
         };
         /** AppControl */
         AppControl: {
@@ -4817,6 +4916,15 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** RedisStatus */
+        RedisStatus: {
+            /** Memory Mb */
+            memory_mb: number;
+            /** Socket */
+            socket: string;
+            /** Username */
+            username: string;
+        };
         /** RestoreInput */
         RestoreInput: {
             /** Database Id */
@@ -5124,7 +5232,8 @@ export interface components {
         SiteRuntime: {
             /** Apps */
             apps: components["schemas"]["AppView"][];
-            redis: components["schemas"]["RedisConnection"] | null;
+            /** Redis */
+            redis: components["schemas"]["RedisConnection"] | components["schemas"]["RedisStatus"] | null;
             /** Redis Enabled */
             redis_enabled: boolean;
         };
@@ -8347,6 +8456,88 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpdateCheck"];
+                };
+            };
+        };
+    };
+    list_keys_api_auth_api_keys_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiKeyInventory"];
+                };
+            };
+        };
+    };
+    create_key_api_auth_api_keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApiKeyCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiKeyCreated"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_key_api_auth_api_keys__key_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

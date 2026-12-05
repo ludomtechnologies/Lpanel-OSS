@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import AuthAttempt, EmailToken, OutboxEmail, User
+from lpanel.models import ApiKey, AuthAttempt, EmailToken, OutboxEmail, User
 from lpanel.models import Session as LoginSession
 from lpanel.services.audit import audit
 
@@ -226,6 +226,7 @@ def replace_password(
 ) -> None:
     user.password_hash = password_hash
     cancel_sessions(db, user.id)
+    db.execute(delete(ApiKey).where(ApiKey.user_id == user.id))
     consume_email_tokens(db, user.id, "reset", now)
     clear_login_attempts(db, user)
 
