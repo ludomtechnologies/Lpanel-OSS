@@ -207,6 +207,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::config_txn::recover_mail_on_start(&fs).await?;
             return Ok(());
         }
+        Some(action) if action == "git-worker" => {
+            lpanel_agent::git::run_worker(env::args().skip(2))?;
+            return Ok(());
+        }
+        Some(action) if action == "git-exec" => {
+            return Err(lpanel_agent::git::exec_git(env::args_os().skip(2)).into());
+        }
         Some(action) if action == "backup-worker" => {
             let mut args = env::args().skip(2);
             let action = args

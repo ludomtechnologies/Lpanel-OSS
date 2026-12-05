@@ -780,7 +780,7 @@ fn unique_names<'a>(
     Ok(requested)
 }
 
-pub(crate) fn require_mail_owner(
+pub(crate) fn require_site_owner(
     fs: &FsRoot,
     user: &str,
     domain: &str,
@@ -836,6 +836,41 @@ pub(crate) fn traffic_identity(
     }
     let (normal, _) = managed_vhost(&vhosts, user, domain)?;
     Ok(normal.traffic_id.clone())
+}
+
+/// Return the active document root and pin the managed vhost generation.
+pub(crate) fn git_docroot(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+) -> Result<(String, File), ResponseError> {
+    let path = vhost_path(domain);
+    match fs.open_trusted_file(&path.with_extension("off"), 0o022) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(fs_error(error)),
+        Ok(_) => return Err(conflict("site has no matching active document root")),
+    }
+    let file = fs.open_trusted_file(&path, 0o022).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ResponseError::new(ErrorCode::NotFound, "hosted site not found")
+        } else {
+            fs_error(error)
+        }
+    })?;
+    let vhost = read_vhost(file.try_clone().map_err(fs_error)?, path, Some(user))?;
+    let docroot = crate::appinstall::docroot(fs, user, domain)?;
+    if !vhost.managed
+        || vhost.suspended
+        || vhost.owner.as_deref() != Some(user)
+        || vhost.names.first().map(String::as_str) != Some(domain)
+        || vhost.docroot.as_deref() != Some(&docroot)
+    {
+        return Err(conflict("site has no matching active document root"));
+    }
+    let relative = docroot
+        .strip_prefix(&format!("/home/{user}/web/{domain}/"))
+        .ok_or_else(|| conflict("active document root is outside the managed site"))?;
+    Ok((relative.to_owned(), file))
 }
 
 fn managed_vhost<'a>(
@@ -924,6 +959,7 @@ struct Vhost {
     suspended: bool,
     owner: Option<String>,
     names: Vec<String>,
+    docroot: Option<String>,
     create_request: Option<String>,
     traffic_id: Option<String>,
 }
@@ -1013,6 +1049,7 @@ fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, R
             suspended: false,
             owner: None,
             names: Vec::new(),
+            docroot: None,
             create_request: None,
             traffic_id: None,
         });
@@ -1079,12 +1116,20 @@ fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
         .next()
         .and_then(|line| line.strip_prefix("# lpanel-account: "))
         .map(str::to_owned);
+    // The hosted-site template emits the server root at four-space indentation.
+    // Location roots (including ACME) have their own indentation.
+    let mut roots = contents.lines().filter_map(|line| {
+        line.strip_prefix("    root ")
+            .and_then(|root| root.strip_suffix(';'))
+    });
+    let docroot = roots.next().filter(|_| roots.next().is_none());
     Vhost {
         path,
         managed,
         suspended: lines.next() == Some(SUSPENDED_MARKER),
         owner,
         names: server_names(contents),
+        docroot: docroot.map(str::to_owned),
         create_request: create_request_marker(contents).map(str::to_owned),
         traffic_id: crate::traffic::logging_id(contents.as_bytes()).map(str::to_owned),
     }

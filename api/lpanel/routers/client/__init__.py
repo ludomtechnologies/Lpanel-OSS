@@ -15,6 +15,7 @@ from lpanel.routers.client import (
     apps,
     backups,
     ftp,
+    git_repositories,
     hosting_tools,
     monitoring,
     orders,
@@ -53,6 +54,7 @@ router.include_router(mail_router)
 router.include_router(backups.router)
 router.include_router(ftp.router)
 router.include_router(webdav.router)
+router.include_router(git_repositories.router)
 
 
 class ClientProfileView(BaseModel):

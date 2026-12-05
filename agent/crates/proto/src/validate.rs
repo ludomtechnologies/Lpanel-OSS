@@ -17,6 +17,7 @@ use crate::{ErrorCode, ResponseError};
 
 pub mod files;
 mod firewall;
+pub mod git;
 pub mod hosting_tools;
 pub use firewall::*;
 mod mail;

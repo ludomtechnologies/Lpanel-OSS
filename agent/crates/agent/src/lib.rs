@@ -20,6 +20,7 @@ pub use ftp::{
     reload as reload_ftp,
 };
 pub mod fs_root;
+pub mod git;
 mod guard;
 mod hosted_runtime;
 pub use hosted_runtime::launch as launch_hosted_app;
@@ -359,6 +360,9 @@ async fn serve_connection_with_context(
                     {
                         return files::serve(request, &mut reader, &mut write, &ops, deadline)
                             .await;
+                    }
+                    Ok(request) if request.op == "git.repository" => {
+                        return git::serve(request, &mut reader, &mut write, &ops, deadline).await;
                     }
                     Ok(request) if request.op == "dns.apply" => {
                         return serve_dns_apply(request, &mut reader, &mut write, &ops, deadline)

@@ -2724,6 +2724,93 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{site_id}/git": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Repositories */
+        get: operations["repositories_api_client_sites__site_id__git_get"];
+        put?: never;
+        /** Create Repository */
+        post: operations["create_repository_api_client_sites__site_id__git_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{site_id}/git/{repo_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Retire Repository */
+        delete: operations["retire_repository_api_client_sites__site_id__git__repo_id__delete"];
+        options?: never;
+        head?: never;
+        /** Configure Repository */
+        patch: operations["configure_repository_api_client_sites__site_id__git__repo_id__patch"];
+        trace?: never;
+    };
+    "/api/client/sites/{site_id}/git/{repo_id}/deploy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Deploy Repository */
+        post: operations["deploy_repository_api_client_sites__site_id__git__repo_id__deploy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{site_id}/git/{repo_id}/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add Deploy Key */
+        post: operations["add_deploy_key_api_client_sites__site_id__git__repo_id__keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{site_id}/git/{repo_id}/keys/{key_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke Deploy Key */
+        delete: operations["revoke_deploy_key_api_client_sites__site_id__git__repo_id__keys__key_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{site_id}/wordpress": {
         parameters: {
             query?: never;
@@ -4257,6 +4344,119 @@ export interface components {
             domain: string;
             /** Id */
             id: number;
+        };
+        /** GitKeyCreated */
+        GitKeyCreated: {
+            /**
+             * Can Deploy
+             * @default false
+             */
+            can_deploy?: boolean;
+            /**
+             * Can Push
+             * @default false
+             */
+            can_push?: boolean;
+            /** Csrf Token */
+            csrf_token: string | null;
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Token */
+            token: string;
+        };
+        /** GitKeyInput */
+        GitKeyInput: {
+            /**
+             * Can Deploy
+             * @default false
+             */
+            can_deploy?: boolean;
+            /**
+             * Can Push
+             * @default false
+             */
+            can_push?: boolean;
+            /** Label */
+            label: string;
+        };
+        /** GitKeyView */
+        GitKeyView: {
+            /**
+             * Can Deploy
+             * @default false
+             */
+            can_deploy?: boolean;
+            /**
+             * Can Push
+             * @default false
+             */
+            can_push?: boolean;
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+        };
+        /** GitRepositoryInput */
+        GitRepositoryInput: {
+            /**
+             * Deploy On Push
+             * @default false
+             */
+            deploy_on_push?: boolean;
+            /**
+             * Https Enabled
+             * @default false
+             */
+            https_enabled?: boolean;
+            /** Name */
+            name: string;
+        };
+        /** GitRepositoryView */
+        GitRepositoryView: {
+            /** Clone Url */
+            clone_url: string;
+            /** Deploy Error */
+            deploy_error: string | null;
+            /**
+             * Deploy On Push
+             * @default false
+             */
+            deploy_on_push?: boolean;
+            /** Deploy Url */
+            deploy_url: string;
+            /** Deployed Revision */
+            deployed_revision: string | null;
+            /**
+             * Https Enabled
+             * @default false
+             */
+            https_enabled?: boolean;
+            /** Id */
+            id: string;
+            /** Keys */
+            keys: components["schemas"]["GitKeyView"][];
+            /** Name */
+            name: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "initializing" | "ready" | "retiring";
+        };
+        /** GitSettings */
+        GitSettings: {
+            /**
+             * Deploy On Push
+             * @default false
+             */
+            deploy_on_push?: boolean;
+            /**
+             * Https Enabled
+             * @default false
+             */
+            https_enabled?: boolean;
         };
         /** GuardAccount */
         GuardAccount: {
@@ -12029,6 +12229,255 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["IncidentPage"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    repositories_api_client_sites__site_id__git_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitRepositoryView"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_repository_api_client_sites__site_id__git_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitRepositoryInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitRepositoryView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retire_repository_api_client_sites__site_id__git__repo_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                repo_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    configure_repository_api_client_sites__site_id__git__repo_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                repo_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitRepositoryView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deploy_repository_api_client_sites__site_id__git__repo_id__deploy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                repo_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitRepositoryView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_deploy_key_api_client_sites__site_id__git__repo_id__keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                repo_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitKeyInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitKeyCreated"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_deploy_key_api_client_sites__site_id__git__repo_id__keys__key_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key_id: string;
+                repo_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
