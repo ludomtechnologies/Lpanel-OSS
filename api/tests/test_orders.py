@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from pydantic import BaseModel, ConfigDict, JsonValue
-from sqlalchemy import insert, select, text
+from sqlalchemy import Engine, insert, select, text
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -1252,11 +1252,26 @@ def test_cli_lists_and_decides_reviewed_orders(
     fake_agent.queue_result({"user": username})
     fake_agent.queue_result({"docroot": f"/home/{username}/web/{DOMAIN}/public_html"})
 
-    async def provision() -> dict:
-        async with fake_agent.serve(), app.router.lifespan_context(app):
-            return await asyncio.to_thread(wait_for_job, admin, job_id)
+    async def provision() -> None:
+        completed = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        finish_job = jobs.finish_job
 
-    assert asyncio.run(provision())["status"] == "ok"
+        def record_completion(
+            engine: Engine, finished_id: int, outcome: jobs.JobOutcome
+        ) -> None:
+            finish_job(engine, finished_id, outcome)
+            if finished_id == job_id:
+                loop.call_soon_threadsafe(completed.set)
+
+        monkeypatch.setattr(jobs, "finish_job", record_completion)
+        async with fake_agent.serve(), app.router.lifespan_context(app):
+            await asyncio.wait_for(completed.wait(), timeout=30)
+
+    asyncio.run(provision())
+    job_view = admin.get(f"/api/admin/jobs/{job_id}")
+    assert job_view.status_code == 200
+    assert job_view.json()["status"] == "ok"
     assert [call["op"] for call in fake_agent.calls] == [
         "system.info",
         "account.create",

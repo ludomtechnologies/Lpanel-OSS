@@ -143,6 +143,8 @@ Added in M12–M17:
   The beta.9 regression checks use fixture-local service, account and package state and verify Percona rollback under Bash 5.2.
   Both agent CI test runs annotate captured Rust panics. The agent regressions exercise PostgreSQL restore capacity, retained file accounting and socket traffic with isolated fixtures.
   The API CI job annotates pytest failures, and its contention and concurrency tests check configured deadlines or synchronize on observed state.
+  The release matrix uses the same test annotations and lets both architectures report independently.
+  The CLI order approval test waits for the provisioning worker to commit its result before checking the job status endpoint.
 
 ## M1 — Agent foundation
 

@@ -57,7 +57,7 @@ jobs:
   build:
     needs: [meta, web]
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -84,10 +84,14 @@ jobs:
           rustup target add ${{ matrix.target }}
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - name: Test agent and API
+      - name: Test agent
+        working-directory: agent
+        run: bash ../.github/run-agent-tests.sh cargo test --locked
+      - name: Test API
+        working-directory: api
         run: |
-          (cd agent && cargo test --locked)
-          (cd api && uv sync --locked --no-cache --no-install-project --no-build && uv run --no-sync python -m pytest -q)
+          uv sync --locked --no-cache --no-install-project --no-build
+          UV_NO_SYNC=1 bash ../.github/run-api-tests.sh
       - name: Build release tarball and verify panel migration
         env:
           WEB_DIST: ${{ github.workspace }}/web/dist

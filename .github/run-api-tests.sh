@@ -6,7 +6,7 @@ report_dir=$(mktemp -d)
 trap 'rm -rf -- "$report_dir"' EXIT
 report=$report_dir/pytest.xml
 if PYTHONPATH="$ci_dir${PYTHONPATH:+:$PYTHONPATH}" \
-    uv run pytest -p annotate_api_tests -o junit_family=xunit1 --junitxml="$report"; then
+    uv run python -m pytest -p annotate_api_tests -o junit_family=xunit1 --junitxml="$report"; then
     exit 0
 else
     test_status=$?
