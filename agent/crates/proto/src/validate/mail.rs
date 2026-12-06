@@ -656,3 +656,143 @@ mod tests {
         assert!(mail_apply_params(&request, passwd.path(), env).is_err());
     }
 }
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MailRelay {
+    Show,
+    Set {
+        host: String,
+        #[serde(default = "submission_port")]
+        port: u16,
+        username: String,
+        password: Option<String>,
+        #[serde(default)]
+        adopt_existing: bool,
+    },
+    Disable,
+    Test {
+        to: String,
+    },
+}
+
+fn submission_port() -> u16 {
+    587
+}
+
+pub fn relay_host(host: &str) -> Result<String, ResponseError> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty()
+        || name.len() > 253
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Err(invalid("invalid SMTP relay hostname or IP address"));
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+pub fn relay_address(address: &str) -> bool {
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return false;
+    };
+    address.len() <= 254
+        && (1..=64).contains(&local.len())
+        && !local.starts_with('-')
+        && local.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
+        })
+        && domain.contains('.')
+        && relay_host(domain).is_ok()
+}
+
+pub fn mail_relay_params(params: &Map<String, Value>) -> Result<MailRelay, ResponseError> {
+    let mut input = decode(params)?;
+    match &mut input {
+        MailRelay::Set {
+            host,
+            port,
+            username,
+            password,
+            ..
+        } => {
+            *host = relay_host(host)?;
+            if *port == 0 {
+                return Err(invalid("SMTP relay port must be between 1 and 65535"));
+            }
+            if username.is_empty()
+                || username.len() > 512
+                || username
+                    .chars()
+                    .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+            {
+                return Err(invalid("invalid SMTP relay username"));
+            }
+            if password.as_ref().is_some_and(|secret| {
+                secret.is_empty() || secret.len() > 512 || secret.contains(['\r', '\n', '\0'])
+            }) {
+                return Err(invalid("invalid SMTP relay password"));
+            }
+        }
+        MailRelay::Test { to } if !relay_address(to) => {
+            return Err(invalid("invalid test email recipient"));
+        }
+        _ => (),
+    }
+    Ok(input)
+}
+
+#[cfg(test)]
+#[test]
+fn outbound_relay_validates_targets_and_single_line_credentials() {
+    let params = |host: &str, port: u32, user: &str, password: &str| {
+        serde_json::json!({
+            "action": "set", "host": host, "port": port, "username": user, "password": password
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+    for host in [
+        "[2001:db8::1]",
+        "bad,host",
+        "bad host",
+        "host\nname",
+        "a..b",
+        "999.1.2.3",
+    ] {
+        assert!(mail_relay_params(&params(host, 587, "user", "pass")).is_err());
+    }
+    for port in [0, 65536] {
+        assert!(mail_relay_params(&params("smtp.example.test", port, "user", "pass")).is_err());
+    }
+    for user in ["", "user:name", "user name", "user\u{007f}name"] {
+        assert!(mail_relay_params(&params("smtp.example.test", 587, user, "pass")).is_err());
+    }
+    for password in ["", "multi\nline", "null\0byte", &"é".repeat(257)] {
+        assert!(mail_relay_params(&params("smtp.example.test", 587, "user", password)).is_err());
+    }
+    assert!(matches!(
+        mail_relay_params(&params("2001:0db8::1", 465, "user@example.test", " password \t")).unwrap(),
+        MailRelay::Set { host, port: 465, .. } if host == "2001:db8::1"
+    ));
+    assert!(relay_address("test+tag@example.test"));
+    assert!(!relay_address("-option@example.test"));
+    assert!(!relay_address(
+        "address@example.test\nBcc: other@example.test"
+    ));
+}

@@ -1338,3 +1338,74 @@ async fn update_operations_return_check_codes_and_start_a_detached_unit() {
     );
     assert_ne!(calls[3].args[8], calls[4].args[8]);
 }
+
+#[tokio::test]
+async fn replacement_uses_stdin_and_refresh_reads_the_replaced_key() {
+    let root = tempfile::tempdir().unwrap();
+    write(&root, "etc/lpanel/license.token", "previous\n");
+    write(
+        &root,
+        "etc/lpanel/license-status.json",
+        "{\"state\":\"restricted\",\"code\":\"unknown_key\"}",
+    );
+    let secret_path = root.path().join("etc/lpanel/secrets.env");
+    let old = "LPANEL_LICENSE_KEY=\"previous\"\nOTHER=\"unrelated\"\n";
+    write(&root, "etc/lpanel/secrets.env", old);
+    fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o640)).unwrap();
+    let canonical = "LPK-01234-56789-ABCDE-FGHJS";
+    let token = format!("e30.e30.{}", "A".repeat(86));
+    let runner = Arc::new(FakeRunner::new([
+        output(0, r#"{"outcome":"refused","code":"fingerprint_mismatch"}"#),
+        output(0, &json!({"outcome":"renewed", "token":token, "key_spans":[[0, "LPANEL_LICENSE_KEY=\"previous\"\n".len()]]}).to_string()),
+        output(0, r#"{"outcome":"unavailable"}"#),
+    ]));
+    let ops = operations(&root, runner.clone());
+    ops.fs
+        .private_directory(Path::new("/var/lib/lpanel/backups"))
+        .unwrap();
+    let change = "license.replace_key";
+    let params = json!({"key": " lpk-o1234-56789-abcdE-fghjs "});
+    assert_eq!(
+        request(&ops, change, json!({"key":"invalid"})).await["error"]["code"],
+        "validation"
+    );
+    assert_eq!(
+        request(&ops, change, params.clone()).await["result"]["code"],
+        "fingerprint_mismatch"
+    );
+    assert_eq!(fs::read_to_string(&secret_path).unwrap(), old);
+    assert_eq!(
+        fs::read_to_string(root.path().join("etc/lpanel/license.token")).unwrap(),
+        "previous\n"
+    );
+    assert_eq!(
+        request(&ops, change, params).await["result"],
+        json!({"outcome":"replaced","state":"active"})
+    );
+    let installed = format!("LPANEL_LICENSE_KEY=\"{canonical}\"\nOTHER=\"unrelated\"\n");
+    assert_eq!(fs::read_to_string(&secret_path).unwrap(), installed);
+    assert_eq!(
+        fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("etc/lpanel/license-status.json")).unwrap(),
+        "{\"state\":\"active\"}\n"
+    );
+    let stats = json!({"stats":{"accounts":0,"sites":0,"apps":0,"servers":0}});
+    assert_eq!(
+        request(&ops, "license.store_token", stats).await["result"]["outcome"],
+        "unavailable"
+    );
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|call| !format!("{call:?}").contains(canonical))
+    );
+    let input: Value = serde_json::from_slice(calls[1].stdin_bytes().unwrap()).unwrap();
+    assert_eq!(input["key"], canonical);
+    assert_eq!(input["environment"], old);
+    assert_eq!(calls[2].stdin_bytes(), Some(installed.as_bytes()));
+}

@@ -303,6 +303,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = lpanel_agent::cleanup_backup_database_staging(&fs).await {
         tracing::warn!(error = %error.message, "could not clean interrupted backup database");
     }
+    if let Err(error) = lpanel_agent::recover_pending_replacement(&fs) {
+        tracing::error!(reason = %error.message, "could not recover interrupted license replacement");
+    }
     let health = lpanel_agent::config_txn::RecoveryHealth::recover_at_startup(
         &fs,
         &lpanel_agent::command::RealRunner,

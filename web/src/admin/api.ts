@@ -30,6 +30,18 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async mail(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/mail', { signal }))
     },
+    async mailRelay(signal: AbortSignal) {
+      return responseData(await api.GET('/api/v1/admin/mail/relay', { signal }))
+    },
+    async saveMailRelay(body: AdminSchema['RelaySettings'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/v1/admin/mail/relay', { body, signal }))
+    },
+    async disableMailRelay(signal: AbortSignal) {
+      return responseData(await api.DELETE('/api/v1/admin/mail/relay', { signal }))
+    },
+    async testMailRelay(body: AdminSchema['RelayTest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/v1/admin/mail/relay/test', { body, signal }))
+    },
     async mailQueue(after: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/mail/queue', { params: { query: { after } }, signal }))
     },
@@ -90,6 +102,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     },
     async checkLicense(signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/license/check', { signal }))
+    },
+    async replaceLicenseKey(body: AdminSchema['LicenseReplacement'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/v1/admin/license/replace', { body, signal }))
     },
     async copyLicenseKey(signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/license/key', { cache: 'no-store', signal }))

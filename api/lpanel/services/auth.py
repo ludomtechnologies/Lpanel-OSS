@@ -91,14 +91,20 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _check_buckets(db: Session, buckets: list[tuple[str, str]], now: datetime) -> None:
+def _check_buckets(
+    db: Session,
+    buckets: list[tuple[str, str]],
+    now: datetime,
+    *,
+    window: timedelta = RATE_WINDOW,
+) -> None:
     for scope, subject in buckets:
         recent = (
             select(AuthAttempt.id)
             .where(
                 AuthAttempt.scope == scope,
                 AuthAttempt.subject == subject,
-                AuthAttempt.attempted_at > now - RATE_WINDOW,
+                AuthAttempt.attempted_at > now - window,
             )
             .offset(ATTEMPT_LIMIT - 1)
             .limit(1)
@@ -159,6 +165,20 @@ def charge_attempt(
     _charge_attempt(
         db, action, role, ip, _attempt_buckets(action, role, ip, identity), now
     )
+
+
+def charge_admin_attempt(
+    db: Session, action: str, user_id: int, ip: str | None = None
+) -> None:
+    buckets = [(f"admin:{action}:identity", token_hash(str(user_id)))]
+    if ip is not None:
+        buckets.append((f"admin:{action}:ip", ip_bucket(ip)))
+    # The request's authentication lookup may already hold a reader snapshot.
+    db.rollback()
+    with write_transaction(db):
+        now = utcnow()
+        _check_buckets(db, buckets, now, window=timedelta(minutes=10))
+        _record_attempt(db, buckets, now)
 
 
 @contextmanager
@@ -333,6 +353,14 @@ def update_client_name(db: Session, user_id: int, name: str, ip: str) -> User | 
         user.name = name
         record_auth_action(db, "client.profile.update", user_id, ip)
         return user
+
+
+def verify_current_password(stored_hash: str, password: str) -> bool:
+    with password_hash_slot():
+        try:
+            return password_hasher.verify(stored_hash, password)
+        except (VerificationError, InvalidHashError):
+            return False
 
 
 def change_client_password(

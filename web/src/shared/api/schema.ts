@@ -3753,6 +3753,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/license/replace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Replace License Key */
+        post: operations["replace_license_key_api_v1_admin_license_replace_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mail/relay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Relay */
+        get: operations["get_relay_api_v1_admin_mail_relay_get"];
+        /** Set Relay */
+        put: operations["set_relay_api_v1_admin_mail_relay_put"];
+        post?: never;
+        /** Disable Relay */
+        delete: operations["disable_relay_api_v1_admin_mail_relay_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mail/relay/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Test Relay */
+        post: operations["test_relay_api_v1_admin_mail_relay_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -5705,6 +5758,19 @@ export interface components {
             /** Key */
             key: string;
         };
+        /** LicenseReplacement */
+        LicenseReplacement: {
+            /**
+             * Current Password
+             * Format: password
+             */
+            current_password: string;
+            /**
+             * Key
+             * Format: password
+             */
+            key: string;
+        };
         /** LicenseRestrictionResponse */
         LicenseRestrictionResponse: {
             /**
@@ -6898,6 +6964,57 @@ export interface components {
             socket: string;
             /** Username */
             username: string;
+        };
+        /** RelayDelivery */
+        RelayDelivery: {
+            /** Dsn */
+            dsn: string | null;
+            /** Queue Id */
+            queue_id: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "sent" | "deferred" | "bounced";
+        };
+        /** RelaySettings */
+        RelaySettings: {
+            /**
+             * Adopt Existing
+             * @default false
+             */
+            adopt_existing?: boolean;
+            /** Host */
+            host: string;
+            /** Password */
+            password?: string | null;
+            /**
+             * Port
+             * @default 587
+             */
+            port?: number;
+            /** Username */
+            username: string;
+        };
+        /** RelayTest */
+        RelayTest: {
+            /** To */
+            to: string;
+        };
+        /** RelayView */
+        RelayView: {
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string | null;
+            /** Password Set */
+            password_set: boolean;
+            /** Port */
+            port: number;
+            /** Unmanaged Relay Detected */
+            unmanaged_relay_detected: boolean;
+            /** Username */
+            username: string | null;
         };
         /** ReplicaView */
         ReplicaView: {
@@ -16054,6 +16171,145 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResellerPrivileges"];
+                };
+            };
+        };
+    };
+    replace_license_key_api_v1_admin_license_replace_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LicenseReplacement"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_relay_api_v1_admin_mail_relay_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelayView"];
+                };
+            };
+        };
+    };
+    set_relay_api_v1_admin_mail_relay_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RelaySettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelayView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disable_relay_api_v1_admin_mail_relay_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelayView"];
+                };
+            };
+        };
+    };
+    test_relay_api_v1_admin_mail_relay_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RelayTest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelayDelivery"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

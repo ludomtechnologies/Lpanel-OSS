@@ -73,9 +73,10 @@ class PanelApiHeaders:
             await self.app(scope, receive, send)
             return
         path = scope["path"]
-        if (path == "/api/admin" or path.startswith("/api/admin/")) and not has_host(
-            Request(scope), self.admin_domain
-        ):
+        if (
+            path in {"/api/admin", "/api/v1/admin"}
+            or path.startswith(("/api/admin/", "/api/v1/admin/"))
+        ) and not has_host(Request(scope), self.admin_domain):
             await JSONResponse(
                 {"detail": "Administrator host required."}, status_code=403
             )(scope, receive, send)
@@ -84,6 +85,7 @@ class PanelApiHeaders:
             (
                 "/api/auth/",
                 "/api/admin/",
+                "/api/v1/admin/",
                 "/api/client/",
                 "/api/git/",
                 "/api/reseller/",

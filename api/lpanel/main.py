@@ -301,6 +301,7 @@ def create_app(
     app.include_router(auth.router)
     app.include_router(api_keys.router)
     app.include_router(admin.router)
+    app.include_router(admin.versioned_router)
     app.include_router(resellers.router)
     app.include_router(client.router)
     app.include_router(git_transport)
@@ -330,8 +331,19 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(
-        _request: Request, error: RequestValidationError
+        request: Request, error: RequestValidationError
     ) -> JSONResponse:
+        if request.url.path.rstrip("/") in {
+            "/api/v1/admin/mail/relay",
+            "/api/v1/admin/license/replace",
+        }:
+            return JSONResponse(
+                {
+                    "code": "validation_error",
+                    "message": "Invalid configuration request.",
+                },
+                status_code=422,
+            )
         # Auth request bodies can contain passwords and bearer tokens.
         details = [
             {key: value for key, value in item.items() if key in {"loc", "msg", "type"}}

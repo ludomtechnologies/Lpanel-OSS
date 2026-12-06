@@ -2207,3 +2207,80 @@ pub fn db_password(value: &str) -> Result<(), ResponseError> {
 
 #[cfg(test)]
 mod tests;
+
+pub fn replacement_license_key(params: &Map<String, Value>) -> Result<String, ResponseError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        key: String,
+    }
+    let input: Input = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("Supply a valid license key."))?;
+    if input.key.len() > 4096 {
+        return Err(invalid("Supply a valid license key."));
+    }
+    let upper: String = input
+        .key
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{1c}'..='\u{1f}'))
+        .flat_map(char::to_uppercase)
+        .collect();
+    let body: String = upper
+        .strip_prefix("LPK")
+        .unwrap_or(&upper)
+        .chars()
+        .map(|c| match c {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
+        .collect();
+    const ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let error = || invalid("The license key format or checksum is invalid.");
+    if body.len() != 20 || !body.is_ascii() {
+        return Err(error());
+    }
+    let sum = body
+        .chars()
+        .rev()
+        .enumerate()
+        .try_fold(0, |sum, (index, c)| {
+            let digit = ALPHABET.find(c).ok_or_else(error)?;
+            let value = if index % 2 == 0 { digit } else { 2 * digit };
+            Ok(sum + value / 32 + value % 32)
+        })?;
+    if sum % 32 != 0 {
+        return Err(error());
+    }
+    Ok(format!(
+        "LPK-{}-{}-{}-{}",
+        &body[..5],
+        &body[5..10],
+        &body[10..15],
+        &body[15..]
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_license_key_matches_shared_normalization_fixtures() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../docs/contract-fixtures/normalization.json"
+    ))
+    .unwrap();
+    for case in fixtures["cases"].as_array().unwrap() {
+        let params = Map::from_iter([("key".into(), case["input"].clone())]);
+        let result = replacement_license_key(&params);
+        if case["valid"] == true {
+            assert_eq!(
+                result.unwrap(),
+                case["canonical"].as_str().unwrap(),
+                "{}",
+                case["id"]
+            );
+        } else {
+            assert!(result.is_err(), "{}", case["id"]);
+        }
+    }
+}

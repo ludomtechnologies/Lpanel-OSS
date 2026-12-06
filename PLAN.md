@@ -775,6 +775,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 
 - [x] **T16.4 — Hosted mail and child-process paths** (12-06 live, beta.10). Resolved. Postfix's staged config and the other affected command and config paths use names available after exec. The fake command runner rejects process-local descriptor paths in argv by default.
 - [x] **T16.5 — Hosted log directory trust on Ubuntu** (12-06 live, beta.10). Resolved. Quota sync and site traffic accept a dedicated `syslog` write group on `/var/log` while enforcing private hosted logs. Doctor reports unsafe paths.
+- [x] **Follow-up SMTP relay (resolved)** — Manage the host-wide Postfix outbound relay from Admin Settings, the CLI, and installation, with verified apply and rollback.
+- [x] **Follow-up license replacement (resolved)** — Activate a regenerated key in the admin panel or CLI and publish it without restarting the API or agent.
 
 - R1.3 P2 — Publish and verify Lpanel DNS for new parked domains before requesting a TLS certificate (resolved in MR2 fix batch).
 - R1.3 P2 — Reuse the installed certificate when removing aliases or parked domains (resolved in MR2 fix batch).

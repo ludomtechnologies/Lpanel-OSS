@@ -59,6 +59,7 @@ use std::{future::Future, io, sync::Arc, time::Duration};
 use command::RealRunner;
 use config_txn::RecoveryHealth;
 use fs_root::FsRoot;
+pub use license::recover_pending_replacement;
 use lpanel_proto::{ErrorCode, Progress, Request, Response, ResponseError, validate};
 use nix::errno::Errno;
 use operations::{OPERATIONS, Operations};
@@ -252,6 +253,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "mail.reconcile"
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "mail.relay" => Duration::from_secs(40),
         "postgresql.enable" => php_versions::PACKAGE_TIMEOUT,
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,

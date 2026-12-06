@@ -346,7 +346,7 @@ pub(crate) async fn verify_startup_dependency(
 }
 
 // Read the last logical assignment, including indented continuation lines.
-pub(super) fn postfix_value(config: &str, name: &str, default: &str) -> String {
+pub(crate) fn postfix_value(config: &str, name: &str, default: &str) -> String {
     let mut value = default.to_owned();
     let mut matching = false;
     for line in config.lines() {

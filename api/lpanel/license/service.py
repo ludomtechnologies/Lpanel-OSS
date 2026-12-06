@@ -11,8 +11,15 @@ from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy import Engine, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from lpanel.agent import AgentClient, AgentError
+from lpanel.agent import (
+    AgentClient,
+    AgentConnectionError,
+    AgentError,
+    AgentTimeoutError,
+    AgentValidationError,
+)
 from lpanel.config import Settings
+from lpanel.environment import read_environment_file
 from lpanel.license import release_directory, release_version
 from lpanel.license.decision import (
     PortalStatus,
@@ -29,6 +36,7 @@ from lpanel.license.token import (
 )
 from lpanel.models import Account, Site
 
+SECRETS_FILE = Path("/etc/lpanel/secrets.env")
 STATUS_FILE = Path("/var/lib/lpanel/license-status.json")
 REFUSAL_FILE = Path("/etc/lpanel/license-status.json")
 CHECK_INTERVAL = timedelta(seconds=DAY)
@@ -39,9 +47,28 @@ REFUSAL_MESSAGES = {
     "unknown_key": "The account portal does not recognize the license key.",
     "fingerprint_mismatch": "The license is bound to another server.",
     "not_activated": "The license is no longer activated on this server.",
+    "revoked": "The license was revoked. Contact support through the account portal.",
     "unreadable": "The installed license restriction must be cleared by a successful check.",
 }
+REPLACEMENT_MESSAGES = {
+    **REFUSAL_MESSAGES,
+    "validation_error": "The license key or activation request is invalid.",
+    "rate_limited": "The account portal is limiting activation attempts. Try again later.",
+    "not_configured": "The account portal has not configured license signing.",
+    "unavailable": "The account portal could not verify the replacement key. Try again later.",
+    "local_error": "The panel could not publish the replacement license. Check the agent status.",
+}
 logger = logging.getLogger(__name__)
+
+
+def replacement_refusal(value: JsonValue) -> str | None:
+    if isinstance(value, dict):
+        if value.get("outcome") == "replaced" and value.get("state") == "active":
+            return None
+        code = value.get("code")
+        if isinstance(code, str) and code in REPLACEMENT_MESSAGES:
+            return code
+    return "unavailable"
 
 
 class LicenseStatus(BaseModel):
@@ -69,9 +96,6 @@ class LicenseService:
         self.agent = agent
         self.keys = release_directory() / "packaging/license-keys"
         self.dev = settings.license_dev == "1" and release_version() == "dev"
-        self.configured = bool(
-            settings.account_url and settings.license_key.get_secret_value()
-        )
         self.lock = asyncio.Lock()
         self.checked_at: datetime | None = None
         self.next_check_at: datetime | None = None
@@ -97,6 +121,39 @@ class LicenseService:
             self.next_check_monotonic = monotonic() + max(
                 0, (self.next_check_at - now).total_seconds()
             )
+
+    def current_key(self) -> str:
+        # Atomic replacement lets running workers read the complete current
+        # assignment each time, including after an out-of-band change.
+        try:
+            return read_environment_file(SECRETS_FILE).get("LPANEL_LICENSE_KEY", "")
+        except FileNotFoundError:
+            if not SECRETS_FILE.parent.is_dir():
+                return self.settings.license_key.get_secret_value()
+        except (OSError, ValueError):
+            pass
+        return ""
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.settings.account_url and self.current_key())
+
+    async def replace_key(self, key: str) -> str | None:
+        async with self.lock:
+            try:
+                reply = await self.agent.call("license.replace_key", {"key": key})
+            except AgentValidationError:
+                return "validation_error"
+            except (AgentConnectionError, AgentTimeoutError):
+                return "unavailable"
+            except AgentError:
+                return "local_error"
+            refusal = replacement_refusal(reply)
+            if refusal is None:
+                self.checked_at = datetime.now(UTC)
+                self._schedule_check(self.checked_at, CHECK_INTERVAL.total_seconds())
+                self.publish()
+            return refusal
 
     def _schedule_check(self, now: datetime, delay: float) -> None:
         self.next_check_at = now + timedelta(seconds=delay)
@@ -208,11 +265,12 @@ class LicenseService:
 
     async def run(self, stop: asyncio.Event) -> None:
         # Persist the randomized first deadline before the first check, too.
-        scheduled = self.configured and not self.dev
-        if scheduled and self.next_check_monotonic is None:
-            self._schedule_check(datetime.now(UTC), random.uniform(0, DAY))
         while not stop.is_set():
-            if self.dev or self.configured or STATUS_FILE.parent.is_dir():
+            configured = self.configured
+            scheduled = configured and not self.dev
+            if scheduled and self.next_check_monotonic is None:
+                self._schedule_check(datetime.now(UTC), random.uniform(0, DAY))
+            if self.dev or configured or STATUS_FILE.parent.is_dir():
                 self.publish()
             if (
                 scheduled
