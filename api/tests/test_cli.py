@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from typer.testing import CliRunner, Result
 
 from lpanel import cli, db
+from lpanel.config import Settings
 from lpanel.environment import read_environment_file
 from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
@@ -1021,7 +1022,7 @@ def test_doctor_reports_broken_and_healthy_services(
 
     def portal(domain: str, path: str) -> str:
         assert domain == "account.example.test"
-        assert path in {"/", "/api/health"}
+        assert path in {"/terms", "/api/health"}
         if broken and path == "/api/health":
             raise ValueError("Portal returned HTTP 502.")
         return "Portal returned HTTP 200."
@@ -1329,6 +1330,38 @@ def test_doctor_distinguishes_manual_rollback_from_interrupted_updates(
     path.write_text("{unreadable")
     with pytest.raises(ValueError, match="unreadable"):
         doctor._update_status()
+
+
+@pytest.mark.parametrize("status", ["200 OK", "301 Moved Permanently"])
+def test_doctor_checks_portal_terms_through_nginx(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    requests: list[bytes] = []
+    response = (
+        f"HTTP/1.1 {status}\r\n"
+        "Location: https://author.example.test/\r\nContent-Length: 0\r\n\r\n"
+    ).encode("ascii")
+
+    @contextmanager
+    def tls(domain: str) -> Iterator[SimpleNamespace]:
+        assert domain == "account.example.test"
+        yield SimpleNamespace(
+            sendall=requests.append, makefile=lambda mode: BytesIO(response)
+        )
+
+    monkeypatch.setattr(doctor, "_origin_tls", tls)
+    settings = Settings(account_portal_domain="account.example.test")
+    probe = dict(doctor._checks(settings))["Account portal web"]
+    if status == "200 OK":
+        assert probe() == "Portal returned HTTP 200."
+    else:
+        with pytest.raises(ValueError, match="Portal returned HTTP 301"):
+            probe()
+    expected_request = (
+        b"GET /terms HTTP/1.1\r\n"
+        b"Host: account.example.test\r\nConnection: close\r\n\r\n"
+    )
+    assert requests == [expected_request]
 
 
 @pytest.mark.parametrize(

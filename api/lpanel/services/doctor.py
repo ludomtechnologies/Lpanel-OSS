@@ -279,7 +279,7 @@ def _certificate(domain: str) -> str:
     return f"Expires at {expiry}."
 
 
-def _account_portal(domain: str, path: Literal["/", "/api/health"]) -> str:
+def _account_portal(domain: str, path: Literal["/terms", "/api/health"]) -> str:
     name = domain_key(domain)
     with _origin_tls(name) as tls:
         tls.sendall(
@@ -384,7 +384,7 @@ def _checks(settings: Settings) -> Iterator[tuple[str, Callable[[], str]]]:
     if settings.account_portal_domain:
         yield (
             "Account portal web",
-            partial(_account_portal, settings.account_portal_domain, "/"),
+            partial(_account_portal, settings.account_portal_domain, "/terms"),
         )
         yield (
             "Account portal API",
