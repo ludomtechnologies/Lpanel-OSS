@@ -410,7 +410,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::command::test_support::FakeRunner;
+    use crate::{command::test_support::FakeRunner, fs_root::FsRoot};
 
     const FIXTURES: &str = include_str!("login_events/fixtures/journal.jsonl");
     const DOVECOT_FAILURES: &str = include_str!("login_events/fixtures/dovecot-failures.jsonl");
@@ -510,8 +510,12 @@ mod tests {
             output(&[(1, cutoff), (2, cutoff + 1)]),
             output(&[(1, cutoff), (2, cutoff + 1)]),
         ]));
-        let mut ops = crate::test_operations(Default::default());
-        ops.runner = runner.clone();
+        let root = tempfile::tempdir().unwrap();
+        let ops = Operations::new(
+            FsRoot::new(root.path()).unwrap(),
+            runner.clone(),
+            Default::default(),
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         let first = read_until(&ops, None, deadline, until).await.unwrap();
         assert_eq!(first["until_us"], json!(cutoff));
@@ -561,8 +565,12 @@ mod tests {
             stdout,
             stderr: Vec::new(),
         })]));
-        let mut ops = crate::test_operations(Default::default());
-        ops.runner = runner.clone();
+        let root = tempfile::tempdir().unwrap();
+        let ops = Operations::new(
+            FsRoot::new(root.path()).unwrap(),
+            runner.clone(),
+            Default::default(),
+        );
         let params = json!({"cursor": "s=0"});
         let result = read(
             &ops,

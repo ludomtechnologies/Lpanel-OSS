@@ -645,7 +645,8 @@ impl CommandRunner for MailRunner {
 }
 
 fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
-    let temp = tempfile::tempdir().unwrap();
+    // The Postfix admission socket includes the generation in its name.
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path();
     for directory in [
         "etc/postfix",

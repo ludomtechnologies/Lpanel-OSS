@@ -83,6 +83,8 @@ pub struct FsRoot {
     #[cfg(test)]
     test_backup_filesystem: Option<FilesystemId>,
     #[cfg(test)]
+    test_mount_usage: Option<MountUsage>,
+    #[cfg(test)]
     protected_directory_sync_failure: Arc<std::sync::Mutex<Option<&'static str>>>,
     #[cfg(test)]
     atomic_write_failure: Arc<std::sync::Mutex<Option<AtomicWriteStep>>>,
@@ -93,6 +95,9 @@ pub struct FsRoot {
     #[cfg(test)]
     transaction_write: Arc<std::sync::Mutex<Option<TransactionWriteHook>>>,
 }
+
+#[cfg(test)]
+type MountUsage = fn(&str) -> io::Result<[u64; 4]>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +226,8 @@ impl FsRoot {
             #[cfg(test)]
             test_backup_filesystem: None,
             #[cfg(test)]
+            test_mount_usage: None,
+            #[cfg(test)]
             protected_directory_sync_failure: Arc::default(),
             #[cfg(test)]
             atomic_write_failure: Arc::default(),
@@ -297,7 +304,17 @@ impl FsRoot {
         Ok((total, available))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_mount_usage(mut self, usage: MountUsage) -> Self {
+        self.test_mount_usage = Some(usage);
+        self
+    }
+
     pub(crate) fn mount_usage(&self, mount: &str) -> io::Result<[u64; 4]> {
+        #[cfg(test)]
+        if let Some(usage) = self.test_mount_usage {
+            return usage(mount);
+        }
         let stats = if mount == "/" {
             fstatvfs(self.root.as_ref())?
         } else {

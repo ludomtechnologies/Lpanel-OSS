@@ -505,7 +505,7 @@ async fn interrupted_deletion_retries_only_the_saved_pair() {
 async fn postgres_restore_fails_closed_before_running_a_command() {
     use std::io::Write;
 
-    let (root, fs) = prepare();
+    let (_root, fs) = prepare();
     let runner = Arc::new(FakeRunner::new([reply(0, "")]));
     let ops = Operations::new(fs.clone(), runner.clone(), RecoveryHealth::default());
     store(
@@ -544,18 +544,20 @@ async fn postgres_restore_fails_closed_before_running_a_command() {
     assert!(error.message.contains("requires a free-space reading"));
     assert!(runner.calls().is_empty());
 
-    for path in STORAGE_PATHS {
-        std::fs::create_dir_all(root.path().join(path.trim_start_matches('/'))).unwrap();
-    }
-    let oversized = dump();
-    oversized.set_len(1 << 45).unwrap(); // Sparse fixture, no writes to the cluster.
+    const CAPACITY: u64 = 2 << 30;
+    let ops_for_storage = |fs| Operations::new(fs, runner.clone(), RecoveryHealth::default());
+    let low_space = ops_for_storage(fs.clone().with_mount_usage(|path| match path {
+        path if STORAGE_PATHS.contains(&path) => Ok([CAPACITY, CAPACITY, 0, 0]),
+        TEMP_STORAGE_PATH => Ok([CAPACITY, 1, 0, 0]),
+        _ => panic!("unexpected mount: {path}"),
+    }));
     let error = restore(
-        &ops,
+        &low_space,
         "alice",
         &db,
         PASSWORD,
         agent_owner(),
-        oversized,
+        dump(),
         deadline(),
     )
     .await
@@ -567,8 +569,13 @@ async fn postgres_restore_fails_closed_before_running_a_command() {
     );
     assert!(runner.calls().is_empty());
 
+    let enough_space = ops_for_storage(fs.with_mount_usage(|path| match path {
+        path if STORAGE_PATHS.contains(&path) => Ok([CAPACITY, CAPACITY, 0, 0]),
+        TEMP_STORAGE_PATH => Err(io::ErrorKind::NotFound.into()),
+        _ => panic!("unexpected mount: {path}"),
+    }));
     restore(
-        &ops,
+        &enough_space,
         "alice",
         &db,
         PASSWORD,

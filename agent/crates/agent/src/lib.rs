@@ -135,10 +135,11 @@ async fn serve_with_accept<F: Future<Output = io::Result<UnixStream>>>(
     allowed_uid: u32,
     accept: impl FnMut() -> F,
 ) -> io::Result<()> {
+    let root = tempfile::tempdir()?;
     serve_with_context(
         allowed_uid,
         accept,
-        Arc::new(test_operations(RecoveryHealth::default())),
+        Arc::new(test_operations(&root, RecoveryHealth::default())),
     )
     .await
 }
@@ -214,7 +215,8 @@ async fn dispatch_with_recovery(
     deadline: Instant,
     recovery: &RecoveryHealth,
 ) -> Response {
-    dispatch_with_context(line, deadline, &test_operations(recovery.clone())).await
+    let root = tempfile::tempdir().unwrap();
+    dispatch_with_context(line, deadline, &test_operations(&root, recovery.clone())).await
 }
 
 fn parse_request(line: &[u8]) -> Result<Request, Response> {
@@ -340,12 +342,17 @@ async fn serve_connection_with_recovery(
     stream: UnixStream,
     recovery: RecoveryHealth,
 ) -> io::Result<()> {
-    serve_connection_with_context(stream, Arc::new(test_operations(recovery))).await
+    let root = tempfile::tempdir()?;
+    serve_connection_with_context(stream, Arc::new(test_operations(&root, recovery))).await
 }
 
 #[cfg(test)]
-fn test_operations(recovery: RecoveryHealth) -> Operations {
-    Operations::new(FsRoot::new("/").unwrap(), Arc::new(RealRunner), recovery)
+fn test_operations(root: &tempfile::TempDir, recovery: RecoveryHealth) -> Operations {
+    Operations::new(
+        FsRoot::new(root.path()).unwrap(),
+        Arc::new(command::test_support::FakeRunner::new([])),
+        recovery,
+    )
 }
 
 async fn serve_connection_with_context(

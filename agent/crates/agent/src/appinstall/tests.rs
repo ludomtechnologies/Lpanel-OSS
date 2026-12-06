@@ -5168,8 +5168,13 @@ async fn committed_cleanup_preserves_writes_through_a_displaced_directory_descri
     );
 
     let file = File::open(retained.join("late.txt")).unwrap();
-    let expected = (file.metadata().unwrap().blocks() + old.metadata().unwrap().blocks()) * 512;
-    symlink(fixture.at(DOCROOT), retained.join("live-link")).unwrap();
+    let link = retained.join("live-link");
+    symlink(fixture.at(DOCROOT), &link).unwrap();
+    // Both the directory and the link may use blocks on the backing filesystem.
+    let expected = (file.metadata().unwrap().blocks()
+        + old.metadata().unwrap().blocks()
+        + fs::symlink_metadata(&link).unwrap().blocks())
+        * 512;
     let deadline = Instant::now() + Duration::from_secs(5);
     let params = json!({"user": "alice"});
     let listed = super::retained(&fixture.ops, params.as_object().unwrap(), deadline, false)

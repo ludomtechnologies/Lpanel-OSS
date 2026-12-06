@@ -131,7 +131,8 @@ async fn postfix_status_detects_an_outage_behind_the_legacy_wrapper() {
 async fn system_health_reports_an_enabled_mail_admission_socket_that_stops_answering() {
     use tokio::{io::AsyncReadExt, net::UnixListener};
 
-    let root = tempfile::tempdir().unwrap();
+    // Keep the generation-specific Unix socket within the pathname limit.
+    let root = tempfile::tempdir_in("/tmp").unwrap();
     let ops = operations(&root, Arc::new(FakeRunner::new([])));
     let read_health =
         || async { request(&ops, "system.info", json!({})).await["result"]["health"].clone() };

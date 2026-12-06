@@ -194,7 +194,7 @@ pub(crate) async fn restore_files_with_stub_worker(fs: &FsRoot) {
             database: None,
             password: None,
         },
-        User::from_uid(geteuid()).unwrap().unwrap(),
+        owner(),
         deadline,
     )
     .await

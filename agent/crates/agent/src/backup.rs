@@ -311,6 +311,10 @@ pub(crate) async fn dispatch(
         let user = std::env::var("LPANEL_ALLOWED_USER").unwrap_or_else(|_| "lpanel".into());
         User::from_name(&user)
             .map_err(io::Error::other)?
+            .map(|user| Owner {
+                uid: user.uid.as_raw(),
+                gid: user.gid.as_raw(),
+            })
             .ok_or_else(|| io::Error::other("backup reader group does not exist"))
     };
     let result = match action {
@@ -325,7 +329,7 @@ pub(crate) async fn dispatch(
             let mut result = create(
                 ops,
                 input,
-                reader().map_err(storage_error)?.gid.as_raw(),
+                reader().map_err(storage_error)?.gid,
                 deadline,
                 archive_result,
             )
@@ -354,7 +358,7 @@ pub(crate) async fn dispatch(
             let fs = ops.fs.clone();
             blocking(move || {
                 time_left(deadline)?;
-                let store = Store::open(&fs, reader().map_err(storage_error)?.gid.as_raw())
+                let store = Store::open(&fs, reader().map_err(storage_error)?.gid)
                     .map_err(storage_error)?;
                 time_left(deadline)?;
                 store.delete(&key).map_err(storage_error)?;
@@ -769,7 +773,7 @@ fn append(
 async fn restore(
     ops: &Operations,
     input: BackupRestore<'_>,
-    reader: User,
+    reader: Owner,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
     let _lock = ops.lock_account_database(&input.user, deadline).await?;
@@ -790,7 +794,7 @@ async fn restore(
     let archive = input.archive.clone();
     let user = input.user.clone();
     let fs = ops.fs.clone();
-    let group = reader.gid.as_raw();
+    let group = reader.gid;
     let source = blocking(move || {
         time_left(deadline)?;
         if selected.is_none() {
@@ -841,19 +845,13 @@ async fn restore(
         .await?;
         // The staging login can allocate schema storage. Keep its client
         // separate from tenant processes so they cannot take its credential.
-        let command = as_account(
-            Owner {
-                uid: reader.uid.as_raw(),
-                gid: reader.gid.as_raw(),
-            },
-            deadline,
-        )?
-        .args([std::env::current_exe().map_err(storage_error)?])
-        .args(["backup-worker", "stage-database"])
-        .args([ops.mysql_provider.name()])
-        .args([client_socket(&ops.fs)?])
-        // FD 1 carries a read-only copy of the selected SQL to the worker.
-        .with_output_file(source);
+        let command = as_account(reader, deadline)?
+            .args([std::env::current_exe().map_err(storage_error)?])
+            .args(["backup-worker", "stage-database"])
+            .args([ops.mysql_provider.name()])
+            .args([client_socket(&ops.fs)?])
+            // FD 1 carries a read-only copy of the selected SQL to the worker.
+            .with_output_file(source);
         database::restore_backup_database(
             ops,
             db,

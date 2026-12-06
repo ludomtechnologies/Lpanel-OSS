@@ -6,18 +6,54 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    process::Command,
+    process::{Child, Command},
     time::{sleep, timeout},
 };
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+const SOCKET_ENV: &str = "LPANEL_TEST_AGENT_SOCKET";
 
-async fn connect() -> BufReader<UnixStream> {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agent.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    tokio::spawn(lpanel_agent::serve(listener, geteuid().as_raw()));
-    BufReader::new(UnixStream::connect(path).await.unwrap())
+#[tokio::test]
+async fn serve_socket_fixture() {
+    if let Some(path) = env::var_os(SOCKET_ENV) {
+        let listener = UnixListener::bind(path).unwrap();
+        lpanel_agent::serve(listener, geteuid().as_raw())
+            .await
+            .unwrap();
+    }
+}
+
+async fn connect(root: &tempfile::TempDir) -> (Child, BufReader<UnixStream>) {
+    let socket = root.path().join("agent.sock");
+    // Set the filesystem root and domains in a separate process so the real
+    // agent's background tasks only see fixture state.
+    let mut server = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "serve_socket_fixture"])
+        .env(SOCKET_ENV, &socket)
+        .env("LPANEL_ROOT", root.path())
+        .env("LPANEL_ADMIN_DOMAIN", "admin.example.net")
+        .env("LPANEL_PANEL_DOMAIN", "panel.example.net")
+        .env("LPANEL_MAIL_HOST", "mail.example.net")
+        .env("LPANEL_LANDING_DOMAIN", "example.net")
+        .env_remove("LPANEL_ACCOUNT_PORTAL_DOMAIN")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let stream = timeout(Duration::from_secs(5), async {
+        loop {
+            assert!(
+                server.try_wait().unwrap().is_none(),
+                "agent exited before accepting connections"
+            );
+            if let Ok(stream) = UnixStream::connect(&socket).await {
+                break stream;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (server, BufReader::new(stream))
 }
 
 async fn exchange(client: &mut BufReader<UnixStream>, request: &[u8], wait: Duration) -> Value {
@@ -44,21 +80,9 @@ async fn rebuild_request(client: &mut BufReader<UnixStream>, op: &str, params: V
 
 #[tokio::test]
 async fn many_account_rebuild_meets_the_socket_deadline() {
-    const SOCKET_ENV: &str = "LPANEL_REBUILD_TEST_SOCKET";
-    if let Some(path) = env::var_os(SOCKET_ENV) {
-        // Serve in a fresh process so the test can set the system domains and
-        // exercise the real configuration lock independently of other tests.
-        let listener = UnixListener::bind(path).unwrap();
-        lpanel_agent::serve(listener, geteuid().as_raw())
-            .await
-            .unwrap();
-        return;
-    }
-
     const ACCOUNTS: usize = 40_000;
     const CHUNK_SIZE: usize = 4_000;
     let root = tempfile::tempdir().unwrap();
-    let socket = root.path().join("agent.sock");
     let state_dir = root.path().join("var/lib/lpanel-agent");
     let records = state_dir.join("accounts");
     fs::create_dir_all(&records).unwrap();
@@ -92,33 +116,7 @@ async fn many_account_rebuild_meets_the_socket_deadline() {
     fs::write(&shadow_path, shadow).unwrap();
     fs::set_permissions(shadow_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let mut server = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "many_account_rebuild_meets_the_socket_deadline"])
-        .env(SOCKET_ENV, &socket)
-        .env("LPANEL_ROOT", root.path())
-        .env("LPANEL_ADMIN_DOMAIN", "admin.example.net")
-        .env("LPANEL_PANEL_DOMAIN", "panel.example.net")
-        .env("LPANEL_MAIL_HOST", "mail.example.net")
-        .env("LPANEL_LANDING_DOMAIN", "example.net")
-        .env_remove("LPANEL_ACCOUNT_PORTAL_DOMAIN")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let stream = timeout(Duration::from_secs(5), async {
-        loop {
-            assert!(
-                server.try_wait().unwrap().is_none(),
-                "agent exited before accepting connections"
-            );
-            if let Ok(stream) = UnixStream::connect(&socket).await {
-                break stream;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let mut client = BufReader::new(stream);
+    let (mut server, mut client) = connect(&root).await;
     let chunks = ACCOUNTS.div_ceil(CHUNK_SIZE);
     let session = rebuild_request(
         &mut client,
@@ -185,7 +183,8 @@ async fn many_account_rebuild_meets_the_socket_deadline() {
 
 #[tokio::test]
 async fn ping_and_invalid_requests() {
-    let mut client = connect().await;
+    let root = tempfile::tempdir().unwrap();
+    let (mut server, mut client) = connect(&root).await;
     let cases: &[(&[u8], Value, &str)] = &[
         (b"{\n", Value::Null, "validation"),
         (
@@ -233,11 +232,13 @@ async fn ping_and_invalid_requests() {
         reply,
         json!({"id": "ping", "ok": true, "result": {"pong": true}})
     );
+    server.kill().await.unwrap();
 }
 
 #[tokio::test]
 async fn enforces_line_limit_in_bytes() {
-    let mut client = connect().await;
+    let root = tempfile::tempdir().unwrap();
+    let (mut server, mut client) = connect(&root).await;
     let mut line = br#"{"id":"limit","op":"system.ping","params":{}}"#.to_vec();
     line.resize(MAX_LINE_BYTES, b' ');
     line.push(b'\n');
@@ -257,6 +258,7 @@ async fn enforces_line_limit_in_bytes() {
             .unwrap(),
         0,
     );
+    server.kill().await.unwrap();
 }
 
 #[test]
