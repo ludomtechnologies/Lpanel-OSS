@@ -142,6 +142,7 @@ Added in M12–M17:
   Verify the agent, API and installer suites on a clean Ubuntu 24.04 checkout as an unprivileged user. Keep privileged filesystem coverage in the agent workflow and verify the full suite as root.
   The beta.9 regression checks use fixture-local service, account and package state and verify Percona rollback under Bash 5.2.
   Both agent CI test runs annotate captured Rust panics. The agent regressions exercise PostgreSQL restore capacity, retained file accounting and socket traffic with isolated fixtures.
+  The API CI job annotates pytest failures, and its contention and concurrency tests check configured deadlines or synchronize on observed state.
 
 ## M1 — Agent foundation
 

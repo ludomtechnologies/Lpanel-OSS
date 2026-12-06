@@ -115,9 +115,12 @@ def test_remote_worker_rotates_accounts_and_bounds_a_stalled_transfer(
         len(SOURCE),
     )
     assert backups._next_upload(engine, after_account=2) == (1, ARCHIVE, len(SOURCE))
-    monkeypatch.setattr(backups, "REMOTE_TIMEOUT", 1.0)
 
     async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + advance)
         stalled = asyncio.Event()
         stopped = asyncio.Event()
         progressed = asyncio.Event()
@@ -151,7 +154,9 @@ def test_remote_worker_rotates_accounts_and_bounds_a_stalled_transfer(
             )
         )
         try:
-            await asyncio.wait_for(later.wait(), timeout=5)
+            await asyncio.wait_for(progressed.wait(), timeout=10)
+            advance = backups.REMOTE_TIMEOUT + 1
+            await asyncio.wait_for(later.wait(), timeout=10)
             with Session(engine) as db:
                 assert db.get_one(AccountBackup, ARCHIVE).remote_status == "failed"
                 assert (

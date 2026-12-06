@@ -44,6 +44,7 @@ from lpanel.services import (
     auth,
     client_budgets,
     databases,
+    hosted_config,
     jobs,
     phpmyadmin,
     plans,
@@ -3061,6 +3062,7 @@ def test_site_tools_settles_lost_removal_reply(
     app: FastAPI,
     fake_agent: FakeAgent,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     applied: bool,
     settle_by_rebuild: bool,
 ) -> None:
@@ -3089,7 +3091,8 @@ def test_site_tools_settles_lost_removal_reply(
                 protected_paths=["/private"],
             )
         )
-    app.state.agent = AgentClient(fake_agent.socket_path, timeout=0.25)
+    now = monotonic_ns()
+    monkeypatch.setattr(hosted_config, "monotonic_ns", lambda: now)
     path = f"{BASE}/sites/1/tools"
 
     def preview() -> None:
@@ -3104,6 +3107,7 @@ def test_site_tools_settles_lost_removal_reply(
             )
 
     async def exercise() -> None:
+        nonlocal now
         async with (
             fake_agent.serve(),
             AsyncClient(
@@ -3124,9 +3128,9 @@ def test_site_tools_settles_lost_removal_reply(
                     "credential_generation": None,
                 }
 
-            await asyncio.sleep(
-                0.3
-            )  # The abandoned dispatch can no longer overtake a read.
+            deadline = fake_agent.calls[-1]["params"]["dispatch_deadline_ns"]
+            assert isinstance(deadline, int)
+            now = deadline
             observed = removed if applied else initial
             fake_agent.queue_result(observed)
             if settle_by_rebuild:

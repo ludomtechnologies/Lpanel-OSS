@@ -3,14 +3,13 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import perf_counter
 
 import pytest
 from alembic import command
 from conftest import AgentCall, FakeAgent
 from httpx2 import ASGITransport, AsyncClient
 from pydantic import JsonValue
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, event, select
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
@@ -472,12 +471,14 @@ def test_connection_timeout_releases_site_reservations(
                 "validation", "site request dispatch deadline has passed"
             )
             fake_agent.queue_result({"docroot": "/home/tenant/web/site/public_html"})
-            async with fake_agent.serve():
-                assert (await client.post(SITES, json=SITE)).status_code == 422
-                assert (await client.get(SITES)).json() == []
-                assert (await client.post(SITES, json=SITE)).status_code == 504
-                assert (await client.get(SITES)).json() == []
-                created = await client.post(SITES, json={**SITE, "php_version": "8.4"})
+            async with fake_agent.serve(), browser(settings) as connected:
+                assert (await connected.post(SITES, json=SITE)).status_code == 422
+                assert (await connected.get(SITES)).json() == []
+                assert (await connected.post(SITES, json=SITE)).status_code == 504
+                assert (await connected.get(SITES)).json() == []
+                created = await connected.post(
+                    SITES, json={**SITE, "php_version": "8.4"}
+                )
                 assert created.status_code == 201, created.text
             path = f"{SITES}/{created.json()['id']}"
             assert (
@@ -677,10 +678,19 @@ def test_namespace_check_scales_to_thousands_of_aliases(
     with Session(engine) as db, write_transaction(db):
         account = db.get(Account, 1)
         assert account is not None
-        start = perf_counter()
+        statements: list[str] = []
+
+        @event.listens_for(db.connection(), "before_cursor_execute")
+        def record_statement(_connection, _cursor, statement, *_args) -> None:
+            statements.append(statement)
+
         sites._check_names(db, account.owner_user_id, "new.example", names, settings)
-        elapsed = perf_counter() - start
-        assert elapsed < 0.5, f"Namespace check under write lock took {elapsed:.3f}s"
+
+        # Look up the alias batch in the namespace index without loading stored
+        # alias arrays and comparing every old name against every new name.
+        assert len(statements) <= 8
+        assert any("FROM site_names" in statement for statement in statements)
+        assert all("sites.aliases" not in statement for statement in statements)
 
 
 def test_site_namespace_migration_indexes_live_and_pending_names(

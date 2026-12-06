@@ -96,7 +96,7 @@ def test_waits_for_agent_socket_on_startup(
     fake_agent.queue_result({"pong": True})
 
     async def exercise() -> None:
-        client = AgentClient(fake_agent.socket_path, timeout=2)
+        client = AgentClient(fake_agent.socket_path, timeout=10)
         async with asyncio.TaskGroup() as tasks:
             call = tasks.create_task(client.call("system.ping"))
             await asyncio.wait({call}, timeout=0.01)
@@ -109,12 +109,29 @@ def test_waits_for_agent_socket_on_startup(
     assert len(fake_agent.calls) == 1
 
 
-def test_startup_retries_preserve_mutation_reply_timeout(tmp_path: Path) -> None:
+def test_startup_retries_preserve_mutation_reply_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     socket_path = tmp_path / "agent.sock"
 
     async def exercise() -> None:
-        client = AgentClient(socket_path, timeout=1)
-        connection = asyncio.get_running_loop().create_future()
+        client = AgentClient(socket_path, timeout=60)
+        loop = asyncio.get_running_loop()
+        connection = loop.create_future()
+        real_time = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + advance)
+        attempted = asyncio.Event()
+        open_socket = asyncio.open_unix_connection
+
+        async def observe_connection(*args, **kwargs):
+            try:
+                return await open_socket(*args, **kwargs)
+            except FileNotFoundError:
+                attempted.set()
+                raise
+
+        monkeypatch.setattr(asyncio, "open_unix_connection", observe_connection)
 
         def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             connection.set_result((reader, writer))
@@ -123,14 +140,18 @@ def test_startup_retries_preserve_mutation_reply_timeout(tmp_path: Path) -> None
             call = tasks.create_task(
                 client.call("site.delete", {"domain": "example.com"})
             )
-            await asyncio.sleep(0.6)
+            await asyncio.wait_for(attempted.wait(), timeout=10)
+            advance += 40
             async with await asyncio.start_unix_server(accept, socket_path):
                 reader, writer = await connection
                 try:
                     request = json.loads(await reader.readline())
                     assert request["op"] == "site.delete"
-                    # Both delays fit individually, but together exceed the timeout.
-                    await asyncio.sleep(0.6)
+                    # The two phases fit their own budgets and exceed a shared one.
+                    advance += 40
+                    # Let overdue timers run before sending the response.
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
                     reply = {"id": request["id"], "ok": True, "result": None}
                     writer.write(json.dumps(reply).encode() + b"\n")
                     await writer.drain()
@@ -155,9 +176,9 @@ def test_times_out_waiting_for_reply_without_replaying(fake_agent: FakeAgent) ->
 
     async def exercise() -> None:
         async with fake_agent.serve():
-            client = AgentClient(fake_agent.socket_path, timeout=0.1)
+            client = AgentClient(fake_agent.socket_path)
             with pytest.raises(AgentTimeoutError) as error:
-                await client.call("site.delete")
+                await client.call("site.delete", response_timeout=0.1)
             assert not error.value.before_dispatch
             assert await client.call("system.ping") == {"pong": True}
 

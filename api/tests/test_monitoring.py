@@ -355,20 +355,28 @@ def test_probe_distinguishes_resolver_errors_from_http_timeout(
             raise socket.gaierror(dns_error, "DNS answer unavailable")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
 
-    async def stalled_http(*args):
-        await asyncio.Event().wait()
-
     monkeypatch.setattr(socket, "getaddrinfo", addresses)
-    monkeypatch.setattr(probes, "ADDRESS_TIMEOUT", 0.01)
-    http = AsyncMock(side_effect=stalled_http)
-    monkeypatch.setattr(probes, "_status_at", http)
-    result = asyncio.run(
-        probes.check_site(
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + advance)
+
+        async def stalled_http(*args):
+            nonlocal advance
+            advance = probes.PROBE_TIMEOUT + 1
+            await asyncio.Event().wait()
+
+        http = AsyncMock(side_effect=stalled_http)
+        monkeypatch.setattr(probes, "_status_at", http)
+        result = await probes.check_site(
             "site.example.test", True, ssl.create_default_context(), resolver, 1
         )
-    )
-    assert result.up is expected
-    assert http.await_count == (1 if dns_error is None else 0)
+        assert result.up is expected
+        assert http.await_count == (1 if dns_error is None else 0)
+
+    asyncio.run(check())
 
 
 def test_timed_out_dns_keeps_owner_capacity_until_native_lookup_exits(

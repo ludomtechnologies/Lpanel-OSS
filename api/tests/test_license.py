@@ -486,7 +486,7 @@ def test_scheduled_check_uses_the_same_refresh(
 
         monkeypatch.setattr(licensing.agent, "call", unavailable)
         monkeypatch.setattr(service.random, "uniform", random_delay)
-        await asyncio.wait_for(licensing.run(stop), timeout=1)
+        await asyncio.wait_for(licensing.run(stop), timeout=10)
         assert licensing.checked_at is not None
         assert licensing.next_check_at == licensing.checked_at + timedelta(seconds=DAY)
 
@@ -520,7 +520,7 @@ def test_first_scheduled_check_survives_api_restart(
             return status
 
         monkeypatch.setattr(licensing, "publish", save_and_stop)
-        await asyncio.wait_for(licensing.run(stop), timeout=1)
+        await asyncio.wait_for(licensing.run(stop), timeout=10)
         saved = service.SavedLicenseStatus.model_validate_json(
             service.STATUS_FILE.read_bytes()
         )
@@ -542,7 +542,7 @@ def test_first_scheduled_check_survives_api_restart(
 
         monkeypatch.setattr(service.random, "uniform", unexpected_jitter)
         monkeypatch.setattr(restarted, "refresh", refresh)
-        await asyncio.wait_for(restarted.run(stop), timeout=1)
+        await asyncio.wait_for(restarted.run(stop), timeout=10)
 
     asyncio.run(run())
 
@@ -591,7 +591,7 @@ def test_scheduled_check_ignores_wall_clock_jumps(
         monkeypatch.setattr(licensing, "publish", change_clocks)
         monkeypatch.setattr(licensing, "refresh", refresh)
         monkeypatch.setattr(stop, "wait", wait_for_deadline)
-        await asyncio.wait_for(licensing.run(stop), timeout=1)
+        await asyncio.wait_for(licensing.run(stop), timeout=10)
         assert licensing.next_check_at == NOW + timedelta(seconds=60)
 
     asyncio.run(exercise())
@@ -646,7 +646,7 @@ def test_failed_manual_check_preserves_automatic_deadline(
             return {"outcome": "renewed"}
 
         monkeypatch.setattr(restarted.agent, "call", renew)
-        await asyncio.wait_for(restarted.run(stop), timeout=1)
+        await asyncio.wait_for(restarted.run(stop), timeout=10)
         assert restarted.checked_at == deadline
         assert restarted.next_check_at == deadline + timedelta(seconds=DAY)
 

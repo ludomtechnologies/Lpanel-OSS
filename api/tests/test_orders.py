@@ -871,7 +871,7 @@ def test_signup_hashes_without_the_write_lock_and_rechecks_replaced_token(
         def hash(self, password: str) -> str:
             passwords.append(password)
             hashing.set()
-            assert release.wait(5)
+            assert release.wait(20)
             return hasher.hash(password)
 
     monkeypatch.setattr(auth, "password_hasher", RecordingHasher())
@@ -880,8 +880,8 @@ def test_signup_hashes_without_the_write_lock_and_rechecks_replaced_token(
         confirmation = asyncio.create_task(
             asyncio.to_thread(redeem, first, first_csrf, token)
         )
-        assert await asyncio.to_thread(hashing.wait, 5)
         try:
+            assert await asyncio.to_thread(hashing.wait, 5)
             replacement = await asyncio.wait_for(
                 asyncio.to_thread(
                     landing.post,
@@ -889,7 +889,7 @@ def test_signup_hashes_without_the_write_lock_and_rechecks_replaced_token(
                     json={**SIGNUP_DATA, "name": "Replacement"},
                     headers=signup_headers(landing),
                 ),
-                timeout=2,
+                timeout=10,
             )
             assert replacement.status_code == 202
         finally:

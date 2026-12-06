@@ -208,7 +208,7 @@ def test_authentication_mail_has_priority_over_signup_and_order_mail(
         "invite-0@example.test",
     ):
         assert process(settings, tmp_path / "mail.lock")
-        _, _, message = smtp.attempts.get(timeout=1)
+        _, _, message = smtp.attempts.get_nowait()
         assert message["To"] == expected
     assert "client managed by Hosting Co" in message.get_body(("plain",)).get_content()
 
@@ -852,7 +852,7 @@ def test_delivers_disk_quota_alert(
         )
 
     assert process(settings, tmp_path / "mailer.lock")
-    _, recipient, message = smtp.attempts.get(timeout=1)
+    _, recipient, message = smtp.attempts.get_nowait()
     assert recipient == "<operator@example.test>"
     for subtype in ("plain", "html"):
         body = message.get_body(preferencelist=(subtype,))

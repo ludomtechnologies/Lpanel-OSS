@@ -77,7 +77,7 @@ def test_job_outcome_is_retried_during_shutdown(
             stop.set()
             return {"finished": True}
 
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(10):
             await jobs.run_worker(
                 engine, db_path(settings.db_url), {"test.run": handler}, stop
             )

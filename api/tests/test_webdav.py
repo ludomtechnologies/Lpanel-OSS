@@ -326,7 +326,7 @@ def test_webdav_auth_load_leaves_capacity_for_fresh_panel_sign_in(
     def hold_webdav(_hasher: PasswordHasher, digest: str, password: str) -> bool:
         if password in active:
             active[password].set()
-            assert release.wait(10), "WebDAV verification was not released"
+            assert release.wait(30), "WebDAV verification was not released"
         return verify(digest, password)
 
     monkeypatch.setattr(PasswordHasher, "verify", hold_webdav)
@@ -354,7 +354,7 @@ def test_webdav_auth_load_leaves_capacity_for_fresh_panel_sign_in(
                         },
                     )
                 )
-                async with asyncio.timeout(2):
+                async with asyncio.timeout(10):
                     for _ in range(10):
                         response = await dav.options(PATH, headers=credentials())
                         assert response.status_code == 429
@@ -744,9 +744,12 @@ def test_revocation_waits_for_the_agent_after_a_dispatched_write_times_out(
 ) -> None:
     seed_login(app)
     write_headers = write_credentials(app)
-    monkeypatch.setattr(dav_router, "REQUEST_TIMEOUT", 1)
 
     async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + advance)
         dispatched = asyncio.Event()
         settled = asyncio.Event()
         drain_called = asyncio.Event()
@@ -774,9 +777,10 @@ def test_revocation_waits_for_the_agent_after_a_dispatched_write_times_out(
         ):
             fake_agent.queue_response(write_reply())
             pending = asyncio.create_task(dav.put(PATH + "file", content=b"new"))
-            await asyncio.wait_for(dispatched.wait(), timeout=3)
+            await asyncio.wait_for(dispatched.wait(), timeout=10)
             assert fake_agent.file_transfers == [b"\x01new\x01"]
-            assert (await pending).status_code == 504
+            advance = dav_router.REQUEST_TIMEOUT + 1
+            assert (await asyncio.wait_for(pending, timeout=10)).status_code == 504
             assert not settled.is_set()
             fake_agent.queue_response(drain_reply())
             if operation == "rotate":

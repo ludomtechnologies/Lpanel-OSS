@@ -705,7 +705,6 @@ def test_remote_timeout_kills_the_transfer_process(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(backups, "STORAGE_DIR", tmp_path)
-    monkeypatch.setattr(backups, "REMOTE_TIMEOUT", 0.2)
     file = tmp_path / backups.filename(1, ARCHIVE)
     file.write_bytes(b"test")
     file.chmod(0o640)
@@ -720,17 +719,33 @@ def test_remote_timeout_kills_the_transfer_process(
     create_subprocess = asyncio.create_subprocess_exec
     children = []
 
-    async def spawn(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
-        assert "fake" not in args
-        child = await create_subprocess(
-            sys.executable, "-c", "import time; time.sleep(60)", **kwargs
-        )
-        children.append(child)
-        return child
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + advance)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    with pytest.raises(TimeoutError):
-        asyncio.run(backups._upload(engine, selected, 1, ARCHIVE, 4))
+        async def spawn(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
+            assert "fake" not in args
+            child = await create_subprocess(
+                sys.executable, "-c", "import time; time.sleep(60)", **kwargs
+            )
+            children.append(child)
+            communicate = child.communicate
+
+            async def expire_transfer() -> tuple[bytes, bytes]:
+                nonlocal advance
+                advance = backups.REMOTE_TIMEOUT + 1
+                return await communicate()
+
+            monkeypatch.setattr(child, "communicate", expire_transfer)
+            return child
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        with pytest.raises(TimeoutError):
+            await backups._upload(engine, selected, 1, ARCHIVE, 4)
+
+    asyncio.run(exercise())
     assert len(children) == 1 and children[0].returncode == -9
 
 
@@ -1221,6 +1236,10 @@ def test_download_releases_slot_and_archive_on_disconnect_or_deadline(
     source = BytesIO(b"held by slow client")
 
     async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + advance)
         started = asyncio.Event()
         disconnect = asyncio.Event()
 
@@ -1233,9 +1252,6 @@ def test_download_releases_slot_and_archive_on_disconnect_or_deadline(
                 started.set()
                 await asyncio.Event().wait()
 
-        monkeypatch.setattr(
-            download_routes, "DOWNLOAD_TIMEOUT", 2 if disconnected else 0.05
-        )
         monkeypatch.setattr(backups, "open_archive", lambda *_args: source)
         response = download_routes.ArchiveDownload(
             1, ARCHIVE, len(source.getvalue()), limiter, 1
@@ -1243,7 +1259,7 @@ def test_download_releases_slot_and_archive_on_disconnect_or_deadline(
         task = asyncio.create_task(
             response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
         )
-        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(started.wait(), timeout=10)
         assert not source.closed
         with pytest.raises(backups.DownloadLimit) as busy, limiter.slot(1):
             pass
@@ -1253,10 +1269,16 @@ def test_download_releases_slot_and_archive_on_disconnect_or_deadline(
 
         if disconnected:
             disconnect.set()
-            await asyncio.wait_for(task, 1)
+        else:
+            advance = download_routes.DOWNLOAD_TIMEOUT + 1
+
+        done, _ = await asyncio.wait({task}, timeout=10)
+        assert task in done
+        if disconnected:
+            task.result()
         else:
             with pytest.raises(TimeoutError):
-                await task
+                task.result()
         assert source.closed
         with limiter.slot(1):
             pass

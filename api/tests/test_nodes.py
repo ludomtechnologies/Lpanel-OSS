@@ -3,11 +3,10 @@ import os
 import ssl
 import subprocess
 from base64 import b64encode, urlsafe_b64encode
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
 
 import pytest
 from conftest import AgentReply, FakeAgent
@@ -476,14 +475,26 @@ def test_node_join_returns_fast_503_during_database_write_contention(
             payload = {**JOIN_PAYLOAD, "token": issued.json()["token"]}
             fake_agent.queue_result(pki[1])
             engine = create_db_engine(settings.db_url)
+            busy_timeouts: list[int] = []
+
+            @event.listens_for(app.state.db, "before_cursor_execute")
+            def record_write_timeout(connection, _cursor, statement, *_args) -> None:
+                if statement == "BEGIN IMMEDIATE":
+                    raw_connection = connection.connection.driver_connection
+                    with closing(
+                        raw_connection.execute("PRAGMA busy_timeout")
+                    ) as cursor:
+                        busy_timeouts.append(cursor.fetchone()[0])
+
             with (
                 engine.connect().execution_options(sqlite_begin_immediate=True) as lock,
                 lock.begin(),
             ):
-                started = monotonic()
-                response = await client.post(PANEL_URL + JOIN, json=payload)
-                assert monotonic() - started < 1
+                response = await asyncio.wait_for(
+                    client.post(PANEL_URL + JOIN, json=payload), timeout=10
+                )
                 assert response.status_code == 503
+                assert busy_timeouts == [100]
                 assert [call["op"] for call in fake_agent.calls] == [
                     "pki.ca_pin",
                     "pki.sign_node_csr",

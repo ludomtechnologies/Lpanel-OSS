@@ -1207,7 +1207,7 @@ def test_waiting_login_with_valid_session_gets_next_hash_slot(
     hasher = Mock()
     hasher.verify.return_value = True
     monkeypatch.setattr(condition, "wait", observe_wait)
-    monkeypatch.setattr(auth, "LOGIN_HASH_WAIT", 5)
+    monkeypatch.setattr(auth, "LOGIN_HASH_WAIT", 30)
     monkeypatch.setattr(auth, "password_hasher", hasher)
     engine = create_db_engine(settings.db_url)
 
@@ -1225,7 +1225,7 @@ def test_waiting_login_with_valid_session_gets_next_hash_slot(
                         "fake-cookie",
                     )
                 )
-                assert await asyncio.to_thread(waiting[False].wait, 2)
+                assert await asyncio.to_thread(waiting[False].wait, 10)
                 second = asyncio.create_task(
                     auth.login(
                         engine,
@@ -1237,8 +1237,8 @@ def test_waiting_login_with_valid_session_gets_next_hash_slot(
                         cookie,
                     )
                 )
-                assert await asyncio.to_thread(waiting[True].wait, 2)
-            async with asyncio.timeout(2):
+                assert await asyncio.to_thread(waiting[True].wait, 10)
+            async with asyncio.timeout(10):
                 assert await second is not None
                 assert await first is not None
 

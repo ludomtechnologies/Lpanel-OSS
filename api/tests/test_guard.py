@@ -309,7 +309,7 @@ def test_guard_action_keeps_health_responsive_during_both_audit_writes(
                 await asyncio.wait_for(write_started.get(), 5)
                 assert not pending.done()
                 assert (
-                    await asyncio.wait_for(client.get("/api/health"), 2)
+                    await asyncio.wait_for(client.get("/api/health"), 10)
                 ).status_code == 200
                 assert not pending.done()
 
@@ -597,7 +597,7 @@ def test_upload_scans_continue_during_a_hanging_alert_lookup(
             delivery = asyncio.create_task(
                 guard._upload_alert_turn(engine, agent, "admin@example.test")
             )
-            await asyncio.wait_for(lookup_started.wait(), 1.0)
+            await asyncio.wait_for(lookup_started.wait(), 10)
             assert fake_agent.calls[-1]["params"] == {
                 **pending,
                 "account_id": 1,

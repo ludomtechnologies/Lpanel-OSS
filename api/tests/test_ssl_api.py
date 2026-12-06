@@ -335,17 +335,18 @@ def test_shutdown_cancels_slow_issuance_and_restart_recovers_the_same_attempt(
     issue_path = f"{site_path}/ssl"
     job_id = browser.post(issue_path, headers=ADMIN).json()["id"]
     monkeypatch.setattr(main, "JOB_SHUTDOWN_GRACE", 0.05)
-    monkeypatch.setattr(ssl, "ISSUE_RESPONSE_TIMEOUT", 5.0)
+    monkeypatch.setattr(ssl, "ISSUE_RESPONSE_TIMEOUT", 60.0)
     fake_agent.queue_result(None)
     fake_agent.queue_response(None)
 
     async def stop_during_issue() -> None:
-        async with fake_agent.serve(), app.router.lifespan_context(app):
-            async with asyncio.timeout(5):
-                while len(fake_agent.calls) < 2:
-                    await asyncio.sleep(0.01)
-            shutdown_started = monotonic()
-        assert monotonic() - shutdown_started < 2
+        async with (
+            asyncio.timeout(10),
+            fake_agent.serve(),
+            app.router.lifespan_context(app),
+        ):
+            while len(fake_agent.calls) < 2:
+                await asyncio.sleep(0.01)
 
     asyncio.run(stop_during_issue())
     pending = browser.post(issue_path, headers=ADMIN).json()

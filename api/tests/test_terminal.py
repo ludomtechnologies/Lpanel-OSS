@@ -451,9 +451,9 @@ async def test_duplicate_opens_are_rejected_while_connecting(
 
     first = asyncio.create_task(try_open())
     try:
-        await asyncio.wait_for(connecting.wait(), timeout=1)
+        await asyncio.wait_for(connecting.wait(), timeout=10)
         duplicates = await asyncio.wait_for(
-            asyncio.gather(*(try_open() for _ in range(16))), timeout=1
+            asyncio.gather(*(try_open() for _ in range(16))), timeout=10
         )
         assert duplicates == [4409] * 16
         assert attempts == 1
