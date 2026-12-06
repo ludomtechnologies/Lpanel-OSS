@@ -8,7 +8,7 @@ trap 'rm -rf -- "$fixture"' EXIT
 source <(sed -n '/^parse_smtp_relay()/,/^setup_postfix()/ { /^setup_postfix()/!p; }' "$ROOT/install.sh")
 die() { printf '%s\n' "$*" >&2; exit 1; }
 stat() {
-  [[ "$@" == "-c %u:%a -- $fixture/sasl" ]] || return 1
+  [[ $# -eq 4 && $1 == -c && $2 == '%u:%a' && $3 == -- && $4 == "$fixture/sasl" ]] || return 1
   printf '0:%s\n' "$(command stat -c '%a' -- "$fixture/sasl")"
 }
 ROLE=panel
@@ -24,6 +24,8 @@ apply_smtp_relay
 SMTP_RELAY_PASSWORD_FILE="$fixture/sasl"
 printf 'fixture-secret\n' >"$SMTP_RELAY_PASSWORD_FILE"
 chmod 0600 "$SMTP_RELAY_PASSWORD_FILE"
+# Read by the sourced apply_smtp_relay function.
+# shellcheck disable=SC2034
 SMTP_RELAY_USER=relay-login
 SMTP_RELAY='smtp.example.test'
 parse_smtp_relay
@@ -40,7 +42,17 @@ cat >"$PREFIX/current/venv/bin/lpanel" <<'STUB'
 STUB
 chmod +x "$PREFIX/current/venv/bin/lpanel"
 apply_smtp_relay
-if (SMTP_RELAY='host.example.test:0'; parse_smtp_relay) 2>/dev/null; then exit 1; fi
-if (ROLE=node; parse_smtp_relay) 2>/dev/null; then exit 1; fi
+if (
+  # Read by the sourced parse_smtp_relay function.
+  # shellcheck disable=SC2034
+  SMTP_RELAY='host.example.test:0'
+  parse_smtp_relay
+) 2>/dev/null; then exit 1; fi
+if (
+  # Read by the sourced parse_smtp_relay function.
+  # shellcheck disable=SC2034
+  ROLE=node
+  parse_smtp_relay
+) 2>/dev/null; then exit 1; fi
 chmod 0644 "$SMTP_RELAY_PASSWORD_FILE"
 if (parse_smtp_relay) 2>/dev/null; then exit 1; fi
