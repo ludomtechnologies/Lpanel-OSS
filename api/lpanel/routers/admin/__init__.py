@@ -15,6 +15,7 @@ from lpanel.routers.admin import (
     firewall,
     ftp,
     license,
+    mail_relay,
     monitoring,
     nodes,
     orders,
@@ -38,6 +39,12 @@ from lpanel.services.jobs import find_job
 router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)]
 )
+versioned_router = APIRouter(
+    prefix="/api/v1/admin", tags=["admin"], dependencies=[Depends(require_admin)]
+)
+versioned_router.include_router(mail_relay.router)
+versioned_router.include_router(license.versioned_router)
+
 router.include_router(accounts.router)
 router.include_router(dns.admin_router)
 router.include_router(apps.router)

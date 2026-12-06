@@ -36,6 +36,7 @@ _OPERATION_TIMEOUTS = {
     "php.install": 610.0,
     "waf.enable": 610.0,
     "php.remove": 610.0,
+    "mail.relay": 45.0,
     "mail.apply": 180.0,
     "mail.configure_spam": 610.0,
     "mail.reconcile": 180.0,

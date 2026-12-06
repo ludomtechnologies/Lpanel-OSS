@@ -153,6 +153,12 @@ To turn automatic updates off or switch channels, edit `LPANEL_AUTO_UPDATE` and 
 
 Maintainers: see [docs/RELEASING.md](docs/RELEASING.md) for how to publish a release and set up release signing.
 
+### Replace a license key
+
+In the account portal, regenerate the license key and copy the new value. In the panel, open **Admin → License → Replace key**, paste the new key, and confirm with your current administrator password. The panel activates the replacement for this server before saving it. The License page shows the resulting state and the new masked key. A portal refusal leaves the installed key and token in place.
+
+From a root terminal, run `lpanel license replace-key` and enter the key at the hidden prompt. To automate the operation, supply the key on standard input.
+
 ## Uninstall
 
 Run `sudo bash /opt/lpanel/current/uninstall.sh` to remove the panel services, installed release, panel nginx vhosts, and phpMyAdmin pool and temporary mount. Hosted PHP sites, databases, and `/var/lib/lpanel` are kept by default. The installer credentials remain at `/root/lpanel-credentials.txt`. The remaining nginx default rejects requests for unmatched domains.
@@ -215,3 +221,13 @@ its release.
 ## Development
 
 The panel is built with a Rust root agent (`agent/`), a Python/FastAPI API (`api/`) and a Vue + TypeScript frontend (`web/`). Coding agents and contributors should read [AGENTS.md](AGENTS.md) and [PLAN.md](PLAN.md).
+
+## Outbound email delivery
+
+In the admin panel, open **Settings → Email delivery** to use an authenticated SMTP relay for outgoing Postfix mail, including panel and co-hosted portal notifications. Mail hosting can be disabled. Enter the provider's SMTP host, username, and password. Port 587 uses STARTTLS and port 465 uses TLS from connection start. Leave the password blank when editing to keep the saved credential.
+
+If Postfix already has manually configured outbound settings, confirm adoption to replace those settings. Disabling the managed relay removes its credentials and returns Postfix to its remaining configuration. Use **Send test email** to see the queue ID and the delivery result reported by the mail log. A pending result means Postfix has yet to report a final observation within the test window.
+
+On the server, use `sudo lpanel mail relay show`, `sudo lpanel mail relay test --to admin@example.com`, or `sudo lpanel mail relay disable`. To configure it, run `sudo lpanel mail relay set --host smtp.example.com --port 587 --username relay-user --password-file /root/relay-password`. Use a root-owned 0600 file, or pass `--password-file -` to read from stdin. Add `--adopt-existing` to replace manually configured settings.
+
+For a panel install, supply `--smtp-relay smtp.example.com:587 --smtp-relay-user relay-user --smtp-relay-password-file /root/relay-password`. Providing these options adopts the current outbound settings. With IPv6 and a port, use brackets around the address.

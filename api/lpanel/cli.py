@@ -4,6 +4,7 @@ import json
 import os
 import pwd
 import socket
+import stat
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -14,7 +15,7 @@ from typing import Annotated
 import typer
 import uvicorn
 from alembic.util import CommandError
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from pydantic_settings import (
     BaseSettings,
     EnvSettingsSource,
@@ -28,13 +29,19 @@ from lpanel import db
 from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.environment import read_environment_file
-from lpanel.license.service import LicenseRestricted, LicenseService
+from lpanel.license.service import (
+    REPLACEMENT_MESSAGES,
+    LicenseRestricted,
+    LicenseService,
+    replacement_refusal,
+)
 from lpanel.main import create_app
 from lpanel.middleware import PMA_EXCHANGE_SOCKET
 from lpanel.services import (
     accounts,
     admin,
     databases,
+    mail_relay,
     mailer,
     orders,
     plans,
@@ -48,16 +55,21 @@ from lpanel.services import doctor as diagnostics
 from lpanel.services.admin import create_admin, reset_password
 from lpanel.services.hosted_config import HostedConfigConflict
 
-app = typer.Typer(help="Lpanel control panel commands.")
+app = typer.Typer(
+    help="Lpanel control panel commands.", pretty_exceptions_show_locals=False
+)
 db_app = typer.Typer(help="Manage panel schema and hosted databases.")
 admin_app = typer.Typer(help="Manage panel administrators.")
 plan_app = typer.Typer(help="Manage hosting plans.")
 account_app = typer.Typer(help="Manage hosting accounts.")
 site_app = typer.Typer(help="Manage hosted sites.")
 ssl_app = typer.Typer(help="Manage hosted-site certificates.")
-mail_app = typer.Typer(help="Check the panel mail relay.")
+mail_app = typer.Typer(help="Manage panel email delivery.")
+relay_app = typer.Typer(help="Manage Postfix outbound relay settings.")
+mail_app.add_typer(relay_app, name="relay")
 user_app = typer.Typer(help="Manage panel users.")
 order_app = typer.Typer(help="Review and decide hosting orders.")
+license_app = typer.Typer(help="Manage the panel license.")
 app.add_typer(db_app, name="db")
 app.add_typer(admin_app, name="admin")
 app.add_typer(plan_app, name="plan")
@@ -67,6 +79,7 @@ app.add_typer(ssl_app, name="ssl")
 app.add_typer(mail_app, name="mail")
 app.add_typer(user_app, name="user")
 app.add_typer(order_app, name="order")
+app.add_typer(license_app, name="license")
 
 ResourceId = Annotated[int, typer.Argument(min=1, max=2**63 - 1)]
 ReferenceId = Annotated[int, typer.Option(min=1, max=2**63 - 1)]
@@ -709,6 +722,105 @@ def order_reject(
     typer.echo(f"Order {order_id} rejected.")
 
 
+def _host_config_agent() -> AgentClient:
+    if os.geteuid() != 0:
+        raise _fail("Run this command as root.")
+    try:
+        return AgentClient(_read_command_settings().agent_socket)
+    except ValueError:
+        raise _fail("Could not load the panel configuration.") from None
+
+
+def _read_relay_password(path: str) -> SecretStr:
+    try:
+        if path == "-":
+            data = sys.stdin.buffer.read(514)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                attributes = os.fstat(source.fileno())
+                if (
+                    not stat.S_ISREG(attributes.st_mode)
+                    or stat.S_IMODE(attributes.st_mode) != 0o600
+                    or attributes.st_uid != 0
+                ):
+                    raise ValueError
+                data = source.read(514)
+        data = data.removesuffix(b"\n").removesuffix(b"\r")
+        if not 1 <= len(data) <= 512 or any(c in data for c in (b"\0", b"\r", b"\n")):
+            raise ValueError
+        return SecretStr(data.decode())
+    except (OSError, ValueError):
+        raise _fail(
+            "Read the SMTP password from stdin or a root-owned regular file with mode 0600."
+        ) from None
+
+
+@relay_app.command("show")
+def relay_show() -> None:
+    """Show outbound SMTP relay settings."""
+    try:
+        status = asyncio.run(mail_relay.show(_host_config_agent()))
+    except AgentError as exc:
+        raise _fail(exc.message) from None
+    typer.echo(status.model_dump_json())
+
+
+@relay_app.command("set")
+def relay_set(
+    host: Annotated[str, typer.Option()],
+    username: Annotated[str, typer.Option()],
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 587,
+    password_file: Annotated[
+        str | None, typer.Option(help="Root-owned 0600 file, or - for stdin.")
+    ] = None,
+    adopt_existing: Annotated[
+        bool, typer.Option(help="Replace unmanaged Postfix relay settings.")
+    ] = False,
+) -> None:
+    """Enable or update the relay. Omit the password file to keep its password."""
+    client = _host_config_agent()
+    password = (
+        _read_relay_password(password_file) if password_file is not None else None
+    )
+    try:
+        config = mail_relay.RelaySettings(
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            adopt_existing=adopt_existing,
+        )
+        status = asyncio.run(mail_relay.save(client, config))
+    except AgentError as exc:
+        raise _fail(exc.message) from None
+    except ValidationError:
+        raise _fail("Invalid SMTP relay settings.") from None
+    typer.echo(
+        f"SMTP relay enabled at {status.host}:{status.port} for {status.username}."
+    )
+
+
+@relay_app.command("disable")
+def relay_disable() -> None:
+    """Disable the managed outbound relay."""
+    try:
+        asyncio.run(mail_relay.disable(_host_config_agent()))
+    except AgentError as exc:
+        raise _fail(exc.message) from None
+    typer.echo("Managed SMTP relay disabled.")
+
+
+@relay_app.command("test")
+def relay_test(to: Annotated[str, typer.Option()]) -> None:
+    """Queue a test email and report the observed delivery status."""
+    try:
+        result = asyncio.run(mail_relay.test(_host_config_agent(), to))
+    except AgentError as exc:
+        raise _fail(exc.message) from None
+    typer.echo(result.model_dump_json())
+
+
 @mail_app.command("test")
 def mail_test(to: str = typer.Option(..., "--to")) -> None:
     """Send a diagnostic message through the configured SMTP relay."""
@@ -729,6 +841,31 @@ def mail_test(to: str = typer.Option(..., "--to")) -> None:
     except mailer.MailError as exc:
         raise _fail(f"Test email failed. {exc}") from None
     typer.echo("Test email accepted by the SMTP relay.")
+
+
+@license_app.command("replace-key")
+def replace_license_key() -> None:
+    """Activate a new key using a hidden prompt or standard input."""
+    client = _host_config_agent()
+    key = (
+        typer.prompt("New license key", hide_input=True)
+        if sys.stdin.isatty()
+        else sys.stdin.read(4097)
+    )
+    if not key.strip() or len(key) > 4096:
+        raise _fail("Supply the new license key through standard input.")
+    try:
+        result = asyncio.run(client.call("license.replace_key", {"key": key}))
+    except AgentError as exc:
+        raise _fail(
+            "The panel could not replace the license key."
+            if exc.code != "validation"
+            else REPLACEMENT_MESSAGES["validation_error"]
+        ) from None
+    refusal = replacement_refusal(result)
+    if refusal:
+        raise _fail(REPLACEMENT_MESSAGES[refusal])
+    typer.echo("License state: active")
 
 
 @app.command()

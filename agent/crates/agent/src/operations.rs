@@ -211,6 +211,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("update.apply", |ops, params, deadline| {
         Box::pin(ops.update_apply(params, deadline))
     }),
+    ("license.replace_key", |ops, params, deadline| {
+        Box::pin(license::replace_key(ops, params, deadline))
+    }),
     ("license.store_token", |ops, params, deadline| {
         Box::pin(license::store_token(ops, params, deadline))
     }),
@@ -606,6 +609,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("mail.tracking", |ops, params, deadline| {
         Box::pin(mail::tracking::read(ops, params, deadline))
     }),
+    ("mail.relay", |ops, params, deadline| {
+        Box::pin(mail::relay::dispatch(ops, params, deadline))
+    }),
     ("mail.queue", |ops, params, deadline| {
         Box::pin(mail::queue::dispatch(ops, params, deadline))
     }),
@@ -893,6 +899,11 @@ impl Operations {
         }
         let status = if errors.is_empty() { "ok" } else { "degraded" };
         info["health"] = json!({"status": status, "recovery_errors": errors});
+        if let Ok(config) = mail::relay::config(&self.fs)
+            && let Ok(relay) = mail::relay::parse_config(&config, false)
+        {
+            info["unmanaged_relayhost"] = json!(relay.unmanaged_relayhost);
+        }
         Ok(info)
     }
 

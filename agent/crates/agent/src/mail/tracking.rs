@@ -224,6 +224,18 @@ fn parse<'a>(entry: &'a JournalEntry, domain: &str, generation: u64) -> Option<D
         }
         fields = remaining;
     }
+    let (status, dsn) = delivery_status(fields)?;
+    Some(Delivery {
+        timestamp,
+        ownership_generation: generation,
+        queue_id,
+        recipient,
+        status,
+        dsn,
+    })
+}
+
+fn delivery_status(fields: &str) -> Option<(&str, &str)> {
     let (status_fields, _) = fields.strip_prefix("delay=")?.split_once(" (")?;
     let (_, status_fields) = status_fields.split_once(", dsn=")?;
     let (dsn, status) = status_fields.split_once(", status=")?;
@@ -244,14 +256,106 @@ fn parse<'a>(entry: &'a JournalEntry, domain: &str, generation: u64) -> Option<D
     {
         return None;
     }
-    Some(Delivery {
-        timestamp,
-        ownership_generation: generation,
-        queue_id,
-        recipient,
-        status,
-        dsn,
-    })
+    Some((status, dsn))
+}
+
+// A unique Message-ID links pickup/cleanup to an actual SMTP delivery, with
+// journald's trusted executable/unit and boot/monotonic fields binding the ID.
+pub(super) async fn relay_delivery(
+    ops: &Operations,
+    message_id: &str,
+    to: &str,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let marker = format!(": message-id=<{message_id}>");
+    let pattern = format!("{}$", marker.replace('.', "\\."));
+    let mut queued: Option<(String, String, u64)> = None;
+    while Instant::now() < deadline {
+        if queued.is_none()
+            && let Ok((logs, _)) = journal_query(
+                ops,
+                Some("1 minute ago"),
+                &pattern,
+                &CLEANUP_EXECUTABLES,
+                deadline,
+            )
+            .await
+        {
+            queued = journal_entries(&logs).find_map(|entry| {
+                if !POSTFIX_UNITS.contains(&entry.unit.as_str())
+                    || !CLEANUP_EXECUTABLES.contains(&entry.executable.as_str())
+                    || !entry.identifier.ends_with("/cleanup")
+                {
+                    return None;
+                }
+                let id = entry.message.strip_suffix(&marker)?;
+                validate::valid_postfix_id(id).then_some((
+                    id.to_owned(),
+                    entry.boot,
+                    entry.monotonic.parse().ok()?,
+                ))
+            });
+        }
+        if let Some((id, boot, queued_at)) = &queued {
+            let pattern = format!("^{id}: to=<");
+            if let Ok((logs, _)) = journal_query(
+                ops,
+                Some("1 minute ago"),
+                &pattern,
+                &DELIVERY_EXECUTABLES,
+                deadline,
+            )
+            .await
+                && let Some((status, dsn, description)) = journal_entries(&logs).find_map(|entry| {
+                    if &entry.boot != boot || entry.monotonic.parse::<u64>().ok()? < *queued_at {
+                        return None;
+                    }
+                    relay_outcome(&entry, id, to)
+                })
+            {
+                return Ok(
+                    json!({"queue_id": id, "status": status, "dsn": format!("{dsn} {description}")}),
+                );
+            }
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(500))).await;
+    }
+    Ok(json!({"queue_id": queued.map(|(id, _, _)| id), "status": "pending", "dsn": null}))
+}
+
+fn relay_outcome(
+    entry: &JournalEntry,
+    id: &str,
+    to: &str,
+) -> Option<(&'static str, String, &'static str)> {
+    if !POSTFIX_UNITS.contains(&entry.unit.as_str())
+        || !DELIVERY_EXECUTABLES.contains(&entry.executable.as_str())
+    {
+        return None;
+    }
+    let (reported_id, fields) = entry.message.split_once(": to=<")?;
+    let (recipient, fields) = fields.split_once(">, ")?;
+    if reported_id != id || !recipient.eq_ignore_ascii_case(to) {
+        return None;
+    }
+    let (_, delay) = fields.split_once(", delay=")?;
+    let fields = &fields[fields.len() - delay.len() - "delay=".len()..];
+    let (status, dsn) = delivery_status(fields)?;
+    // Remote SMTP replies are arbitrary and can echo authentication data.
+    // Expose the structured DSN and use fixed descriptions for reply details.
+    let reply = delay.split_once(" (").map_or("", |(_, reply)| reply);
+    let lower = reply.to_ascii_lowercase();
+    let (status, description) = match status {
+        "sent" => ("sent", "Accepted by the next mail server"),
+        "deferred" if lower.contains("authenticat") => ("deferred", "SMTP authentication failed"),
+        "deferred" if lower.contains("tls") => ("deferred", "TLS negotiation failed"),
+        "deferred" if lower.contains("timed out") => ("deferred", "Connection timed out"),
+        "deferred" if lower.contains("connection refused") => ("deferred", "Connection refused"),
+        "deferred" => ("deferred", "Delivery deferred"),
+        "bounced" => ("bounced", "Delivery rejected"),
+        _ => return None,
+    };
+    Some((status, dsn.into(), description))
 }
 
 fn journal_entries(bytes: &[u8]) -> impl Iterator<Item = JournalEntry> + '_ {
@@ -363,7 +467,7 @@ pub(crate) async fn read(
 
 async fn journal_query(
     ops: &Operations,
-    display_window: bool,
+    since: Option<&str>,
     pattern: &str,
     executables: &[&str],
     deadline: Instant,
@@ -383,8 +487,8 @@ async fn journal_query(
             "--case-sensitive=no",
             &format!("--grep={pattern}"),
         ]);
-    if display_window {
-        command = command.args(["--since=7 days ago"]);
+    if let Some(since) = since {
+        command = command.args([format!("--since={since}")]);
     }
     // AND the trusted unit and executable fields before grep and the
     // output limit. journalctl ORs the values of each repeated field.
@@ -423,7 +527,7 @@ async fn read_history(
     };
     let (logs, capped) = journal_query(
         ops,
-        true,
+        Some("7 days ago"),
         &format!(
             "^[A-Za-z0-9]+: to=<[^<>[:space:]]+@{}>, ",
             input.domain.replace('.', "[.]")
@@ -458,7 +562,7 @@ async fn read_history(
     // repeated "(queue active)" records cannot establish ownership.
     let (cleanup, capped) = journal_query(
         ops,
-        false,
+        None,
         &format!("^({}): message-id=", ids.join("|")),
         &CLEANUP_EXECUTABLES,
         deadline,
@@ -504,6 +608,25 @@ mod tests {
             })
             .collect();
         confirmed_history(&deliveries, cleanup, generation, false)
+    }
+
+    #[test]
+    fn test_delivery_status_does_not_disclose_remote_reply_credentials() {
+        let event = JournalEntry {
+            unit: "postfix@-.service".into(),
+            executable: "/usr/lib/postfix/sbin/smtp".into(),
+            identifier: "postfix/smtp".into(),
+            boot: "boot".into(),
+            monotonic: "10".into(),
+            micros: "10".into(),
+            message: "ABC123: to=<owner@example.com>, relay=smtp.example.com, delay=1, delays=0/0/1/0, dsn=4.7.0, status=deferred (Authentication failed: user:secret)".into(),
+        };
+        assert_eq!(
+            relay_outcome(&event, "ABC123", "owner@example.com"),
+            Some(("deferred", "4.7.0".into(), "SMTP authentication failed"))
+        );
+        assert_eq!(relay_outcome(&event, "OTHER1", "owner@example.com"), None);
+        assert_eq!(relay_outcome(&event, "ABC123", "other@example.com"), None);
     }
 
     #[test]

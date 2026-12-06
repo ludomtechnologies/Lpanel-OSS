@@ -49,6 +49,7 @@ use crate::{
 
 mod app_tree;
 mod mail;
+pub(crate) mod outbound_relay;
 pub(crate) use app_tree::AppTree;
 pub(crate) mod php_host;
 pub use mail::recover_mail_on_start;
@@ -3782,6 +3783,13 @@ async fn recover_inner(
         if path == Path::new(crate::mail::SPAM_INSTALL_JOURNAL)
             || path == Path::new(crate::modsecurity::JOURNAL)
         {
+            continue;
+        }
+        if path == Path::new(outbound_relay::JOURNAL) {
+            if let Err(error) = outbound_relay::recover_locked(fs, runner).await {
+                record_service_error(report, "outbound SMTP relay", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
             continue;
         }
         if path == Path::new(mail::JOURNAL) {

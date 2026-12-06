@@ -1,4 +1,5 @@
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 _LINE = re.compile(r"[^\r\n]*")
@@ -54,7 +55,16 @@ def _read_value(text: str, start: int) -> tuple[str, int]:
 def read_environment_file(path: Path) -> dict[str, str]:
     """Read systemd EnvironmentFile assignments without shell expansion."""
     # Read bytes so CR inside a quoted value survives unchanged.
-    text = path.read_bytes().decode("utf-8")
+    return {
+        key: value
+        for key, value, _, _ in environment_assignments(
+            path.read_bytes().decode("utf-8")
+        )
+    }
+
+
+def environment_assignments(text: str) -> Iterator[tuple[str, str, int, int]]:
+    """Yield names, values and the source span of each complete assignment."""
     if any(
         char in "\0\ufeff"
         or 0xFDD0 <= ord(char) <= 0xFDEF
@@ -63,9 +73,9 @@ def read_environment_file(path: Path) -> dict[str, str]:
     ):
         raise ValueError("Invalid character in EnvironmentFile")
 
-    variables: dict[str, str] = {}
     index = 0
     while index < len(text):
+        start = index
         line_match = _LINE.match(text, index)
         assert line_match is not None
         line = line_match.group().lstrip(" \t")
@@ -81,5 +91,7 @@ def read_environment_file(path: Path) -> dict[str, str]:
         key = key.rstrip(" \t")
         if _NAME.fullmatch(key) is None:
             raise ValueError("Invalid EnvironmentFile variable name")
-        variables[key], index = _read_value(text, line_match.end() - len(rest))
-    return variables
+        value, index = _read_value(text, line_match.end() - len(rest))
+        if text[index - 1 : index + 1] == "\r\n":
+            index += 1
+        yield key, value, start, index

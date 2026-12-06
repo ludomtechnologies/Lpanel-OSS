@@ -12,6 +12,7 @@ import { adminRoutes } from '../src/admin/routes'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
 import BackupsView from '../src/admin/views/BackupsView.vue'
 import DirectoryView from '../src/admin/views/DirectoryView.vue'
+import EmailDeliverySettings from '../src/admin/views/EmailDeliverySettings.vue'
 import OrdersView from '../src/admin/views/OrdersView.vue'
 import PlansView from '../src/admin/views/PlansView.vue'
 import ResellersView from '../src/admin/views/ResellersView.vue'
@@ -268,6 +269,17 @@ test('admin settings guard stale saves and the license view follows the current 
         return Response.json({ key })
       case '/api/auth/csrf':
         return Response.json({ csrf_token: 'admin-token' })
+      case '/api/v1/admin/license/replace': {
+        expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+        const body: AdminSchema['LicenseReplacement'] = await request.json()
+        expect(body.current_password).toBe('admin-secret')
+        if (body.key === 'refused-key') {
+          return Response.json({ code: 'unknown_key', message: 'The account portal does not recognize the license key.' }, { status: 404 })
+        }
+        expect(body.key).toBe('replacement-key')
+        Object.assign(license, { state: 'active', masked_key: 'LPK-•••••-•••••-•••••-NEW01' })
+        return Response.json(license)
+      }
       case '/api/admin/license/check':
         Object.assign(license, { state: 'active', message: 'The license is active.' })
         return Response.json(license)
@@ -355,6 +367,75 @@ test('admin settings guard stale saves and the license view follows the current 
   await vi.waitFor(() => expect(root.content).toContain('The license is active.'))
   expect(root.findAll('aside').filter(node => node.content.includes('License grace.'))).toHaveLength(0)
   expect(root.content).not.toContain('License status refresh failed.')
+
+  root.button('Replace key').click()
+  await nextTick()
+  const replaceForm = root.findAll('dialog')[0]?.findAll('form')[0]
+  if (!replaceForm) throw new Error('Missing license replacement form')
+  const [newKey, currentPassword] = replaceForm.findAll('input')
+  expect([newKey.props.type, currentPassword.props.type]).toEqual(['password', 'password'])
+  const replaceSubmit = replaceForm.props.onSubmit as (event: Event) => void
+  for (const candidate of ['refused-key', 'replacement-key']) {
+    newKey.value = candidate
+    currentPassword.value = 'admin-secret'
+    newKey.dispatchEvent(new Event('input'))
+    currentPassword.dispatchEvent(new Event('input'))
+    replaceSubmit(new Event('submit', { cancelable: true }))
+    await vi.waitFor(() => expect(root.content).toContain(candidate === 'refused-key'
+      ? 'The account portal does not recognize the license key.'
+      : 'LPK-•••••-•••••-•••••-NEW01'))
+    expect(root.content).not.toContain(candidate)
+  }
+  expect(root.findAll('dialog')).toHaveLength(0)
+})
+
+test('Email delivery confirms adoption, keeps the saved password, and reports the queue result', async () => {
+  const relay: AdminSchema['RelayView'] = {
+    host: 'smtp.example.test', port: 587, username: 'relay-user',
+    password_set: true, enabled: true, unmanaged_relay_detected: true,
+  }
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case '/api/v1/admin/mail/relay':
+        if (request.method === 'PUT') {
+          expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+          expect(await request.json()).toMatchObject({ password: null, adopt_existing: true })
+          relay.unmanaged_relay_detected = false
+        }
+        return Response.json(relay)
+      case '/api/v1/admin/mail/relay/test':
+        expect(await request.json()).toEqual({ to: 'owner@example.test' })
+        return Response.json({ queue_id: '6F09760102', status: 'deferred', dsn: '4.7.0 SMTP authentication failed' })
+      default: throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  const app = renderer.createApp(EmailDeliverySettings)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('Leave empty to keep'))
+  expect(root.button('Save relay').props.disabled).toBe(true)
+  const adopt = root.findAll('input').find((node) => node.props.type === 'checkbox')
+  if (!adopt) throw new Error('Missing adoption confirmation')
+  Object.assign(adopt, { checked: true })
+  adopt.dispatchEvent(new Event('change'))
+  await nextTick()
+  expect(root.button('Save relay').props.disabled).toBe(false)
+  const [save, test] = root.findAll('form')
+  const saveRelay = save.props.onSubmit as (event: Event) => void
+  saveRelay(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(root.content).not.toContain('Replace existing Postfix relay settings'))
+  const recipient = test.findAll('input')[0]
+  recipient.value = 'owner@example.test'
+  recipient.dispatchEvent(new Event('input'))
+  const sendTest = test.props.onSubmit as (event: Event) => void
+  sendTest(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(root.content).toContain('Queue ID 6F09760102.'))
+  expect(root.content).toContain('4.7.0 SMTP authentication failed')
 })
 
 const starter: AdminSchema['AdminPlanView'] = {

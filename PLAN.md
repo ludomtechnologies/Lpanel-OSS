@@ -773,6 +773,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 
 ## Follow-ups
 
+- [x] **Follow-up SMTP relay (resolved)** — Manage the host-wide Postfix outbound relay from Admin Settings, the CLI, and installation, with verified apply and rollback.
+- [x] **Follow-up license replacement (resolved)** — Activate a regenerated key in the admin panel or CLI and publish it without restarting the API or agent.
+
 - R1.3 P2 — Publish and verify Lpanel DNS for new parked domains before requesting a TLS certificate (resolved in MR2 fix batch).
 - R1.3 P2 — Reuse the installed certificate when removing aliases or parked domains (resolved in MR2 fix batch).
 - R1.3 P3 — Return temporary redirects for parked domains and include them in account backups (resolved in MR2 fix batch).

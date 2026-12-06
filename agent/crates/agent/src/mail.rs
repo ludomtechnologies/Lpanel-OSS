@@ -26,6 +26,7 @@ use crate::{
 };
 
 pub(crate) mod queue;
+pub(crate) mod relay;
 mod render;
 pub(crate) mod spam;
 mod storage;

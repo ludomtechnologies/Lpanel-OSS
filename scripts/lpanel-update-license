@@ -21,7 +21,9 @@ lock_update_license() {
 }
 
 license_allows_update() {
-  local state
+  local state pending="$AGENT_STATE/license/replace.json"
+  # Finish agent recovery before authorizing a switch on an interrupted publication.
+  [[ ! -e "$pending" && ! -L "$pending" ]] || return 1
   state="$(license_decision "$1" "${LPANEL_LICENSE_TOKEN_FILE:-$ETC/license.token}" \
     "${2:-$PREFIX/current}/packaging/license-keys" "$ETC/license-status.json")" || return 1
   [[ "$state" == active || "$state" == grace ]]

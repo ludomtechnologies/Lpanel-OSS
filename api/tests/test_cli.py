@@ -1566,3 +1566,53 @@ def test_root_cli_drops_privileges_before_db_or_app_setup(
         ("umask", 0o077),
         ("app" if command == ("serve",) else "db", "sqlite:///panel.db"),
     ]
+
+
+def test_host_configuration_cli_passes_secrets_through_input_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    class Agent:
+        async def call(self, op: str, params: dict[str, object]) -> dict[str, object]:
+            calls.append((op, params))
+            if op == "license.replace_key":
+                return {"outcome": "replaced", "state": "active"}
+            return {
+                "enabled": True,
+                "username": "relay",
+                "host": "smtp.example.test",
+                "port": 587,
+                "unmanaged_relay_detected": False,
+                "password_set": True,
+            }
+
+    monkeypatch.setattr(cli, "_host_config_agent", Agent)
+    secret = "test-smtp-password"
+    args = [
+        "mail",
+        "relay",
+        "set",
+        "--host",
+        "smtp.example.test",
+        "--username",
+        "relay",
+        "--password-file",
+    ]
+    result = runner.invoke(cli.app, [*args, "-"], input=secret + "\n")
+    assert result.exit_code == 0 and secret not in result.output
+    assert calls[-1][1]["password"] == secret
+
+    unsafe_file = tmp_path / "unsafe"
+    unsafe_file.write_text(secret)
+    unsafe_file.chmod(0o644)
+    result = runner.invoke(cli.app, [*args, str(unsafe_file)])
+    assert result.exit_code == 1 and secret not in result.output
+    assert len(calls) == 1
+
+    key = "LPK-01234-56789-ABCDE-FGHJS"
+    result = runner.invoke(cli.app, ["license", "replace-key"], input=key + "\n")
+    assert (
+        result.exit_code == 0 and "active" in result.output and key not in result.output
+    )
+    assert calls[-1] == ("license.replace_key", {"key": key + "\n"})

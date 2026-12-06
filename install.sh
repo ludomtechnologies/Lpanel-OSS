@@ -72,6 +72,11 @@ Panel server options:
                             MySQL-compatible server for a fresh panel (default: mariadb)
   --admin-domain DOMAIN     Admin panel domain, for you and your staff (e.g. admin.example.com)
   --panel-domain DOMAIN     Client panel domain, where your hosting clients log in (e.g. panel.example.com)
+  --smtp-relay HOST[:PORT]  Configure Postfix outbound relay (default port 587; bracket IPv6 with a port)
+  --smtp-relay-user USER    Relay username (required with --smtp-relay)
+  --smtp-relay-password-file FILE
+                            Root-owned 0600 password file (required with --smtp-relay)
+                            Relay flags replace unmanaged Postfix relay settings.
   --mail-host HOST          Mail server host for SMTP (e.g. mail.example.com)
   --landing-domain DOMAIN   Landing page domain for plans/packages (e.g. example.com)
   --admin-email EMAIL       Admin email (optional; used for the admin account and Let's Encrypt)
@@ -130,6 +135,8 @@ NODE_BIND_ADDRESS=""
 PANEL_IP=""; INSECURE_TLS=0
 LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_TYPES=""
 MYSQL_PROVIDER=""
+SMTP_RELAY=""; SMTP_RELAY_USER=""; SMTP_RELAY_PASSWORD_FILE=""
+SMTP_RELAY_HOST=""; SMTP_RELAY_PORT=587
 ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
 ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
 ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
@@ -179,6 +186,14 @@ while [[ $# -gt 0 ]]; do
     --signing-key)    SIGNING_KEY_FILE="${2:-}"; shift 2 ;;
     --author-email)   AUTHOR_EMAIL="${2:-}"; shift 2 ;;
     --account-repo)   ACCOUNT_REPO="${2:-}"; shift 2 ;;
+    --smtp-relay|--smtp-relay-user|--smtp-relay-password-file)
+      [[ -n "${2:-}" && "$2" != --* ]] || die "$1 requires a value"
+      case "$1" in
+        --smtp-relay) SMTP_RELAY="$2" ;;
+        --smtp-relay-user) SMTP_RELAY_USER="$2" ;;
+        --smtp-relay-password-file) SMTP_RELAY_PASSWORD_FILE="$2" ;;
+      esac
+      shift 2 ;;
     --mail-host)      MAIL_HOST="${2:-}"; shift 2 ;;
     --landing-domain) LANDING_DOMAIN="${2:-}"; shift 2 ;;
     --admin-email)    ADMIN_EMAIL="${2:-}"; shift 2 ;;
@@ -783,6 +798,10 @@ print_summary_and_confirm() {
   printf '  Admin Panel          https://%s\n' "$ADMIN_DOMAIN"
   printf '  Client Panel         https://%s\n' "$PANEL_DOMAIN"
   printf '  Mail Server Host     %s\n' "$MAIL_HOST"
+  if [[ -n "$SMTP_RELAY_HOST" ]]; then
+    printf '  Outbound SMTP relay  [%s]:%s (user %s, adopts existing settings)\n' \
+      "$SMTP_RELAY_HOST" "$SMTP_RELAY_PORT" "$SMTP_RELAY_USER"
+  fi
   printf '  Landing Page Domain  %s\n' "$LANDING_DOMAIN"
   [[ -n "$ADMIN_EMAIL" ]] && printf '  Admin email          %s\n' "$ADMIN_EMAIL"
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
@@ -1402,7 +1421,7 @@ install_packages() {
     ca-certificates curl jq tar gzip unzip coreutils acl sqlite3 ssl-cert python3 git
     nginx libnginx-mod-http-lua certbot gpgv nftables
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
-    postfix
+    postfix libsasl2-modules
   )
   [[ -n "$CLOUDFLARE_TOKEN" ]] && pkgs+=(python3-certbot-dns-cloudflare)
   apt-get update -qq
@@ -1805,6 +1824,38 @@ CREATE TABLE IF NOT EXISTS lpanel_internal.phpmyadmin_logins (
   INDEX (expires_at)
 ) ENGINE=InnoDB;
 SQL
+}
+
+parse_smtp_relay() {
+  [[ -n "$SMTP_RELAY$SMTP_RELAY_USER$SMTP_RELAY_PASSWORD_FILE" ]] || return 0
+  [[ "$ROLE" == panel ]] || die "SMTP relay options are only available on panel servers"
+  [[ -n "$SMTP_RELAY" && -n "$SMTP_RELAY_USER" && -n "$SMTP_RELAY_PASSWORD_FILE" ]] ||
+    die "provide --smtp-relay, --smtp-relay-user and --smtp-relay-password-file together"
+  [[ "$SMTP_RELAY_PASSWORD_FILE" != - && -f "$SMTP_RELAY_PASSWORD_FILE" &&
+     ! -L "$SMTP_RELAY_PASSWORD_FILE" && "$(stat -c '%u:%a' -- "$SMTP_RELAY_PASSWORD_FILE")" == 0:600 ]] ||
+    die "the SMTP relay password file must be a root-owned regular file with mode 0600"
+  local endpoint='^\[([^]]+)\](:([0-9]{1,5}))?$'
+  if [[ "$SMTP_RELAY" =~ $endpoint ]]; then
+    SMTP_RELAY_HOST="${BASH_REMATCH[1]}"
+    SMTP_RELAY_PORT="${BASH_REMATCH[3]:-587}"
+  elif [[ "$SMTP_RELAY" =~ ^([^:]+):([0-9]{1,5})$ ]]; then
+    SMTP_RELAY_HOST="${BASH_REMATCH[1]}"
+    SMTP_RELAY_PORT="${BASH_REMATCH[2]}"
+  else
+    SMTP_RELAY_HOST="$SMTP_RELAY"
+  fi
+  [[ "$SMTP_RELAY_HOST" =~ ^[a-zA-Z0-9.:_-]+$ && ! "$SMTP_RELAY_USER" =~ [[:space:][:cntrl:]:] ]] ||
+    die "invalid SMTP relay host or username"
+  SMTP_RELAY_PORT=$((10#$SMTP_RELAY_PORT))
+  (( SMTP_RELAY_PORT >= 1 && SMTP_RELAY_PORT <= 65535 )) ||
+    die "the SMTP relay port must be between 1 and 65535"
+}
+
+apply_smtp_relay() {
+  [[ -n "$SMTP_RELAY_HOST" ]] || return 0
+  "$PREFIX/current/venv/bin/lpanel" mail relay set --host "$SMTP_RELAY_HOST" \
+    --port "$SMTP_RELAY_PORT" --username "$SMTP_RELAY_USER" --adopt-existing \
+    --password-file "$SMTP_RELAY_PASSWORD_FILE" || die "could not configure the outbound SMTP relay"
 }
 
 setup_postfix() {
@@ -2219,6 +2270,7 @@ panel_main() {
     die "activation failed (see $LOG/install.log)"
   fi
 
+  apply_smtp_relay
   create_admin
 
   if [[ $SKIP_SSL -eq 0 ]]; then
@@ -2798,6 +2850,7 @@ main() {
   fi
   preflight
   choose_role
+  parse_smtp_relay
   [[ "$ROLE" == panel || -z "$MYSQL_PROVIDER" ]] || die "--mysql-provider is only available on panel servers"
   MYSQL_PROVIDER="${MYSQL_PROVIDER:-mariadb}"
   if [[ -n "$LOCAL_RELEASE" ]]; then

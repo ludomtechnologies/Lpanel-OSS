@@ -848,11 +848,13 @@ configure_postfix_queue() (
       'inet_interfaces = loopback-only'
       'inet_protocols = all'
       'mydestination = localhost'
-      'smtp_tls_security_level = may'
       'smtp_tls_CApath = /etc/ssl/certs'
       "smtpd_tls_cert_file = $SNAKE_CERT"
       "smtpd_tls_key_file = $SNAKE_KEY"
     )
+    if ! grep -Fxq '# BEGIN LPANEL OUTBOUND RELAY' "$main"; then
+      settings+=('smtp_tls_security_level = may')
+    fi
   fi
   [[ -f "$main" && ! -L "$main" ]] || return 1
   if [[ $# -eq 0 && ! -e "$backup" && ! -L "$backup" ]] && postfix_queue_configured -c "$POSTFIX_DIR"; then

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 from base64 import urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -651,3 +652,79 @@ def test_failed_manual_check_preserves_automatic_deadline(
         assert restarted.next_check_at == deadline + timedelta(seconds=DAY)
 
     asyncio.run(run())
+
+
+def test_activation_uses_the_installer_request_and_verifies_the_token(
+    config: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_dir = Path(sys.prefix).parent / "packaging/license-keys"
+    signing_key = ship(key_dir, TEST_KID)
+    signed = sign(signing_key, CLAIMS, {"alg": "EdDSA", "kid": TEST_KID}).decode()
+    expected = {
+        "key": "replacement",
+        "server_fingerprint": FINGERPRINT,
+        "hostname": "host.example.test",
+        "public_ip": None,
+        "panel_domain": config.panel_domain,
+        "version": "1.2.3",
+        "os": "debian 12",
+        "arch": "amd64",
+    }
+    monkeypatch.setattr(
+        portal.platform,
+        "freedesktop_os_release",
+        lambda: {"ID": "debian", "VERSION_ID": "12"},
+    )
+    monkeypatch.setattr(portal.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(portal.socket, "getfqdn", lambda: "host.example.test")
+
+    class Connection:
+        def __init__(self, host: str, port: int | None, timeout: int) -> None:
+            assert (host, port, timeout) == ("portal.example.test", None, 10)
+
+        def request(
+            self, method: str, path: str, *, body: str, headers: dict[str, str]
+        ) -> None:
+            assert (method, path) == ("POST", "/api/v1/licenses/activate")
+            assert json.loads(body) == expected
+            assert headers["Content-Type"] == "application/json"
+
+        def getresponse(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                status=200,
+                read=lambda _: json.dumps(
+                    {"status": "active", "license_token": signed}
+                ).encode(),
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(portal.http.client, "HTTPSConnection", Connection)
+    assert portal.activate(config, "1.2.3", key_dir, "replacement") == {
+        "outcome": "renewed",
+        "token": signed,
+    }
+    config.server_fingerprint = "b" * 64
+    expected["server_fingerprint"] = config.server_fingerprint
+    assert portal.activate(config, "1.2.3", key_dir, "replacement") == {
+        "outcome": "unavailable"
+    }
+
+
+def test_license_key_file_uses_complete_systemd_assignments_without_changing_other_lines() -> (
+    None
+):
+    environment = (
+        "# UTF-8 café\r\n"
+        'MULTILINE="first\nLPANEL_LICENSE_KEY=inside-other-value\nlast"\n'
+        '  LPANEL_LICENSE_KEY = "old"\r\n'
+        'AFTER="keep as-is"\n'
+        "LPANEL_LICENSE_KEY=new-current"
+    )
+    assert portal._refresh_key(environment) == "new-current"
+    data = environment.encode()
+    assert [data[start:end] for start, end in portal._key_spans(environment)] == [
+        b'  LPANEL_LICENSE_KEY = "old"\r\n',
+        b"LPANEL_LICENSE_KEY=new-current",
+    ]

@@ -74,7 +74,10 @@ def _agent_health(path: Path) -> str:
         )
     if health.status != "ok":
         raise ValueError("The agent reports degraded health.")
-    return "The agent reports healthy services."
+    message = "The agent reports healthy services."
+    if isinstance(reply, dict) and reply.get("unmanaged_relayhost") is True:
+        message += "\nOutbound SMTP relay info. Postfix has an unmanaged relayhost."
+    return message
 
 
 def _mail_storage(path: Path) -> str:

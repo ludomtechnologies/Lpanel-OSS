@@ -1851,3 +1851,46 @@ fn mailbox_spam_rules_require_authenticated_identity_before_allowing_a_sender() 
     ;
     "#);
 }
+
+#[tokio::test]
+async fn publishing_and_clearing_hosted_mail_preserves_the_outbound_relay() {
+    let (root, ops, _) = fixture();
+    let main = root.path().join("etc/postfix/main.cf");
+    let sasl = root.path().join("etc/postfix/lpanel_relay_sasl");
+    let database = sasl.with_extension("db");
+    let relay = "# BEGIN LPANEL OUTBOUND RELAY\nrelayhost = [smtp.example.test]:465\n\
+                 smtp_sasl_password_maps = hash:/etc/postfix/lpanel_relay_sasl\n\
+                 # END LPANEL OUTBOUND RELAY\n";
+    fs::write(&main, format!("inet_interfaces = loopback-only\n{relay}")).unwrap();
+    fs::write(&sasl, b"fake credential source").unwrap();
+    fs::write(&database, b"fake compiled credential").unwrap();
+    let mut empty = settings();
+    empty.revision += 1;
+    empty.mailboxes.clear();
+    empty.forwarders.clear();
+    empty.catch_all = None;
+    for input in [settings(), empty] {
+        publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + SERVICE_TIMEOUT,
+            false,
+            test_storage,
+        )
+        .await
+        .unwrap();
+        let published = fs::read_to_string(&main).unwrap();
+        assert!(published.contains(relay));
+        let policy = validate::SpamPolicy {
+            enabled: true,
+            ..validate::SpamPolicy::default()
+        };
+        let filtered = spam::postfix_policy(&published, &policy, "fixture").unwrap();
+        let reset =
+            spam::postfix_policy(&filtered, &validate::SpamPolicy::default(), "reset").unwrap();
+        assert!(filtered.contains(relay) && reset.contains(relay));
+        assert_eq!(fs::read(&sasl).unwrap(), b"fake credential source");
+        assert_eq!(fs::read(&database).unwrap(), b"fake compiled credential");
+    }
+}
