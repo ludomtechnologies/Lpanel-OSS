@@ -2,6 +2,11 @@
 
 Every GitHub release is an update. Servers check once a day (`lpanel-update.timer`, around 03:00–06:00 server time), download the release for their CPU, verify it, and switch to it. Activation rolls back when it can safely restore the previous release.
 
+## v0.1.0-beta.10 fixes
+
+- Hosted mail can publish on Ubuntu 26.04. Postfix receives the staged configuration's host path. The agent also uses child-visible paths for standalone nginx and PHP-FPM validation, the ModSecurity probe and PowerDNS replica exports.
+- Account quota sync and site traffic collection accept Ubuntu's root-owned `/var/log` with mode `0775` when its write group is the dedicated system `syslog` group. `lpanel doctor` identifies an unsafe hosted log directory and the rejected path.
+
 ## Release signing setup
 
 Release publishing, installation and updates require a minisign signature. Generate the key on the owner's workstation.

@@ -807,6 +807,26 @@ async fn license_refresh_excludes_activation_and_records_a_refusal_at_the_deadli
 }
 
 #[tokio::test]
+async fn system_info_reports_unsafe_hosted_log_directory_for_doctor() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("var/log/nginx/domains");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o770)).unwrap();
+    let ops = operations(&root, Arc::new(FakeRunner::default()));
+    let reply = request(&ops, "system.info", json!({})).await;
+    let health = &reply["result"]["health"];
+    assert_eq!(health["status"], "degraded");
+    let issues = health["recovery_errors"].as_array().unwrap();
+    let issue = issues
+        .iter()
+        .find(|issue| issue["service"] == "Hosted nginx logs")
+        .unwrap();
+    let message = issue["message"].as_str().unwrap();
+    assert!(message.contains("Account quota and site traffic collection"));
+    assert!(message.contains("/var/log/nginx/domains"));
+}
+
+#[tokio::test]
 async fn system_info_adds_host_metrics_to_the_socket_response() {
     let root = tempfile::tempdir().unwrap();
     write(

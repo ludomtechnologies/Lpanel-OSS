@@ -326,6 +326,7 @@ fn git_command(
         .args(["git-exec", if writable { "write" } else { "read" }])
         .args(args)
         .env_clear()
+        // chdir resolves the pinned directory before exec closes the descriptor.
         .current_dir(directory_path(repo))
         .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(output.try_clone().map_err(internal)?)

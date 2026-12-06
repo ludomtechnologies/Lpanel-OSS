@@ -34,6 +34,13 @@ async fn the_standalone_saved_vhost_validator_checks_the_base_config_without_waf
                 assert_eq!(command.program, "/usr/sbin/nginx");
                 assert_eq!(command.args[..2], ["-t", "-c"]);
                 let candidate = fs::read_to_string(&command.args[2])?;
+                assert_eq!(command.args[5], "-p");
+                let prefix = Path::new(&command.args[6]);
+                assert_eq!(Path::new(&command.args[2]).parent(), Some(prefix));
+                assert_eq!(
+                    fs::read_link(prefix.join("fastcgi.conf"))?,
+                    Path::new("/etc/nginx/fastcgi.conf")
+                );
                 assert!(!candidate.contains("modules-enabled"));
                 assert!(!candidate.contains("waf-enabled"));
                 assert!(candidate.contains("include fastcgi.conf;"));

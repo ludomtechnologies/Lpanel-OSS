@@ -4475,10 +4475,11 @@ async fn check_disabled_php_pool(
         let mut config = std::fs::File::create_new(scratch.path().join("php-fpm.conf"))?;
         config.write_all(b"[global]\nerror_log = /dev/stderr\n")?;
         config.write_all(contents)?;
-        Ok::<_, io::Error>(scratch)
+        let host_path = std::fs::canonicalize(scratch.path())?;
+        Ok::<_, io::Error>((scratch, host_path))
     };
     check_deadline(deadline)?;
-    let scratch = stage().map_err(|source| ConfigError::File {
+    let (_scratch, host_path) = stage().map_err(|source| ConfigError::File {
         action: "stage disabled PHP-FPM pool test",
         path: directory.to_owned(),
         source,
@@ -4488,7 +4489,7 @@ async fn check_disabled_php_pool(
         Duration::from_secs(10),
     )
     .args(["-t", "-y"])
-    .args([scratch.path().join("php-fpm.conf")]);
+    .args([host_path.join("php-fpm.conf")]);
     run_before_deadline(runner, &command, "config test", deadline).await?;
     Ok(())
 }
@@ -4509,7 +4510,7 @@ async fn check_disabled_vhost(
         // nginx resolves the rendered vhost's relative include against the
         // main config's directory. Keep the test's runtime paths private.
         std::os::unix::fs::symlink(
-            fs.system_path("/etc/nginx/fastcgi.conf"),
+            "/etc/nginx/fastcgi.conf",
             scratch.path().join("fastcgi.conf"),
         )?;
         let mut config = std::fs::File::create_new(scratch.path().join("nginx.conf"))?;
@@ -4545,19 +4546,20 @@ limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_r
             }
         }
         config.write_all(b"\n}\n")?;
-        Ok::<_, io::Error>(scratch)
+        let host_path = std::fs::canonicalize(scratch.path())?;
+        Ok::<_, io::Error>((scratch, host_path))
     };
     check_deadline(deadline)?;
-    let scratch = stage().map_err(|source| ConfigError::File {
+    let (_scratch, host_path) = stage().map_err(|source| ConfigError::File {
         action: "stage disabled nginx vhost test",
         path: directory.to_owned(),
         source,
     })?;
     let command = Command::new("/usr/sbin/nginx", Duration::from_secs(10))
         .args(["-t", "-c"])
-        .args([scratch.path().join("nginx.conf")])
+        .args([host_path.join("nginx.conf")])
         .args(["-e", "stderr", "-p"])
-        .args([scratch.path()]);
+        .args([host_path]);
     let output = run_before_deadline(runner, &command, "config test", deadline).await?;
     if !nginx_conflicts(&output)?.is_empty() {
         return Err(ConfigError::NginxValidation("conflicting server name"));

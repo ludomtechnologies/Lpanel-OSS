@@ -27,6 +27,8 @@ pub(crate) struct PhpMyAdminStore {
 impl FsRoot {
     pub(crate) fn phpmyadmin_store(&self) -> io::Result<PhpMyAdminStore> {
         self.ensure_public_directory(Path::new("/opt/lpanel/tools"))?;
+        // ensure_public_directory returns the host path used by curl, gpgv,
+        // tar and PHP when they reopen files in the staging directory.
         Ok(PhpMyAdminStore {
             path: self.ensure_public_directory(Path::new(PMA_ROOT))?,
         })

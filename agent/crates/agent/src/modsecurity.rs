@@ -427,15 +427,23 @@ async fn validate_connector(
     deadline: Instant,
 ) -> Result<(), ResponseError> {
     let path = Path::new(VALIDATION_CONFIG);
+    const PARENT: &str = "/var/lib/lpanel-agent";
+    let parent = Path::new(PARENT);
+    fs.trusted_directory(parent).map_err(fs_error)?;
     let scratch = tempfile::Builder::new()
         .prefix(".waf-connector-")
-        .tempdir_in(fs.system_path("/var/lib/lpanel-agent"))
+        .tempdir_in(fs.system_path(PARENT))
         .map_err(fs_error)?;
+    let scratch_dir = parent.join(scratch.path().file_name().ok_or_else(|| {
+        fs_error(io::Error::other(
+            "missing ModSecurity validation directory name",
+        ))
+    })?);
     let config = format!(
         "include /etc/nginx/modules-enabled/*.conf;\nerror_log stderr;\n\
          pid /run/lpanel/waf-validation.pid;\nevents {{}}\n\
          http {{\n    access_log off;\n    modsecurity on;\n    modsecurity_rules '\n{}';\n}}\n",
-        ruleset("DetectionOnly", scratch.path(), 1),
+        ruleset("DetectionOnly", &scratch_dir, 1),
     );
     let timeout = Duration::from_secs(15).min(deadline.saturating_duration_since(Instant::now()));
     if timeout.is_zero() {

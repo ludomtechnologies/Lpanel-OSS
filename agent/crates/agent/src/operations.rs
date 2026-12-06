@@ -853,7 +853,7 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         validate::system_info_params(params)?;
         let fs = self.fs.clone();
-        let (mut info, admission, waf_issues) = timeout_at(
+        let (mut info, admission, waf_issues, hosted_logs) = timeout_at(
             deadline,
             spawn_blocking(move || {
                 let mut info = system_info::collect(&fs);
@@ -864,6 +864,7 @@ impl Operations {
                     info,
                     mail::admission_configuration(&fs),
                     crate::modsecurity::health(&fs),
+                    fs.hosted_log_directory(),
                 )
             }),
         )
@@ -875,6 +876,14 @@ impl Operations {
         errors.extend(firewall::ftps_firewall_issue(&self.fs));
         errors.extend(ssh::component::health(&self.fs));
         errors.extend(waf_issues);
+        if let Err(error) = hosted_logs
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            errors.push(ServiceRecoveryError {
+                service: "Hosted nginx logs".into(),
+                message: format!("Account quota and site traffic collection cannot open the log directory: {error}"),
+            });
+        }
         let admission_issue = match admission {
             Ok(Some(generation)) => crate::config_txn::verify_admission_socket(
                 &self.fs, &generation, deadline,

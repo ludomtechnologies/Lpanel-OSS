@@ -1105,6 +1105,10 @@ def test_doctor_reports_broken_and_healthy_services(
                         "service": "shop.example.test",
                         "message": "WAF inactive: storage missing",
                     },
+                    {
+                        "service": "Hosted nginx logs",
+                        "message": "Account quota and site traffic collection cannot open the log directory: /var/log/nginx/domains: untrusted config or backup directory",
+                    },
                 ],
             }
         }
@@ -1165,6 +1169,8 @@ def test_doctor_reports_broken_and_healthy_services(
     assert "Agent health check failed. Mail admission" in admission.stdout
     assert "Postfix socket is not answering. Mail may be deferred." in admission.stdout
     assert "shop.example.test — WAF inactive: storage missing" in admission.stdout
+    assert "Hosted nginx logs — Account quota and site traffic" in admission.stdout
+    assert "/var/log/nginx/domains: untrusted" in admission.stdout
     assert (
         "Database restore quota OK. Enforced XFS project quota is configured for /var/lib/mariadb."
         in healthy.stdout

@@ -340,7 +340,7 @@ pub(super) async fn initialize_quota(
             ["--as=67108864", "--fsize=4096", "--"],
             budget,
         );
-    // The utility chroots to the pinned directory and drops to its UID/GID.
+    // The utility opens the agent's still-live fd before chroot and UID/GID drop.
     crate::config_txn::run(runner, &command, "initialize site FTP quota")
         .await
         .map_err(io::Error::other)?;

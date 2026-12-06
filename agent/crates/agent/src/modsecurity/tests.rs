@@ -110,6 +110,42 @@ fn install_steps(plan: &str) -> impl Iterator<Item = Output> {
 }
 
 #[tokio::test]
+async fn connector_audit_directory_is_available_to_nginx() {
+    struct Validator(FsRoot);
+
+    impl CommandRunner for Validator {
+        fn run<'a>(
+            &'a self,
+            command: &'a Command,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(command.args, ["-t", "-c", VALIDATION_CONFIG]);
+                let config = fs::read_to_string(self.0.system_path(VALIDATION_CONFIG))?;
+                let audit = config
+                    .lines()
+                    .find_map(|line| line.strip_prefix("SecAuditLogStorageDir "))
+                    .unwrap();
+                assert!(audit.starts_with("/var/lib/lpanel-agent/.waf-connector-"));
+                assert!(self.0.trusted_directory(Path::new(audit)).is_ok());
+                Ok(success(""))
+            })
+        }
+    }
+
+    let (_root, ops, _runner) = setup([]);
+    ops.fs
+        .private_directory(Path::new("/var/lib/lpanel-agent"))
+        .unwrap();
+    validate_connector(
+        &ops.fs,
+        &Validator(ops.fs.clone()),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn inactive_retention_timer_restores_marker_packages_and_nginx() {
     let publish_and_restore = [
         success(""),   // connector validator

@@ -535,6 +535,15 @@ impl CommandRunner for MailRunner {
                 }
                 ("/usr/sbin/postconf", "-c") => {
                     let preview = Path::new(&command.args[1]);
+                    assert_eq!(preview.parent(), Some(Path::new("/etc/postfix")));
+                    assert!(
+                        preview
+                            .file_name()
+                            .unwrap()
+                            .as_encoded_bytes()
+                            .starts_with(b".lpanel-mail-validation-")
+                    );
+                    let preview = self.local(preview.to_str().unwrap());
                     let main = fs::read_to_string(preview.join("main.cf")).unwrap();
                     assert!(main.contains(render::MANAGED_POSTFIX));
                     if command.args[2] == "-M" {
@@ -819,6 +828,32 @@ fn test_storage(_: &FsRoot, domains: &mut Domains, _: Option<&str>) -> Result<()
         entry.project = Some(1001);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postconf_validates_staged_mail_using_the_host_directory() {
+    let (_temp, ops, runner) = fixture();
+    let mut input = settings();
+    input.catch_all = None;
+    input.split_delivery = Some("secondary.example.org".into());
+    publish(
+        &ops,
+        input,
+        Some(HOST),
+        Instant::now() + Duration::from_secs(20),
+        false,
+        test_storage,
+    )
+    .await
+    .unwrap();
+    let calls = runner.calls.lock().unwrap();
+    let preview = calls
+        .iter()
+        .find(|command| command.program == "/usr/sbin/postconf" && command.args[0] == "-c")
+        .unwrap();
+    let preview = preview.args[1].to_str().unwrap();
+    assert!(preview.starts_with("/etc/postfix/.lpanel-mail-validation-"));
+    assert!(!runner.local(preview).exists());
 }
 
 #[tokio::test]

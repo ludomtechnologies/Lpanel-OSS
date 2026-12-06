@@ -773,6 +773,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 
 ## Follow-ups
 
+- [x] **T16.4 — Hosted mail and child-process paths** (12-06 live, beta.10). Resolved. Postfix's staged config and the other affected command and config paths use names available after exec. The fake command runner rejects process-local descriptor paths in argv by default.
+- [x] **T16.5 — Hosted log directory trust on Ubuntu** (12-06 live, beta.10). Resolved. Quota sync and site traffic accept a dedicated `syslog` write group on `/var/log` while enforcing private hosted logs. Doctor reports unsafe paths.
+
 - R1.3 P2 — Publish and verify Lpanel DNS for new parked domains before requesting a TLS certificate (resolved in MR2 fix batch).
 - R1.3 P2 — Reuse the installed certificate when removing aliases or parked domains (resolved in MR2 fix batch).
 - R1.3 P3 — Return temporary redirects for parked domains and include them in account backups (resolved in MR2 fix batch).

@@ -836,7 +836,7 @@ async fn validate_postfix_candidate(
         .map_err(|source| file_error("stage Postfix validation config", &path, source))?;
     }
     let postconf = Command::new("/usr/sbin/postconf", SERVICE_TIMEOUT)
-        .args([OsString::from("-c"), preview.path().as_os_str().to_owned()])
+        .args([OsString::from("-c"), preview_dir.into_os_string()])
         .clear_environment();
     let output = run_before_deadline(
         runner,

@@ -293,8 +293,9 @@ impl FsRoot {
         Ok(())
     }
 
-    /// Resolve a fixed, trusted system path for read-only inventory. System
+    /// Resolve a fixed system path for use within the agent process. System
     /// files may be symlinks (for example, /etc/os-release and the active release).
+    /// The root descriptor is close-on-exec, so children need a host path.
     pub(crate) fn system_path(&self, path: &'static str) -> PathBuf {
         directory_path(&self.root).join(path.trim_start_matches('/'))
     }
@@ -924,6 +925,111 @@ impl FsRoot {
 
     pub(crate) fn trusted_directory(&self, path: &Path) -> io::Result<File> {
         self.service_directory(path, geteuid().as_raw())
+    }
+
+    pub(crate) fn hosted_log_directory(&self) -> io::Result<File> {
+        let contextualize =
+            |path, error: io::Error| io::Error::new(error.kind(), format!("{path}: {error}"));
+        let mut directory = self
+            .trusted_directory(Path::new("/var"))
+            .map_err(|error| contextualize("/var or its ancestors", error))?;
+        for (name, path, forbidden_mode) in [
+            ("log", "/var/log", 0o022),
+            ("nginx", "/var/log/nginx", 0o022),
+            ("domains", "/var/log/nginx/domains", 0o077),
+        ] {
+            directory = File::from(
+                openat(&directory, name, DIRECTORY, Mode::empty())
+                    .map_err(|error| contextualize(path, error.into()))?,
+            );
+            if let Err(error) = check_directory(&directory, forbidden_mode) {
+                if path == "/var/log" && error.kind() == io::ErrorKind::PermissionDenied {
+                    self.check_syslog_directory(&directory)
+                        .map_err(|error| contextualize(path, error))?;
+                } else {
+                    return Err(contextualize(path, error));
+                }
+            }
+        }
+        Ok(directory)
+    }
+
+    fn check_syslog_directory(&self, directory: &File) -> io::Result<()> {
+        let untrusted = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "group write requires an agent-owned directory and a dedicated local syslog group without an access ACL or world write",
+            )
+        };
+        let metadata = directory.metadata()?;
+        let gid = metadata.gid();
+        // Ubuntu may grant its syslog daemon write access to /var/log. Use the
+        // dedicated system group here only. An ACL's group bits can mask grants
+        // to unrelated users and groups, so require ordinary Unix permissions.
+        if metadata.uid() != geteuid().as_raw()
+            || metadata.mode() & 0o022 != 0o020
+            || !(1..1000).contains(&gid)
+            || !matches!(
+                rustix::fs::fgetxattr(directory, "system.posix_acl_access", &mut [0_u8][..]),
+                Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP)
+            )
+        {
+            return Err(untrusted());
+        }
+        let etc = self
+            .trusted_directory(Path::new("/etc"))
+            .map_err(|_| untrusted())?;
+        let read = |name| {
+            let mut content = String::new();
+            Self::open_trusted_file_at(&etc, OsStr::new(name), 0o022)?
+                .read_to_string(&mut content)?;
+            Ok::<_, io::Error>(content)
+        };
+        let passwd = read("passwd").map_err(|_| untrusted())?;
+        let mut syslog_user = false;
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            if let (Some(name), Some(uid), Some(primary_gid)) =
+                (fields.next(), fields.nth(1), fields.next())
+            {
+                let uid = uid.parse::<u32>().ok();
+                let is_syslog = name == "syslog" && uid.is_some_and(|uid| (1..1000).contains(&uid));
+                if (name == "syslog" && (!is_syslog || syslog_user))
+                    || (primary_gid.parse().ok() == Some(gid) && !is_syslog && uid != Some(0))
+                {
+                    return Err(untrusted());
+                }
+                syslog_user |= is_syslog;
+            }
+        }
+        let groups = read("group").map_err(|_| untrusted())?;
+        let mut syslog_group = false;
+        for line in groups.lines() {
+            let mut fields = line.splitn(4, ':');
+            if let (Some(name), Some(id), Some(members)) =
+                (fields.next(), fields.nth(1), fields.next())
+            {
+                let matches_gid = id.parse().ok() == Some(gid);
+                if name != "syslog" && !matches_gid {
+                    continue;
+                }
+                if syslog_group
+                    || name != "syslog"
+                    || !matches_gid
+                    || (!members.is_empty()
+                        && !members
+                            .split(',')
+                            .all(|member| member == "root" || (member == "syslog" && syslog_user)))
+                {
+                    return Err(untrusted());
+                }
+                syslog_group = true;
+            }
+        }
+        if !syslog_group {
+            return Err(untrusted());
+        }
+        Ok(())
     }
 
     // Some distribution services own their configuration directories.
@@ -2054,6 +2160,144 @@ fn check_directory_owner(directory: &File, forbidden_mode: u32, uid: u32) -> io:
 pub(crate) fn directory_path(directory: &File) -> PathBuf {
     // Keep the parent pinned while tempfile creates and renames entries in it.
     Path::new("/proc/self/fd").join(directory.as_raw_fd().to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn test_syslog_directory(root: &Path) {
+    // Setting an arbitrary system GID requires root. Unprivileged runs still
+    // exercise the same callers with the standard non-writable ancestor.
+    if !geteuid().is_root() {
+        return;
+    }
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::write(
+        root.join("etc/passwd"),
+        "syslog:x:104:110::/nonexistent:/usr/sbin/nologin\n",
+    )
+    .unwrap();
+    fs::write(root.join("etc/group"), "syslog:x:110:\n").unwrap();
+    let log = File::open(root.join("var/log")).unwrap();
+    fchown(&log, None, Some(Gid::from_raw(110))).unwrap();
+    log.set_permissions(Permissions::from_mode(0o775)).unwrap();
+}
+
+#[cfg(test)]
+mod hosted_log_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_syslog_ancestor_can_be_group_writable() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("var/log");
+        let nginx = logs.join("nginx");
+        let domains = nginx.join("domains");
+        fs::create_dir_all(&domains).unwrap();
+        fs::set_permissions(&domains, Permissions::from_mode(0o700)).unwrap();
+        test_syslog_directory(root.path());
+        let fs = FsRoot::new(root.path()).unwrap();
+        fs.hosted_log_directory().unwrap();
+        if geteuid().is_root() {
+            assert_eq!(fs::metadata(&logs).unwrap().mode() & 0o777, 0o775);
+            // The special case never applies to configuration and backup walks.
+            assert!(
+                fs.trusted_directory(Path::new("/var/log/nginx/domains"))
+                    .is_err()
+            );
+        }
+
+        for (path, mode, logical) in [
+            (&nginx, 0o775, "/var/log/nginx:"),
+            (&domains, 0o770, "/var/log/nginx/domains:"),
+            (&logs, 0o777, "/var/log:"),
+        ] {
+            let original = fs::metadata(path).unwrap().permissions();
+            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+            let error = fs.hosted_log_directory().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().starts_with(logical));
+            fs::set_permissions(path, original).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_tenant_access_to_the_syslog_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("var/log");
+        fs::create_dir_all(logs.join("nginx/domains")).unwrap();
+        fs::set_permissions(logs.join("nginx/domains"), Permissions::from_mode(0o700)).unwrap();
+        test_syslog_directory(root.path());
+        let fs = FsRoot::new(root.path()).unwrap();
+        let group = root.path().join("etc/group");
+        let passwd = root.path().join("etc/passwd");
+        if geteuid().is_root() {
+            fs.hosted_log_directory().unwrap();
+            for record in ["syslog:x:110:alice\n", "syslog:x:110:\nlpanel:x:110:\n"] {
+                fs::write(&group, record).unwrap();
+                assert_eq!(
+                    fs.hosted_log_directory().unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+            }
+            fs::write(&group, "syslog:x:110:\n").unwrap();
+            fs::write(
+                &passwd,
+                "syslog:x:104:110::/:/bin/false\nalice:x:2001:110::/:/bin/false\n",
+            )
+            .unwrap();
+            assert_eq!(
+                fs.hosted_log_directory().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let log = File::open(&logs).unwrap();
+            fchown(&log, None, Some(Gid::from_raw(2001))).unwrap();
+        }
+        fs::set_permissions(&logs, Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(
+            fs.hosted_log_directory().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn rejects_a_tenant_acl_on_the_syslog_ancestor() {
+        if !geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("var/log");
+        fs::create_dir_all(logs.join("nginx/domains")).unwrap();
+        fs::set_permissions(logs.join("nginx/domains"), Permissions::from_mode(0o700)).unwrap();
+        test_syslog_directory(root.path());
+        let fs = FsRoot::new(root.path()).unwrap();
+        fs.hosted_log_directory().unwrap();
+
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, mode, id) in [
+            (1_u16, 7_u16, u32::MAX), // owner
+            (2, 7, 2001),             // named tenant user
+            (4, 7, u32::MAX),         // owning group
+            (16, 7, u32::MAX),        // mask
+            (32, 5, u32::MAX),        // other
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(mode.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let directory = File::open(&logs).unwrap();
+        match rustix::fs::fsetxattr(
+            &directory,
+            "system.posix_acl_access",
+            &acl,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            Ok(()) => assert_eq!(
+                fs.hosted_log_directory().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            ),
+            Err(rustix::io::Errno::NOTSUP) => (),
+            Err(error) => panic!("could not install the test ACL: {error}"),
+        }
+    }
 }
 
 fn staging_name(name: &OsStr, prefix: &[u8]) -> bool {

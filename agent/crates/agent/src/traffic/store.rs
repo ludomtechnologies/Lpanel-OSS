@@ -221,13 +221,10 @@ pub(super) fn collect_site_with_budget(
 fn open_logs(fs: &FsRoot, domain: &str, id: &str) -> io::Result<Vec<(File, u64, Cursor)>> {
     let path = traffic_log_path(domain, id);
     let path = Path::new(&path);
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("missing hosted log directory"))?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("missing hosted log name"))?;
-    let directory = match fs.trusted_directory(parent) {
+    let directory = match fs.hosted_log_directory() {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),

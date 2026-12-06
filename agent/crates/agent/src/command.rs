@@ -38,6 +38,8 @@ pub struct Command {
     stdout_limit: usize,
     working_directory: Option<PathBuf>,
     stop_after_stdout_limit: bool,
+    #[cfg(test)]
+    allow_proc_fd_args: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -75,11 +77,15 @@ impl Command {
             stdout_limit: MAX_CAPTURE_BYTES,
             working_directory: None,
             stop_after_stdout_limit: false,
+            #[cfg(test)]
+            allow_proc_fd_args: false,
         }
     }
 
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         self.args.extend(args.into_iter().map(Into::into));
+        #[cfg(test)]
+        self.assert_child_paths();
         self
     }
 
@@ -95,6 +101,28 @@ impl Command {
         self.args.push(original);
         self.args.extend(args);
         self.timeout = timeout;
+        #[cfg(test)]
+        self.assert_child_paths();
+        self
+    }
+
+    #[cfg(test)]
+    fn assert_child_paths(&self) {
+        assert!(
+            self.allow_proc_fd_args
+                || !self.args.iter().any(|arg| {
+                    arg.as_encoded_bytes()
+                        .windows(b"/proc/self/fd/".len())
+                        .any(|part| part == b"/proc/self/fd/")
+                }),
+            "child command {:?} uses a process-local descriptor path in argv",
+            self.program,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_proc_fd_args(mut self) -> Self {
+        self.allow_proc_fd_args = true;
         self
     }
 
@@ -124,6 +152,7 @@ impl Command {
     }
 
     pub(crate) fn working_directory(mut self, path: PathBuf) -> Self {
+        // The child changes directory before exec closes inherited descriptors.
         self.working_directory = Some(path);
         self
     }
@@ -638,6 +667,7 @@ pub(crate) mod test_support {
             command: &'a Command,
         ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
             Box::pin(async move {
+                command.assert_child_paths();
                 let mut script = self.script.lock().unwrap();
                 script.calls.push(command.clone());
                 script
@@ -695,6 +725,29 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[tokio::test]
+    #[should_panic(expected = "uses a process-local descriptor path in argv")]
+    async fn fake_runner_rejects_descriptor_paths() {
+        let mut command = Command::new("validator", Duration::from_secs(1));
+        command
+            .args
+            .push("--config=/proc/self/fd/12/example".into());
+        let _ = test_support::FakeRunner::default().run(&command).await;
+    }
+
+    #[tokio::test]
+    async fn fake_runner_accepts_an_explicit_descriptor_path() {
+        let command = Command::new("validator", Duration::from_secs(1))
+            .allow_proc_fd_args()
+            .args(["/proc/self/fd/12/example"]);
+        let runner = test_support::FakeRunner::new([Ok(Output {
+            status: ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })]);
+        assert!(runner.run(&command).await.unwrap().status.success());
+    }
 
     #[tokio::test]
     async fn runs_literal_arguments_and_captures_output_and_exit_status() {

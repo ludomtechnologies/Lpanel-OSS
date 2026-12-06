@@ -25,6 +25,7 @@ fn daily_ingest_commits_counts_and_offsets_and_ignores_retired_generations() {
         .join(traffic_log_path(DOMAIN, ID).trim_start_matches('/'));
     fs::create_dir_all(log.parent().unwrap()).unwrap();
     fs::set_permissions(log.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    crate::fs_root::test_syslog_directory(root.path());
     fs::write(&log, FIXTURE).unwrap();
     let dir = fs.durable_private_directory(Path::new(STORE)).unwrap();
     let mut geo = Some(None);

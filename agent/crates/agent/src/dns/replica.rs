@@ -867,8 +867,7 @@ pub(crate) async fn export(
     let output = run_before_deadline(
         ops.runner.as_ref(),
         &Command::new("/usr/bin/dig", CLI_TIMEOUT)
-            .args(["-r", "-k"])
-            .args([ops.fs.system_path(EXPORT_KEY)])
+            .args(["-r", "-k", EXPORT_KEY])
             .args([
                 "@127.0.0.1",
                 &format!("{domain}."),

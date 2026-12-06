@@ -80,20 +80,14 @@ fn record(line: &[u8]) -> Option<(i64, u64)> {
 }
 
 fn open_log(fs: &FsRoot, path: &Path) -> io::Result<Option<File>> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("invalid log path"))?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("invalid log filename"))?;
-    let directory = match fs.trusted_directory(parent) {
+    let directory = match fs.hosted_log_directory() {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if directory.metadata()?.mode() & 0o077 != 0 {
-        return Err(io::Error::other("nginx hosting logs must be private"));
-    }
     // nginx owns its log descriptor after a reopen. The root-only directory
     // controls file names, and opening relative to it forbids symlinks.
     let file = match openat(
@@ -350,7 +344,8 @@ mod tests {
 
     #[test]
     fn accounting_persists_across_refresh_rotation_and_calendar_rollover() {
-        let (_root, fs) = fixture();
+        let (root, fs) = fixture();
+        crate::fs_root::test_syslog_directory(root.path());
         let uid = 2101;
         let older = datetime!(2026-10-31 23:59:59 UTC);
         let november = datetime!(2026-11-30 23:59:59 UTC);
