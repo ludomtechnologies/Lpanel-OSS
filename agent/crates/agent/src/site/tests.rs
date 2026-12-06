@@ -3663,13 +3663,10 @@ fn quota_log(fixture: &Fixture, bytes: u64) {
 async fn quota_batch_reloads_once_and_repeated_plan_edits_only_change_markers() {
     let fixture = Fixture::with_outputs(shared_pool_change());
     let fs = &fixture.ops.fs;
-    let owner = if geteuid().is_root() {
-        Owner {
-            uid: fixture.owner.uid + 1,
-            gid: fixture.owner.gid + 1,
-        }
-    } else {
-        fixture.owner
+    // Quota paths are keyed by UID. The fake usage reader needs no second home.
+    let owner = Owner {
+        uid: fixture.owner.uid + 1,
+        gid: fixture.owner.gid + 1,
     };
     let passwd = fixture.path("/etc/passwd");
     let mut entries = std::fs::read_to_string(&passwd).unwrap();
@@ -3700,8 +3697,6 @@ async fn quota_batch_reloads_once_and_repeated_plan_edits_only_change_markers() 
         agent_owner(),
     )
     .unwrap();
-    fs.create_account_home("bobby", owner, agent_owner().gid)
-        .unwrap();
     fs::write(fixture.path(VHOST), LEGACY_VHOST).unwrap();
     let other = LEGACY_VHOST
         .replace("alice", "bobby")

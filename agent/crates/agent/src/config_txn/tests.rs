@@ -1729,10 +1729,11 @@ async fn failed_live_rollback_restart_updates_system_info_before_a_retry() {
         .await
         .unwrap_err();
 
-    let response = crate::dispatch_with_recovery(
+    let ops = crate::Operations::new(fixture.fs.clone(), runner.clone(), health);
+    let response = crate::dispatch_with_context(
         br#"{"id":"health","op":"system.info","params":{}}"#,
         deadline(),
-        &health,
+        &ops,
     )
     .await;
     let response = serde_json::to_value(response).unwrap();
@@ -3227,10 +3228,12 @@ async fn transaction_recovery_updates_health_on_an_open_connection() {
     let (client, server) = UnixStream::pair().unwrap();
     let mut client = BufReader::new(client);
     let health = RecoveryHealth::default();
-    let connection = tokio::spawn(crate::serve_connection_with_recovery(
-        server,
+    let ops = Arc::new(crate::Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::default()),
         health.clone(),
     ));
+    let connection = tokio::spawn(crate::serve_connection_with_context(server, ops));
     assert_eq!(system_info(&mut client).await["status"], "ok");
 
     let (path, _) = applied(&fixture);

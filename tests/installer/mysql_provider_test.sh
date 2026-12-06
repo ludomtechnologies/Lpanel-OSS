@@ -334,8 +334,9 @@ for stage in update download isolation loopback packages signal config missing-i
   rejected "$diagnostic" env MYSQL_TEST_ROOT="$fixture" PERCONA_FAIL_STAGE="$stage" MYSQL_VERIFICATION="$verification" \
     bash "$work/installer" --mysql-provider percona
   provider_state "$fixture" >"$work/after.tar"
-  if ! cmp -s "$work/before.tar" "$work/after.tar"; then
-    printf 'Provider state changed after %s failure\n' "$stage" >&2
+  if grep -Fq 'Percona configuration rollback incomplete' "$work/output" ||
+     ! cmp -s "$work/before.tar" "$work/after.tar"; then
+    printf 'Provider state was not fully restored after %s failure\n' "$stage" >&2
     cat "$work/output" >&2
     diff -u <(tar -tvf "$work/before.tar") <(tar -tvf "$work/after.tar") >&2
     exit 1
@@ -381,7 +382,6 @@ retired_panel_unit() { return 1; }
 setup_api_proxy_group() { :; }
 change_ftp_bind_policy() { [[ "$1" == "$repo" && "$2" == install ]]; }
 realize_ftp_bind_policy() { :; }
-FTP_RESERVE_UNIT=lpanel-ftp-reserve-ports.service
 getent() { return 0; }
 systemctl() { [[ "$*" == daemon-reload ]]; }
 export ROLE=panel
@@ -389,7 +389,7 @@ SYSTEMD_DIR="$work/systemd"
 mkdir "$SYSTEMD_DIR"
 for provider_unit in mariadb.service mysql.service; do
   export MYSQL_UNIT="$provider_unit"
-  install_units "$repo"
+  FTP_RESERVE_UNIT=lpanel-ftp-reserve-ports.service install_units "$repo"
   grep -Fxq "Wants=$provider_unit lpanel-phpmyadmin-storage.service" "$SYSTEMD_DIR/lpanel-agent.service"
   grep -Fxq "After=$provider_unit" "$SYSTEMD_DIR/lpanel-phpmyadmin-cleanup.service"
 done

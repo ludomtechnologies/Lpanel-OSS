@@ -312,6 +312,15 @@ preflight() {
   PREFIX="$TEST_RELEASE_PREFIX"; LOG="$fixture/log"; ETC="$fixture/etc"; ARCH="$TEST_RELEASE_ARCH"
   CF_CACHE="$fixture/var/cloudflare-ips.txt"
 }
+# This fixture represents a fresh server with no installed database packages.
+dpkg-query() {
+  if [[ "$#" -eq 3 && "$1" == -W && "$2" == '-f=${db:Status-Status}' ]]; then
+    printf 'not-installed\n'
+  else
+    touch "$fixture/unexpected-package-query"
+    return 1
+  fi
+}
 ensure_bootstrap_tools() { :; }
 ask_questions() { :; }
 check_dns() { :; }
@@ -497,7 +506,11 @@ assert_release_rejected() {
       echo "$command accepted a release expected to fail with: $expected" >&2
       exit 1
     fi
-    grep -F "$expected" "$fixture/local.log" || { cat "$fixture/local.log" >&2; exit 1; }
+    if ! grep -Fq "$expected" "$fixture/local.log"; then
+      printf '%s failed without the expected diagnostic: %s\n' "$command" "$expected" >&2
+      cat "$fixture/local.log" >&2
+      exit 1
+    fi
   done
   [[ ! -e "$fixture/install" && ! -e "$fixture/install-node" ]]
   [[ ! -e "$fixture/log" ]]
@@ -727,5 +740,5 @@ assert_release_permissions "$installed"
 assert_release_permissions "$(readlink -e "$update_root/current")"
 [[ "$("$installed/venv/bin/python" -Ic 'import sys; print(sys.base_prefix)')" == "$installed/api/python" ]]
 jq -e --arg version "$version" '.state == "updated" and .current == $version' "$fixture/var/update-status.json" >/dev/null
-[[ ! -e "$fixture/unexpected-network" && ! -e "$fixture/unexpected-user-change" ]]
+[[ ! -e "$fixture/unexpected-network" && ! -e "$fixture/unexpected-user-change" && ! -e "$fixture/unexpected-package-query" ]]
 printf 'Local release install and update tests passed\n'

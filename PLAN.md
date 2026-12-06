@@ -140,6 +140,7 @@ Added in M12–M17:
 
 - [x] **T0.2 CI on fresh unprivileged runners**
   Verify the agent, API and installer suites on a clean Ubuntu 24.04 checkout as an unprivileged user. Keep privileged filesystem coverage in the agent workflow and verify the full suite as root.
+  The beta.9 regression checks use fixture-local service, account and package state and verify Percona rollback under Bash 5.2.
 
 ## M1 — Agent foundation
 

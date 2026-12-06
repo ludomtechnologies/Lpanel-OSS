@@ -4177,11 +4177,13 @@ async fn legacy_queue_without_plan_limits_stays_disabled() {
 #[tokio::test]
 async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
     let fixture = Fixture::new(Failure::None);
+    let (owner, _) = crate::account::ready_account(&fixture.ops.fs, "alice").unwrap();
+    let slice = format!("Slice=lpanel-{}.slice", owner.uid);
     fixture.install_laravel(true).await.unwrap();
     let unit = queue::unit("alice", "example.com");
     let contents = fs::read_to_string(fixture.at("etc/systemd/system").join(unit)).unwrap();
     for directive in [
-        "Slice=lpanel-23001.slice",
+        &slice,
         "MemoryMax=192M",
         "CPUQuota=40%",
         "IOAccounting=yes",
@@ -4202,12 +4204,15 @@ async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
 #[tokio::test]
 async fn startup_migrates_a_legacy_queue_unit_without_restarting_current_units() {
     let fixture = Fixture::new(Failure::None);
+    let (owner, _) = crate::account::ready_account(&fixture.ops.fs, "alice").unwrap();
+    let slice = format!("Slice=lpanel-{}.slice", owner.uid);
     fixture.install_laravel(true).await.unwrap();
     let unit = queue::unit("alice", "example.com");
     let path = fixture.at("etc/systemd/system").join(&unit);
     let current = fs::read_to_string(&path).unwrap();
+    assert!(current.lines().any(|line| line == slice));
     let legacy = current
-        .replace("Slice=lpanel-23001.slice", "Slice=lpanel-alice.slice")
+        .replace(&slice, "Slice=lpanel-alice.slice")
         .replace("IOAccounting=yes\n", "");
     fs::write(&path, legacy).unwrap();
     fixture.runner.calls.lock().unwrap().clear();

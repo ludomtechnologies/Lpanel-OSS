@@ -1179,8 +1179,10 @@ database_checkpoint() {
       /etc/apparmor.d/usr.sbin.mysqld /etc/apparmor.d/usr.sbin.mysqld.in2 /etc/apparmor.d/old_apparmor
       /etc/apparmor.d/local/usr.sbin.mysqld /etc/apparmor.d/local/usr.sbin.mysqld.in) ;;
   esac
+  # Rollback runs in an EXIT trap. Bash 5.2 can make a bare return use the
+  # status on entry to the trap instead of the checkpoint command's status.
   case "$action:$kind" in
-    save:activity) database_activity >"$snapshot/activity"; return ;;
+    save:activity) database_activity >"$snapshot/activity"; return "$?" ;;
     changed:activity)
       # Include transient/failed states when observing a partial start.
       local unit state current
@@ -1189,14 +1191,14 @@ database_checkpoint() {
         [[ "$current" == "$state" ]] || return 0
       done <"$snapshot/activity"
       return 3 ;;
-    restore:activity) restore_database_activity "$snapshot"; return ;;
+    restore:activity) restore_database_activity "$snapshot"; return "$?" ;;
     save:packages)
       database_packages >"$snapshot/packages" || return 1
       mkdir -- "$snapshot/units" "$snapshot/config" || return 1
       database_activity >"$snapshot/activity" || return 1
       database_files save "$snapshot/units" units /etc/systemd/system /run/systemd/system /etc &&
         database_files save "$snapshot/config" files "${paths[@]}"
-      return ;;
+      return "$?" ;;
     changed:packages)
       database_packages >"$work/packages-now" || return 1
       cmp -s "$work/packages-now" "$snapshot/packages" || return 0
@@ -1206,14 +1208,14 @@ database_checkpoint() {
       database_files changed "$snapshot/units" units /etc/systemd/system /run/systemd/system /etc || status=$?
       [[ "$status" == 3 ]] || return "$status"
       database_files changed "$snapshot/config" files "${paths[@]}"
-      return ;;
+      return "$?" ;;
     restore:packages)
       restore_database_activity "$snapshot" || return 1
       restore_database_packages "$snapshot/packages" || return 1
       database_files restore "$snapshot/config" files "${paths[@]}" || return 1
       database_files restore "$snapshot/units" units /etc/systemd/system /run/systemd/system /etc &&
         systemctl daemon-reload
-      return ;;
+      return "$?" ;;
   esac
   database_files "$action" "$snapshot" "$kind" "${paths[@]}" || return "$?"
   if [[ "$action:$kind" == restore:units || "$action:$kind" == restore:startup ]]; then
