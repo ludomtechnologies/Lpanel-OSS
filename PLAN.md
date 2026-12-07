@@ -1220,6 +1220,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from R1.5 review) P3: Bound repeat PHP-FPM rollback `systemctl show` probes by the 250 ms settling deadline. (resolved by the existing bounded probe implementation)
 - (from R1.5 review) P3 — Refresh the API key expiry badge when an open key list passes a key's expiry time. The badge currently updates on re-render.
 - (from R6.1 review) P3 — Prevent a stale reseller client edit from reactivating a client suspended in another tab. Require a current revision or make status changes explicit.
+- (from live mail test 12-07) P2: Admins cannot delete panel users (admin UI, API and CLI only offer disable). Add admin user deletion: refuse while the user owns hosting accounts, sites or a reseller tree; revoke sessions and API keys; audit; keep audit rows. CLI `lpanel user delete`.
+- (from live mail test 12-07) P2: Admins cannot clear a site's mail settings; only the site's client can, and site deletion is refused until mail is empty. Add an admin mail clear (API, UI, CLI) that applies empty mail settings through the normal mail transaction, audited.
+- (from live mail test 12-07) P3: Enabling mail hosting leaves earlier inet_interfaces, mynetworks and smtpd_relay_restrictions lines in main.cf above the LPANEL MAIL HOSTING block, so every Postfix command warns about overridden entries. Postconf also reports lpanel_mail_admission as unused. Remove or comment out the superseded keys when the block is written, and stop warning about the unused parameter.
 
 ## MR2 — Feature roadmap, remaining items (owner 2026-12-04: "start all of them"; spam = rspamd; no MongoDB)
 
