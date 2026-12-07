@@ -97,7 +97,7 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     );
     insta::assert_snapshot!(postfix, @r"
     myorigin = /etc/mailname
-    inet_interfaces = loopback-only
+    # Superseded by Lpanel mail hosting: inet_interfaces = loopback-only
 
     # BEGIN LPANEL MAIL HOSTING
     inet_interfaces = all
@@ -121,6 +121,76 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
         render::sieve(&mail.mailboxes[0]).unwrap().unwrap(),
         "require \"vacation\";\nvacation :days 7 :subject \"Automatic reply\" text:\nAway this week.\n..\n..;\n.\n;\n"
     );
+}
+
+#[test]
+fn hosted_postfix_supersedes_assignments_and_preserves_inherited_settings() {
+    let original = "myorigin = /etc/mailname\n\
+                    inet_interfaces = loopback-only\n\
+                    mynetworks = 127.0.0.0/8,\n\
+                    # a comment between continuation lines\n\
+                    \x20 [::1]/128\n\
+                    smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination\n\
+                    transport_maps = hash:/etc/postfix/operator\n\
+                    smtpd_milters = unix:private/operator\n\
+                    lpanel_mail_admission = /etc/postfix/old-admission\n\
+                    recipient_delimiter = -\n";
+    let generation = "a".repeat(64);
+    let render =
+        |existing: &str| render::postfix_config(existing, &generation, 1, true, false).unwrap();
+    let published = render(original);
+    let updated = render(&format!("{published}inet_interfaces = all\n"));
+    assert_eq!(render(&published), published);
+    assert_eq!(render(&updated), updated);
+    let active_count = |config: &str, name: &str| {
+        config
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter(|(key, _)| key.trim_end() == name)
+            .count()
+    };
+    for name in [
+        "inet_interfaces",
+        "mynetworks",
+        "smtpd_relay_restrictions",
+        "transport_maps",
+        "smtpd_milters",
+        "recipient_delimiter",
+    ] {
+        assert_eq!(active_count(&updated, name), 1, "{name}");
+    }
+    assert!(updated.contains("# Superseded by Lpanel mail hosting:   [::1]/128\n"));
+    assert!(updated.contains("# a comment between continuation lines\n"));
+    assert!(updated.contains("myorigin = /etc/mailname\n"));
+    assert!(updated.contains("$lpanel_mail_delivery_routes hash:/etc/postfix/operator\n"));
+    assert!(updated.contains("smtpd_milters = unix:private/operator { unix:private/lpanel-admit-"));
+    assert_eq!(active_count(&updated, "lpanel_mail_admission"), 0);
+    let routes = active_routes(&updated).unwrap().unwrap();
+    assert_eq!(routes.len(), 6);
+    assert_eq!(
+        render::admission_generation(&routes),
+        Some(generation.as_str())
+    );
+    let legacy = updated.replace("# lpanel_mail_admission =", "lpanel_mail_admission =");
+    assert_eq!(active_routes(&legacy), Some(Some(routes)));
+
+    let policy = validate::SpamPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let filtered = spam::postfix_policy(&updated, &policy, "filter").unwrap();
+    assert_eq!(active_count(&filtered, "message_drop_headers"), 1);
+    assert_eq!(active_count(&filtered, "smtpd_milters"), 1);
+    assert!(
+        filtered.contains("smtpd_milters = unix:private/operator unix:lpanel-rspamd/milter.sock")
+    );
+    let prepared_map = format!("{TRANSPORTS}.{}", "b".repeat(64));
+    let detached = render::postfix_config(&filtered, &generation, 0, false, false).unwrap();
+    let prepared = render::prepared_postfix_config(&detached, None, &prepared_map);
+    assert_eq!(active_count(&prepared, "transport_maps"), 1);
+    assert!(prepared.contains(
+        "transport_maps = $lpanel_mail_delivery_routes $lpanel_smtp_probe_routes hash:/etc/postfix/operator\n"
+    ));
 }
 
 #[test]
@@ -870,7 +940,12 @@ async fn publishes_list_and_split_routes_and_restores_master_on_failure() {
         ))
     };
     let old_master = fs::read_to_string(runner.local(POSTFIX_MASTER)).unwrap();
-    let old_main = fs::read_to_string(runner.local(POSTFIX)).unwrap();
+    let old_main = "myorigin = /etc/mailname\r\n\
+                    inet_interfaces = loopback-only\r\n\
+                    mynetworks = 127.0.0.0/8,\r\n\
+                    \x20 [::1]/128\r\n\
+                    smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination";
+    fs::write(runner.local(POSTFIX), old_main).unwrap();
     let mut input = settings();
     input.catch_all = None;
     input.split_delivery = Some("secondary.example.org".into());
@@ -902,7 +977,10 @@ async fn publishes_list_and_split_routes_and_restores_master_on_failure() {
 
     runner.fail_live_master.store(true, Ordering::Relaxed);
     assert!(apply(input.clone()).await.is_err());
-    assert_eq!(fs::read_to_string(runner.local(POSTFIX)).unwrap(), old_main);
+    assert_eq!(
+        fs::read(runner.local(POSTFIX)).unwrap(),
+        old_main.as_bytes()
+    );
     assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
     assert!(!runner.local(MAIL_JOURNAL).exists());
 

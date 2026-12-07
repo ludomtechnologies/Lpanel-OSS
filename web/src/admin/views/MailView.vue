@@ -58,7 +58,7 @@ function authorize(domain: AdminSchema['MailView']) {
 function clear(domain: AdminSchema['MailView']) {
   confirmation.value = {
     title: `Clear mail for ${domain.domain}?`,
-    message: 'This permanently deletes stored messages, mailing list members and pending posts. It clears mail settings and revokes local mail authorization.',
+    message: 'This permanently deletes stored messages, mailing list members and pending posts. It also revokes local delivery authorization. Wait for the mail change to apply before deleting the site.',
     action: 'Clear mail and delete messages',
     danger: true,
     run: () => void action.run(async (signal) => {
@@ -121,7 +121,7 @@ function checkUsage(site: number, local: string, address: string) {
         </tr></thead>
         <tbody role="rowgroup">
           <tr v-for="domain in data.domains" :key="domain.site_id" role="row">
-            <th role="rowheader" scope="row">{{ domain.domain }}</th>
+            <th role="rowheader" scope="row">{{ domain.domain }} <small>Site #{{ domain.site_id }}</small></th>
             <td role="cell" data-label="Authorization">{{ domain.authorized ? 'Authorized' : 'Awaiting authorization' }}</td>
             <td role="cell" data-label="Settings">
               {{ domain.state }}

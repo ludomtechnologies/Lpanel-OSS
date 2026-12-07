@@ -222,6 +222,10 @@ its release.
 
 The panel is built with a Rust root agent (`agent/`), a Python/FastAPI API (`api/`) and a Vue + TypeScript frontend (`web/`). Coding agents and contributors should read [AGENTS.md](AGENTS.md) and [PLAN.md](PLAN.md).
 
+## Panel user deletion
+
+In **Admin → Clients**, choose **Delete** and confirm. On the server, use `sudo lpanel user list` to find the ID and `sudo lpanel user delete <id>` to delete a panel user. Deletion revokes sessions, API keys, and email links for the user and preserves audit and login history. The panel refuses deletion while the user has hosting accounts, pending provisioning, orders, or reseller dependencies. An administrator cannot delete their own user from the panel. Both entry points protect the last active administrator.
+
 ## Outbound email delivery
 
 In the admin panel, open **Settings → Email delivery** to use an authenticated SMTP relay for outgoing Postfix mail, including panel and co-hosted portal notifications. Mail hosting can be disabled. Enter the provider's SMTP host, username, and password. Port 587 uses STARTTLS and port 465 uses TLS from connection start. Leave the password blank when editing to keep the saved credential.

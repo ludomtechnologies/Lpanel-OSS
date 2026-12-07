@@ -444,6 +444,7 @@ pub(super) fn postfix_policy(
     policy: &SpamPolicy,
     generation: &str,
 ) -> Option<String> {
+    let existing = super::render::restore_hosted_assignments(existing);
     let mut config = match (existing.split_once(BEGIN), existing.contains(END)) {
         (None, false) => existing.trim_end().to_owned(),
         (Some((before, rest)), true) => {
@@ -553,7 +554,7 @@ pub(super) fn postfix_policy(
         config.push('\n');
     }
     writeln!(config, "{END}").ok()?;
-    Some(config)
+    Some(super::render::suppress_hosted_duplicates(config))
 }
 
 fn stage_owned(

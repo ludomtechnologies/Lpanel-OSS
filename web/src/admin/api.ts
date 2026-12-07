@@ -136,6 +136,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async clients(beforeId: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/clients', { params: { query: { before_id: beforeId } }, signal }))
     },
+    async deleteUser(user_id: number, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/admin/users/{user_id}', { params: { path: { user_id } }, signal }))
+    },
     async auditLog(beforeId: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/audit-log', { params: { query: { before_id: beforeId } }, signal }))
     },

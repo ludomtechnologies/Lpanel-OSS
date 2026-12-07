@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 import test_client_api
@@ -10,7 +11,9 @@ from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
+from typer.testing import CliRunner
 
+from lpanel import cli
 from lpanel import db as panel_db
 from lpanel.agent import AgentClient
 from lpanel.models import Account, AuditLog, Job, MailSettings, Plan, Site, User
@@ -297,7 +300,9 @@ def test_admin_can_clear_mail_for_disabled_client_and_delete_site(
             agent = AgentClient(fake_agent.socket_path)
             license_check = client_app.state.license.require_active
             assert (
-                await panel.put(f"{MAIL}/2", json=configuration())
+                await panel.put(
+                    f"{MAIL}/2", json={**configuration(), "lists": ["updates"]}
+                )
             ).status_code == 202
             job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
             assert job is not None
@@ -305,20 +310,24 @@ def test_admin_can_clear_mail_for_disabled_client_and_delete_site(
             jobs.finish_job(
                 engine, job.id, await mail.apply(engine, agent, license_check, job)
             )
+            path = f"{ADMIN_MAIL}/2/clear"
+            confirm = {"revision": 1, "confirm_delete_messages": True}
+            assert (await panel.post(path, json=confirm)).status_code == 403
+            assert (
+                await admin.post(path, json=confirm, headers=headers("bob"))
+            ).status_code == 401
             with Session(engine) as db, db.begin():
                 owner = db.get(User, 2)
                 assert owner is not None
                 owner.status = "disabled"
             assert (await admin.delete("/api/admin/sites/2")).status_code == 409
 
-            path = f"{ADMIN_MAIL}/2/clear"
             assert (await admin.post(path, json={"revision": 1})).status_code == 422
             assert (
                 await admin.post(
                     path, json={"revision": 1, "confirm_delete_messages": 1}
                 )
             ).status_code == 422
-            confirm = {"revision": 1, "confirm_delete_messages": True}
             assert (
                 await admin.post(path, json={**confirm, "revision": 0})
             ).status_code == 409
@@ -330,7 +339,18 @@ def test_admin_can_clear_mail_for_disabled_client_and_delete_site(
             response = await admin.post(path, json=confirm)
             assert response.status_code == 202, response.text
             assert response.json()["authorized"] is False
+            assert response.json()["state"] == "pending"
+            assert response.json()["can_clear"] is True
             assert (await admin.delete("/api/admin/sites/2")).status_code == 409
+            with Session(engine) as db:
+                assert (
+                    db.scalar(
+                        select(AuditLog).where(
+                            AuditLog.action == "mail.cleared_by_admin"
+                        )
+                    )
+                    is None
+                )
 
             job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
             assert job is not None
@@ -338,21 +358,88 @@ def test_admin_can_clear_mail_for_disabled_client_and_delete_site(
             jobs.finish_job(
                 engine, job.id, await mail.apply(engine, agent, license_check, job)
             )
+            assert fake_agent.calls[-1]["op"] == mail.APPLY
             assert all(
                 fake_agent.calls[-1]["params"][key] == value
                 for key, value in EMPTY.items()
             )
+            view = (await admin.get(ADMIN_MAIL)).json()["domains"][0]
+            assert view["state"] == "applied" and view["can_clear"] is False
+            assert view["lists"] == [] and view["published_lists"] == []
+            assert view["split_delivery"] is None
             fake_agent.queue_result({"deleted": True})
             assert (await admin.delete("/api/admin/sites/2")).status_code == 204
             with Session(engine) as db:
                 assert db.get(Site, 2) is None
                 assert db.get(MailSettings, 2) is None
-                assert any(
-                    entry.details.get("action") == "mail.clear" and entry.user_id == 3
-                    for entry in db.scalars(select(AuditLog))
-                )
+                entry = db.scalars(
+                    select(AuditLog).where(AuditLog.action == "mail.cleared_by_admin")
+                ).one()
+                assert (entry.target, entry.user_id) == ("site:2", 3)
+                assert entry.details["revision"] == 2
 
     asyncio.run(scenario())
+
+
+def test_cli_queues_mail_clear_and_refuses_a_concurrent_update(
+    client_app: FastAPI,
+    fake_agent: FakeAgent,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authorize(client_app)
+    engine = client_app.state.db
+    monkeypatch.setattr(cli, "_PANEL_CONFIG_DIR", tmp_path / "etc-lpanel")
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("LPANEL_DB_URL", client_app.state.settings.db_url)
+    monkeypatch.setenv("LPANEL_AGENT_SOCKET", str(fake_agent.socket_path))
+    config = mail.MailConfig(
+        forwarders=[mail.Forwarder(local="info", destination="info@example.org")]
+    )
+    with Session(engine) as db, db.begin():
+        previous = Job(
+            kind=mail.APPLY, status="ok", params={"site_id": 2, "revision": 7}
+        )
+        db.add(previous)
+        db.flush()
+        db.add(
+            MailSettings(
+                site_id=2,
+                revision=7,
+                applied_revision=7,
+                job_id=previous.id,
+                config=config.model_dump(mode="json"),
+                applied_config=config.model_dump(mode="json"),
+            )
+        )
+    runner = CliRunner()
+    cleared = runner.invoke(cli.app, ["mail", "clear", "2"])
+    assert cleared.exit_code == 0, cleared.output
+    assert "queued at revision 8" in cleared.stdout
+    pending = runner.invoke(cli.app, ["mail", "clear", "2"])
+    assert pending.exit_code == 1
+    assert "Wait for the current mail update" in pending.stderr
+
+    async def publish() -> None:
+        async with fake_agent.serve():
+            job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+            assert job is not None
+            fake_agent.queue_result({"revision": 8})
+            outcome = await mail.apply(
+                engine,
+                AgentClient(fake_agent.socket_path),
+                client_app.state.license.require_active,
+                job,
+            )
+            jobs.finish_job(engine, job.id, outcome)
+
+    asyncio.run(publish())
+    with Session(engine) as db:
+        assert not mail.blocks_site_deletion(db, 2)
+        entry = db.scalars(
+            select(AuditLog).where(AuditLog.action == "mail.cleared_by_admin")
+        ).one()
+        assert (entry.target, entry.user_id) == ("site:2", None)
 
 
 def test_mailbox_quota_is_reserved_across_sites_and_pending_jobs(

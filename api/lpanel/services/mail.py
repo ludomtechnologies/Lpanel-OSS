@@ -26,6 +26,7 @@ from lpanel.db import write_transaction
 from lpanel.license.service import LicenseRestricted
 from lpanel.models import (
     Account,
+    AuditLog,
     Job,
     MailDomainAuthorization,
     MailListMember,
@@ -40,6 +41,8 @@ from lpanel.site_names import domain_key
 
 APPLY = "mail.apply"
 RECONCILE = "mail.reconcile"
+_ADMIN_CLEAR = "mail.clear"
+_ADMIN_CLEARED = "mail.cleared_by_admin"
 MAX_ENTRIES = 20
 MAX_LISTS = 5
 LIST_DOMAIN = "lpanel-list.invalid"
@@ -438,13 +441,13 @@ def _validate_edit(
 
 
 def _edit_target(
-    db: Session, site_id: int, owner_user_id: int | None, revision: int
+    db: Session, site_id: int, owner_user_id: int | None, revision: int | None
 ) -> tuple[Site, Account, MailSettings | None]:
     site, account = _site(db, site_id, owner_user_id)
     if account.deletion_pending or site.pending_action in {"create", "delete"}:
         raise MailConflict("The site must finish provisioning or deletion first.")
     record = db.get(MailSettings, site.id, populate_existing=True)
-    if revision != (record.revision if record else 0):
+    if revision is not None and revision != (record.revision if record else 0):
         raise MailConflict("Mail settings have changed. Refresh and try again.")
     old_job = db.get(Job, record.job_id, populate_existing=True) if record else None
     if old_job is not None and old_job.status in {"queued", "running"}:
@@ -510,8 +513,8 @@ def _queue(
     config: MailConfig,
     *,
     authorized: bool,
-    actor_id: int,
-    ip: str,
+    actor_id: int | None,
+    ip: str | None,
     action: str,
 ) -> MailView:
     revision = (record.revision if record else 0) + 1
@@ -531,7 +534,7 @@ def _queue(
     record.job_id = job.id
     record.revision = revision
     return _view(
-        site, account, record, "queued", authorized, published=action == "mail.clear"
+        site, account, record, "queued", authorized, published=action == _ADMIN_CLEAR
     )
 
 
@@ -575,7 +578,12 @@ def authorize(
 
 
 def clear(
-    db: Session, site_id: int, revision: int, *, actor_id: int, ip: str
+    db: Session,
+    site_id: int,
+    revision: int | None,
+    *,
+    actor_id: int | None,
+    ip: str | None,
 ) -> MailView:
     db.rollback()
     with write_transaction(db):
@@ -629,15 +637,15 @@ def _clear_site(
     account: Account,
     record: MailSettings | None,
     *,
-    actor_id: int,
-    ip: str,
+    actor_id: int | None,
+    ip: str | None,
 ) -> MailView:
     grant = db.get(MailDomainAuthorization, site.id)
     if grant is not None:
         db.delete(grant)
     if not _blocks_deletion(record):
         if grant is not None:
-            audit(db, "mail.revoke", f"site:{site.id}", user_id=actor_id, ip=ip)
+            audit(db, _ADMIN_CLEARED, f"site:{site.id}", user_id=actor_id, ip=ip)
         return _view(site, account, record, None, False, published=True)
     return _queue(
         db,
@@ -648,7 +656,7 @@ def _clear_site(
         authorized=False,
         actor_id=actor_id,
         ip=ip,
-        action="mail.clear",
+        action=_ADMIN_CLEAR,
     )
 
 
@@ -989,7 +997,8 @@ async def _publish(
         record = db.get(MailSettings, site_id)
         if record is None or record.revision != revision or record.job_id != job.id:
             return False
-        retained = {item.id for item in MailConfig.model_validate(record.config).lists}
+        config = MailConfig.model_validate(record.config)
+        retained = {item.id for item in config.lists}
         for item in PublishedMail.from_record(record).lists:
             if item.id not in retained:
                 db.execute(
@@ -1000,6 +1009,24 @@ async def _publish(
                 )
         record.applied_revision = revision
         record.applied_config = record.config
+        if not config.has_entries():
+            queued = db.scalar(
+                select(AuditLog)
+                .where(
+                    AuditLog.action == "job.enqueue", AuditLog.target == f"job:{job.id}"
+                )
+                .order_by(AuditLog.id.desc())
+                .limit(1)
+            )
+            if queued is not None and queued.details.get("action") == _ADMIN_CLEAR:
+                audit(
+                    db,
+                    _ADMIN_CLEARED,
+                    f"site:{site_id}",
+                    user_id=queued.user_id,
+                    ip=queued.ip,
+                    details={**queued.details, "job_id": job.id},
+                )
         return True
 
     return jobs.JobOutcome(persist=complete)

@@ -150,6 +150,7 @@ class User(Base):
             "reseller_disabled = 0 OR (reseller_id IS NOT NULL AND status = 'disabled')",
             name="reseller_client_disable",
         ),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

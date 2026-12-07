@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import PageHeader from '../../shared/components/PageHeader.vue'
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -7,18 +8,21 @@ import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { useAdminApi } from '../api'
+import { useConfirmation } from '../../shared/confirmation'
 import { formatDate, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
 const api = useAdminApi()
 const { busy: savingIp, run } = useAction()
+const { busy: deletingUser, run: runDelete } = useAction()
+const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const ipEdit = ref<{ id: number; username: string; address: string }>()
 const pages = ref<(string | undefined)[]>([undefined])
 const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
-  clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined'] },
+  clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined', 'Actions'] },
   accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP'] },
   'audit-log': { title: 'Audit log', description: 'Review changes recorded across the panel.', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
   jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
@@ -104,10 +108,24 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
 }, 'Could not load this list.')
 
 watch(() => props.section, () => {
+  closeConfirmation()
   ipEdit.value = undefined
   pages.value = [undefined]
   void refresh()
 })
+
+function confirmDeleteUser(id: number, name: string) {
+  confirmation.value = {
+    title: 'Delete client?',
+    message: `Permanently delete ${name} (user #${id}) and revoke their panel credentials?`,
+    action: 'Delete client',
+    danger: true,
+    run: () => void runDelete(async (signal) => {
+      await api.deleteUser(id, signal)
+      if (!signal.aborted && props.section === 'clients') await refresh()
+    }, 'Could not delete the client.'),
+  }
+}
 
 function saveIp() {
   const edit = ipEdit.value
@@ -163,6 +181,9 @@ function goTo(next: string | null) {
               </template>
               <template v-else>{{ cell ?? '—' }}</template>
             </td>
+            <td v-if="section === 'clients'" role="cell" data-label="Actions">
+              <button type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(Number(row.id), String(row.cells[0]))">Delete</button>
+            </td>
           </tr>
         </tbody>
       </DataTable>
@@ -173,5 +194,6 @@ function goTo(next: string | null) {
       <span>Page {{ pages.length }}</span>
       <button type="button" :disabled="pending || data?.next == null" @click="data?.next != null && goTo(data.next)">Next</button>
     </nav>
+    <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
   </section>
 </template>

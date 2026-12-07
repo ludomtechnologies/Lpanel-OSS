@@ -41,6 +41,7 @@ from lpanel.services import (
     accounts,
     admin,
     databases,
+    mail,
     mail_relay,
     mailer,
     orders,
@@ -64,7 +65,7 @@ plan_app = typer.Typer(help="Manage hosting plans.")
 account_app = typer.Typer(help="Manage hosting accounts.")
 site_app = typer.Typer(help="Manage hosted sites.")
 ssl_app = typer.Typer(help="Manage hosted-site certificates.")
-mail_app = typer.Typer(help="Manage panel email delivery.")
+mail_app = typer.Typer(help="Manage hosted mail and panel email delivery.")
 relay_app = typer.Typer(help="Manage Postfix outbound relay settings.")
 mail_app.add_typer(relay_app, name="relay")
 user_app = typer.Typer(help="Manage panel users.")
@@ -660,6 +661,14 @@ def user_disable(user_id: RecordId) -> None:
     typer.echo(f"User {user_id} disabled.")
 
 
+@user_app.command("delete")
+def user_delete(user_id: ResourceId) -> None:
+    """Delete a panel user without hosting resources or orders."""
+    with _panel_session() as panel:
+        admin.delete_user(panel.session, user_id)
+    typer.echo(f"User {user_id} deleted.")
+
+
 @order_app.command("list")
 def order_list() -> None:
     """List orders and the revisions to use for decisions as JSON lines."""
@@ -819,6 +828,20 @@ def relay_test(to: Annotated[str, typer.Option()]) -> None:
     except AgentError as exc:
         raise _fail(exc.message) from None
     typer.echo(result.model_dump_json())
+
+
+@mail_app.command("clear")
+def mail_clear(site_id: ResourceId) -> None:
+    """Clear a site's mail settings and permanently delete its stored messages."""
+    with _panel_session() as panel:
+        # Select the current revision under the same write lock as the clear.
+        target = mail.clear(panel.session, site_id, None, actor_id=None, ip=None)
+    if target.state == "pending":
+        typer.echo(
+            f"Mail clear for site {site_id} queued at revision {target.revision}."
+        )
+    else:
+        typer.echo(f"Mail is clear for site {site_id}.")
 
 
 @mail_app.command("test")

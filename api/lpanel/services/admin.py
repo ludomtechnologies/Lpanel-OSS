@@ -1,13 +1,24 @@
 import re
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from lpanel.db import create_db_engine, write_transaction
-from lpanel.models import Reseller, User
+from lpanel.models import (
+    Account,
+    AccountInvitation,
+    Order,
+    PendingAccountCreate,
+    PendingSignup,
+    Plan,
+    Reseller,
+    ResellerBandwidthUsage,
+    User,
+)
 from lpanel.services.audit import audit
 from lpanel.services.auth import (
+    find_session_in_transaction,
     invalidate_user_credentials,
     password_hasher,
     replace_password,
@@ -93,3 +104,97 @@ def disable_user(db: Session, user_id: int) -> None:
         if reseller is not None:
             reseller.revision += 1
         audit(db, "user.disable", f"user:{user_id}")
+
+
+class UserNotFound(ValueError):
+    pass
+
+
+class UserDeletionConflict(ValueError):
+    pass
+
+
+class AdminSessionExpired(ValueError):
+    pass
+
+
+def delete_user(
+    db: Session,
+    user_id: int,
+    *,
+    actor_id: int | None = None,
+    session_token: str | None = None,
+    ip: str | None = None,
+) -> None:
+    with write_transaction(db):
+        if actor_id is not None:
+            actor = (
+                find_session_in_transaction(db, "admin", session_token)
+                if session_token
+                else None
+            )
+            if actor is None or actor[1].id != actor_id:
+                raise AdminSessionExpired(
+                    "The administrator session is no longer active."
+                )
+        user = db.get(User, user_id, populate_existing=True)
+        if user is None:
+            raise UserNotFound("User not found.")
+        if user_id == actor_id:
+            raise UserDeletionConflict("You cannot delete your own user.")
+        if (
+            user.role == "admin"
+            and user.status == "active"
+            and db.scalar(
+                select(User.id)
+                .where(
+                    User.role == "admin", User.status == "active", User.id != user_id
+                )
+                .limit(1)
+            )
+            is None
+        ):
+            raise UserDeletionConflict(
+                "You cannot delete the last active administrator."
+            )
+
+        blockers = (
+            (Account.owner_user_id, "This user still owns hosting accounts."),
+            (
+                PendingAccountCreate.owner_user_id,
+                "This user has pending hosting account provisioning.",
+            ),
+            (Order.user_id, "This user still has orders."),
+            (User.reseller_id, "This reseller still has clients."),
+            (Plan.reseller_id, "This reseller still owns hosting plans."),
+            (
+                ResellerBandwidthUsage.reseller_id,
+                "This reseller still has bandwidth usage records.",
+            ),
+        )
+        for owner, message in blockers:
+            if db.scalar(select(owner).where(owner == user_id).limit(1)) is not None:
+                raise UserDeletionConflict(message)
+
+        reseller = db.get(Reseller, user_id)
+        if reseller is not None:
+            db.delete(reseller)
+            db.flush()
+        if user.email is not None:
+            # These links are keyed by email and could create a new user once
+            # this address is available again.
+            email = user.email.lower()
+            db.execute(
+                delete(AccountInvitation).where(AccountInvitation.email == email)
+            )
+            db.execute(delete(PendingSignup).where(PendingSignup.email == email))
+        # Foreign keys remove credentials and clear the user link on history rows.
+        db.delete(user)
+        audit(
+            db,
+            "user.deleted",
+            f"user:{user_id}",
+            user_id=actor_id,
+            ip=ip,
+            details={"user_id": user_id, "email": user.email},
+        )

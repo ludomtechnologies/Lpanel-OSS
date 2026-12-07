@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+};
 
 use lpanel_proto::validate::{
     FilterAction, FilterComparison, FilterHeader, LIST_DOMAIN, MailDomain, Mailbox,
@@ -23,6 +26,8 @@ pub(crate) const SPLIT_ACCESS: &str = "/etc/postfix/lpanel-split-access";
 pub(crate) const HOME: &str = "/var/vmail";
 pub(crate) const MANAGED_POSTFIX: &str = "# BEGIN LPANEL MAIL HOSTING";
 const END: &str = "# END LPANEL MAIL HOSTING";
+const SUPERSEDED: &str = "# Superseded by Lpanel mail hosting: ";
+const ADMISSION_MARKER: &str = "lpanel_mail_admission";
 const LIST_BEGIN: &str = "# BEGIN LPANEL LIST TRANSPORT";
 const LIST_END: &str = "# END LPANEL LIST TRANSPORT";
 pub(crate) const LIST_SERVICE: &str = "lpanel-list unix - n n - 4 pipe flags=Xhu user=lpanel null_sender=<> argv=/opt/lpanel/current/venv/bin/python -I -m lpanel.mail_list_pipe ${recipient} ${sender} ${queue_id}";
@@ -84,6 +89,57 @@ pub(super) fn remove_block(existing: &str, begin: &str, end: &str) -> Option<Str
     }
 }
 
+fn postfix_parameter(line: &str) -> Option<&str> {
+    if line.starts_with('#') || line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    line.split_once('=').map(|(key, _)| key.trim_end())
+}
+
+pub(super) fn restore_hosted_assignments(config: &str) -> String {
+    config
+        .split_inclusive('\n')
+        .map(|line| line.strip_prefix(SUPERSEDED).unwrap_or(line))
+        .collect()
+}
+
+pub(super) fn suppress_hosted_duplicates(config: String) -> String {
+    let Some((before, rest)) = config.split_once(MANAGED_POSTFIX) else {
+        return config;
+    };
+    let Some((managed, after)) = rest.split_once(END) else {
+        return config;
+    };
+    let owned: HashSet<_> = managed
+        .lines()
+        .filter_map(postfix_parameter)
+        .chain([ADMISSION_MARKER])
+        .collect();
+    let mut result = String::with_capacity(config.len());
+    let append_outside = |part: &str, output: &mut String| {
+        let mut superseded = false;
+        for line in part.split_inclusive('\n') {
+            let body = line.trim_start();
+            // Comments and blank lines do not end a Postfix continuation.
+            if !body.is_empty() && !body.starts_with('#') {
+                if !line.starts_with(char::is_whitespace) {
+                    superseded = postfix_parameter(line).is_some_and(|key| owned.contains(key));
+                }
+                if superseded {
+                    output.push_str(SUPERSEDED);
+                }
+            }
+            output.push_str(line);
+        }
+    };
+    append_outside(before, &mut result);
+    result.push_str(MANAGED_POSTFIX);
+    result.push_str(managed);
+    result.push_str(END);
+    append_outside(after, &mut result);
+    result
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum DovecotVersion {
     V23,
@@ -98,9 +154,9 @@ pub(super) fn postfix_config(
     lists: bool,
 ) -> Option<String> {
     const BEGIN: &str = MANAGED_POSTFIX;
-    // Preserve installer settings and unrelated operator settings. Replace only
-    // the complete block we own. Postfix uses the last setting for repeated keys.
-    let mut config = remove_block(existing, BEGIN, END)?;
+    // Re-read inherited settings so repeated publications preserve operator maps
+    // and milters, even when their original assignments were commented out.
+    let mut config = restore_hosted_assignments(&remove_block(existing, BEGIN, END)?);
     let probe = if super::spam::has_probe_routes(existing) {
         format!(" {PROBE_MAP_VARIABLE}")
     } else {
@@ -134,7 +190,7 @@ pub(super) fn postfix_config(
         let local_milters = super::spam::postfix_value(&config, "non_smtpd_milters", "");
         let local_milters = format!("{local_milters} {}", admission_milter(generation));
         format!(
-            "lpanel_mail_admission = {ADMISSION}.{generation}\n\
+            "# {ADMISSION_MARKER} = {ADMISSION}.{generation}\n\
              lpanel_split_access = proxy:regexp:{SPLIT_ACCESS}.{generation}\n\
              smtpd_milters = {milters}\nnon_smtpd_milters = {}\n\
              milter_end_of_data_macros = i {}\nmilter_rcpt_macros = {{rcpt_addr}} {{rcpt_mailer}} {}\n",
@@ -186,7 +242,7 @@ pub(super) fn postfix_config(
         {END}\n"
     )
     .ok()?;
-    Some(config)
+    Some(suppress_hosted_duplicates(config))
 }
 
 pub(crate) const ROUTE_BASES: [&str; 6] = [
@@ -211,15 +267,23 @@ pub(crate) fn prepared_postfix_config(
         );
     }
     let maps = super::spam::postfix_value(config, "transport_maps", "");
-    // Put the staged map after any managed or inherited transport_maps
-    // assignment, so withdrawn domains cannot fall through to their MX yet.
-    config.replace(
-        &format!("\n{END}\n"),
-        &format!(
-            "\nlpanel_mail_delivery_routes = proxy:texthash:{prepared}\n\
-             transport_maps = $lpanel_mail_delivery_routes {maps}\n{END}\n"
-        ),
-    )
+    // Put the staged map ahead of inherited maps, so withdrawn domains
+    // cannot fall through to their MX while the update is in progress.
+    let Some((before, rest)) = config.split_once(MANAGED_POSTFIX) else {
+        return config.to_owned();
+    };
+    let Some((managed, after)) = rest.split_once(END) else {
+        return config.to_owned();
+    };
+    let managed: String = managed
+        .split_inclusive('\n')
+        .filter(|line| postfix_parameter(line) != Some("transport_maps"))
+        .collect();
+    suppress_hosted_duplicates(format!(
+        "{before}{MANAGED_POSTFIX}{managed}\
+         lpanel_mail_delivery_routes = proxy:texthash:{prepared}\n\
+         transport_maps = $lpanel_mail_delivery_routes {maps}\n{END}{after}"
+    ))
 }
 
 fn admission_milter(generation: &str) -> String {
@@ -279,12 +343,18 @@ pub(crate) fn active_routes(config: &str) -> Option<Option<Vec<String>>> {
         "virtual_mailbox_maps",
         "virtual_alias_maps",
         "lpanel_mail_delivery_routes",
-        "lpanel_mail_admission",
+        ADMISSION_MARKER,
         "lpanel_split_access",
     ];
     let mut maps = Vec::new();
     for name in names {
         let line = managed.lines().find_map(|line| {
+            // Older releases wrote the admission metadata as a parameter.
+            let line = if name == ADMISSION_MARKER {
+                line.strip_prefix("# ").unwrap_or(line)
+            } else {
+                line
+            };
             let (key, value) = line.split_once('=')?;
             (key.trim() == name).then_some(value.trim())
         });
@@ -292,7 +362,7 @@ pub(crate) fn active_routes(config: &str) -> Option<Option<Vec<String>>> {
             break;
         }
         let line = line?;
-        let line = if name == "lpanel_mail_admission" {
+        let line = if name == ADMISSION_MARKER {
             line
         } else if name == "lpanel_split_access" {
             line.strip_prefix("proxy:regexp:")?

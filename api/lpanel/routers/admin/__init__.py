@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -31,9 +31,16 @@ from lpanel.routers.admin import (
 )
 from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserView
-from lpanel.routers.dependencies import Db, require_admin
+from lpanel.routers.dependencies import (
+    SESSION_COOKIE,
+    Authenticated,
+    Db,
+    client_ip,
+    require_admin,
+)
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.routers.mail import admin_router as mail_router
+from lpanel.services import admin
 from lpanel.services.jobs import find_job
 
 router = APIRouter(
@@ -114,6 +121,29 @@ def clients(db: Db, before_id: BeforeId | None = None) -> Page[ClientView]:
         before_id,
         ClientView.model_validate,
     )
+
+
+@router.delete("/users/{user_id}", status_code=204)
+def delete_user(
+    user_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
+    request: Request,
+    db: Db,
+    current: Authenticated,
+) -> None:
+    try:
+        admin.delete_user(
+            db,
+            user_id,
+            actor_id=current[1].id,
+            session_token=request.cookies.get(SESSION_COOKIE),
+            ip=client_ip(request),
+        )
+    except admin.AdminSessionExpired as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except admin.UserNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except admin.UserDeletionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/audit-log")

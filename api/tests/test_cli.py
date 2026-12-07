@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0068"
+HEAD_REVISION = "0069"
 runner = CliRunner()
 
 
@@ -1536,6 +1536,48 @@ def test_cli_lists_and_disables_users(
             client_id,
         ]
         assert session.scalars(select(AuditLog)).all() == []
+
+
+def test_cli_deletes_users_and_protects_the_last_active_administrator(
+    db_path: Path,
+) -> None:
+    db_url = f"sqlite:///{db_path}"
+    db.migrate(db_url)
+    engine = db.create_db_engine(db_url)
+    with Session(engine) as session, session.begin():
+        session.add_all(
+            [
+                User(
+                    id=1,
+                    username="admin",
+                    name="Admin",
+                    role="admin",
+                    password_hash="unused",
+                ),
+                User(
+                    id=2,
+                    username="disabled",
+                    name="Disabled",
+                    role="admin",
+                    password_hash="unused",
+                    status="disabled",
+                ),
+            ]
+        )
+
+    protected = runner.invoke(cli.app, ["user", "delete", "1"])
+    assert protected.exit_code == 1
+    assert "last active administrator" in protected.stderr
+    deleted = runner.invoke(cli.app, ["user", "delete", "2"])
+    assert deleted.exit_code == 0, deleted.output
+    with Session(engine) as session:
+        assert session.get(User, 2) is None
+        entry = session.scalars(select(AuditLog)).one()
+        assert (entry.action, entry.target, entry.user_id) == (
+            "user.deleted",
+            "user:2",
+            None,
+        )
 
 
 @pytest.mark.parametrize("command", [("db", "migrate"), ("serve",)])
