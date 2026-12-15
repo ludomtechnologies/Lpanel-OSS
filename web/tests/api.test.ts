@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
-import { waitForUpdate } from '../src/admin/update'
+import { updateProgress } from '../src/admin/update'
 import { createPanelApi } from '../src/shared/api/panel'
 import { validJobId, validateLogin } from '../src/shared/validation'
 
@@ -90,9 +90,10 @@ test('applying an update gets CSRF and waits for a matching committed result acr
 
   const result = await api.applyUpdate(controller.signal)
   expect(result).toMatchObject({ started: true, attempt_id: attemptId })
-  const completed = waitForUpdate(api.updates, result.attempt_id, controller.signal)
-  await vi.runAllTimersAsync()
-  await expect(completed).resolves.toMatchObject({ current_version: '1.5.0-beta.3', manual_status: updated })
+  const load = updateProgress(api.updates)
+  await expect(load(result.attempt_id, controller.signal)).rejects.toHaveProperty('status', 502)
+  await expect(load(result.attempt_id, controller.signal)).resolves.toMatchObject({ status: 'running' })
+  await expect(load(result.attempt_id, controller.signal)).resolves.toMatchObject({ status: 'ok', reload: true })
 
   const requests = fetchMock.mock.calls.map(([request]) => request as Request)
   expect(requests.map(({ url, method }) => [url, method])).toEqual([
@@ -115,10 +116,10 @@ test.each([
   const loadUpdates = vi.fn()
     .mockResolvedValueOnce({ current_version: newVersion, status: updating, manual_status: null })
     .mockResolvedValueOnce({ current_version: oldVersion, status: failed, manual_status: failed })
-  const completed = waitForUpdate(loadUpdates, attemptId, new AbortController().signal)
-
-  await vi.runAllTimersAsync()
-  await expect(completed).resolves.toMatchObject({ current_version: oldVersion, manual_status: failed })
+  const load = updateProgress(loadUpdates)
+  const signal = new AbortController().signal
+  await expect(load(attemptId, signal)).resolves.toMatchObject({ status: 'running' })
+  await expect(load(attemptId, signal)).resolves.toMatchObject({ status: 'failed' })
   expect(loadUpdates).toHaveBeenCalledTimes(2)
 })
 
@@ -128,35 +129,22 @@ test('a matching up-to-date result completes even when the version stays the sam
   const loadUpdates = vi.fn().mockResolvedValue({
     current_version: oldVersion, status: upToDate, manual_status: upToDate,
   })
-  const completed = waitForUpdate(loadUpdates, attemptId, new AbortController().signal)
-
-  await expect(completed).resolves.toMatchObject({ manual_status: upToDate })
+  const load = updateProgress(loadUpdates)
+  await expect(load(attemptId, new AbortController().signal)).resolves.toMatchObject({
+    status: 'ok', summary: 'You are running the latest release.',
+  })
   expect(loadUpdates).toHaveBeenCalledTimes(1)
   expect(vi.getTimerCount()).toBe(0)
 })
 
-test('polling times out when a matching terminal result is missing', async () => {
-  vi.useFakeTimers()
+test('a stopped updater without a matching result reports an unconfirmed failure', async () => {
   const loadUpdates = vi.fn().mockResolvedValue({
-    current_version: newVersion, status: updated, manual_status: null,
+    current_version: newVersion, status: updated, manual_status: null, updater_running: false,
   })
-  const completed = waitForUpdate(loadUpdates, attemptId, new AbortController().signal)
-
-  await vi.advanceTimersByTimeAsync(10 * 60_000)
-  await expect(completed).resolves.toBeNull()
-  expect(vi.getTimerCount()).toBe(0)
-})
-
-test('leaving the admin page stops polling even with a pending status request', async () => {
-  vi.useFakeTimers()
-  const controller = new AbortController()
-  const loadUpdates = vi.fn<(signal: AbortSignal) => Promise<never>>(() => new Promise(() => {}))
-  const completed = waitForUpdate(loadUpdates, attemptId, controller.signal)
-  controller.abort()
-
-  await expect(completed).resolves.toBeNull()
-  expect(loadUpdates.mock.calls[0][0].aborted).toBe(true)
-  expect(vi.getTimerCount()).toBe(0)
+  const load = updateProgress(loadUpdates)
+  await expect(load(attemptId, new AbortController().signal)).resolves.toMatchObject({
+    status: 'failed', failure: expect.stringContaining('could not be confirmed'),
+  })
 })
 
 test('job IDs use the API integer range', () => {

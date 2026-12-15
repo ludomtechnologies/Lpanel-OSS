@@ -1,31 +1,19 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
 
-import { usePanelApi } from '../../shared/api/panel'
-import JobProgress from '../../shared/components/JobProgress.vue'
+import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
 
 const api = useAdminApi()
-const { job } = usePanelApi()
 const { data, pending, error, refresh } = useResource(api.phpMyAdmin, 'Could not load phpMyAdmin status.')
 const { busy, run } = useAction()
-const jobId = ref<string | null>(null)
-const tracking = ref(false)
 const controlsDisabled = computed(() => busy.value || pending.value || tracking.value)
 
-function track(id: string) {
-  jobId.value = id
-  tracking.value = true
-}
-
-watch(() => data.value?.pending_job_id, (id) => {
-  if (id) track(id)
-})
+const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Managing phpMyAdmin', '/settings/phpmyadmin', updateSettled)
 
 async function updateSettled() {
-  tracking.value = false
   await refresh()
 }
 
@@ -40,9 +28,10 @@ function update() {
   const version = data.value?.latest_version
   if (!version || !data.value?.update_available) return
 
+  const title = `${data.value.installed_version ? 'Updating' : 'Installing'} phpMyAdmin ${version}`
   void run(async (signal) => {
     const result = await api.updatePhpMyAdmin(version, signal)
-    if (!signal.aborted) track(result.job_id)
+    if (!signal.aborted) track(result.job_id, title)
   }, 'Could not queue the phpMyAdmin update.')
 }
 
@@ -82,6 +71,5 @@ function changeAutoUpdate(event: globalThis.Event) {
           </div>
         </template>
       </ResourceState>
-      <JobProgress v-if="jobId" :job-id="jobId" :load-job="job" @settled="updateSettled" />
     </section>
 </template>

@@ -1,27 +1,14 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-
-import JobProgress from '../../shared/components/JobProgress.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
-import { usePanelApi } from '../../shared/api/panel'
+import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import { useAdminApi } from '../api'
 import { useAction, useResource } from '../resource'
 
 const api = useAdminApi()
-const { job } = usePanelApi()
 const { data, pending, error, refresh } = useResource(api.sshComponent, 'Could not load jailed SSH status.')
 const { busy, run } = useAction()
-const jobId = ref<string | null>(null)
-const tracking = ref(false)
 
-function track(id: string) {
-  jobId.value = id
-  tracking.value = true
-}
-
-watch(() => data.value?.pending_job_id, (id) => {
-  if (id) track(id)
-})
+const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Installing jailed SSH', '/settings/ssh', settled)
 
 function enable() {
   void run(async (signal) => {
@@ -31,7 +18,6 @@ function enable() {
 }
 
 async function settled() {
-  tracking.value = false
   await refresh()
 }
 </script>
@@ -52,6 +38,5 @@ async function settled() {
         </template>
       </template>
     </ResourceState>
-    <JobProgress v-if="jobId" :job-id="jobId" :load-job="job" @settled="settled" />
   </section>
 </template>

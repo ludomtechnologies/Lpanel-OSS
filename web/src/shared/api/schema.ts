@@ -4458,6 +4458,9 @@ export interface components {
             finished_at: string | null;
             /** Id */
             id: number;
+            /** Install Steps */
+            install_steps: components["schemas"]["InstallStepEvent"][];
+            install_target: components["schemas"]["InstallTarget"] | null;
             /** Kind */
             kind: string;
             /** Result */
@@ -5799,6 +5802,36 @@ export interface components {
             staging_for?: string | null;
             /** Version */
             version: string | null;
+        };
+        /** InstallStepEvent */
+        InstallStepEvent: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Message */
+            message: string;
+            /** Phase */
+            phase: string;
+        };
+        /** InstallTarget */
+        InstallTarget: {
+            /**
+             * App
+             * @enum {string}
+             */
+            app: "wordpress" | "joomla" | "laravel";
+            /** Domain */
+            domain: string;
+            /** Is Copy */
+            is_copy: boolean;
+            /** Path */
+            path: string;
+            /** Site Id */
+            site_id: number;
+            /** Ssl Enabled */
+            ssl_enabled: boolean;
         };
         /** Invitation */
         Invitation: {

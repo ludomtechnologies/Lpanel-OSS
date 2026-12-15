@@ -10,7 +10,7 @@ import WordPressManager from '../src/panel/components/WordPressManager.vue'
 import { clientPanelRoutes } from '../src/panel/routes'
 import JobView from '../src/panel/views/JobView.vue'
 import { createPanelApi, panelApiKey, type Job } from '../src/shared/api/panel'
-import AppShell from '../src/shared/components/AppShell.vue'
+import Panel from '../src/panel/App.vue'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
@@ -31,7 +31,7 @@ async function mountSites(password: string | null) {
     requests.push(request)
     switch (new URL(request.url).pathname) {
       case '/api/auth/me':
-        return Response.json({ role: 'client', email: 'alice@example.test' })
+        return Response.json({ id: 1, role: 'client', email: 'alice@example.test' })
       case '/api/client/accounts':
         return Response.json([{ id: 1, username: 'alice', status: 'active', plan: { max_sites: 1, max_domain_attachments: 10 }, site_count: 1 }])
       case '/api/client/sites':
@@ -59,7 +59,7 @@ async function mountSites(password: string | null) {
     { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
     ...clientPanelRoutes.filter(({ name }) => name !== 'home'),
   ])
-  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
+  const app = renderer.createApp(Panel)
   app.provide(panelApiKey, api).use(pinia).use(router)
   await router.push('/sites')
   const root = new TestNode('root')
@@ -140,7 +140,7 @@ test('the client can recover the password from the installation job details', as
     const request = input as Request
     requests.push(request)
     switch (new URL(request.url).pathname) {
-      case '/api/auth/me': return Response.json({ role: 'client' })
+      case '/api/auth/me': return Response.json({ id: 1, role: 'client' })
       case '/api/client/jobs/42': return Response.json({ ...job('ok'), app_install_password_available: true })
       case '/api/auth/csrf': return Response.json({ csrf_token: 'client-token' })
       case '/api/client/jobs/42/appinstall/password': return Response.json({ password })
@@ -150,7 +150,7 @@ test('the client can recover the password from the installation job details', as
   const pinia = createPinia()
   const api = createPanelApi('client', 'https://panel.example.test')
   const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), undefined, JobView)
-  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
+  const app = renderer.createApp(Panel)
   app.provide(panelApiKey, api).use(pinia).use(router)
   await router.push('/jobs/42')
   const root = new TestNode('root')
@@ -172,10 +172,21 @@ test('the client can recover the password from the installation job details', as
 
 test('installs WordPress in a subfolder, shows its generated password once, and polls to completion', async () => {
   const password = 'generated-password-for-test'
+  const copy = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText: copy } })
+  const stored = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => stored.get(key), setItem: (key: string, value: string) => stored.set(key, value) })
   const { root, requests, loadJob, router } = await mountSites(password)
-  loadJob.mockResolvedValueOnce(job('queued'))
-    .mockResolvedValueOnce(job('running', 'create_database', 3))
-    .mockResolvedValueOnce(job('ok'))
+  const first = { ...job('running', 'download', 1), app_install_password_available: false, install_target: null,
+    install_steps: [{ at: '2026-12-15T20:21:01Z', phase: 'download', message: 'Downloading and verifying the release' }] }
+  const second = { ...first, ...job('running', 'create_database', 3), install_steps: [...first.install_steps,
+    { at: '2026-12-15T20:21:03Z', phase: 'create_database', message: password },
+    { at: '2026-12-15T20:21:04Z', phase: '/etc/lpanel/secrets.env', message: password }] }
+  loadJob.mockResolvedValueOnce(first)
+    .mockResolvedValueOnce(second)
+    .mockResolvedValueOnce({ ...second, ...job('ok'), install_target: {
+      site_id: 5, app: 'wordpress', domain: 'alice.example.test', path: '/blog', ssl_enabled: true, is_copy: false,
+    } })
   vi.useFakeTimers()
 
   const [version, path] = root.findAll('input').filter(({ props }) => props.type !== 'search')
@@ -200,15 +211,33 @@ test('installs WordPress in a subfolder, shows its generated password once, and 
     admin_user: 'site-admin', admin_email: 'alice@example.test', wordpress_set: 'store',
   })
   expect(isNavigationFailure(await router.push('/'), NavigationFailureType.aborted)).toBe(true)
-  expect(root.content).toContain('Queued')
+  const dialog = root.findAll('dialog')[0]
+  expect(dialog.props['aria-label']).toBe('Installing WordPress on alice.example.test')
+  expect(dialog.content).toContain('Downloading and verifying the release')
+  dialog.button('Hide terminal').click()
+  await nextTick()
+  expect(root.findAll('dialog')).toHaveLength(0)
   await vi.advanceTimersByTimeAsync(1_000)
-  expect(root.content).toContain('Step 3 · Creating the database')
+  const chip = root.findAll('button').find((node) => node.props['data-terminal-chip'] === 'job:42')!
+  expect(chip.content).toContain('Installing…')
+  chip.click()
+  await nextTick()
+  const log = root.findAll('dialog')[0].findAll('ol')[0]
+  expect(log.content).toContain('Downloading and verifying the release')
+  expect(log.content).toContain('Creating the database')
+  expect(log.content).not.toContain(password)
+  root.findAll('button').find((node) => node.content.trim() === 'Copy log')!.click()
+  await nextTick()
+  expect(copy.mock.calls[0]?.[0]).toContain('Creating the database')
+  expect(copy.mock.calls[0]?.[0]).not.toMatch(/generated-password|secrets\.env/)
+  expect([...stored.values()].join('')).not.toContain(password)
 
   root.button('Done').click()
   await nextTick()
   expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(0)
   await vi.advanceTimersByTimeAsync(1_000)
   expect(root.content).toContain('Completed')
+  expect(root.findAll('a').some((node) => node.props.href === 'https://alice.example.test/blog/wp-login.php')).toBe(true)
   expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(0)
   await vi.advanceTimersByTimeAsync(2_000)
   expect(loadJob).toHaveBeenCalledTimes(3)
@@ -245,6 +274,52 @@ test('shows Laravel rollback while running and the failure after cleanup', async
   await vi.advanceTimersByTimeAsync(1_000)
   expect(root.content).toContain('Failed')
   expect(root.content).toContain('Rollback completed')
-  expect(root.content).toContain('The app installation could not be completed.')
+  expect(root.content).toContain('Check the install path and database capacity before trying again.')
   expect(root.findAll('progress')).toHaveLength(0)
+})
+
+
+test('a tracked installation resumes from its ID after reload and polls only while visible', async () => {
+  vi.useFakeTimers()
+  const storage = new Map([['lpanel.terminal-jobs.client.1', JSON.stringify([
+    { source: 'job', id: '42', title: 'Installing WordPress on alice.example.test', startedAt: '2026-12-15T20:21:00Z', href: '' },
+  ])]])
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) })
+  const visibility = Object.assign(new EventTarget(), { hidden: true })
+  vi.stubGlobal('document', visibility)
+  const calls = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const path = new URL((input as Request).url).pathname
+    if (path === '/api/auth/me') return Response.json({ id: 1, role: 'client' })
+    if (path === '/api/client/jobs/42') return Response.json(job('running', 'publish'))
+    throw new Error(`Unexpected request ${path}`)
+  })
+  const pinia = createPinia()
+  const api = createPanelApi('client', 'https://panel.example.test')
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
+    { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
+    { path: '/another-page', name: 'another-page', component: { render: () => h('h2', 'Another page') } },
+  ], JobView)
+  const app = renderer.createApp(Panel)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push('/')
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.advanceTimersByTimeAsync(3_000)
+  const jobRequests = () => calls.mock.calls.filter(([request]) => (request as Request).url.endsWith('/jobs/42')).length
+  expect(jobRequests()).toBe(0)
+  expect(root.content).toContain('Installing WordPress on alice.example.test')
+
+  visibility.hidden = false
+  visibility.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(jobRequests()).toBe(1)
+  await router.push('/another-page')
+  root.findAll('button').find((node) => node.props['data-terminal-chip'] === 'job:42')!.click()
+  await nextTick()
+  expect(root.findAll('dialog')[0].content).toContain('Publishing the application')
+  visibility.hidden = true
+  visibility.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(3_000)
+  expect(jobRequests()).toBe(1)
 })

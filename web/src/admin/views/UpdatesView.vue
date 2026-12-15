@@ -8,30 +8,34 @@ import { useToasts } from '../../shared/toasts'
 import { useAdminApi } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
-import { boundedRequest, waitForUpdate } from '../update'
+import { boundedRequest } from '../update'
+import { terminalPending, useTerminalJobs } from '../../shared/terminal-jobs'
 
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource((signal) => boundedRequest(signal, api.updates), 'Could not load update status.')
 const { busy, run } = useAction()
-const progress = ref('')
-const watching = ref(false)
+const terminal = useTerminalJobs()
 const watchAttempt = ref('')
+const trackedUpdate = computed(() => [...terminal.entries.values()].find((entry) =>
+  entry.source === 'update' && !entry.unavailable && terminalPending(entry.snapshot)))
+const watching = computed(() => Boolean(trackedUpdate.value))
 const status = computed(() => data.value?.status)
 const updaterRunning = computed(() => data.value?.updater_running ?? status.value?.state === 'updating')
-const updateInProgress = computed(() => watching.value || updaterRunning.value
-  || (Boolean(watchAttempt.value) && data.value?.updater_running !== false))
+const updateInProgress = computed(() => watching.value || updaterRunning.value)
 const interrupted = computed(() => status.value?.state === 'updating' && data.value?.updater_running === false)
 const canApply = computed(() => status.value?.state === 'available' && !updateInProgress.value)
 
 watch(() => updaterRunning.value && !watching.value, (running, _, onCleanup) => {
   if (!running) return
   const timer = globalThis.setInterval(() => {
-    if (!pending.value && !busy.value) void refresh()
+    if (!globalThis.document?.hidden && !pending.value && !busy.value) void refresh()
   }, 2_000)
   onCleanup(() => globalThis.clearInterval(timer))
 })
+
+watch(watching, (running, previous) => { if (!running && previous) void refresh() })
 
 function check() {
   void run(async (signal) => {
@@ -42,42 +46,6 @@ function check() {
     if ([0, 10].includes(exitCode)) toast.show(exitCode === 10 ? 'An update is available.' : 'Update check completed.')
     else toast.show(`Update check failed (exit code ${exitCode}).`, 'error')
   }, 'Could not check for updates.')
-}
-
-async function reconnect(signal: globalThis.AbortSignal) {
-  if (!watchAttempt.value) return
-  watching.value = true
-  progress.value = 'Waiting for the panel to reconnect…'
-  const result = await waitForUpdate(api.updates, watchAttempt.value, signal, (message) => {
-    progress.value = message
-  })
-  watching.value = false
-  if (signal.aborted) return
-  if (!result) {
-    progress.value = 'The update result could not be confirmed yet. Reconnect to check again.'
-    await refresh()
-    return
-  }
-  watchAttempt.value = ''
-  const { state, current, message } = result.manual_status
-  switch (state) {
-    case 'updated':
-      progress.value = `Reconnected on Lpanel ${current}. Loading the updated panel…`
-      globalThis.location.reload()
-      return
-    case 'up_to_date':
-      progress.value = 'You are running the latest release.'
-      break
-    case 'rolled_back':
-      progress.value = `Update rolled back to Lpanel ${current}.`
-      break
-    case 'rollback_failed':
-      progress.value = `Rollback failed. ${message}`
-      break
-    default:
-      progress.value = message || 'The update did not complete.'
-  }
-  await refresh()
 }
 
 function requestApply() {
@@ -95,34 +63,25 @@ function apply() {
   if (!baseline || !canApply.value) return
 
   void run(async (signal) => {
-    watching.value = true
-    progress.value = 'Starting update…'
-    try {
-      const { status, version } = await boundedRequest(signal, api.health)
-      if (signal.aborted) return
-      if (status !== 'ok' || !version || version !== baseline.current_version) {
-        throw new Error('The running release differs from the update status. Refresh and try again.')
-      }
-      const { started, attempt_id } = await api.applyUpdate(signal)
-      if (signal.aborted) return
-      if (!started || !attempt_id) {
-        progress.value = 'The updater did not confirm that it started. Refresh to check its status.'
-        await refresh()
-        return
-      }
-      watchAttempt.value = attempt_id
-      await reconnect(signal)
-    } catch (error) {
-      progress.value = ''
-      throw error
-    } finally {
-      watching.value = false
+    const { status, version } = await boundedRequest(signal, api.health)
+    if (signal.aborted) return
+    if (status !== 'ok' || !version || version !== baseline.current_version) {
+      throw new Error('The running release differs from the update status. Refresh and try again.')
     }
+    const { started, attempt_id } = await api.applyUpdate(signal)
+    if (signal.aborted) return
+    if (!started || !attempt_id) {
+      await refresh()
+      throw new Error('The updater did not confirm that it started.')
+    }
+    watchAttempt.value = attempt_id
+    terminal.track(attempt_id, 'Updating Lpanel', '/updates', true, 'update')
   }, 'Could not start the update. Refresh the update status before trying again.')
 }
 
 function resume() {
-  void run(reconnect, 'Could not check update progress.')
+  terminal.dismiss(`update:${watchAttempt.value}`)
+  terminal.track(watchAttempt.value, 'Updating Lpanel', '/updates', true, 'update')
 }
 </script>
 
@@ -131,11 +90,6 @@ function resume() {
     <PageHeader title="Updates" description="Review available releases and update status.">
       <button class="primary" type="button" :disabled="busy || pending" @click="refresh">Refresh</button>
     </PageHeader>
-
-    <div v-if="progress" class="admin-banner update-progress" role="status">
-      <span>{{ progress }}</span>
-      <progress v-if="watching" aria-label="Update progress" />
-    </div>
 
     <section class="admin-surface" aria-label="Release status">
       <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
@@ -154,7 +108,7 @@ function resume() {
           </div>
         </template>
       </ResourceState>
-      <button v-if="watchAttempt && !watching" type="button" class="form-actions" :disabled="busy" @click="resume">Reconnect</button>
+      <button v-if="watchAttempt && !watching && interrupted" type="button" class="form-actions" :disabled="busy" @click="resume">Reconnect</button>
     </section>
     <ConfirmDialog
       v-if="confirmation"

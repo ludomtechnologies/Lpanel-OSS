@@ -1,37 +1,23 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-
-import { usePanelApi } from '../../shared/api/panel'
-import JobProgress from '../../shared/components/JobProgress.vue'
+import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
 import { useAction, useResource } from '../resource'
 
 const api = useAdminApi()
-const { job } = usePanelApi()
 const { data, pending, error, refresh } = useResource(api.ftpSettings, 'Could not load FTPS settings.')
 const { busy, run } = useAction()
-const jobId = ref<string | null>(null)
-const tracking = ref(false)
 
-function track(id: string) {
-  jobId.value = id
-  tracking.value = true
-}
-
-watch(() => data.value?.pending_job_id, (id) => {
-  if (id) track(id)
-})
+const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Configuring FTPS', '/settings/ftp', settled)
 
 async function settled() {
-  tracking.value = false
   await refresh()
 }
 
 function change(enabled: boolean) {
   void run(async (signal) => {
     const result = await api.setFtpEnabled(enabled, signal)
-    if (!signal.aborted) track(result.job_id)
+    if (!signal.aborted) track(result.job_id, enabled ? 'Enabling FTPS' : 'Disabling FTPS')
   }, 'Could not queue the FTPS change.')
 }
 </script>
@@ -59,6 +45,5 @@ function change(enabled: boolean) {
         </div>
       </template>
     </ResourceState>
-    <JobProgress v-if="jobId" :job-id="jobId" :load-job="job" @settled="settled" />
   </section>
 </template>

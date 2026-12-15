@@ -9,7 +9,7 @@ export function useDatabaseCredential(routeName: string, generatingPassword: Ref
 }
 
 export function usePasswordCredential<T extends { password: string }>(
-  routeName: string, generatingPassword: Ref<boolean>, subject: string,
+  routeName: string | undefined, generatingPassword: Ref<boolean>, subject: string,
 ) {
   const router = useRouter()
   const session = useSessionStore()
@@ -25,12 +25,13 @@ export function usePasswordCredential<T extends { password: string }>(
     return false
   }
 
-  onBeforeRouteLeave(allowNavigation)
+  if (routeName) onBeforeRouteLeave(allowNavigation)
   let removeResolveGuard: (() => void) | undefined
   onMounted(() => {
     // A request can start while a navigation is waiting for session validation.
     removeResolveGuard = router.beforeResolve((to, from) =>
-      from.name === routeName && to.name !== from.name ? allowNavigation() : true,
+      (routeName ? from.name === routeName && to.name !== from.name : to.fullPath !== from.fullPath)
+        ? allowNavigation() : true,
     )
   })
 
@@ -48,7 +49,7 @@ export function usePasswordCredential<T extends { password: string }>(
   onScopeDispose(() => {
     removeResolveGuard?.()
     globalThis.window?.removeEventListener('beforeunload', warnBeforeUnload)
-    session.signOutBlocked = false
+    if (passwordProtected.value) session.signOutBlocked = false
     credential.value = null
   })
 

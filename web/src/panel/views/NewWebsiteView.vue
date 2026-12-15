@@ -1,14 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { onBeforeRouteUpdate, useRoute } from 'vue-router'
+import { computed, onScopeDispose, ref, watch } from 'vue'
+import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 
-import { ApiError, usePanelApi } from '../../shared/api/panel'
-import CopyText from '../../shared/components/CopyText.vue'
-import JobProgress from '../../shared/components/JobProgress.vue'
+import { ApiError } from '../../shared/api/panel'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import WizardCard from '../../shared/components/WizardCard.vue'
-import { usePasswordCredential } from '../../shared/databaseCredential'
+import { useTerminalJobs } from '../../shared/terminal-jobs'
+import { useAppInstallPassword } from '../app-install-password'
 import { appLabels } from '../../shared/quick-apps'
 import { useAction, useResource } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
@@ -18,11 +17,14 @@ import { siteRoute } from '../site-tabs'
 import { appRequest, websiteDefaults, websiteSummary } from '../website-flow'
 
 const route = useRoute()
+const router = useRouter()
 const session = useSessionStore()
 const api = useClientApi()
-const panel = usePanelApi()
+const terminal = useTerminalJobs()
+const { receive, passwordProtected, protectRequest } = useAppInstallPassword()
 const { busy, run } = useAction()
-const { credential, passwordProtected } = usePasswordCredential<{ password: string }>('new-website', busy, 'website administrator')
+let mounted = true
+onScopeDispose(() => { mounted = false })
 const accounts = useResource(api.accounts, 'Could not load hosting accounts. Try again in a moment.')
 const catalog = useResource(api.appCatalog, 'Could not load the app choices.')
 const php = useResource(api.sitePhpVersions, 'Could not load the server PHP version.')
@@ -54,7 +56,6 @@ const secure = ref(true)
 const adminUser = ref('admin')
 const email = ref(session.user?.email ?? '')
 const message = ref('')
-const appJob = ref('')
 const certJob = ref('')
 const appIssue = ref('')
 const certIssue = ref('')
@@ -72,7 +73,6 @@ watch(() => route.query.app, (recipe) => {
   useExisting.value = true
   complete.value = false
   created.value = undefined
-  appJob.value = ''
   certJob.value = ''
   message.value = ''
   appIssue.value = ''
@@ -107,6 +107,11 @@ function submit() {
   if (selected && !version) return
   const target = address.value
   void run(async (signal) => {
+    const finish = selected ? undefined : terminal.local(`Creating an empty website on ${target}`, () => {
+      if (mounted && address.value === target) submit()
+      else void router.push({ name: 'new-website' })
+    })
+    signal.addEventListener('abort', () => finish?.('failed', 'Open your websites to check whether the address was created.'), { once: true })
     let site = existing.value
     if (!selectingExisting.value && accountId.value !== undefined) {
       try {
@@ -116,28 +121,34 @@ function submit() {
           ? 'Ask your hosting provider to approve this website address, then try again.'
           : wizardError(error, 'Check the address and account before trying again. If you lost the connection, look for the website in your list first.',
             'This address may already be in use, or the account may have reached its website limit. Check your websites and plan.')
+        if (!signal.aborted) finish?.('failed', message.value)
         return
       }
     }
     if (!site || signal.aborted) return
     created.value = site
+    finish?.('ok', `${site.ssl_enabled ? 'https' : 'http'}://${site.domain}/`)
     if (!Number.isSafeInteger(site.id)) {
       appIssue.value = 'Open Websites to review the new address and finish setting it up.'
       complete.value = true
       return
     }
     if (selected && version) {
-      try {
-        const result = await api.installApp(site.id, appRequest(selected, version, adminUser.value, email.value), signal)
-        if (signal.aborted) return
-        appJob.value = result.job_id
-        if (result.password) credential.value = { password: result.password }
-      } catch (error) {
-        if (signal.aborted) return
-        appIssue.value = wizardError(error, 'Open your website’s Apps tab to check the installation and try again.',
-          'Check that the website is empty and your plan has room for one more database. Then open Apps to try again.')
-      }
+      const { id, domain } = site
+      await protectRequest(async () => {
+        try {
+          const result = await api.installApp(id, appRequest(selected, version, adminUser.value, email.value), signal)
+          if (signal.aborted) return
+          receive(result.job_id, result.password, { websiteWizard: true })
+          terminal.track(result.job_id, `Installing ${appLabels[selected]} on ${domain}`)
+        } catch (error) {
+          if (signal.aborted) return
+          appIssue.value = wizardError(error, 'Open your website’s Apps tab to check the installation and try again.',
+            'Check that the website is empty and your plan has room for one more database. Then open Apps to try again.')
+        }
+      })
     }
+    if (signal.aborted) return
     if (!selectingExisting.value && secure.value && !site.ssl_enabled && !site.ssl_pending) {
       try {
         certJob.value = (await api.issueSsl(site.id, signal)).job_id
@@ -239,14 +250,7 @@ function submit() {
           <p v-if="appIssue" class="notice" role="status">{{ appIssue }}</p>
           <p v-if="certIssue" class="notice" role="status">{{ certIssue }}</p>
           <p v-if="certJob">We requested a free certificate. <RouterLink :to="siteRoute(created.id, 'ssl')">Check secure browsing</RouterLink>.</p>
-          <div v-if="credential" class="notice">
-            <label class="field">Save your website administrator password
-              <input :value="credential.password" readonly autocomplete="off" spellcheck="false">
-            </label>
-            <div class="actions"><CopyText :text="credential.password" label="Copy password" /><button type="button" @click="credential = null">I saved it</button></div>
-          </div>
-          <JobProgress v-if="appJob" :job-id="appJob" :load-job="panel.job" />
-          <div v-if="!credential" class="actions">
+          <div class="actions">
             <template v-if="Number.isSafeInteger(created.id)">
               <RouterLink class="button-link primary" :to="siteRoute(created.id, app ? 'apps' : 'overview')">Open website</RouterLink>
               <RouterLink class="button-link" :to="{ name: 'connect-domain', query: { site: created.id } }">Connect domain</RouterLink>

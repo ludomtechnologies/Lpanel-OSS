@@ -2,10 +2,10 @@
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
-import { usePanelApi } from '../../shared/api/panel'
-import JobProgress from '../../shared/components/JobProgress.vue'
+import { terminalPending, useTerminalJobs } from '../../shared/terminal-jobs'
+import { installTarget } from '../../shared/terminal-lines'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { appLabels } from '../../shared/quick-apps'
 import { useAction, useResource } from '../../shared/resource'
@@ -14,13 +14,14 @@ import WordPressManager from '../components/WordPressManager.vue'
 
 const props = defineProps<{ site: ClientSchema['SiteView']; active: boolean }>()
 const api = useClientApi()
-const { job } = usePanelApi()
+const terminal = useTerminalJobs()
 const { data, pending, error, refresh } = useResource(
   (signal) => api.installedApps(props.site.id, signal), 'Could not load installed apps.',
 )
 const { busy, run } = useAction()
 const jobId = ref('')
-const updating = ref(false)
+const updating = computed(() => Boolean(jobId.value) && !terminal.entries.get(`job:${jobId.value}`)?.unavailable
+  && terminalPending(terminal.entries.get(`job:${jobId.value}`)?.snapshot))
 const loginFallback = ref<{ url: string; note: string }>()
 const wordpressId = ref('')
 const wordpressApp = computed(() => data.value?.find(app => app.installation_id === wordpressId.value))
@@ -30,15 +31,15 @@ function update(app: ClientSchema['InstalledApp']) {
   return run(async (signal) => {
     const queued = await api.updateApp(props.site.id, app.path, signal)
     if (signal.aborted) return
-    updating.value = true
     jobId.value = queued.id
+    terminal.track(queued.id, `Updating ${appLabels[app.app]} on ${props.site.domain}`)
   }, 'Could not queue the app update.')
 }
 
-function updated() {
-  updating.value = false
-  void refresh()
-}
+watch(updating, (pending) => { if (!pending) void refresh() })
+const completedInstall = computed(() => [...terminal.entries.values()].reverse().find(({ snapshot }) =>
+  snapshot?.status === 'ok' && installTarget(snapshot.job)?.site_id === props.site.id)?.id)
+watch(completedInstall, (id) => { if (id) void refresh() })
 
 function login(app: ClientSchema['InstalledApp']) {
   if (!props.active || !props.site.ssl_enabled) return
@@ -89,7 +90,6 @@ function login(app: ClientSchema['InstalledApp']) {
   <p v-if="loginFallback" role="status">
     {{ loginFallback.note }} <a :href="loginFallback.url">Open site</a>
   </p>
-  <JobProgress v-if="jobId" :key="jobId" :job-id="jobId" :load-job="job" @settled="updated" />
   <WordPressManager
     v-if="active && wordpressApp"
     :key="wordpressId" :site-id="site.id" :path="wordpressApp.path" :installation-id="wordpressId"

@@ -76,7 +76,7 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
     },
     async job(id: JobId, signal: AbortSignal) {
       const path = role === 'admin' ? '/api/admin/jobs/{id}' : '/api/client/jobs/{id}'
-      return responseData(await api.GET(path, { params: { path: { id } }, signal }))
+      return responseData(await api.GET(path, { params: { path: { id } }, cache: 'no-store', signal }))
     },
   }
 }

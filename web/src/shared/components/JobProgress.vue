@@ -59,25 +59,38 @@ watch([() => props.jobId, () => props.loadJob, retry], ([id, loadJob], _previous
 
   const controller = new globalThis.AbortController()
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined
+  let request: globalThis.AbortController | undefined
   onCleanup(() => {
     controller.abort()
+    request?.abort()
     globalThis.clearTimeout(timer)
+    globalThis.document?.removeEventListener?.('visibilitychange', visibilityChanged)
   })
 
+  function visibilityChanged() {
+    globalThis.clearTimeout(timer)
+    if (globalThis.document?.hidden) request?.abort()
+    else if (pending.value && !loadError.value) void refresh()
+  }
+
   async function refresh() {
+    if (controller.signal.aborted || globalThis.document?.hidden) return
+    const active = new globalThis.AbortController()
+    request = active
     try {
-      const current = await loadJob(id, controller.signal)
-      if (controller.signal.aborted) return
+      const current = await loadJob(id, active.signal)
+      if (active.signal.aborted) return
       job.value = current
       if (pending.value) timer = globalThis.setTimeout(refresh, pollInterval)
       else emit('settled')
     } catch (error) {
-      if (!controller.signal.aborted) {
+      if (!active.signal.aborted) {
         loadError.value = apiErrorMessage(error, 'Could not load job progress.')
       }
     }
   }
 
+  globalThis.document?.addEventListener?.('visibilitychange', visibilityChanged)
   void refresh()
 }, { immediate: true })
 </script>
