@@ -1404,6 +1404,13 @@ def test_php_manager_uses_audited_jobs_and_reports_available_versions(
                 headers=ADMIN_HEADERS,
             ) as api,
         ):
+            reason = (
+                "Read APT source policy failed because command output exceeded 4 MiB."
+            )
+            fake_agent.queue_error("command_failed", reason)
+            failed = await api.get(path)
+            assert failed.status_code == 502
+            assert failed.json() == {"code": "command_failed", "detail": reason}
             fake_agent.queue_result(catalog)
             assert (await api.get(path)).json() == {**catalog, "pending_job_id": None}
             invalid = await api.post(

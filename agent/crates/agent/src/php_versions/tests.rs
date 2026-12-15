@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     future::Future,
     os::unix::process::ExitStatusExt,
     pin::Pin,
@@ -10,7 +11,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::{
-    command::{CommandRunner, test_support::FakeRunner},
+    command::{CommandRunner, MAX_CAPTURE_BYTES, test_support::FakeRunner},
     config_txn::RecoveryHealth,
     fs_root::{COMMIT_GUARD_EXTENSION, JOURNAL_DIR, TransactionWrite},
 };
@@ -70,17 +71,33 @@ fn params(version: &str) -> Map<String, Value> {
     Map::from_iter([("version".to_owned(), json!(version))])
 }
 
+fn policy_with_pins(count: usize) -> String {
+    let mut policy = format!(
+        "{POLICY}  -1 https://packages.sury.org/php resolute/main amd64 Packages\n     release o=deb.sury.org,a=resolute,n=resolute,c=main,b=amd64\n     origin packages.sury.org\nPinned packages:\n"
+    );
+    for i in 0..count {
+        writeln!(
+            policy,
+            "     php7.4-extension-{i:04}-dbgsym -> 7.4.33-1+ubuntu26.04.1 with priority 100"
+        )
+        .unwrap();
+    }
+    policy
+}
+
 #[tokio::test]
 async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_repositories() {
+    let policy = policy_with_pins(2234);
+    assert!(policy.len() > MAX_CAPTURE_BYTES);
     let runner = Arc::new(FakeRunner::new([
         output(0, POLICY),
         output(0, NAMES),
         output(0, OFFERS),
-        output(0, POLICY),
+        output(0, &policy),
         output(0, NAMES),
         output(0, OFFERS),
     ]));
-    let (dir, ops) = setup(runner);
+    let (dir, ops) = setup(runner.clone());
     fpm(dir.path(), "8.5");
     write(dir.path(), "etc/php/8.4/fpm/pool.d/www.conf", "");
     let before = list(&ops, &Map::new(), deadline()).await.unwrap();
@@ -99,6 +116,7 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         std::str::from_utf8(PREFERENCES).unwrap(),
     );
     let after = list(&ops, &Map::new(), deadline()).await.unwrap();
+    assert!(runner.calls()[3].test_stdout_limit() >= policy.len());
     assert_eq!(after["third_party_enabled"], true);
     assert_eq!(
         after["versions"],
@@ -107,6 +125,58 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
             {"version": "8.5", "installed": true, "distribution": true, "third_party": true}
         ])
     );
+}
+
+#[tokio::test]
+async fn catalog_rejects_source_policy_above_the_capture_limit() {
+    let mut policy = policy_with_pins(60_000);
+    assert!(policy.len() > APT_OUTPUT_LIMIT);
+    // Model the runner retaining only the bounded prefix of stdout.
+    policy.truncate(APT_OUTPUT_LIMIT + 1);
+    let runner = Arc::new(FakeRunner::new([output(0, &policy)]));
+    let (_dir, ops) = setup(runner.clone());
+    let error = list(&ops, &Map::new(), deadline()).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(
+        error.message,
+        "Read APT source policy failed because command output exceeded 4 MiB."
+    );
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].test_stdout_limit(), policy.len());
+}
+
+#[tokio::test]
+async fn package_commands_accept_large_madison_and_update_output() {
+    let mut offers = String::new();
+    let mut update = String::new();
+    for i in 0..800 {
+        writeln!(
+            offers,
+            " php8.4-fpm | 8.4.1-{i} | https://mirror.example.net/ubuntu resolute-updates/main amd64 Packages"
+        )
+        .unwrap();
+        writeln!(
+            update,
+            "Get:{i} https://mirror.example.net/repo-{i:03}/ubuntu resolute-updates/main amd64 Packages [425 kB]"
+        )
+        .unwrap();
+    }
+    update.push_str("Reading package lists...\n");
+    let runner = Arc::new(FakeRunner::new([output(0, &offers), output(0, &update)]));
+    let (_dir, ops) = setup(runner.clone());
+    let host = PhpHost::from(&ops);
+    for (program, args, expected) in [
+        (APT_CACHE, ["madison", "php8.4-fpm"], offers),
+        (APT_GET, ["--error-on=any", "update"], update),
+    ] {
+        assert!(expected.len() > MAX_CAPTURE_BYTES);
+        let actual = apt_output(&host, program, &args, deadline(), "Read APT output")
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert!(runner.calls().last().unwrap().test_stdout_limit() >= actual.len());
+    }
 }
 
 #[tokio::test]

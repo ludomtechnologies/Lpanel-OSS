@@ -101,7 +101,7 @@ impl PackageState {
     }
 
     pub(crate) async fn read(ops: &PhpHost<'_>, deadline: Instant) -> Result<Self, ResponseError> {
-        let inventory = inventory_output(
+        let inventory = apt_output(
             ops,
             DPKG_QUERY,
             &["--show", INVENTORY_FORMAT],
@@ -133,7 +133,7 @@ impl PackageState {
                 return Err(interrupted());
             }
         }
-        let automatic = inventory_output(
+        let automatic = apt_output(
             ops,
             APT_MARK,
             &["showauto"],

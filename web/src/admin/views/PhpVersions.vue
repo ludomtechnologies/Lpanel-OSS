@@ -12,7 +12,10 @@ import { usePanelApi } from '../../shared/api/panel'
 
 const api = useAdminApi()
 const { job } = usePanelApi()
-const { data, pending, error, refresh } = useResource(api.phpVersions, 'Could not load PHP versions.')
+const { data, pending, error, refresh } = useResource(
+  api.phpVersions,
+  'Could not load PHP versions. Retry or check the Lpanel agent log for details.',
+)
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const jobId = ref<string>()
