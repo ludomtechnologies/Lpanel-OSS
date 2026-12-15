@@ -122,6 +122,7 @@ test('each client home task opens the requested route in one click', async () =>
   const { root, router } = await mount('client', '/')
   const expected = ['/sites/new', '/sites/new?app=wordpress', '/mail/new', '/backups', '/files',
     '/databases#add-database', '/sites/connect-domain']
+  expect(clientTasks).toHaveLength(expected.length)
   for (const [index, task] of clientTasks.entries()) {
     const card = root.findAll('a').find(({ content }) => content.startsWith(task.label) && content.includes(task.help))
     expect(card?.props.href).toBe(expected[index])
@@ -300,4 +301,19 @@ test('website wizard explains an unapproved address and makes no certificate or 
   await vi.waitFor(() => expect(root.content).toContain('Ask your hosting provider to approve this website address'))
   expect(root.content).not.toContain('internal policy detail')
   expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
+})
+
+test('website creation never sends a follow-up write to a rounded site ID', async () => {
+  const { root, requests } = await mount('client', '/sites/new', (request, path) => {
+    if (request.method === 'POST' && path === '/api/client/sites') return Response.json({ ...site, id: 9007199254740992 })
+  })
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
+  input(root.findAll('form')[0].findAll('input')[0], 'shop.example.test')
+  submit(root)
+  await nextTick()
+  submit(root)
+  await nextTick()
+  submit(root)
+  await vi.waitFor(() => expect(root.content).toContain('Open Websites to review the new address'))
+  expect(requests.filter(({ method }) => method === 'POST').map(({ url }) => new URL(url).pathname)).toEqual(['/api/client/sites'])
 })

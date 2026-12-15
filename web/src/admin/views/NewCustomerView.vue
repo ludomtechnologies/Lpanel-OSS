@@ -106,6 +106,10 @@ function submit() {
         createdAccount.value = target
       }
       if (!target || signal.aborted) return
+      if (!Number.isSafeInteger(target.id)) {
+        message.value = 'The hosting account is ready. Open Hosting accounts to review it before adding a website.'
+        return
+      }
       createdSite.value = await api.createSite({ account_id: target.id, domain: siteAddress }, signal)
     } catch (error) {
       if (signal.aborted) return
@@ -116,7 +120,7 @@ function submit() {
         : 'This hosting account name may already be used. Check Hosting accounts and choose a different name.')
       return
     }
-    if (!signal.aborted && secure.value) {
+    if (!signal.aborted && secure.value && Number.isSafeInteger(createdSite.value.id)) {
       try {
         await api.issueSsl(createdSite.value.id, signal)
         certificateNote.value = 'We requested a free certificate. The website address must point here before it can be issued.'

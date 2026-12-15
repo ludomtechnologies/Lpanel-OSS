@@ -12,7 +12,7 @@ import { mailboxChange, mailboxName, mailboxPasswordValid, mailboxStorage, mailA
 
 const api = useClientApi()
 const mail = useResource(api.mail, 'Could not load your email settings. Try again in a moment.', { keepDataOnError: true })
-const domains = computed(() => mail.data.value?.domains.filter(({ authorized, state }) => authorized && state === 'applied') ?? [])
+const domains = computed(() => mail.data.value?.domains.filter(({ site_id, authorized, state }) => Number.isSafeInteger(site_id) && authorized && state === 'applied') ?? [])
 const id = ref<number>()
 const domain = computed(() => domains.value.find(({ site_id }) => site_id === id.value))
 watch(domains, (rows) => { if (!id.value) id.value = rows[0]?.site_id }, { immediate: true })

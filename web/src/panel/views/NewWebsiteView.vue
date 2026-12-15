@@ -29,7 +29,7 @@ const php = useResource(api.sitePhpVersions, 'Could not load the server PHP vers
 const installExisting = computed(() => route.query.app === 'wordpress' && route.query.mode !== 'new')
 const sites = useResource(api.sites, 'Could not load your websites.')
 const eligibleSites = computed(() => sites.data.value?.filter((site) =>
-  !site.pending_action && accounts.data.value?.some(({ id, status }) => id === site.account_id && status === 'active'),
+  Number.isSafeInteger(site.id) && !site.pending_action && accounts.data.value?.some(({ id, status }) => id === site.account_id && status === 'active'),
 ) ?? [])
 const existingId = ref<number>()
 const existing = computed(() => eligibleSites.value.find(({ id }) => id === existingId.value))
@@ -40,11 +40,11 @@ const step = ref(0)
 const labels = ['Website address', 'Choose what to put on it', 'Review and start']
 const domain = ref('')
 const accountId = ref<number>()
-const available = computed(() => accounts.data.value?.filter(({ status, site_count, plan }) =>
-  status === 'active' && site_count < plan.max_sites) ?? [])
+const available = computed(() => accounts.data.value?.filter(({ id, status, site_count, plan }) =>
+  Number.isSafeInteger(id) && status === 'active' && site_count < plan.max_sites) ?? [])
 const parentId = ref<number>()
-const parentOptions = computed(() => sites.data.value?.filter(({ account_id, pending_action }) =>
-  account_id === accountId.value && !pending_action) ?? [])
+const parentOptions = computed(() => sites.data.value?.filter(({ id, account_id, pending_action }) =>
+  Number.isSafeInteger(id) && account_id === accountId.value && !pending_action) ?? [])
 const parent = computed(() => parentOptions.value.find(({ id }) => id === parentId.value))
 const address = computed(() => selectingExisting.value ? existing.value?.domain ?? ''
   : websiteAddress(parent.value ? `${domain.value.trim()}.${parent.value.domain}` : domain.value))
@@ -121,6 +121,11 @@ function submit() {
     }
     if (!site || signal.aborted) return
     created.value = site
+    if (!Number.isSafeInteger(site.id)) {
+      appIssue.value = 'Open Websites to review the new address and finish setting it up.'
+      complete.value = true
+      return
+    }
     if (selected && version) {
       try {
         const result = await api.installApp(site.id, appRequest(selected, version, adminUser.value, email.value), signal)
@@ -242,8 +247,11 @@ function submit() {
           </div>
           <JobProgress v-if="appJob" :job-id="appJob" :load-job="panel.job" />
           <div v-if="!credential" class="actions">
-            <RouterLink class="button-link primary" :to="siteRoute(created.id, app ? 'apps' : 'overview')">Open website</RouterLink>
-            <RouterLink class="button-link" :to="{ name: 'connect-domain', query: { site: created.id } }">Connect domain</RouterLink>
+            <template v-if="Number.isSafeInteger(created.id)">
+              <RouterLink class="button-link primary" :to="siteRoute(created.id, app ? 'apps' : 'overview')">Open website</RouterLink>
+              <RouterLink class="button-link" :to="{ name: 'connect-domain', query: { site: created.id } }">Connect domain</RouterLink>
+            </template>
+            <RouterLink v-else class="button-link primary" :to="{ name: 'sites' }">View websites</RouterLink>
           </div>
         </template>
       </WizardCard>
