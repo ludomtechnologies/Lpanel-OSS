@@ -349,6 +349,9 @@ Added in M12–M17:
   Apply a shared accessible design system, responsive navigation, theming and updated dashboards using existing API routes. Preserve the public landing app and verify the builds with the installed CSP.
   - [x] Polish the dashboard and client overview, add keyboard-accessible theme controls and persistent table density, and align the sidebar and page headers.
 
+- [x] **T8.6a Organize the admin and client panels**
+  Group navigation by workload, split administration settings into addressable sections, and place client site controls behind site-specific tabs. Preserve old entry points and the panel authorization and CSP requirements. Extend the shared list and confirmation components and show operational health and hosting usage on the dashboards.
+
 - [x] **T8.7 Redesign the public hosting storefront**
   Build a branded landing page with public plan pricing and comparison, signup links, hosting features, FAQ, and revisioned content settings.
 
