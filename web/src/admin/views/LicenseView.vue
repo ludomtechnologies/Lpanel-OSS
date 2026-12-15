@@ -80,7 +80,9 @@ function copyKey() {
       <button class="primary" type="button" :disabled="check.busy.value" @click="checkNow">
         {{ check.busy.value ? 'Checking…' : 'Check now' }}
       </button>
-      <button type="button" :disabled="replace.busy.value" @click="replacing = true">Replace key</button>
+      <template #secondary>
+        <button type="button" :disabled="replace.busy.value" @click="replacing = true">Replace key</button>
+      </template>
     </PageHeader>
     <div class="admin-surface">
       <ResourceState :pending="pending && !license" :error="license ? '' : error" @retry="refresh">

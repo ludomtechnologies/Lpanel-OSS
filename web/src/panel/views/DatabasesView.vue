@@ -96,6 +96,7 @@ function requestRemove(database: Database) {
     message: `Permanently delete ${database.name} and its data?`,
     action: 'Delete database',
     danger: true,
+    verification: database.name,
     run: () => remove(database),
   }
 }
@@ -157,10 +158,10 @@ function refreshDatabases() {
     </ResourceState>
 
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.length" label="Databases">
+      <DataTable v-if="data?.length" label="Databases" :rows="data" :search-text="database => `${database.name} ${database.db_user}`" :sort-text="database => database.name" v-slot="{ rows }">
         <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Database</th><th role="columnheader" scope="col">User</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">Actions</th></tr></thead>
         <tbody role="rowgroup">
-          <tr role="row" v-for="database in data" :key="database.id">
+          <tr role="row" v-for="database in rows" :key="database.id">
             <th role="rowheader" scope="row">
               {{ database.name }} <span v-if="database.engine === 'postgresql'">(PostgreSQL)</span>
               <Badge v-if="database.pending_action" tone="warning">{{ pendingLabels[database.pending_action] }}</Badge>
@@ -187,6 +188,7 @@ function refreshDatabases() {
       :message="confirmation.message"
       :action="confirmation.action"
       :danger="confirmation.danger"
+      :verification="confirmation.verification"
       @close="closeConfirmation"
       @confirm="confirmAction"
     />

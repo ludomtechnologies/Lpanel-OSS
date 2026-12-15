@@ -5,6 +5,7 @@ import { createFilesApi, type ArchiveFormat, type FileChange, type FileEntry } f
 import { apiErrorMessage, usePanelApi } from '../api/panel'
 import { useResource } from '../resource'
 import AppButton from './AppButton.vue'
+import ConfirmDialog from './ConfirmDialog.vue'
 import DataTable from './DataTable.vue'
 import EmptyState from './EmptyState.vue'
 import PageHeader from './PageHeader.vue'
@@ -14,12 +15,15 @@ import PanelResourceState from './PanelResourceState.vue'
 type EntryAction = 'rename' | 'move' | 'copy' | 'delete' | 'chmod' | 'extract' | 'compress' | 'write_text'
 type Editor = { action: 'file' | 'folder' } | { action: 'upload' } | { action: EntryAction; entry: FileEntry }
 
+const props = defineProps<{ accountId?: string; initialFolder?: string }>()
 const api = createFilesApi(usePanelApi())
 const { data: accounts, pending, error: accountError, refresh: refreshAccounts } = useResource(
   (signal) => api.accounts(signal), 'Could not load the hosting accounts.',
 )
 const chosen = ref('')
-const account = computed(() => accounts.value?.find(({ id }) => id === chosen.value) ?? accounts.value?.[0])
+const account = computed(() => props.accountId === undefined
+  ? accounts.value?.find(({ id }) => id === chosen.value) ?? accounts.value?.[0]
+  : accounts.value?.find(({ id }) => id === props.accountId))
 const folder = ref('')
 const entries = ref<FileEntry[]>([])
 const cursor = ref<string | null>(null)
@@ -81,9 +85,9 @@ function navigate(path: string, append = false) {
 
 watch(() => account.value?.id, () => {
   entries.value = []
-  folder.value = ''
+  folder.value = props.initialFolder ?? ''
   loaded.value = false
-  navigate('')
+  navigate(folder.value)
 }, { immediate: true })
 
 async function openEditor(selected: Editor) {
@@ -199,7 +203,7 @@ function submit() {
     <PanelResourceState :pending="pending" :error="accountError" @retry="refreshAccounts">
       <template v-if="account">
         <PanelCard class="file-controls">
-          <label class="field">Hosting account
+          <label v-if="accountId === undefined" class="field">Hosting account
             <select :value="account.id" :disabled="busy" @change="chosen = ($event.target as HTMLSelectElement).value">
               <option v-for="item in accounts" :key="item.id" :value="item.id">{{ item.username }}</option>
             </select>
@@ -220,12 +224,11 @@ function submit() {
         <p v-if="error" role="alert" class="form-error">{{ error }}</p>
         <p v-if="notice" role="status">{{ notice }}</p>
 
-        <PanelCard v-if="editor" class="file-editor">
+        <ConfirmDialog v-if="editor?.action === 'delete' && !busy" title="Delete" :message="`Permanently delete ${editor.entry.name}${editor.entry.kind === 'directory' ? ' and its contents' : ''}?`"
+          action="Confirm delete" verification="DELETE" danger @close="editor = undefined" @confirm="submit" />
+        <PanelCard v-else-if="editor && editor.action !== 'delete'" class="file-editor">
           <form @submit.prevent="submit">
             <h3>{{ title }}</h3>
-            <p v-if="editor.action === 'delete'">
-              Delete <strong>{{ editor.entry.name }}</strong><template v-if="editor.entry.kind === 'directory'"> and its contents</template>?
-            </p>
             <label v-if="editorNeedsName" class="field">Name
               <input v-model="target" required maxlength="255" :disabled="busy">
             </label>
@@ -248,18 +251,18 @@ function submit() {
               <input type="file" required :disabled="busy" @change="upload = ($event.target as HTMLInputElement).files?.[0]">
             </label>
             <div class="actions">
-              <AppButton type="submit" :variant="editor.action === 'delete' ? 'danger' : 'primary'" :loading="busy">
-                {{ editor.action === 'delete' ? 'Confirm delete' : 'Apply' }}
+              <AppButton type="submit" variant="primary" :loading="busy">
+                Apply
               </AppButton>
               <AppButton :disabled="busy" @click="editor = undefined">Cancel</AppButton>
             </div>
           </form>
         </PanelCard>
 
-        <DataTable v-if="entries.length" label="Files">
+        <DataTable v-if="entries.length" label="Files" :rows="entries" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
           <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Mode</th><th scope="col">Actions</th></tr></thead>
           <tbody>
-            <tr v-for="entry in entries" :key="entry.name">
+            <tr v-for="entry in displayed" :key="entry.name">
               <th scope="row">
                 <button v-if="entry.kind === 'directory'" class="file-folder" type="button" :disabled="busy" @click="navigate(folderPath(entry.name))">{{ entry.name }}/</button>
                 <span v-else>{{ entry.name }}<span v-if="entry.kind === 'symlink'"> (link)</span></span>

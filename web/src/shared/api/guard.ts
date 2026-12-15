@@ -1,5 +1,9 @@
+import type { InjectionKey } from 'vue'
+
 import { checkResponse, responseData, usePanelApi, type PanelApi } from './panel'
 import type { components } from './schema'
+
+export const guardFindingsKey: InjectionKey<(hasFindings: boolean) => void> = Symbol('guard findings')
 
 export type GuardAction = components['schemas']['GuardAction']['action']
 export type GuardFinding = components['schemas']['GuardFinding']

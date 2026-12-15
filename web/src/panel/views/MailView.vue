@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
 import MailEditor from '../components/MailEditor.vue'
 import MailLists from '../components/MailLists.vue'
@@ -37,7 +37,9 @@ watch(
     </PageHeader>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <EmptyState v-if="!data?.enabled" title="Mail hosting is disabled on this server." />
-      <EmptyState v-else-if="!domain" title="Add a site to manage mail for its domain." />
+      <EmptyState v-else-if="!domain" title="Add a site to manage mail for its domain." text="Mailboxes and forwarding are managed per hosted domain.">
+        <RouterLink class="button-link primary" :to="{ name: 'sites', hash: '#add-site' }">View sites</RouterLink>
+      </EmptyState>
       <template v-else>
         <div class="client-surface client-form">
           <label class="field">Domain

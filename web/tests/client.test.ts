@@ -196,6 +196,15 @@ test('a client can create and download a backup and queue a database restore', a
   const password = 'test database password'
   fillInput(form.findAll('input')[0], password)
   submit(form)
+  async function confirmRestore(label: string, writesBefore: number) {
+    await vi.waitFor(() => expect(root.button(label).props.disabled).toBe(true))
+    expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(writesBefore)
+    const verification = root.findAll('dialog')[0]!.findAll('input')[0]!
+    fillInput(verification, 'RESTORE')
+    await vi.waitFor(() => expect(root.button(label).props.disabled).toBe(false))
+    root.button(label).click()
+  }
+  await confirmRestore('Confirm database restore', 1)
   await vi.waitFor(() => expect(root.content).toContain('Restore queued.'))
   expect(root.findAll('form')).toHaveLength(0)
   const [create, restore] = requests.filter(({ method }) => method === 'POST')
@@ -211,6 +220,7 @@ test('a client can create and download a backup and queue a database restore', a
   const [filesForm] = root.findAll('form')
   expect(filesForm.findAll('option').find(({ content }) => content === 'alice_blog')?.props.disabled).toBe(true)
   submit(filesForm)
+  await confirmRestore('Confirm file restore', 2)
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(0))
   const fileRestore = requests.filter(({ method }) => method === 'POST').at(-1)!
   expect(await fileRestore.json()).toEqual({})

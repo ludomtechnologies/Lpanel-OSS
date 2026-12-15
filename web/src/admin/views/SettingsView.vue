@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
@@ -9,9 +8,8 @@ import { useAdminApi, type AdminSchema } from '../api'
 import { useAction, useResource } from '../resource'
 import LandingContentFields from './LandingContentFields.vue'
 import { landingDraft, type LandingDraft } from './landing-settings'
-import EmailDeliverySettings from './EmailDeliverySettings.vue'
-import QuickAppSettings from './QuickAppSettings.vue'
-import RedisSettings from './RedisSettings.vue'
+
+const props = defineProps<{ section: 'general' | 'landing' }>()
 
 const api = useAdminApi()
 const toast = useToasts()
@@ -26,14 +24,17 @@ const update = computed<AdminSchema['SiteSettingsInput'] | null>(() => {
   const current = settings.value
   if (!current) return null
   const changes: AdminSchema['SiteSettingsInput'] = { revision: current.revision }
-  if (brandName.value !== current.brand_name) changes.brand_name = brandName.value
-  const logo = logoUrl.value || null
-  if (logo !== current.logo_url) changes.logo_url = logo
-  if (signupsOpen.value !== current.signups_open) changes.signups_open = signupsOpen.value
-  for (const [key, draft] of Object.entries(landing.value ?? {})) {
-    const field = key as keyof LandingDraft
-    const value = draft === '' ? null : draft
-    if (JSON.stringify(value) !== JSON.stringify(current[field])) Object.assign(changes, { [field]: value })
+  if (props.section === 'general') {
+    if (brandName.value !== current.brand_name) changes.brand_name = brandName.value
+    const logo = logoUrl.value || null
+    if (logo !== current.logo_url) changes.logo_url = logo
+    if (signupsOpen.value !== current.signups_open) changes.signups_open = signupsOpen.value
+  } else {
+    for (const [key, draft] of Object.entries(landing.value ?? {})) {
+      const field = key as keyof LandingDraft
+      const value = draft === '' ? null : draft
+      if (JSON.stringify(value) !== JSON.stringify(current[field])) Object.assign(changes, { [field]: value })
+    }
   }
   return Object.keys(changes).length > 1 ? changes : null
 })
@@ -70,11 +71,10 @@ async function reloadSettings() {
 
 <template>
   <section>
-    <PageHeader title="Settings" description="Configure branding, signups, email, and quick apps." />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <form v-if="settings && landing" class="admin-form" method="post" @submit.prevent="saveSettings">
         <fieldset class="settings-fields" :disabled="save.busy.value || stale">
-          <section id="branding" class="admin-surface">
+          <section v-if="section === 'general'" id="branding" class="admin-surface">
             <h3>Branding and signups</h3>
             <div class="form-grid">
               <label class="field">Brand name
@@ -90,24 +90,17 @@ async function reloadSettings() {
               Open signups to clients
             </label>
           </section>
-          <LandingContentFields v-model="landing" />
+          <LandingContentFields v-else v-model="landing" />
+        </fieldset>
+        <div class="settings-save actions">
+          <p v-if="stale" role="alert">Settings changed in another session. Reload before saving.</p>
+          <button v-if="stale" type="button" :disabled="pending" @click="reloadSettings">Reload settings</button>
           <button class="primary" type="submit" :disabled="save.busy.value || stale || !update">
             {{ save.busy.value ? 'Saving…' : 'Save settings' }}
           </button>
-        </fieldset>
-        <button v-if="stale && !pending" type="button" @click="reloadSettings">Reload settings</button>
+        </div>
       </form>
     </ResourceState>
-    <div class="dashboard-grid">
-      <section v-if="settings" id="smtp" tabindex="-1" class="admin-surface">
-        <h3>SMTP sender</h3>
-        <p>{{ settings.smtp_sender ?? 'No sender configured.' }}</p>
-        <p>Set <code>LPANEL_SMTP_FROM</code> in <code>/etc/lpanel/lpanel.conf</code> and restart <code>lpanel-api</code> to change the sender.</p>
-      </section>
-      <EmailDeliverySettings />
-      <QuickAppSettings />
-      <RedisSettings />
-    </div>
   </section>
 </template>
 

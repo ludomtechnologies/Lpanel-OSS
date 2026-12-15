@@ -110,10 +110,10 @@ function save() {
       </form>
     </Card>
     <ResourceState :pending="pending" :error="error" @retry="refresh" />
-    <DataTable v-if="data?.items.length" label="Resellers">
+    <DataTable v-if="data?.items.length" label="Resellers" :rows="data.items" :search-text="item => [item.name, item.email, item.status].join(' ')" :sort-text="item => item.name" server-page v-slot="{ rows: displayed }">
       <thead><tr><th scope="col">Reseller</th><th scope="col">Status</th><th scope="col">Client slots</th><th scope="col">Plan slots</th><th scope="col">Actions</th></tr></thead>
       <tbody>
-        <tr v-for="reseller in data.items" :key="reseller.id">
+        <tr v-for="reseller in displayed" :key="reseller.id">
           <th scope="row">{{ reseller.name }} <small>#{{ reseller.id }} · {{ reseller.email }}</small></th>
           <td data-label="Status">{{ reseller.status === 'disabled' ? 'Disabled' : 'Active' }}</td>
           <td data-label="Client slots">{{ reseller.privileges.max_clients }}</td>

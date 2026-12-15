@@ -1,12 +1,12 @@
-import { ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Package, Settings2, ShieldCheck, Terminal, UserRound, Users } from '@lucide/vue'
+import { Activity, ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Package, Settings2, ShieldCheck, Terminal, UserRound, Users } from '@lucide/vue'
 
-import type { Command, NavigationGroup } from '../shared/navigation'
+import type { Command, NavigationGroup, NavigationItem } from '../shared/navigation'
 import { clientRoutes } from './routes'
 
 const icons = {
   home: LayoutDashboard,
   sites: Globe,
-  traffic: Globe,
+  traffic: Activity,
   'resource-usage': Boxes,
   files: Folder,
   ftp: Folder,
@@ -31,17 +31,25 @@ const icons = {
   upgrade: ArrowUpCircle,
 }
 
-const accountSections = ['profile', 'api-keys', 'login-logs', 'upgrade']
+const pages: NavigationItem[] = clientRoutes.map(({ name, meta }) => ({
+  name, label: meta.label, to: { name }, icon: icons[name],
+}))
 
-export const groups: NavigationGroup[] = [
-  {
-    label: 'Workspace',
-    items: clientRoutes.filter(({ name }) => !accountSections.includes(name)).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
-  },
-  {
-    label: 'Account',
-    items: clientRoutes.filter(({ name }) => accountSections.includes(name)).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
-  },
+function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
+  return { label, items: names.flatMap((name) => pages.filter((page) => page.name === name)) }
+}
+
+export const groups = [
+  group('Overview', ['home']),
+  group('Hosting', ['sites', 'mail', 'databases', 'files', 'ftp', 'webdav', 'backups', 'cron-jobs']),
+  group('Usage', ['resource-usage', 'disk-usage']),
+  group('Security', ['guard', 'ssh', 'terminal', 'login-logs']),
+  group('Account', ['profile', 'api-keys', 'upgrade']),
+]
+
+export const extraCommands: Command[] = [
+  ...pages,
+  { label: 'Site uptime', to: { name: 'site-uptime' }, icon: Activity },
 ]
 
 export const actions: Command[] = [
@@ -52,9 +60,9 @@ export const actions: Command[] = [
 ]
 
 export const resellerGroups: NavigationGroup[] = [{
-  label: 'Workspace',
+  label: 'Reseller',
   items: [
-    { label: 'Clients', to: { name: 'reseller-clients' }, icon: Users },
-    { label: 'Plans', to: { name: 'reseller-plans' }, icon: Package },
+    { name: 'reseller-clients', label: 'Clients', to: { name: 'reseller-clients' }, icon: Users },
+    { name: 'reseller-plans', label: 'Plans', to: { name: 'reseller-plans' }, icon: Package },
   ],
 }]

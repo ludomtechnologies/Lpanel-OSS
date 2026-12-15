@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
+import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -8,6 +9,7 @@ import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
 
+const props = defineProps<{ siteId?: number }>()
 const api = useClientApi()
 const toast = useToasts()
 const sites = useResource(async (signal) => {
@@ -16,8 +18,10 @@ const sites = useResource(async (signal) => {
   return sites.filter(({ pending_action }) => pending_action === null)
     .map((site) => ({ ...site, editable: active.has(site.account_id) }))
 }, 'Could not load your sites.')
-const siteId = ref<number>()
-const site = computed(() => sites.data.value?.find(({ id }) => id === siteId.value) ?? sites.data.value?.[0])
+const chosenId = ref<number>()
+const site = computed(() => props.siteId === undefined
+  ? sites.data.value?.find(({ id }) => id === chosenId.value) ?? sites.data.value?.[0]
+  : sites.data.value?.find(({ id }) => id === props.siteId))
 const settings = useResource(async (signal) => {
   const id = site.value?.id
   return id === undefined ? null : { id, view: await api.waf(id, signal) }
@@ -78,8 +82,8 @@ function save() {
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
       <EmptyState v-if="!site" title="You have no sites ready to configure." />
       <template v-else>
-        <label class="field">Site
-          <select :value="site.id" :disabled="busy" @change="siteId = Number(($event.target as HTMLSelectElement).value)">
+        <label v-if="props.siteId === undefined" class="field">Site
+          <select :value="site.id" :disabled="busy" @change="chosenId = Number(($event.target as HTMLSelectElement).value)">
             <option v-for="row in sites.data.value" :key="row.id" :value="row.id">{{ row.domain }}</option>
           </select>
         </label>
@@ -115,18 +119,17 @@ function save() {
           <h2 id="waf-audit-title">Recent audit events</h2>
           <button type="button" :disabled="audit.pending.value" @click="audit.refresh">Refresh events</button>
           <ResourceState :pending="audit.pending.value" :error="audit.error.value" @retry="audit.refresh">
-            <div v-if="entries?.length" class="table-scroll">
-              <table>
+            <DataTable v-if="entries?.length" label="Firewall audit events" :rows="entries"
+              :search-text="entry => [entry.client_ip, entry.path, ...entry.rule_ids].join(' ')" v-slot="{ rows }">
                 <thead><tr><th scope="col">Time</th><th scope="col">Client IP</th><th scope="col">Request</th><th scope="col">Status</th><th scope="col">Rule IDs</th></tr></thead>
                 <tbody>
-                  <tr v-for="(entry, index) in entries" :key="index">
-                    <td>{{ entry.time }}</td><td>{{ entry.client_ip ?? '—' }}</td>
-                    <td>{{ entry.method }} {{ entry.path }}</td><td>{{ entry.status ?? '—' }}</td>
-                    <td>{{ entry.rule_ids.join(', ') || '—' }}</td>
+                  <tr v-for="(entry, index) in rows" :key="index">
+                    <td data-label="Time">{{ entry.time }}</td><td data-label="Client IP">{{ entry.client_ip ?? '—' }}</td>
+                    <td data-label="Request">{{ entry.method }} {{ entry.path }}</td><td data-label="Status">{{ entry.status ?? '—' }}</td>
+                    <td data-label="Rule IDs">{{ entry.rule_ids.join(', ') || '—' }}</td>
                   </tr>
                 </tbody>
-              </table>
-            </div>
+            </DataTable>
             <p v-else>No recent audit events.</p>
           </ResourceState>
         </section>

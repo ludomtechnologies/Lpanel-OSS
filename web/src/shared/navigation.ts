@@ -6,9 +6,15 @@ export interface Command {
   to: RouteLocationRaw
   icon: Component
   action?: boolean
+  keywords?: string
+}
+
+export interface NavigationItem extends Command {
+  name: string
+  badge?: string
 }
 
 export interface NavigationGroup {
   label: string
-  items: Command[]
+  items: NavigationItem[]
 }

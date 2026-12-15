@@ -8,6 +8,7 @@ import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
 
+const props = defineProps<{ siteId?: number }>()
 const api = useClientApi()
 const toast = useToasts()
 const sites = useResource(async (signal) => {
@@ -16,8 +17,10 @@ const sites = useResource(async (signal) => {
   return sites.filter((site) => site.pending_action === null)
     .map((site) => ({ ...site, editable: active.has(site.account_id) }))
 }, 'Could not load your sites.')
-const siteId = ref<number>()
-const site = computed(() => sites.data.value?.find(({ id }) => id === siteId.value) ?? sites.data.value?.[0])
+const chosenId = ref<number>()
+const site = computed(() => props.siteId === undefined
+  ? sites.data.value?.find(({ id }) => id === chosenId.value) ?? sites.data.value?.[0]
+  : sites.data.value?.find(({ id }) => id === props.siteId))
 const { data, pending, error, refresh } = useResource(async (signal) => {
   return site.value ? api.siteTools(site.value.id, signal) : null
 }, 'Could not load site tools.')
@@ -61,8 +64,8 @@ function save() {
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
       <EmptyState v-if="!site" title="You have no sites ready to configure." />
       <template v-else>
-        <label class="field">Site
-          <select :value="site.id" :disabled="busy" @change="siteId = Number(($event.target as HTMLSelectElement).value)">
+        <label v-if="props.siteId === undefined" class="field">Site
+          <select :value="site.id" :disabled="busy" @change="chosenId = Number(($event.target as HTMLSelectElement).value)">
             <option v-for="row in sites.data.value" :key="row.id" :value="row.id">{{ row.domain }}</option>
           </select>
         </label>

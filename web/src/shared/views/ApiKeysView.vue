@@ -149,14 +149,16 @@ function describeScopes(key: Key) {
 <template>
   <section>
     <PageHeader title="API keys" description="Create personal keys for scripts and integrations on this panel’s domain.">
-      <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
       <button type="button" class="primary" :disabled="!data || pending || busy" @click="openCreation">Create API key</button>
+      <template #secondary>
+        <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+      </template>
     </PageHeader>
 
     <div class="card">
       <ResourceState :pending="pending && !data" :error="data ? '' : error" @retry="refresh">
         <p v-if="data && error" class="error" role="status">{{ error }}</p>
-        <DataTable v-if="data?.keys.length" label="Personal API keys">
+        <DataTable v-if="data?.keys.length" label="Personal API keys" :rows="data.keys" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
           <thead role="rowgroup">
             <tr role="row">
               <th scope="col" role="columnheader">Name</th>
@@ -168,7 +170,7 @@ function describeScopes(key: Key) {
             </tr>
           </thead>
           <tbody role="rowgroup">
-            <tr v-for="key in data.keys" :key="key.id" role="row">
+            <tr v-for="key in displayed" :key="key.id" role="row">
               <td role="cell">{{ key.name }}</td>
               <td role="cell">{{ describeScopes(key) }}</td>
               <td role="cell">{{ key.allowed_ips.join(', ') || 'Any IP' }}</td>

@@ -5,7 +5,7 @@ import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { useAction, useResource } from '../../shared/resource'
 
@@ -61,6 +61,7 @@ function clear(domain: AdminSchema['MailView']) {
     message: 'This permanently deletes stored messages, mailing list members and pending posts. It also revokes local delivery authorization. Wait for the mail change to apply before deleting the site.',
     action: 'Clear mail and delete messages',
     danger: true,
+    verification: 'DELETE',
     run: () => void action.run(async (signal) => {
       await api.clearMail(domain.site_id, domain.revision, signal)
       if (!signal.aborted) await refresh()
@@ -74,6 +75,7 @@ function clearAccount(id: number, account: string) {
     message: 'This permanently deletes stored messages, mailing list members and pending posts. It clears mail settings and authorization for every site on the account.',
     action: 'Clear account mail and delete messages',
     danger: true,
+    verification: 'DELETE',
     run: () => void action.run(async (signal) => {
       await api.clearAccountMail(id, signal)
       if (!signal.aborted) await refresh()
@@ -103,16 +105,18 @@ function checkUsage(site: number, local: string, address: string) {
 <template>
   <section aria-labelledby="mailboxes-title">
     <PageHeader title="Mailboxes" description="Manage local mail authorization and review mailbox usage." heading-id="mailboxes-title">
-      <button type="button" :aria-expanded="showQueue" @click="showQueue = !showQueue">
-        {{ showQueue ? 'Hide mail queue' : 'Mail queue' }}
-      </button>
       <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
+      <template #secondary>
+        <button type="button" :aria-expanded="showQueue" @click="showQueue = !showQueue">
+          {{ showQueue ? 'Hide mail queue' : 'Mail queue' }}
+        </button>
+      </template>
     </PageHeader>
     <MailQueue v-if="showQueue" />
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <SpamPolicy v-if="data?.enabled && data.spam_policy" :key="data.spam_policy.revision"
         :settings="data.spam_policy" @saved="refresh" />
-      <DataTable v-if="data?.domains.length" label="Mail domains">
+      <DataTable v-if="data?.domains.length" label="Mail domains" :rows="data.domains" :search-text="domain => domain.domain" :sort-text="domain => domain.domain" v-slot="{ rows: displayed }">
         <thead role="rowgroup"><tr role="row">
           <th role="columnheader" scope="col">Domain</th>
           <th role="columnheader" scope="col">Authorization</th>
@@ -120,7 +124,7 @@ function checkUsage(site: number, local: string, address: string) {
           <th role="columnheader" scope="col">Actions</th>
         </tr></thead>
         <tbody role="rowgroup">
-          <tr v-for="domain in data.domains" :key="domain.site_id" role="row">
+          <tr v-for="domain in displayed" :key="domain.site_id" role="row">
             <th role="rowheader" scope="row">{{ domain.domain }} <small>Site #{{ domain.site_id }}</small></th>
             <td role="cell" data-label="Authorization">{{ domain.authorized ? 'Authorized' : 'Awaiting authorization' }}</td>
             <td role="cell" data-label="Settings">
@@ -156,14 +160,14 @@ function checkUsage(site: number, local: string, address: string) {
           </tr>
         </tbody>
       </DataTable>
-      <DataTable v-if="rows.length" label="Mailboxes">
+      <DataTable v-if="rows.length" label="Mailboxes" :rows="rows" :search-text="row => row.address" :sort-text="row => row.address" v-slot="{ rows: displayed }">
         <thead role="rowgroup"><tr role="row">
           <th role="columnheader" scope="col">Address</th><th role="columnheader" scope="col">Account</th>
           <th role="columnheader" scope="col">Quota</th><th role="columnheader" scope="col">Usage</th>
           <th role="columnheader" scope="col">Settings</th>
         </tr></thead>
         <tbody role="rowgroup">
-          <tr v-for="{ domain, mailbox, address } in rows" :key="address" role="row">
+          <tr v-for="{ domain, mailbox, address } in displayed" :key="address" role="row">
             <th role="rowheader" scope="row">{{ address }}</th>
             <td role="cell" data-label="Account">{{ domain.account }}</td>
             <td role="cell" data-label="Quota">{{ mailbox.quota_mb }} MiB</td>
@@ -184,6 +188,7 @@ function checkUsage(site: number, local: string, address: string) {
       :message="confirmation.message"
       :action="confirmation.action"
       :danger="confirmation.danger"
+      :verification="confirmation.verification"
       @close="closeConfirmation"
       @confirm="confirmAction"
     />

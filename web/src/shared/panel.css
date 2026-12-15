@@ -272,6 +272,9 @@ input[role='switch']:disabled { cursor: not-allowed; }
     gap: var(--space-2);
   }
   .data-table tbody [data-label]:not([scope='row'])::before { content: attr(data-label); content: attr(data-label) / ''; color: var(--muted); font-family: Inter, system-ui, sans-serif; font-size: var(--text-xs); font-weight: 600; }
+  .data-table tbody td[data-label] > small { grid-column: 2; }
+  .data-table tbody td[data-label='Actions'] { display: block; }
+  .data-table tbody td[data-label='Actions']::before { content: none; }
   .data-table .reorder { white-space: normal; }
   .row-actions .actions { min-width: 0; }
 }
@@ -377,3 +380,29 @@ progress::-moz-progress-bar { background: var(--primary-active); border-radius: 
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
 .job-card { max-width: 42rem; }
+
+.page-overflow { position: relative; min-width: 0; }
+.page-overflow summary { min-height: 2.375rem; padding-inline: var(--space-2); border: 1px solid var(--control-border); background: var(--surface); }
+.page-overflow > .actions {
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  right: 0;
+  width: min(15rem, 75vw);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-md);
+}
+
+.table-toolbar { flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.table-search { position: relative; flex: 1 1 12rem; max-width: 25rem; margin-inline-end: auto; }
+.table-search > svg { position: absolute; inset: 50% auto auto .65rem; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+.table-search > input { width: 100%; padding-inline-start: 2rem; }
+.table-pagination { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-top: var(--space-3); color: var(--muted); }
+.table-layout > .empty-state button { margin-top: var(--space-3); }
+@media (max-width: 580px) {
+  .table-search { flex-basis: 100%; max-width: none; }
+  .table-density button { min-height: 2.35rem; }
+}

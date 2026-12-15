@@ -158,5 +158,5 @@ function loadUsage(local: string) {
     </fieldset>
   </form>
   <ConfirmDialog v-if="confirming" title="Remove mail addresses" message="Saving removes the selected addresses and permanently deletes their mailbox messages, list members and pending posts."
-    action="Save and delete" danger @close="confirming = false" @confirm="save" />
+    action="Save and delete" verification="DELETE" danger @close="confirming = false" @confirm="save" />
 </template>

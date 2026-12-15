@@ -5,6 +5,7 @@ import {
 
 import type { Command, NavigationGroup } from '../shared/navigation'
 import { adminSections } from './routes'
+import { settingsName, settingsSections } from './settings-sections'
 
 const icons = {
   home: LayoutDashboard,
@@ -24,7 +25,10 @@ const icons = {
   servers: Server,
   mail: Mail,
   backups: Database,
-  tools: Wrench,
+  'settings-php': Wrench,
+  'settings-redis': Database,
+  'settings-modsecurity': Shield,
+  'settings-ssh': KeyRound,
   firewall: Shield,
   updates: ArrowUpCircle,
   license: KeyRound,
@@ -40,24 +44,33 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
   return {
     label,
     items: names.map((name) => ({
-      label: adminSections.find((section) => section.name === name)?.meta.label ?? name,
-      to: { name },
+      name,
+      label: name === 'settings' ? 'Settings' : adminSections.find((section) => section.name === name)?.meta.label
+        ?? settingsSections.find(({ id }) => settingsName(id) === name)?.label ?? name,
+      to: { name: name === 'settings' ? 'settings-general' : name },
       icon: icons[name],
     })),
   }
 }
 
 export const groups = [
-  group('Workspace', ['home', 'clients', 'resellers', 'accounts', 'disk-usage', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
-  group('Commerce', ['orders', 'plans', 'license']),
-  group('Operations', ['servers', 'guard', 'monitoring', 'services', 'traffic', 'tools', 'firewall', 'updates', 'settings', 'api-keys', 'audit-log', 'login-logs', 'jobs']),
+  group('Overview', ['home']),
+  group('Customers', ['clients', 'resellers', 'accounts', 'orders', 'plans']),
+  group('Hosting', ['sites', 'files', 'dns', 'databases', 'mail', 'backups']),
+  group('Security', ['guard', 'firewall', 'settings-modsecurity', 'settings-ssh', 'login-logs', 'api-keys']),
+  group('Server', ['servers', 'monitoring', 'services', 'traffic', 'settings-php', 'settings-redis', 'disk-usage', 'jobs']),
+  group('System', ['settings', 'updates', 'license', 'audit-log']),
 ]
+
+export const settingsCommands: Command[] = settingsSections.map(({ label, id }) => ({
+  label, to: { name: settingsName(id) }, icon: Settings, keywords: 'settings tools',
+}))
 
 export const actions: Command[] = [
   { label: 'Review hosting orders', to: { name: 'orders' }, icon: ClipboardList, action: true },
   { label: 'Create a hosting plan', to: { name: 'plans', hash: '#new-plan' }, icon: Package, action: true },
   { label: 'Create a database', to: { name: 'databases', hash: '#new-database' }, icon: Database, action: true },
   { label: 'Check for panel updates', to: { name: 'updates', hash: '#check-updates' }, icon: ArrowUpCircle, action: true },
-  { label: 'Manage quick app settings', to: { name: 'settings', hash: '#app-settings-title' }, icon: Wrench, action: true },
-  { label: 'Configure SMTP', to: { name: 'settings', hash: '#smtp' }, icon: Settings, action: true },
+  { label: 'Manage quick app settings', to: { name: 'settings-quick-apps' }, icon: Wrench, action: true },
+  { label: 'Configure SMTP', to: { name: 'settings-email' }, icon: Settings, action: true },
 ]

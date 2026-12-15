@@ -94,3 +94,39 @@ export function useTableDensity() {
     },
   })
 }
+
+export function useNavigationPreference(userKey: () => string | null, activeGroup: () => string | undefined, activePath: () => string) {
+  const choices = ref<Record<string, boolean>>({})
+  const storageKey = () => {
+    const user = userKey()
+    return user === null ? null : `lpanel.navigation.${user}`
+  }
+  watch(storageKey, (key) => {
+    choices.value = {}
+    if (!key) return
+    try {
+      const stored: unknown = JSON.parse(readPreference(key) ?? '{}')
+      if (stored && typeof stored === 'object') {
+        choices.value = Object.fromEntries(Object.entries(stored).filter(([, value]) => typeof value === 'boolean'))
+      }
+    } catch {
+      // Use the active group when stored preferences cannot be read.
+    }
+  }, { immediate: true })
+
+  const opened = ref<string>()
+  watch([storageKey, activeGroup, activePath], ([, group]) => { opened.value = group }, { immediate: true })
+
+  function expanded(label: string) {
+    return opened.value === label || choices.value[label] === true
+  }
+
+  function setExpanded(label: string, value: boolean) {
+    if (!value && opened.value === label) opened.value = undefined
+    choices.value = { ...choices.value, [label]: value }
+    const key = storageKey()
+    if (key) writePreference(key, JSON.stringify(choices.value))
+  }
+
+  return { expanded, setExpanded }
+}

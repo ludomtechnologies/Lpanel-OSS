@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useActivityApi } from '../api/activity'
 import type { components } from '../api/schema'
 import EmptyState from '../components/EmptyState.vue'
+import DataTable from '../components/DataTable.vue'
 import PageHeader from '../components/PageHeader.vue'
 import PanelCard from '../components/PanelCard.vue'
 import ResourceState from '../components/PanelResourceState.vue'
@@ -87,18 +88,17 @@ function formatBytes(bytes: number) {
               <p v-if="current">
                 {{ formatBytes(current.usage.bytes) }} · {{ count.format(current.usage.inodes) }} inodes in this directory
               </p>
-              <div v-if="rows.length" class="data-table">
-                <table aria-label="Directory usage">
+              <DataTable v-if="rows.length" label="Directory usage" :rows="rows" :search-text="row => row.name"
+                :sort-text="row => row.name" v-slot="{ rows: displayed }">
                   <thead><tr><th scope="col">Directory</th><th scope="col">Storage</th><th scope="col">Inodes</th></tr></thead>
                   <tbody>
-                    <tr v-for="row in rows" :key="row.index">
-                      <td><button type="button" @click="folder = row.index">{{ row.name }}</button></td>
-                      <td>{{ formatBytes(row.usage.bytes) }}</td>
-                      <td>{{ count.format(row.usage.inodes) }}</td>
+                    <tr v-for="row in displayed" :key="row.index">
+                      <th scope="row"><button type="button" @click="folder = row.index">{{ row.name }}</button></th>
+                      <td data-label="Storage">{{ formatBytes(row.usage.bytes) }}</td>
+                      <td data-label="Inodes">{{ count.format(row.usage.inodes) }}</td>
                     </tr>
                   </tbody>
-                </table>
-              </div>
+              </DataTable>
               <p v-else>No subdirectories in this measurement.</p>
             </template>
           </template>

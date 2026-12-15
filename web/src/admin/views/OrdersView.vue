@@ -112,7 +112,7 @@ function submit() {
       </div>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.items.length" label="Orders">
+      <DataTable v-if="data?.items.length" label="Orders" :rows="data.items" :search-text="order => [target(order), order.plan_snapshot.name, order.status].join(' ')" :sort-text="target" server-page v-slot="{ rows: displayed }">
         <thead role="rowgroup">
           <tr role="row">
             <th role="columnheader" scope="col">Domain or account</th><th role="columnheader" scope="col">Client ID</th><th role="columnheader" scope="col">Plan</th>
@@ -120,7 +120,7 @@ function submit() {
           </tr>
         </thead>
         <tbody role="rowgroup">
-          <tr role="row" v-for="order in data.items" :key="order.id">
+          <tr role="row" v-for="order in displayed" :key="order.id">
             <th role="rowheader" scope="row"><span class="mono">{{ target(order) }}</span> <span v-if="order.upgrade_account_id">(upgrade)</span></th>
             <td class="mono" role="cell" data-label="Client ID">{{ order.user_id }}</td>
             <td role="cell" data-label="Plan">{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>

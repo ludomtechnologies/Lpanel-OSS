@@ -1,5 +1,7 @@
 import type { RouteRecordRaw } from 'vue-router'
 
+import { legacySettingsAnchors, settingsName, settingsSections } from './settings-sections'
+
 export const adminSections = [
   { path: '/', name: 'home', meta: { label: 'Dashboard' }, component: () => import('./views/DashboardView.vue') },
   { path: '/monitoring', name: 'monitoring', meta: { label: 'Monitoring' }, component: () => import('./views/MonitoringView.vue') },
@@ -19,11 +21,9 @@ export const adminSections = [
   { path: '/mail', name: 'mail', meta: { label: 'Mailboxes' }, component: () => import('./views/MailView.vue') },
   { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
-  { path: '/tools', name: 'tools', meta: { label: 'Tools' }, component: () => import('./views/ToolsView.vue') },
   { path: '/firewall', name: 'firewall', meta: { label: 'Firewall' }, component: () => import('./views/FirewallView.vue') },
   { path: '/updates', name: 'updates', meta: { label: 'Updates' }, component: () => import('./views/UpdatesView.vue') },
   { path: '/license', name: 'license', meta: { label: 'License' }, component: () => import('./views/LicenseView.vue') },
-  { path: '/settings', name: 'settings', meta: { label: 'Settings' }, component: () => import('./views/SettingsView.vue') },
   { path: '/api-keys', name: 'api-keys', meta: { label: 'API keys' }, component: () => import('../shared/views/ApiKeysView.vue') },
   { path: '/audit-log', name: 'audit-log', meta: { label: 'Audit log' }, props: { section: 'audit-log' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
@@ -32,6 +32,19 @@ export const adminSections = [
 
 export const adminRoutes = [
   ...adminSections,
+  {
+    path: '/settings',
+    component: () => import('./views/SettingsHub.vue'),
+    meta: { nav: 'settings' },
+    children: [
+      { path: '', name: 'settings', redirect: ({ query, hash }) => ({ name: settingsName(legacySettingsAnchors[hash] ?? 'general'), query, hash: '' }) },
+      ...settingsSections.map(({ id, label, component, ...options }) => ({
+        path: id, name: settingsName(id), component, meta: { label }, ...options,
+      })),
+    ],
+  },
+  { path: '/tools', name: 'tools', redirect: ({ query, hash }) => ({ name: settingsName(legacySettingsAnchors[hash] ?? 'phpmyadmin'), query, hash: '' }) },
+
   { path: '/verify-email', name: 'verify-email', meta: { public: true }, component: () => import('./views/EmailLinkView.vue') },
   { path: '/reset-password', name: 'reset-password', meta: { public: true }, component: () => import('./views/EmailLinkView.vue') },
   { path: '/forgot-password', name: 'forgot-password', meta: { public: true }, component: () => import('./views/EmailLinkView.vue') },

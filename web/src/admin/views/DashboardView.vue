@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { Activity, ArrowUpCircle, ArrowUpRight, ClipboardList, Database, Globe, KeyRound, Package, Server, Settings, ShieldCheck, UserRound } from '@lucide/vue'
-import { computed, onMounted, onScopeDispose, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onScopeDispose, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { useAdminApi, type AdminSchema } from '../api'
 import { useResource } from '../resource'
+import { useAttention } from '../attention'
+import { useGuardApi } from '../../shared/api/guard'
 import { licenseStateLabel, useLicense } from '../license'
 import Badge from '../../shared/components/StatusPill.vue'
 import Card from '../../shared/components/PanelCard.vue'
@@ -20,7 +22,8 @@ const license = useLicense()
 const accounts = useResource(api.accounts, 'Could not load account totals.')
 const sites = useResource(api.sites, 'Could not load site totals.')
 const databases = useResource(api.databases, 'Could not load database totals.')
-const orders = useResource((signal) => api.orders(undefined, signal), 'Could not load pending orders.')
+const attention = useAttention()
+const { orders, updates } = attention
 const activity = useResource(async (signal) => (await api.auditLog(undefined, signal)).items.slice(0, 5), 'Could not load recent activity.')
 const licenseTone = { active: 'success', grace: 'warning', restricted: 'danger' } as const
 const licenseState = computed(() => license.data.value?.state)
@@ -53,7 +56,13 @@ const services = useResource(async (signal) => {
   const names = ['nginx', 'mariadb', 'postfix', ...(php_versions ?? []).map((version) => `php${version}-fpm`)]
   return Promise.all(names.map((name) => api.serviceStatus(name, signal)))
 }, 'Could not load service status.')
-const updates = useResource(api.updates, 'Could not load update status.')
+const guard = useResource(useGuardApi().policy, 'Could not load Guard policy.')
+const firewall = useResource(api.firewall, 'Could not load the firewall status.')
+const backups = useResource(api.backupSchedules, 'Could not load backup schedules.')
+const charts = useResource((signal) => Promise.all(['cpu.total', 'memory.percent'].map(
+  (metric) => api.metricHistory('panel', '1h', metric, signal),
+)), 'Could not load resource history.')
+const MonitoringChart = defineAsyncComponent(() => import('../../shared/components/MonitoringChart.vue'))
 const { data: settings, pending, error, refresh } = useResource(api.settings, 'Could not load the setup checklist.')
 const checklist = computed(() => {
   const site = settings.value
@@ -61,7 +70,7 @@ const checklist = computed(() => {
   return [
     { label: 'Set your branding', to: { name: 'settings' }, done: site.branding_configured },
     { label: 'Publish a hosting plan', to: { name: 'plans' }, done: site.has_public_plan },
-    { label: 'Configure the SMTP sender', to: { name: 'settings', hash: '#smtp' }, done: Boolean(site.smtp_sender) },
+    { label: 'Configure the SMTP sender', to: { name: 'settings-email' }, done: Boolean(site.smtp_sender) },
     { label: 'Open signups to clients', to: { name: 'settings' }, done: site.signups_open },
   ]
 })
@@ -113,6 +122,24 @@ const timeline = computed(() => activity.data.value?.map((entry) => {
 }))
 
 const activeServices = computed(() => services.data.value?.filter(({ status }) => status === 'active').length ?? 0)
+const scheduledBackups = computed(() => backups.data.value?.filter(({ frequency }) => frequency !== 'disabled').length)
+const health = computed(() => [
+  { label: 'Services', to: 'services', resource: services, status: services.data.value && `${activeServices.value}/${services.data.value.length} active`,
+    warning: services.data.value?.some(({ status }) => status !== 'active') },
+  { label: 'Lpanel Guard', to: 'guard', resource: guard, status: guard.data.value && (guard.data.value.scheduled || guard.data.value.on_upload ? 'Scanning enabled' : 'Manual scans'), warning: attention.guardFindings.value },
+  { label: 'Firewall', to: 'firewall', resource: firewall, status: firewall.data.value && (firewall.data.value.pending ? 'Review changes' : firewall.data.value.policy.enabled ? 'Enabled' : 'Disabled'),
+    warning: firewall.data.value && (Boolean(firewall.data.value.pending) || !firewall.data.value.policy.enabled) },
+  { label: 'Backups', to: 'backups', resource: backups, status: scheduledBackups.value === undefined ? null : `${scheduledBackups.value} scheduled` },
+  { label: 'Updates', to: 'updates', resource: updates, status: updates.data.value && (attention.updateAvailable.value ? 'Available' : 'View status'), warning: attention.updateAvailable.value },
+])
+const alerts = computed(() => [
+  { count: attention.pending.value, label: 'Pending orders on the latest page', to: 'orders' },
+  { count: attention.failed.value, label: 'Failed jobs on the latest page', to: 'jobs' },
+  { count: Number(attention.guardFindings.value), label: 'Guard findings to review', to: 'guard' },
+  { count: services.data.value?.filter(({ status }) => status === 'failed').length, label: 'Failed services', to: 'services' },
+  { count: Number(Boolean(firewall.data.value?.pending)), label: 'Firewall changes awaiting confirmation', to: 'firewall' },
+  { count: Number(attention.updateAvailable.value), label: updates.data.value?.status?.latest ? `Lpanel ${updates.data.value.status.latest} is available` : 'Panel update available', to: 'updates' },
+].filter(({ count }) => count))
 const loadPercent = computed(() => system.data.value?.load ? system.data.value.load[0] * 100 : null)
 </script>
 
@@ -122,9 +149,59 @@ const loadPercent = computed(() => system.data.value?.load ? system.data.value.l
       <RouterLink class="button-link primary" :to="{ name: 'updates' }">Updates <ArrowUpRight :size="15" aria-hidden="true" /></RouterLink>
     </PageHeader>
 
-    <div v-if="updates.data.value?.status?.state === 'available'" class="admin-banner">
-      <span class="actions"><ArrowUpRight :size="18" aria-hidden="true" /> Lpanel {{ updates.data.value.status.latest }} is available.</span>
-      <RouterLink :to="{ name: 'updates' }">View update</RouterLink>
+    <section class="dashboard-health-row" aria-label="Health summary">
+      <RouterLink v-for="item in health" :key="item.to" class="card health-link" :to="{ name: item.to }">
+        <strong>{{ item.label }}</strong>
+        <Badge :tone="item.warning || item.resource.error.value ? 'warning' : item.status ? 'info' : undefined">
+          {{ item.resource.error.value ? 'Unavailable' : item.resource.pending.value ? 'Loading…' : item.status ?? 'Unknown' }}
+        </Badge>
+      </RouterLink>
+    </section>
+
+    <div class="dashboard-health dashboard-primary">
+      <section class="admin-surface">
+        <div class="section-heading dashboard-card-heading">
+          <h3>Resource history <small>· Last hour</small></h3>
+          <RouterLink :to="{ name: 'monitoring' }">Monitoring</RouterLink>
+        </div>
+        <ResourceState :pending="charts.pending.value" :error="charts.error.value" @retry="charts.refresh">
+          <div v-if="charts.data.value?.some(({ points }) => points.length)" class="dashboard-charts">
+            <MonitoringChart v-for="chart in charts.data.value" :key="chart.metric ?? ''" :history="chart" />
+          </div>
+          <EmptyState v-else title="No recent metrics" text="Charts appear after monitoring collects its first samples." />
+        </ResourceState>
+      </section>
+      <div class="dashboard-operations">
+        <section class="admin-surface attention-card">
+          <h3>Needs attention</h3>
+          <ul v-if="alerts.length" class="attention-list">
+            <li v-for="alert in alerts" :key="alert.to">
+              <RouterLink :to="{ name: alert.to }">{{ alert.label }}</RouterLink>
+              <Badge tone="warning">{{ alert.count }}</Badge>
+            </li>
+          </ul>
+          <p v-else>{{ attention.orders.error.value || attention.jobs.error.value ? 'Some sources are unavailable.' : 'No alerts from the latest checks.' }}</p>
+        </section>
+        <Card class="activity-card" aria-labelledby="recent-activity-title">
+          <div class="section-heading dashboard-card-heading">
+            <h3 id="recent-activity-title" class="actions"><Activity :size="17" aria-hidden="true" /> Recent activity</h3>
+            <RouterLink :to="{ name: 'audit-log' }">View audit log</RouterLink>
+          </div>
+          <ResourceState :pending="activity.pending.value" :error="activity.error.value" @retry="activity.refresh">
+            <ol v-if="timeline?.length" class="activity-list">
+              <li v-for="entry in timeline" :key="entry.id">
+                <span class="activity-icon"><component :is="entry.icon" :size="15" aria-hidden="true" /></span>
+                <div class="activity-entry">
+                  <div><strong>{{ entry.action }}</strong><small v-if="entry.target" class="activity-target">{{ entry.target }}</small></div>
+                  <time v-if="entry.dateTime" :datetime="entry.dateTime" :title="entry.absolute">{{ entry.relative }}</time>
+                  <small v-else>—</small>
+                </div>
+              </li>
+            </ol>
+            <EmptyState v-else title="No recent activity." />
+          </ResourceState>
+        </Card>
+      </div>
     </div>
 
     <section aria-label="Workspace summary" class="stat-grid">
@@ -204,26 +281,6 @@ const loadPercent = computed(() => system.data.value?.load ? system.data.value.l
             <p v-else>No services reported.</p>
           </ResourceState>
         </section>
-
-        <Card class="activity-card" aria-labelledby="recent-activity-title">
-          <div class="section-heading dashboard-card-heading">
-            <h3 id="recent-activity-title" class="actions"><Activity :size="17" aria-hidden="true" /> Recent activity</h3>
-            <RouterLink :to="{ name: 'audit-log' }">View audit log</RouterLink>
-          </div>
-          <ResourceState :pending="activity.pending.value" :error="activity.error.value" @retry="activity.refresh">
-            <ol v-if="timeline?.length" class="activity-list">
-              <li v-for="entry in timeline" :key="entry.id">
-                <span class="activity-icon"><component :is="entry.icon" :size="15" aria-hidden="true" /></span>
-                <div class="activity-entry">
-                  <div><strong>{{ entry.action }}</strong><small v-if="entry.target" class="activity-target">{{ entry.target }}</small></div>
-                  <time v-if="entry.dateTime" :datetime="entry.dateTime" :title="entry.absolute">{{ entry.relative }}</time>
-                  <small v-else>—</small>
-                </div>
-              </li>
-            </ol>
-            <EmptyState v-else title="No recent activity." />
-          </ResourceState>
-        </Card>
       </div>
     </div>
   </section>

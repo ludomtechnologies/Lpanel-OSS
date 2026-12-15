@@ -6,13 +6,26 @@ import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { computed, ref } from 'vue'
+import { computed, ref, watchPostEffect } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
+import { siteRoute, siteTabs } from '../site-tabs'
+
+const props = defineProps<{ scope?: { id: number; editor: 'domains' | 'php' } }>()
+const emit = defineEmits<{ changed: [] }>()
+const scopedSite = computed(() => data.value?.sites.find(({ id }) => id === props.scope?.id))
+const scopedEditable = computed(() => data.value?.accounts.some(
+  ({ id, status }) => id === scopedSite.value?.account_id && status === 'active',
+))
+const siteReports = [
+  ...siteTabs.flatMap((item) => 'legacy' in item ? [{ name: item.legacy, label: item.label }] : []),
+  { name: 'site-tools', label: 'Site tools' },
+]
 
 const pendingLabels: Record<NonNullable<ClientSchema['SiteView']['pending_action']>, string> = {
   create: 'Creation pending',
@@ -22,6 +35,7 @@ const pendingLabels: Record<NonNullable<ClientSchema['SiteView']['pending_action
 }
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useClientApi()
+const route = useRoute()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(async (signal) => {
   const [accounts, sites] = await Promise.all([api.accounts(signal), api.sites(signal)])
@@ -31,7 +45,18 @@ const php = useResource(api.sitePhpVersions, 'Could not load installed PHP versi
 const available = computed(() => data.value?.accounts.filter(
   (account) => account.status === 'active' && account.site_count < account.plan.max_sites,
 ) ?? [])
+watchPostEffect(() => {
+  if (props.scope || route.hash !== '#add-site' || !available.value.length) return
+  const form = globalThis.document?.getElementById('add-site')
+  form?.focus()
+  form?.scrollIntoView?.({ block: 'start' })
+})
 const { busy, run } = useAction()
+const certificateFilter = ref('all')
+const filteredSites = computed(() => (data.value?.sites ?? []).filter(
+  (site) => certificateFilter.value === 'all' || site.ssl_enabled === (certificateFilter.value === 'enabled'),
+))
+const siteSearch = (site: { domain: string; aliases: string[]; pointers: string[] }) => [site.domain, ...site.aliases, ...site.pointers].join(' ')
 const accountId = ref<number | ''>('')
 const domain = ref('')
 const parentId = ref<number | ''>('')
@@ -86,6 +111,7 @@ function saveDomains() {
     domainEditor.value = null
     toast.show('Domain names updated.')
     await refresh()
+    emit('changed')
   }, 'Could not change the domain names.')
 }
 
@@ -99,6 +125,7 @@ function savePhp() {
     editing.value = null
     toast.show('Account PHP version updated.')
     await refresh()
+    emit('changed')
   }, 'Could not change the PHP version.')
 }
 
@@ -124,6 +151,7 @@ function requestRemove(site: ClientSchema['SiteView']) {
     message: `Delete the site for ${site.domain}?`,
     action: 'Delete site',
     danger: true,
+    verification: site.domain,
     run: () => remove(site),
   }
 }
@@ -140,39 +168,28 @@ function remove(site: ClientSchema['SiteView']) {
 </script>
 
 <template>
-  <section aria-labelledby="sites-title">
-    <PageHeader title="Sites" description="Manage your domains, PHP versions, and app installs." heading-id="sites-title">
-      <button class="primary" type="button" :disabled="pending || busy" @click="refreshSites">Refresh</button>
-      <RouterLink class="button-link" :to="{ name: 'site-uptime' }">Site uptime</RouterLink>
+  <section :aria-labelledby="scope ? undefined : 'sites-title'">
+    <PageHeader v-if="!scope" title="Sites" description="Manage your domains, PHP versions, and app installs." heading-id="sites-title">
+      <RouterLink v-if="available.length" class="button-link primary" :to="{ name: 'sites', hash: '#add-site' }">Add site</RouterLink>
+      <template #secondary>
+        <button type="button" :disabled="pending || busy" @click="refreshSites">Refresh</button>
+        <RouterLink v-for="report in siteReports" :key="report.name" :to="{ name: report.name }">{{ report.label }}</RouterLink>
+      </template>
     </PageHeader>
     <InstallAppWizard v-if="installing" :site="installing" @close="closeInstaller" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <form v-if="available.length" id="add-site" class="client-surface client-form" tabindex="-1" @submit.prevent="create">
-        <h3>Add a site</h3>
-        <fieldset :disabled="busy">
-          <label class="field">Account
-            <select v-model="accountId" required @change="parentId = ''">
-              <option value="" disabled>Select an account</option>
-              <option v-for="account in available" :key="account.id" :value="account.id">{{ account.username }}</option>
-            </select>
-          </label>
-          <label v-if="parents.length" class="field">Parent site for a subdomain
-            <select v-model="parentId">
-              <option value="">No parent site</option>
-              <option v-for="site in parents" :key="site.id" :value="site.id">{{ site.domain }}</option>
-            </select>
-          </label>
-          <label v-if="parent" class="field">Subdomain prefix
-            <input v-model.trim="domain" required maxlength="253" placeholder="blog">
-            <small>{{ domain || 'blog' }}.{{ parent.domain }} will have its own document root.</small>
-          </label>
-          <label v-else class="field">Domain<input v-model.trim="domain" required maxlength="253" placeholder="example.com"></label>
-          <p>An administrator must approve the domain for this account before you can add it.</p>
-          <button class="primary" type="submit">Create site</button>
-        </fieldset>
-      </form>
-      <EmptyState v-else title="No active account has room for another site." />
-
+      <section v-if="scope && scopedSite" class="client-surface">
+        <h3>{{ scope.editor === 'domains' ? 'Domain names' : 'PHP version' }}</h3>
+        <p v-if="scope.editor === 'domains'">Aliases: {{ scopedSite.aliases.join(', ') || 'None' }} · Parked domains: {{ scopedSite.pointers.join(', ') || 'None' }}</p>
+        <p v-else>Current version: {{ scopedSite.php_version }}</p>
+        <template v-if="scopedEditable">
+          <button v-if="scope.editor === 'domains' && !domainEditor" type="button"
+            :disabled="busy || (!!scopedSite.pending_action && scopedSite.pending_action !== 'set_aliases')"
+            @click="editDomains(scopedSite)">Manage domain names</button>
+          <button v-if="scope.editor === 'php' && !editing" type="button" :disabled="busy" @click="editPhp(scopedSite)">Change PHP</button>
+        </template>
+        <p v-else>Changes require an active hosting account.</p>
+      </section>
       <form v-if="editing" class="client-surface client-form" @submit.prevent="savePhp">
         <h3>Change PHP for {{ editing.domain }}</h3>
         <p>This changes the PHP-FPM version for every site on the account.</p>
@@ -212,12 +229,23 @@ function remove(site: ClientSchema['SiteView']) {
           </div>
         </fieldset>
       </form>
-      <DataTable v-if="data?.sites.length" label="Sites">
+      <DataTable v-if="!scope && data?.sites.length" label="Sites" :rows="filteredSites" :search-text="siteSearch" :sort-text="site => site.domain">
+        <template #filters>
+          <label>
+            <span class="sr-only">Filter sites by SSL</span>
+            <select v-model="certificateFilter">
+              <option value="all">Any SSL status</option>
+              <option value="enabled">SSL enabled</option>
+              <option value="disabled">SSL disabled</option>
+            </select>
+          </label>
+        </template>
+        <template #default="{ rows }">
         <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">PHP</th><th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Parked domains</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th></tr></thead>
         <tbody role="rowgroup">
-          <tr role="row" v-for="site in data.sites" :key="site.id">
+          <tr role="row" v-for="site in rows" :key="site.id">
             <th role="rowheader" scope="row">
-              <span class="mono">{{ site.domain }}</span>
+              <RouterLink class="mono" :to="siteRoute(site.id)">{{ site.domain }}</RouterLink>
               <Badge v-if="site.pending_action" tone="warning">{{ pendingLabels[site.pending_action] }}</Badge>
             </th>
             <td role="cell" data-label="Account">{{ data.accounts.find(({ id }) => id === site.account_id)?.username || '—' }}</td>
@@ -239,8 +267,38 @@ function remove(site: ClientSchema['SiteView']) {
             </RowActions></td>
           </tr>
         </tbody>
+        </template>
       </DataTable>
-      <EmptyState v-else title="You have no sites yet." />
+      <EmptyState v-else-if="!scope" title="You have no sites yet." text="Add a domain to a hosting account to manage its files and services.">
+        <a v-if="available.length" class="button-link primary" href="#add-site">Add a site</a>
+        <RouterLink v-else class="button-link primary" :to="{ name: 'upgrade' }">View hosting plans</RouterLink>
+      </EmptyState>
+      <form v-if="!scope && available.length" id="add-site" class="client-surface client-form" tabindex="-1" @submit.prevent="create">
+        <h3>Add a site</h3>
+        <fieldset :disabled="busy">
+          <label class="field">Account
+            <select v-model="accountId" required @change="parentId = ''">
+              <option value="" disabled>Select an account</option>
+              <option v-for="account in available" :key="account.id" :value="account.id">{{ account.username }}</option>
+            </select>
+          </label>
+          <label v-if="parents.length" class="field">Parent site for a subdomain
+            <select v-model="parentId">
+              <option value="">No parent site</option>
+              <option v-for="site in parents" :key="site.id" :value="site.id">{{ site.domain }}</option>
+            </select>
+          </label>
+          <label v-if="parent" class="field">Subdomain prefix
+            <input v-model.trim="domain" required maxlength="253" placeholder="blog">
+            <small>{{ domain || 'blog' }}.{{ parent.domain }} will have its own document root.</small>
+          </label>
+          <label v-else class="field">Domain<input v-model.trim="domain" required maxlength="253" placeholder="example.com"></label>
+          <p>An administrator must approve the domain for this account before you can add it.</p>
+          <button class="primary" type="submit">Create site</button>
+        </fieldset>
+      </form>
+      <EmptyState v-else-if="!scope" title="No active account has room for another site." />
+
     </ResourceState>
     <ConfirmDialog
       v-if="confirmation"
@@ -248,6 +306,7 @@ function remove(site: ClientSchema['SiteView']) {
       :message="confirmation.message"
       :action="confirmation.action"
       :danger="confirmation.danger"
+      :verification="confirmation.verification"
       @close="closeConfirmation"
       @confirm="confirmAction"
     />

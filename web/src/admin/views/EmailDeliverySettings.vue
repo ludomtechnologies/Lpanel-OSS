@@ -82,7 +82,7 @@ function sendTest() {
             <input v-model="adopt" type="checkbox" required :disabled="busy">
             Replace existing Postfix relay settings with these settings.
           </label>
-          <div class="actions">
+          <div class="actions settings-save">
             <button class="primary" type="submit" :disabled="busy || (data.unmanaged_relay_detected && !adopt)">
               {{ data.enabled ? 'Save relay' : 'Enable relay' }}
             </button>

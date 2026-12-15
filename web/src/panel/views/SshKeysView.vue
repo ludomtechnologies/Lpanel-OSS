@@ -78,10 +78,10 @@ function revoke(key: ClientSchema['SshKeyView']) {
           <p v-if="!account.available">SSH is unavailable for this account.</p>
           <p v-else-if="!account.enabled">Your hosting plan does not include SSH access.</p>
           <p v-else>Connect with <code>ssh -p {{ data.port }} {{ account.username }}@{{ data.host }}</code></p>
-          <DataTable v-if="account.keys.length" :label="`SSH keys for ${account.username}`">
+          <DataTable v-if="account.keys.length" :label="`SSH keys for ${account.username}`" :rows="account.keys" :search-text="key => key.label" :sort-text="key => key.label" v-slot="{ rows }">
             <thead><tr><th scope="col">Label</th><th scope="col">Fingerprint</th><th scope="col">Actions</th></tr></thead>
             <tbody>
-              <tr v-for="key in account.keys" :key="key.id">
+              <tr v-for="key in rows" :key="key.id">
                 <td data-label="Label">{{ key.label }}</td>
                 <td data-label="Fingerprint"><code>{{ key.fingerprint }}</code></td>
                 <td data-label="Actions"><button type="button" :disabled="busy" @click="revoke(key)">Revoke</button></td>

@@ -141,7 +141,7 @@ test.each([
 
   root.button('Done').click()
   await nextTick()
-  expect(root.findAll('input')).toHaveLength(0)
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(0)
   expect(unload()).toBe(true)
   expect(root.button('Sign out').props.disabled).toBe(false)
   await router.push('/')

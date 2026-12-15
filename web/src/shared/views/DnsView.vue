@@ -17,6 +17,7 @@ import type { Details, ZoneStatus } from './DnsDetails.vue'
 type Schemas = components['schemas']
 type DnsRecord = Schemas['DnsRecord']
 type DnsStatus = Schemas['DnsZoneSummary']['status']
+const props = defineProps<{ domain?: string }>()
 const panel = usePanelApi()
 const admin = panel.role === 'admin' ? createAdminApi(panel) : null
 const client = panel.role === 'client' ? createClientApi(panel) : null
@@ -26,7 +27,7 @@ const clientApi = () => {
 }
 const toast = useToasts()
 const start = ref<string | undefined>()
-const selection = ref<{ type: 'template' } | { type: 'zone'; domain: string } | null>(null)
+const selection = ref<{ type: 'template' } | { type: 'zone'; domain: string } | null>(props.domain ? { type: 'zone', domain: props.domain } : null)
 const zoneStatuses: Record<DnsStatus, ZoneStatus> = {
   published: { label: 'Published', tone: 'success' },
   pending: { label: 'Pending publication', tone: 'info' },
@@ -36,6 +37,7 @@ const zoneStatuses: Record<DnsStatus, ZoneStatus> = {
 }
 
 const zones = useResource(async (signal) => {
+  if (props.domain) return null
   if (admin) return admin.dnsZones(start.value, signal)
   return { items: await clientApi().dnsZones(signal), next_after: null }
 }, 'Could not load DNS zones.')
@@ -115,15 +117,18 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
 <template>
   <section aria-labelledby="dns-title">
     <PageHeader title="DNS" :description="admin ? 'View authoritative zones and set the default records for new zones.' : 'Manage authoritative DNS records for your hosted domains.'" heading-id="dns-title">
-      <button type="button" :disabled="busy || zones.pending.value || details.pending.value" @click="refresh">Refresh</button>
       <button v-if="admin && zones.data.value" type="button" :disabled="busy" @click="select({ type: 'template' })">Default zone template</button>
+      <template #secondary>
+        <button type="button" :disabled="busy || zones.pending.value || details.pending.value" @click="refresh">Refresh</button>
+      </template>
     </PageHeader>
-    <ResourceState :pending="zones.pending.value" :error="zones.error.value" @retry="zones.refresh">
+    <ResourceState v-if="!domain" :pending="zones.pending.value" :error="zones.error.value" @retry="zones.refresh">
       <template v-if="zones.data.value?.items.length">
-        <DataTable label="DNS zones">
+        <DataTable label="DNS zones" :rows="zones.data.value.items" :search-text="zone => zone.domain" :sort-text="zone => zone.domain"
+          :server-page="Boolean(admin)" v-slot="{ rows }">
           <thead><tr><th scope="col">Domain</th><th scope="col">Status</th></tr></thead>
           <tbody>
-            <tr v-for="zone in zones.data.value.items" :key="zone.domain">
+            <tr v-for="zone in rows" :key="zone.domain">
               <td><button type="button" :disabled="busy" :aria-pressed="selection?.type === 'zone' && selection.domain === zone.domain" @click="select({ type: 'zone', domain: zone.domain })">{{ zone.domain }}</button></td>
               <td><StatusPill :tone="zoneStatuses[zone.status].tone">{{ zoneStatuses[zone.status].label }}</StatusPill></td>
             </tr>

@@ -171,7 +171,7 @@ test('an administrator queues zone signing and confirms DS removal with the prev
   await nextTick()
   expect(root.content).toContain('verify the parent zone no longer serves it')
   expect(requests.filter(({ method }) => method === 'PUT')).toHaveLength(1)
-  fill(root.findAll('input')[0], '172800')
+  fill(root.findAll('input').find(({ props }) => props.type !== 'search')!, '172800')
   submit(root)
   await vi.waitFor(() => expect(root.content).toContain('Signing continues until at least'))
   expect(root.content).not.toContain(ds)

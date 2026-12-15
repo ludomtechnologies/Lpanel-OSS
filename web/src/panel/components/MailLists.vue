@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
@@ -11,8 +12,10 @@ import { useClientApi, type ClientSchema } from '../api'
 type Account = ClientSchema['BackupAccountView']
 type Archive = ClientSchema['ArchiveView']
 
+const props = defineProps<{ accountId?: number }>()
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.backups, 'Could not load backups.', { keepDataOnError: true })
+const accounts = computed(() => data.value?.filter(({ id }) => props.accountId === undefined || id === String(props.accountId)))
 const restoreStatus = useResource(api.databaseRestoreStatus, 'Could not check database restore availability.')
 const databaseRestoreAvailable = computed(() => !restoreStatus.pending.value && restoreStatus.data.value?.reason === null)
 const { busy, run } = useAction()
@@ -20,7 +23,11 @@ const latestJob = ref<{ id: string; label: string }>()
 const restoring = ref<{ account: Account; archive: Archive }>()
 const database = ref('')
 const password = ref('')
-watch([data, pending], ([accounts, loading], _, onCleanup) => {
+const confirmingRestore = ref(false)
+const restoreMessage = computed(() => database.value
+  ? 'The restore replaces tables included in the dump. Changes made since the backup can be lost.'
+  : 'The restore overwrites matching files. Files added since the backup stay in place.')
+watch([accounts, pending], ([accounts, loading], _, onCleanup) => {
   if (loading || !accounts?.some((account) => account.backups.some(isPending))) return
   const timer = globalThis.setTimeout(refresh, 3_000)
   onCleanup(() => globalThis.clearTimeout(timer))
@@ -46,6 +53,7 @@ function chooseRestore(account: Account, archive: Archive) {
 }
 
 function closeRestore() {
+  confirmingRestore.value = false
   restoring.value = undefined
   database.value = ''
   password.value = ''
@@ -54,6 +62,7 @@ function closeRestore() {
 function restore() {
   const selection = restoring.value
   if (!selection || (database.value && !databaseRestoreAvailable.value)) return
+  confirmingRestore.value = false
   return run(async (signal) => {
     const body = database.value ? { database_id: database.value, password: password.value } : {}
     const job = await api.restoreBackup(selection.account.id, selection.archive.id, body, signal)
@@ -88,7 +97,7 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
     <p v-if="latestJob" class="notice" role="status">
       {{ latestJob.label }} <RouterLink :to="{ name: 'job', params: { id: latestJob.id } }">View job</RouterLink>
     </p>
-    <form v-if="restoring" class="surface backup-form" method="post" @submit.prevent="restore">
+    <form v-if="restoring" class="surface backup-form" method="post" @submit.prevent="confirmingRestore = true">
       <h2>Restore {{ restoring.account.username }}</h2>
       <p>From the backup created {{ formatDate(restoring.archive.created_at) }}.</p>
       <label class="field">Restore contents
@@ -101,17 +110,19 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
       <label v-if="database" class="field">Current database password
         <input v-model="password" type="password" autocomplete="off" minlength="16" maxlength="128" required :disabled="busy">
       </label>
-      <p v-if="database">The restore replaces tables included in the dump. Changes made since the backup can be lost.</p>
-      <p v-else>The restore overwrites matching files. Files added since the backup stay in place.</p>
+      <p>{{ restoreMessage }}</p>
       <div class="actions">
         <button class="primary" type="submit" :disabled="busy || (!!database && !databaseRestoreAvailable)">Restore {{ database ? 'database' : 'files' }}</button>
         <button type="button" :disabled="busy" @click="closeRestore">Cancel</button>
       </div>
     </form>
+    <ConfirmDialog v-if="restoring && confirmingRestore" :title="`Confirm restore for ${restoring.account.username}`"
+      :message="restoreMessage" :action="database ? 'Confirm database restore' : 'Confirm file restore'"
+      verification="RESTORE" danger @close="confirmingRestore = false" @confirm="restore" />
 
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
-      <EmptyState v-if="!data?.length" title="You have no hosting accounts." />
-      <section v-for="account in data" :key="account.id" class="surface backup-account">
+      <EmptyState v-if="!accounts?.length" title="You have no hosting accounts." />
+      <section v-for="account in accounts" :key="account.id" class="surface backup-account">
         <div class="backup-heading">
           <h2>{{ account.username }}</h2>
           <button class="primary" type="button"

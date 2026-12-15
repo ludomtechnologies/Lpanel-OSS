@@ -4,15 +4,17 @@ import { computed, ref, watch } from 'vue'
 import { responseData, usePanelApi } from '../api/panel'
 import type { components } from '../api/schema'
 import DataTable from '../components/DataTable.vue'
+import PageHeader from '../components/PageHeader.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ResourceState from '../components/PanelResourceState.vue'
 import { useResource } from '../resource'
 
+const props = defineProps<{ siteId?: string }>()
 const { role, client } = usePanelApi()
 const sitesPath = role === 'admin' ? '/api/admin/traffic/sites' : '/api/client/traffic/sites'
 const reportPath = role === 'admin' ? '/api/admin/traffic/sites/{id}' : '/api/client/traffic/sites/{id}'
 const cursor = ref<string>()
-const site = ref('')
+const site = ref(props.siteId ?? '')
 const now = new Date()
 const monthFormat = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })
 const months = Array.from({ length: 13 }, (_, index) => {
@@ -20,7 +22,7 @@ const months = Array.from({ length: 13 }, (_, index) => {
   return { value: date.toISOString().slice(0, 7), label: monthFormat.format(date) }
 })
 const month = ref(months[0].value)
-const sites = useResource(async (signal) => responseData(await client.GET(sitesPath, {
+const sites = useResource(async (signal) => props.siteId ? null : responseData(await client.GET(sitesPath, {
   params: { query: { before_id: cursor.value } }, signal,
 })), 'Could not load site choices.')
 const { data: report, pending, error, refresh } = useResource(async (signal) => site.value
@@ -34,7 +36,7 @@ watch(cursor, () => {
   void sites.refresh()
 })
 watch(sites.data, (data) => {
-  if (!data?.items.some(({ id }) => id === site.value)) site.value = data?.items[0]?.id ?? ''
+  if (!props.siteId && !data?.items.some(({ id }) => id === site.value)) site.value = data?.items[0]?.id ?? ''
 })
 watch([site, month], refresh)
 
@@ -81,13 +83,14 @@ const rankings = computed(() => report.value && [
 </script>
 
 <template>
-  <section class="card" aria-labelledby="traffic-heading">
-    <h2 id="traffic-heading">Traffic reports</h2>
+  <section aria-labelledby="traffic-heading">
+    <PageHeader title="Traffic reports" description="Review requests, visits, and bandwidth by site and month." heading-id="traffic-heading" />
+    <div class="card">
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
-      <div v-if="sites.data.value?.items.length" class="actions">
-        <label class="field">Site
+      <div v-if="siteId || sites.data.value?.items.length" class="actions">
+        <label v-if="!siteId" class="field">Site
           <select v-model="site">
-            <option v-for="entry in sites.data.value.items" :key="entry.id" :value="entry.id">{{ entry.domain }}</option>
+            <option v-for="entry in sites.data.value?.items" :key="entry.id" :value="entry.id">{{ entry.domain }}</option>
           </select>
         </label>
         <label class="field">Report month
@@ -122,11 +125,13 @@ const rankings = computed(() => report.value && [
             <figure class="traffic-figure" role="img" :aria-label="`Daily ${metrics[metric].toLowerCase()} in UTC. Exact values are in the daily totals table.`">
               <div class="traffic-plot">
                 <div class="traffic-scale" aria-hidden="true"><span>{{ format(metric, peak) }}</span><span>{{ format(metric, 0) }}</span></div>
-                <div class="traffic-bars">
-                  <div v-for="{ day, counts } in days" :key="day" class="traffic-bar"
-                    :title="`Day ${day} · ${format(metric, counts?.[metric] ?? 0)}`"
-                    :style="{ '--bar-height': `${100 * (counts?.[metric] ?? 0) / Math.max(peak, 1)}%` }" />
-                </div>
+                <svg class="traffic-bars" :viewBox="`0 0 ${days.length * 10} 100`" preserveAspectRatio="none" aria-hidden="true">
+                  <rect v-for="{ day, counts } in days" :key="day" class="traffic-bar"
+                    :x="(day - 1) * 10" :y="100 - 100 * (counts?.[metric] ?? 0) / Math.max(peak, 1)"
+                    width="8" :height="100 * (counts?.[metric] ?? 0) / Math.max(peak, 1)">
+                    <title>{{ `Day ${day} · ${format(metric, counts?.[metric] ?? 0)}` }}</title>
+                  </rect>
+                </svg>
               </div>
               <figcaption><span>Day 1</span><span>Day {{ days.length }}</span></figcaption>
             </figure>
@@ -161,6 +166,7 @@ const rankings = computed(() => report.value && [
         </template>
       </ResourceState>
     </ResourceState>
+    </div>
   </section>
 </template>
 
@@ -175,7 +181,7 @@ const rankings = computed(() => report.value && [
 .traffic-figure { margin: var(--space-4) 0; }
 .traffic-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-2); }
 .traffic-scale { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); }
-.traffic-bars { display: flex; gap: 2px; height: 9rem; border-bottom: 1px solid var(--border); }
-.traffic-bar { flex: 1; height: 100%; background: linear-gradient(to top, var(--accent-text) var(--bar-height), transparent var(--bar-height)); }
+.traffic-bars { display: block; width: 100%; height: 9rem; border-bottom: 1px solid var(--border); }
+.traffic-bar { fill: var(--accent-text); }
 .traffic-figure figcaption { display: flex; justify-content: space-between; color: var(--muted); }
 </style>

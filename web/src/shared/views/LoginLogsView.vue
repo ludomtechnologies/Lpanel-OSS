@@ -41,7 +41,7 @@ function latest() {
       <button type="button" :disabled="pending" @click="latest">Refresh</button>
     </PageHeader>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.items.length" label="Login events">
+      <DataTable v-if="data?.items.length" label="Login events" :rows="data.items" :search-text="item => [item.principal, item.ip, sources[item.source]].join(' ')" server-page v-slot="{ rows: displayed }">
         <thead>
           <tr>
             <th scope="col">Time</th><th scope="col">Service</th><th scope="col">Sign-in name</th>
@@ -49,7 +49,7 @@ function latest() {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="event in data.items" :key="event.id">
+          <tr v-for="event in displayed" :key="event.id">
             <td>
               <template v-if="event.first_seen_at">
                 <div>First seen {{ formatDate(event.first_seen_at) }}</div>

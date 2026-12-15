@@ -57,7 +57,7 @@ async function mountSites(password: string | null) {
   const loadJob = vi.spyOn(api, 'job')
   const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
     { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
-    ...clientPanelRoutes.filter(({ name }) => name === 'sites' || name === 'site-uptime'),
+    ...clientPanelRoutes.filter(({ name }) => name !== 'home'),
   ])
   const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
   app.provide(panelApiKey, api).use(pinia).use(router)
@@ -178,7 +178,7 @@ test('installs WordPress in a subfolder, shows its generated password once, and 
     .mockResolvedValueOnce(job('ok'))
   vi.useFakeTimers()
 
-  const [version, path] = root.findAll('input')
+  const [version, path] = root.findAll('input').filter(({ props }) => props.type !== 'search')
   expect(path.value).toBe('/')
   input(version, '6.8.2')
   input(path, '/blog')
@@ -188,11 +188,11 @@ test('installs WordPress in a subfolder, shows its generated password once, and 
   await submit(root)
   expect(root.content).toContain('WordPress 6.8.2 on alice.example.test/blog')
   expect(root.content).toContain('Extension set store')
-  expect(root.findAll('input')[1].value).toBe('alice@example.test')
-  input(root.findAll('input')[0], 'site-admin')
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')[1].value).toBe('alice@example.test')
+  input(root.findAll('input').filter(({ props }) => props.type !== 'search')[0], 'site-admin')
   await submit(root)
 
-  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe(password))
+  await vi.waitFor(() => expect(root.findAll('input').filter(({ props }) => props.type !== 'search')[0]?.value).toBe(password))
   const request = requests.find((item) => item.url.endsWith('/api/client/sites/5/appinstall'))
   expect(request?.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(await request?.json()).toEqual({
@@ -206,10 +206,10 @@ test('installs WordPress in a subfolder, shows its generated password once, and 
 
   root.button('Done').click()
   await nextTick()
-  expect(root.findAll('input')).toHaveLength(0)
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(0)
   await vi.advanceTimersByTimeAsync(1_000)
   expect(root.content).toContain('Completed')
-  expect(root.findAll('input')).toHaveLength(0)
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(0)
   await vi.advanceTimersByTimeAsync(2_000)
   expect(loadJob).toHaveBeenCalledTimes(3)
 })
@@ -229,11 +229,11 @@ test('shows Laravel rollback while running and the failure after cleanup', async
   select.dispatchEvent(new Event('change'))
   await nextTick()
   expect(root.content).toContain('Laravel installs at the site root.')
-  expect(root.findAll('input')).toHaveLength(1)
-  expect(root.findAll('input')[0].value).toBe('^12.0')
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(1)
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')[0].value).toBe('^12.0')
   await submit(root)
   expect(root.content).toContain('Laravel starts without a built-in administrator login.')
-  expect(root.findAll('input')).toHaveLength(0)
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(0)
   await submit(root)
   await vi.waitFor(() => expect(root.content).toContain('Creating the Laravel project'))
   expect(await requests.find((item) => item.url.endsWith('/appinstall'))?.json()).toEqual({

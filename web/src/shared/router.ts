@@ -16,6 +16,12 @@ export function createPanelRouter(
 ) {
   const router = createRouter({
     history,
+    scrollBehavior(to, from, savedPosition) {
+      if (savedPosition) return savedPosition
+      const anchor = to.hash && globalThis.document?.getElementById?.(to.hash.slice(1))
+      if (anchor) return { el: anchor }
+      if (to.path !== from.path) return { top: 0 }
+    },
     routes: [
       ...sections,
       { path: '/login', name: 'login', component: login },

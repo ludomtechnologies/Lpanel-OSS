@@ -188,8 +188,10 @@ function saveOrder() {
 <template>
   <section>
     <PageHeader id="new-plan" tabindex="-1" title="Plans" description="Manage plan limits, pricing, and public availability.">
-      <button type="button" :disabled="locked || pending || dirty" @click="refresh">Refresh</button>
       <button class="primary" type="button" :disabled="locked || !data || pending || dirty" @click="edit()">New plan</button>
+      <template #secondary>
+        <button type="button" :disabled="locked || pending || dirty" @click="refresh">Refresh</button>
+      </template>
     </PageHeader>
 
     <form v-if="editing" class="admin-surface admin-form" @submit.prevent="save">

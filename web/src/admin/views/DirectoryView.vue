@@ -12,6 +12,13 @@ import { useConfirmation } from '../../shared/confirmation'
 import { formatDate, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 
+type DirectoryRow = {
+  id: string | number
+  cells: (string | number | null)[]
+  dedicatedIp?: string | null
+  dedicatedIpPending?: boolean
+}
+
 const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
 const api = useAdminApi()
 const { busy: savingIp, run } = useAction()
@@ -46,7 +53,7 @@ function statusTone(value: string | number | null) {
   }
 }
 
-const { data, pending, error, refresh } = useResource(async (signal) => {
+const { data, pending, error, refresh } = useResource<{ next: string | null; rows: DirectoryRow[] }>(async (signal) => {
   switch (props.section) {
     case 'clients': {
       const page = await api.clients(beforeId.value, signal)
@@ -120,6 +127,7 @@ function confirmDeleteUser(id: number, name: string) {
     message: `Permanently delete ${name} (user #${id}) and revoke their panel credentials?`,
     action: 'Delete client',
     danger: true,
+    verification: 'DELETE',
     run: () => void runDelete(async (signal) => {
       await api.deleteUser(id, signal)
       if (!signal.aborted && props.section === 'clients') await refresh()
@@ -158,12 +166,12 @@ function goTo(next: string | null) {
       <button type="button" :disabled="savingIp" @click="ipEdit = undefined">Cancel</button>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.rows.length" :label="directory.title">
+      <DataTable v-if="data?.rows.length" :label="directory.title" :rows="data.rows" :search-text="row => row.cells.join(' ')" :sort-text="row => String(row.cells[0])" :server-page="section !== 'accounts'" v-slot="{ rows: displayed }">
         <thead role="rowgroup">
           <tr role="row"><th role="columnheader" v-for="column in directory.columns" :key="column" scope="col">{{ column }}</th></tr>
         </thead>
         <tbody role="rowgroup">
-          <tr role="row" v-for="row in data.rows" :key="row.id">
+          <tr role="row" v-for="row in displayed" :key="row.id">
             <td role="cell" v-for="(cell, index) in row.cells" :key="index" :data-label="directory.columns[index]" :class="{ mono: monoColumns.has(directory.columns[index]) }">
               <RouterLink v-if="section === 'jobs' && index === 0" :to="{ name: 'job', params: { id: row.id } }">
                 {{ cell }}

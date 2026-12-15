@@ -18,6 +18,11 @@ const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.sites, 'Could not load sites.')
 const system = useResource(api.system, 'Could not load installed PHP versions.')
 const { busy, run } = useAction()
+const certificateFilter = ref('all')
+const filteredSites = computed(() => (data.value ?? []).filter(
+  (site) => certificateFilter.value === 'all' || site.ssl_enabled === (certificateFilter.value === 'enabled'),
+))
+const siteSearch = (site: { domain: string; aliases: string[]; pointers: string[] }) => [site.domain, ...site.aliases, ...site.pointers].join(' ')
 const editing = ref<{ site: AdminSchema['AdminSiteView']; php: string; aliases: string; pointers: string } | null>(null)
 const job = ref<string | null>(null)
 const versions = computed(() => {
@@ -99,7 +104,18 @@ function issue(site: AdminSchema['AdminSiteView']) {
       </fieldset>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.length" label="Sites">
+      <DataTable v-if="data?.length" label="Sites" :rows="filteredSites" :search-text="siteSearch" :sort-text="site => site.domain">
+        <template #filters>
+          <label>
+            <span class="sr-only">Filter sites by SSL</span>
+            <select v-model="certificateFilter">
+              <option value="all">Any SSL status</option>
+              <option value="enabled">SSL enabled</option>
+              <option value="disabled">SSL disabled</option>
+            </select>
+          </label>
+        </template>
+        <template #default="{ rows }">
         <thead role="rowgroup">
           <tr role="row">
             <th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account ID</th><th role="columnheader" scope="col">PHP</th>
@@ -107,7 +123,7 @@ function issue(site: AdminSchema['AdminSiteView']) {
           </tr>
         </thead>
         <tbody role="rowgroup">
-          <tr role="row" v-for="site in data" :key="site.id">
+          <tr role="row" v-for="site in rows" :key="site.id">
             <th class="mono" role="rowheader" scope="row">{{ site.domain }}</th><td class="mono" role="cell" data-label="Account ID">{{ site.account_id }}</td><td role="cell" data-label="PHP">{{ site.php_version }}</td>
             <td class="mono" role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
             <td class="mono" role="cell" data-label="Parked domains">{{ site.pointers.join(', ') || '—' }}</td>
@@ -123,8 +139,11 @@ function issue(site: AdminSchema['AdminSiteView']) {
             </td>
           </tr>
         </tbody>
+        </template>
       </DataTable>
-      <EmptyState v-else title="No sites." />
+      <EmptyState v-else title="No hosted sites yet" text="A site appears here once a hosting account is provisioned.">
+        <RouterLink class="button-link primary" :to="{ name: 'orders' }">Review hosting orders</RouterLink>
+      </EmptyState>
     </ResourceState>
   </section>
 </template>

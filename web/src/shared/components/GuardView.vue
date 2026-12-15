@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { useGuardApi, type GuardAction, type GuardFinding, type GuardPolicy } from '../api/guard'
+import { computed, inject, ref, watch } from 'vue'
+import { guardFindingsKey, useGuardApi, type GuardAction, type GuardFinding, type GuardPolicy } from '../api/guard'
 import { useConfirmation } from '../confirmation'
 import { formatDate, useAction, useResource } from '../resource'
 import { useToasts } from '../toasts'
@@ -14,6 +14,7 @@ import RowActions from './RowActions.vue'
 import StatusPill from './StatusPill.vue'
 
 const api = useGuardApi()
+const flagFindings = inject(guardFindingsKey, () => undefined)
 const toast = useToasts()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const { busy, run } = useAction()
@@ -32,6 +33,10 @@ const { data, pending, error, refresh } = useResource(
 const lastScan = computed(() => data.value?.last_scan)
 const scanPending = computed(() => lastScan.value?.status === 'queued' || lastScan.value?.status === 'running')
 const allowList = computed(() => data.value?.allow_list ?? [])
+
+watch(data, (page) => {
+  if (page && !before.value) flagFindings(page.items.some(({ status }) => status === 'detected' || status === 'conflict'))
+})
 
 watch(accounts.data, (page) => {
   if (!accountId.value) accountId.value = page?.items[0]?.id ?? ''
@@ -96,6 +101,7 @@ function requestAction(action: GuardAction, id: string, value: string) {
       : `${title} for ${value}?`,
     action: title,
     danger: action === 'delete',
+    verification: action === 'delete' ? 'DELETE' : undefined,
     run: () => {
       if (account !== accountId.value) return
       void run(async (signal) => {
@@ -125,8 +131,10 @@ function tone(severity: GuardFinding['severity']) {
 <template>
   <section aria-labelledby="guard-title">
     <PageHeader title="Guard" description="Scan hosting accounts and review suspicious files." heading-id="guard-title">
-      <button type="button" :disabled="!accountId || pending || busy" @click="refresh">Refresh</button>
       <button class="primary" type="button" :disabled="!accountId || pending || busy || scanPending" @click="scan">Scan account</button>
+      <template #secondary>
+        <button type="button" :disabled="!accountId || pending || busy" @click="refresh">Refresh</button>
+      </template>
     </PageHeader>
 
     <PanelCard v-if="api.admin" class="guard-card">
@@ -176,7 +184,7 @@ function tone(severity: GuardFinding['severity']) {
     </PanelCard>
 
     <ResourceState v-if="accountId" :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.items.length" label="Guard findings">
+      <DataTable v-if="data?.items.length" label="Guard findings" :rows="data.items" :search-text="item => [item.path, item.severity, item.status].join(' ')" :sort-text="item => item.path" server-page v-slot="{ rows: displayed }">
         <thead role="rowgroup">
           <tr role="row">
             <th role="columnheader" scope="col">Original path</th>
@@ -186,7 +194,7 @@ function tone(severity: GuardFinding['severity']) {
           </tr>
         </thead>
         <tbody role="rowgroup">
-          <tr v-for="finding in data.items" :key="finding.id" role="row">
+          <tr v-for="finding in displayed" :key="finding.id" role="row">
             <th role="rowheader" scope="row" class="guard-wrap">
               <code><bdi>{{ finding.path }}</bdi></code>
               <div>{{ new Date(finding.detected_at * 1000).toLocaleString() }}</div>

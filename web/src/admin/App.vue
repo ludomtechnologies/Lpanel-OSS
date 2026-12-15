@@ -4,10 +4,12 @@ import { RouterLink, useRoute } from 'vue-router'
 
 import AppShell from '../shared/components/AppShell.vue'
 import { useSessionStore } from '../shared/session'
+import { attentionKey, useAttentionResources } from './attention'
+import { guardFindingsKey } from '../shared/api/guard'
 import { useAdminApi } from './api'
 import { licenseKey, licenseStateLabel } from './license'
 import { useResource } from './resource'
-import { actions, groups } from './navigation'
+import { actions, groups, settingsCommands } from './navigation'
 import './styles.css'
 
 const api = useAdminApi()
@@ -20,6 +22,22 @@ const license = useResource(
   { keepDataOnError: true },
 )
 provide(licenseKey, license)
+const attention = useAttentionResources(() => authenticated.value)
+provide(attentionKey, attention)
+provide(guardFindingsKey, (hasFindings) => { attention.guardFindings.value = hasFindings })
+const navGroups = computed(() => {
+  const badges: Record<string, string | undefined> = {
+    orders: attention.pending.value ? `${attention.pending.value}${attention.orders.data.value?.next_before_id ? '+' : ''}` : undefined,
+    jobs: attention.failed.value ? `${attention.failed.value}${attention.jobs.data.value?.next_before_id ? '+' : ''}` : undefined,
+    updates: attention.updateAvailable.value ? 'New' : undefined,
+    guard: attention.guardFindings.value ? '!' : undefined,
+  }
+  return groups.map(({ label, items }) => ({ label, items: items.map((item) => ({ ...item, badge: badges[item.name] })) }))
+})
+watch(authenticated, (signedIn) => {
+  if (!signedIn) attention.guardFindings.value = false
+  attention.refresh()
+})
 
 const { data, error, refresh } = license
 const quota = useResource(
@@ -37,6 +55,7 @@ onMounted(() => {
   poll = globalThis.setInterval(() => {
     if (authenticated.value && !license.pending.value) void refresh()
     if (authenticated.value && !quota.pending.value) void quota.refresh()
+    if (authenticated.value) attention.refresh()
   }, 60_000)
 })
 onScopeDispose(() => globalThis.clearInterval(poll))
@@ -44,7 +63,7 @@ onScopeDispose(() => globalThis.clearInterval(poll))
 
 <template>
   <div class="admin">
-    <AppShell title="Lpanel Admin" :groups="groups" :actions="actions">
+    <AppShell title="Lpanel Admin" :groups="navGroups" :actions="actions" :extra-commands="settingsCommands">
       <template #banner>
         <aside
           v-if="authenticated && data && data.state !== 'active'"

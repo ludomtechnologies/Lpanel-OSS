@@ -5,6 +5,7 @@ import { checkResponse, responseData, usePanelApi } from '../../shared/api/panel
 import type { components } from '../../shared/api/schema'
 import Button from '../../shared/components/AppButton.vue'
 import DataTable from '../../shared/components/DataTable.vue'
+import PageHeader from '../../shared/components/PageHeader.vue'
 import Card from '../../shared/components/PanelCard.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
@@ -50,11 +51,13 @@ function save() {
 
 <template>
   <div class="reseller-layout">
+    <PageHeader title="Clients" description="Invite clients and manage their access to your hosting plans.">
+        <Button v-if="data?.privileges.can_manage_clients" variant="primary" :disabled="Boolean(form) || busy || data.clients.length >= data.privileges.max_clients" @click="edit()">Invite client</Button>
+    </PageHeader>
     <ResourceState :pending="pending" :error="error" @retry="refresh" />
     <template v-if="data">
       <div class="actions">
         <span>{{ data.clients.length }} of {{ data.privileges.max_clients }} client slots used</span>
-        <Button v-if="data.privileges.can_manage_clients" variant="primary" :disabled="Boolean(form) || busy || data.clients.length >= data.privileges.max_clients" @click="edit()">Invite client</Button>
       </div>
       <Card v-if="form && data.privileges.can_manage_clients">
         <h2>{{ form.id === undefined ? 'Invite client' : 'Edit client' }}</h2>
@@ -72,10 +75,10 @@ function save() {
           </div>
         </form>
       </Card>
-      <DataTable v-if="data.clients.length" label="Clients">
+      <DataTable v-if="data.clients.length" label="Clients" :rows="data.clients" :search-text="item => [item.name, item.email, item.status].join(' ')" :sort-text="item => item.name" v-slot="{ rows: displayed }">
         <thead><tr><th scope="col">Client</th><th scope="col">Status</th><th v-if="data.privileges.can_manage_clients" scope="col">Actions</th></tr></thead>
         <tbody>
-          <tr v-for="client in data.clients" :key="client.id">
+          <tr v-for="client in displayed" :key="client.id">
             <th scope="row">{{ client.name }} <small>{{ client.email }}</small></th>
             <td data-label="Status">{{ client.status === 'disabled' ? 'Disabled' : 'Active' }}</td>
             <td v-if="data.privileges.can_manage_clients" data-label="Actions"><Button :disabled="busy || Boolean(form)" @click="edit(client)">Edit</Button></td>

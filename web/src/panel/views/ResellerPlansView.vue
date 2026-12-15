@@ -6,6 +6,7 @@ import type { components } from '../../shared/api/schema'
 import Button from '../../shared/components/AppButton.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
+import PageHeader from '../../shared/components/PageHeader.vue'
 import Card from '../../shared/components/PanelCard.vue'
 import PlanCapacityFields from '../../shared/components/PlanCapacityFields.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -75,11 +76,13 @@ function remove(plan: Plan) {
 
 <template>
   <div class="reseller-layout">
+    <PageHeader title="Plans" description="Manage the hosting plans and capacity assigned to your clients.">
+        <Button v-if="data?.privileges.can_manage_plans" variant="primary" :disabled="Boolean(form) || busy || data.plans.length >= data.privileges.max_plans" @click="edit()">Create plan</Button>
+    </PageHeader>
     <ResourceState :pending="pending" :error="error" @retry="refresh" />
     <template v-if="data">
       <div class="actions">
         <span>{{ data.plans.length }} of {{ data.privileges.max_plans }} plan slots used</span>
-        <Button v-if="data.privileges.can_manage_plans" variant="primary" :disabled="Boolean(form) || busy || data.plans.length >= data.privileges.max_plans" @click="edit()">Create plan</Button>
       </div>
       <dl class="client-grid" aria-label="Account quota allocations">
         <div><dt>Disk reserved</dt><dd>{{ data.allocation.disk_mb }} / {{ data.privileges.disk_mb }} MiB</dd></div>
@@ -112,10 +115,10 @@ function remove(plan: Plan) {
           </div>
         </form>
       </Card>
-      <DataTable v-if="data.plans.length" label="Plans">
+      <DataTable v-if="data.plans.length" label="Plans" :rows="data.plans" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
         <thead><tr><th scope="col">Plan</th><th scope="col">Disk</th><th scope="col">Bandwidth</th><th scope="col">Inodes</th><th scope="col">Dedicated IPs</th><th scope="col">Sites</th><th scope="col">Databases</th><th v-if="data.privileges.can_manage_plans" scope="col">Actions</th></tr></thead>
         <tbody>
-          <tr v-for="plan in data.plans" :key="plan.id">
+          <tr v-for="plan in displayed" :key="plan.id">
             <th scope="row">{{ plan.name }}</th>
             <td data-label="Disk">{{ plan.disk_mb }} MiB</td>
             <td data-label="Bandwidth">{{ plan.bandwidth_gb }} GB</td>

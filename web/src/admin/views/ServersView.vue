@@ -81,13 +81,15 @@ function removeServer(server: AdminSchema['NodeView']) {
 <template>
   <section>
     <PageHeader title="Servers" description="Manage additional app servers, PHP web servers, and load balancers.">
-      <a v-if="directory?.documentation_url" :href="directory.documentation_url">Server setup guide</a>
       <button class="primary" type="button" :disabled="busy" @click="addServer">Add server</button>
+      <template #secondary>
+        <a v-if="directory?.documentation_url" :href="directory.documentation_url">Server setup guide</a>
+      </template>
     </PageHeader>
     <div class="admin-surface">
       <ResourceState :pending="pending && !servers" :error="servers ? '' : error" @retry="refresh">
         <p v-if="servers && error" class="error" role="status">{{ error }}</p>
-        <DataTable v-if="servers?.length" label="Joined servers">
+        <DataTable v-if="servers?.length" label="Joined servers" :rows="servers" :search-text="item => [item.name, item.address, item.status].join(' ')" :sort-text="item => item.name" v-slot="{ rows: displayed }">
           <thead role="rowgroup">
             <tr role="row">
               <th scope="col" role="columnheader">Name</th>
@@ -100,7 +102,7 @@ function removeServer(server: AdminSchema['NodeView']) {
             </tr>
           </thead>
           <tbody role="rowgroup">
-            <tr v-for="server in servers" :key="server.id" role="row">
+            <tr v-for="server in displayed" :key="server.id" role="row">
               <th scope="row" role="rowheader">{{ server.name }}</th>
               <td data-label="Types" role="cell">{{ server.types.map((type) => typeLabel[type]).join(', ') }}</td>
               <td data-label="Address" role="cell">

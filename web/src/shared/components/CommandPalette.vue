@@ -11,10 +11,10 @@ const query = ref('')
 const active = ref(0)
 const results = computed(() => {
   const words = query.value.toLowerCase().trim().split(/\s+/)
-  return props.commands.filter(({ label }) => words.every((word) => label.toLowerCase().includes(word)))
+  return props.commands.filter(({ label, keywords }) => words.every((word) => `${label} ${keywords ?? ''}`.toLowerCase().includes(word)))
 })
 const optionId = (index: number) => `command-option-${index}`
-watch(query, () => { active.value = 0 }, { flush: 'sync' })
+watch([query, results], () => { active.value = 0 }, { flush: 'sync' })
 
 function navigate(event: globalThis.KeyboardEvent) {
   const count = results.value.length
@@ -53,7 +53,7 @@ function navigate(event: globalThis.KeyboardEvent) {
       <button
         v-for="(command, index) in results"
         :id="optionId(index)"
-        :key="command.label"
+        :key="optionId(index)"
         type="button"
         class="command-option"
         role="option"

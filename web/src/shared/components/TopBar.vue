@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { ChevronDown, ChevronRight, LogOut, Menu, Search, UserRound } from '@lucide/vue'
+import { ChevronDown, ChevronRight, LogOut, Menu, Search, Settings, UserRound } from '@lucide/vue'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, type RouteLocationRaw } from 'vue-router'
 
 import ThemeControl from './ThemeControl.vue'
 
 defineProps<{
   title: string
   area: string
+  parent?: { label: string; to: RouteLocationRaw }
   userName: string
   home: boolean
+  showSettings?: boolean
   signingOut: boolean
   signOutBlocked: boolean
 }>()
@@ -42,13 +44,20 @@ onBeforeUnmount(() => globalThis.removeEventListener?.('pointerdown', onOutsideC
       <span v-if="home" class="breadcrumb-home">{{ area }}</span>
       <RouterLink v-else class="breadcrumb-home" :to="{ name: 'home' }">{{ area }}</RouterLink>
       <ChevronRight class="breadcrumb-separator" :size="14" aria-hidden="true" />
+      <template v-if="parent">
+        <RouterLink class="breadcrumb-home" :to="parent.to">{{ parent.label }}</RouterLink>
+        <ChevronRight class="breadcrumb-separator" :size="14" aria-hidden="true" />
+      </template>
       <span class="breadcrumb-page" aria-current="page">{{ title }}</span>
     </nav>
     <div class="top-bar-actions">
-      <button class="search-trigger" type="button" aria-label="Search commands" aria-keyshortcuts="Meta+K Control+K" @click="$emit('search')">
+      <button class="search-trigger" type="button" aria-keyshortcuts="Meta+K Control+K" @click="$emit('search')">
         <Search :size="16" aria-hidden="true" />
-        <span class="search-label">Search</span><kbd aria-hidden="true">⌘K</kbd>
+        <span class="search-label">Search commands</span><kbd aria-hidden="true">⌘K</kbd>
       </button>
+      <RouterLink v-if="showSettings" class="button-link icon-button ghost" :to="{ name: 'settings-general' }" aria-label="Open settings" title="Settings">
+        <Settings :size="17" aria-hidden="true" />
+      </RouterLink>
       <ThemeControl v-model="theme" />
       <details ref="userMenu" class="user-menu" @keydown.esc.stop="closeUserMenu">
         <summary ref="menuTrigger" aria-label="User menu" class="user-trigger">

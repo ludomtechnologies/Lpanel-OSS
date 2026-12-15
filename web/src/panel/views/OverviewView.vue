@@ -1,24 +1,33 @@
 <script setup lang="ts">
 import { ArrowUpRight, Database, Globe, Package, RefreshCw, ShieldCheck } from '@lucide/vue'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import Badge from '../../shared/components/StatusPill.vue'
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import Card from '../../shared/components/PanelCard.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import UsageBar from '../../shared/components/UsageBar.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { formatDate, useAction, useResource } from '../../shared/resource'
+import { siteRoute } from '../site-tabs'
 import { useClientApi, type ClientSchema } from '../api'
 
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.accounts, 'Could not load your hosting accounts.')
+const sites = useResource(api.sites, 'Could not load your sites.')
+const sitePreview = computed(() => sites.data.value?.slice(0, 5).map((site) => {
+  const account = data.value?.find(({ id }) => id === site.account_id)
+  if (site.pending_action) return { ...site, label: 'Change pending', tone: 'warning' as const }
+  if (account && account.status !== 'active') return { ...site, label: 'Inactive account', tone: 'warning' as const }
+  return { ...site, label: site.ssl_enabled ? 'SSL enabled' : 'SSL disabled', tone: site.ssl_enabled ? 'success' as const : 'warning' as const }
+}))
 const statuses = { active: 'Active', suspended: 'Suspended', deleting: 'Deletion pending' }
 const { busy: checking, run } = useAction()
 const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const retained = ref<{ accountId: number; trees: ClientSchema['RetainedTree'][] }>()
-const removingId = ref('')
+const removing = ref<{ accountId: number; treeId: string }>()
 
 function retainedSize(bytes: number | null) {
   if (bytes === null) return 'Size unavailable'
@@ -36,16 +45,19 @@ function showRetained(id: number) {
   void run(async (signal) => {
     const trees = await api.retainedAppFiles(id, signal)
     if (signal.aborted) return
-    removingId.value = ''
+    removing.value = undefined
     retained.value = { accountId: id, trees }
   }, 'Could not load retained app files.')
 }
 
-function removeRetained(id: number, treeId: string) {
+function removeRetained() {
+  const selection = removing.value
+  if (!selection) return
+  const { accountId: id, treeId } = selection
+  removing.value = undefined
   void run(async (signal) => {
     await api.deleteRetainedAppFiles(id, treeId, signal)
     if (signal.aborted) return
-    removingId.value = ''
     if (retained.value?.accountId === id) {
       retained.value.trees = retained.value.trees.filter(tree => tree.id !== treeId)
     }
@@ -63,7 +75,7 @@ function removeRetained(id: number, treeId: string) {
 <template>
   <section aria-labelledby="overview-title">
     <PageHeader title="Overview" heading-id="overview-title" description="Review your hosting usage and manage your plan.">
-      <button class="primary" type="button" :disabled="pending" @click="refresh"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
+      <button class="primary" type="button" :disabled="pending" @click="refresh(); sites.refresh()"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
     </PageHeader>
     <nav v-if="data?.some(({ status }) => status === 'active')" class="overview-actions" aria-label="Quick actions">
       <RouterLink class="quick-action" :to="{ name: 'sites', hash: '#add-site' }">
@@ -76,6 +88,23 @@ function removeRetained(id: number, treeId: string) {
         <span class="stat-icon"><ShieldCheck :size="19" aria-hidden="true" /></span><span>SSL certificates</span><ArrowUpRight :size="15" aria-hidden="true" />
       </RouterLink>
     </nav>
+    <Card class="overview-sites">
+      <div class="section-heading">
+        <h3>Your sites</h3>
+        <RouterLink :to="{ name: 'sites' }">View all sites</RouterLink>
+      </div>
+      <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
+        <ul v-if="sitePreview?.length" class="site-preview">
+          <li v-for="site in sitePreview" :key="site.id">
+            <RouterLink :to="siteRoute(site.id)">{{ site.domain }}</RouterLink>
+            <Badge :tone="site.tone">{{ site.label }}</Badge>
+          </li>
+        </ul>
+        <EmptyState v-else title="No sites yet" text="Add a domain to start hosting a website.">
+          <RouterLink class="button-link primary" :to="{ name: 'sites', hash: '#add-site' }">Go to sites</RouterLink>
+        </EmptyState>
+      </ResourceState>
+    </Card>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <div v-if="data?.length" class="overview-accounts">
         <article v-for="account in data" :key="account.id" class="overview-account" :aria-label="account.username">
@@ -142,11 +171,7 @@ function removeRetained(id: number, treeId: string) {
                 <li v-for="tree in retained.trees" :key="tree.id">
                   <span class="mono">{{ tree.id }}</span>
                   <span> · {{ retainedSize(tree.size_bytes) }}</span>
-                  <template v-if="removingId === tree.id">
-                    <button class="danger" type="button" :disabled="checking" @click="removeRetained(account.id, tree.id)">Permanently delete files</button>
-                    <button type="button" :disabled="checking" @click="removingId = ''">Cancel</button>
-                  </template>
-                  <button v-else type="button" :disabled="checking" @click="removingId = tree.id">Remove</button>
+                  <button type="button" :disabled="checking" @click="removing = { accountId: account.id, treeId: tree.id }">Remove</button>
                 </li>
               </ul>
             </section>
@@ -173,5 +198,8 @@ function removeRetained(id: number, treeId: string) {
         <RouterLink class="button-link" :to="{ name: 'upgrade' }">View hosting order options</RouterLink>
       </EmptyState>
     </ResourceState>
+    <ConfirmDialog v-if="removing" title="Remove retained app files"
+      :message="`Permanently delete the retained files for ${removing.treeId}?`"
+      action="Permanently delete files" danger verification="DELETE" @close="removing = undefined" @confirm="removeRetained" />
   </section>
 </template>

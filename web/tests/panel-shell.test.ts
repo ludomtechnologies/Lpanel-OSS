@@ -53,6 +53,7 @@ async function mount() {
       { path: '/', name: 'home', component, meta: { label: 'Dashboard' } },
       { path: '/clients', name: 'clients', component, meta: { label: 'Clients' } },
       { path: '/settings', name: 'settings', component, meta: { label: 'Settings' } },
+      { path: '/advanced', name: 'advanced', component, meta: { label: 'Advanced' } },
     ],
   })
   const app = renderer.createApp({
@@ -61,8 +62,14 @@ async function mount() {
       groups: [{
         label: 'Workspace',
         items: [
-          { label: 'Dashboard', to: { name: 'home' }, icon: LayoutDashboard },
-          { label: 'Clients', to: { name: 'clients' }, icon: Users },
+          { name: 'home', label: 'Dashboard', to: { name: 'home' }, icon: LayoutDashboard },
+          { name: 'clients', label: 'Clients', to: { name: 'clients' }, icon: Users },
+        ],
+      }, {
+        label: 'System',
+        items: [
+          { name: 'settings', label: 'Settings', to: { name: 'settings' }, icon: Settings },
+          { name: 'advanced', label: 'Advanced', to: { name: 'advanced' }, icon: Settings },
         ],
       }],
       actions: [{ label: 'Configure SMTP', to: { name: 'settings', hash: '#smtp' }, icon: Settings, action: true }],
@@ -159,7 +166,7 @@ test.each([{ ctrlKey: true }, { metaKey: true }])('command palette supports the 
   await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/clients'))
   expect(root.findAll('dialog')).toHaveLength(0)
 
-  button(root, 'Search commands').click()
+  root.findAll('button').find(({ props }) => props['aria-keyshortcuts'] === 'Meta+K Control+K')!.click()
   await nextTick()
   const [reopened] = root.findAll('dialog')
   const [search] = reopened.findAll('input')
@@ -193,4 +200,23 @@ test('sidebar collapse is remembered across mounts for each signed-in user', asy
   session.user = user
   await nextTick()
   expect(button(root, 'Expand sidebar').props['aria-expanded']).toBe(false)
+})
+
+test('section groups remember explicit choices and expand when navigating to a page within them', async () => {
+  const { prefs } = browser()
+  const { root, router } = await mount()
+  const group = (name: string, shell = root) => shell.findAll('button').find(({ content }) => content.trim() === name)!
+  expect(group('Workspace').props['aria-expanded']).toBe(true)
+  expect(group('System').props['aria-expanded']).toBe(false)
+  group('System').click()
+  await nextTick()
+  expect(group('System').props['aria-expanded']).toBe(true)
+  expect(JSON.parse(prefs.get('lpanel.navigation.admin.21') ?? '{}')).toEqual({ System: true })
+  const reloaded = await mount()
+  expect(group('System', reloaded.root).props['aria-expanded']).toBe(true)
+  group('System').click()
+  await nextTick()
+  expect(group('System').props['aria-expanded']).toBe(false)
+  await router.push('/advanced')
+  expect(group('System').props['aria-expanded']).toBe(true)
 })

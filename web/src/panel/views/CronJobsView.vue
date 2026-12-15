@@ -8,12 +8,14 @@ import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
 
+const props = defineProps<{ accountId?: number }>()
 const api = useClientApi()
 const toast = useToasts()
 const accounts = useResource(api.accounts, 'Could not load your hosting accounts.')
-const accountId = ref<number>()
-const account = computed(() => accounts.data.value?.find(({ id }) => id === accountId.value)
-  ?? accounts.data.value?.[0])
+const chosenId = ref<number>()
+const account = computed(() => props.accountId === undefined
+  ? accounts.data.value?.find(({ id }) => id === chosenId.value) ?? accounts.data.value?.[0]
+  : accounts.data.value?.find(({ id }) => id === props.accountId))
 const { data, pending, error, refresh } = useResource(async (signal) => {
   return account.value ? api.cronJobs(account.value.id, signal) : null
 }, 'Could not load cron jobs.')
@@ -81,13 +83,14 @@ function save() {
     <ResourceState :pending="accounts.pending.value" :error="accounts.error.value" @retry="accounts.refresh">
       <EmptyState v-if="!account" title="You have no hosting accounts." />
       <template v-else>
-        <label class="field">Hosting account
-          <select :value="account.id" :disabled="busy" @change="accountId = Number(($event.target as HTMLSelectElement).value)">
+        <label v-if="props.accountId === undefined" class="field">Hosting account
+          <select :value="account.id" :disabled="busy" @change="chosenId = Number(($event.target as HTMLSelectElement).value)">
             <option v-for="row in accounts.data.value" :key="row.id" :value="row.id">{{ row.username }}</option>
           </select>
         </label>
         <ResourceState :pending="pending" :error="error" @retry="refresh">
           <form v-if="form" class="client-surface client-form" @submit.prevent="save">
+            <p v-if="props.accountId !== undefined">These jobs apply to the entire {{ account.username }} account.</p>
             <p>{{ form.jobs.length }} of {{ limit }} cron jobs. Schedules use UTC and jobs run from your account’s home directory.</p>
             <p>Accounts take turns and run one job at a time. Each job can keep one run waiting across minute boundaries. Additional occurrences are counted as missed. Editing a job cancels its queued run. Run history and queues reset when the agent restarts.</p>
             <p v-if="legacyJobs" role="status">{{ legacyJobs }} legacy job(s) are disabled. Recreate them as PHP jobs or native executables. Saving removes the legacy entries.</p>

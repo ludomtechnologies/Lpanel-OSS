@@ -1,9 +1,4 @@
 <script setup lang="ts">
-import PhpVersions from './PhpVersions.vue'
-import FtpSettings from './FtpSettings.vue'
-import ModSecurity from './ModSecurity.vue'
-import SshComponent from './SshComponent.vue'
-import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
@@ -63,8 +58,6 @@ function changeAutoUpdate(event: globalThis.Event) {
 </script>
 
 <template>
-  <section>
-    <PageHeader title="Tools" description="Install and maintain the tools available to hosting clients." />
     <section class="admin-surface" aria-labelledby="phpmyadmin-heading">
       <h3 id="phpmyadmin-heading">phpMyAdmin</h3>
       <ResourceState :pending="pending" :error="error" @retry="refresh">
@@ -91,9 +84,4 @@ function changeAutoUpdate(event: globalThis.Event) {
       </ResourceState>
       <JobProgress v-if="jobId" :job-id="jobId" :load-job="job" @settled="updateSettled" />
     </section>
-    <PhpVersions />
-    <FtpSettings />
-    <ModSecurity />
-    <SshComponent />
-  </section>
 </template>

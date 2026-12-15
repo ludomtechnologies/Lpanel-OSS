@@ -84,14 +84,14 @@ test.each(['client', 'admin'] as const)('the %s panel manages its own API keys a
   const submit = form.props.onSubmit as (event: Event) => void
   submit(new Event('submit'))
 
-  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe(token))
+  await vi.waitFor(() => expect(root.findAll('input').find(({ props }) => props.type !== 'search')?.value).toBe(token))
   expect(root.content).toContain('shown only once')
   root.button('Done').click()
   await vi.waitFor(() => expect(root.findAll('dialog')).toHaveLength(0))
   expect(root.content).toContain('Deployment')
   expect(root.content).toContain('Full access')
   expect(root.content).toContain('Never')
-  expect(root.findAll('input')).toHaveLength(0)
+  expect(root.findAll('input').filter(({ props }) => props.type !== 'search')).toHaveLength(0)
   expect(root.content).not.toContain(token)
 
   root.button('Revoke').click()

@@ -5,7 +5,7 @@ import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 
 import { apiErrorMessage, usePanelApi } from '../api/panel'
 import type { Command, NavigationGroup } from '../navigation'
-import { useSidebarPreference, useTheme } from '../preferences'
+import { useNavigationPreference, useSidebarPreference, useTheme } from '../preferences'
 import { useSessionStore } from '../session'
 import { useToasts } from '../toasts'
 import AppDialog from './AppDialog.vue'
@@ -17,9 +17,10 @@ import ThemeControl from './ThemeControl.vue'
 import ToastRegion from './ToastRegion.vue'
 import TopBar from './TopBar.vue'
 
-const props = withDefaults(defineProps<{ title: string; groups?: NavigationGroup[]; actions?: Command[] }>(), {
+const props = withDefaults(defineProps<{ title: string; pageLabel?: string; groups?: NavigationGroup[]; actions?: Command[]; extraCommands?: Command[] }>(), {
   groups: () => [],
   actions: () => [],
+  extraCommands: () => [],
 })
 
 const api = usePanelApi()
@@ -30,12 +31,33 @@ const toast = useToasts()
 const theme = useTheme()
 const loggedIn = computed(() => Boolean(session.user))
 const authPage = computed(() => !loggedIn.value || route.name === 'login' || route.meta.public === true)
-const title = computed(() => String(route.meta.label ?? (route.name === 'job' ? 'Job progress' : route.name === 'login' ? 'Sign in' : props.title)))
+const title = computed(() => String(props.pageLabel ?? route.meta.label ?? (route.name === 'job' ? 'Job progress' : route.name === 'login' ? 'Sign in' : props.title)))
 const area = computed(() => api.role === 'admin' ? 'Administration' : session.user?.role === 'reseller' ? 'Reseller panel' : 'Client panel')
 const roleLabel = computed(() => api.role === 'admin' ? 'Administrator' : session.user?.role === 'reseller' ? 'Reseller' : 'Client')
 const userName = computed(() => session.user?.name || session.user?.email || '')
-const { collapsed, toggleSidebar } = useSidebarPreference(() => session.user ? `${session.user.role}.${session.user.id}` : null)
-const commands = computed(() => [...props.groups.flatMap(({ items }) => items), ...props.actions])
+const userKey = () => session.user ? `${session.user.role}.${session.user.id}` : null
+const { collapsed, toggleSidebar } = useSidebarPreference(userKey)
+const groupsItems = computed(() => props.groups.flatMap(({ items }) => items))
+const activeName = computed(() => {
+  const name = String(route.name ?? '')
+  return groupsItems.value.some((item) => item.name === name) ? name : typeof route.meta.nav === 'string' ? route.meta.nav : name
+})
+const activeGroup = computed(() => props.groups.find(({ items }) => items.some(({ name }) => name === activeName.value))?.label)
+const { expanded, setExpanded } = useNavigationPreference(userKey, () => activeGroup.value, () => route.path)
+const commands = computed(() => {
+  const pages = new Map([...groupsItems.value, ...props.extraCommands].map((command) => [router.resolve(command.to).fullPath, command]))
+  return [...pages.values(), ...props.actions]
+})
+
+function expandFromRail(label: string) {
+  setExpanded(label, true)
+  toggleSidebar()
+  void nextTick(() => {
+    const group = [...globalThis.document.querySelectorAll<globalThis.HTMLElement>('.sidebar .nav-group')]
+      .find((element) => element.getAttribute('aria-label') === label)
+    group?.querySelector<globalThis.HTMLElement>('.nav-group-toggle')?.focus()
+  })
+}
 const drawerOpen = ref(false)
 const commandOpen = ref(false)
 const main = ref<globalThis.HTMLElement>()
@@ -105,10 +127,11 @@ async function signOut() {
   <div :class="{ 'app-shell': loggedIn, 'sidebar-collapsed': loggedIn && collapsed }">
     <a v-if="loggedIn" class="skip-link" href="#main-content" @click.prevent="main?.focus()">Skip to content</a>
     <aside v-if="loggedIn" class="sidebar" aria-label="Sidebar">
-      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="props.title">
+      <RouterLink class="brand" :to="{ name: 'home' }">
         <BrandMark /><span class="brand-copy"><strong>Lpanel</strong><small>{{ area }}</small></span>
       </RouterLink>
-      <SidebarNav :groups="groups" :collapsed="collapsed" />
+      <SidebarNav :groups="groups" :collapsed="collapsed" :active-name="activeName" :active-group="activeGroup"
+        :expanded="expanded" @toggle="setExpanded($event, !expanded($event))" @expand="expandFromRail" />
       <button
         class="collapse-trigger ghost"
         type="button"
@@ -129,7 +152,10 @@ async function signOut() {
       v-model:theme="theme"
       :title="title"
       :area="area"
+      :parent="route.meta.nav === 'settings' ? { label: 'Settings', to: { name: 'settings-general' } }
+        : route.meta.nav === 'sites' ? { label: 'Sites', to: { name: 'sites' } } : undefined"
       :home="route.name === 'home'"
+      :show-settings="router.hasRoute('settings-general')"
       :user-name="userName"
       :signing-out="session.signingOut"
       :sign-out-blocked="session.signOutBlocked"
@@ -153,7 +179,8 @@ async function signOut() {
       <RouterLink class="brand" :to="{ name: 'home' }" @click="drawerOpen = false">
         <BrandMark /><span class="brand-copy"><strong>Lpanel</strong><small>{{ area }}</small></span>
       </RouterLink>
-      <SidebarNav :groups="groups" @navigate="drawerOpen = false" />
+      <SidebarNav :groups="groups" :active-name="activeName" :expanded="expanded"
+        @toggle="setExpanded($event, !expanded($event))" @navigate="drawerOpen = false" />
       <SidebarWorkspace :name="userName" :role="roleLabel" />
     </AppDialog>
 

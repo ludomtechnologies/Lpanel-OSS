@@ -167,6 +167,11 @@ test('the administrator confirms local routing and permanent message deletion', 
   await vi.waitFor(() => root.button('Clear mail').click())
   await vi.waitFor(() => expect(root.content).toContain('permanently deletes stored messages'))
   expect(actions).toEqual([{ revision: 1, confirm_local_delivery: true }])
+  expect(root.button('Clear mail and delete messages').props.disabled).toBe(true)
+  const verification = root.findAll('dialog')[0]!.findAll('input')[0]!
+  verification.value = 'DELETE'
+  verification.dispatchEvent(new Event('input'))
+  await vi.waitFor(() => expect(root.button('Clear mail and delete messages').props.disabled).toBe(false))
   root.button('Clear mail and delete messages').click()
   await vi.waitFor(() => expect(actions[1]).toEqual({ revision: 1, confirm_delete_messages: true }))
 })
@@ -325,6 +330,11 @@ test('administrator opens queued headers and sends a confirmed single-message de
   root.button('Delete').click()
   await vi.waitFor(() => expect(root.content).toContain('permanently removes the queued message'))
   expect(change).toEqual([])
+  expect(root.button('Delete queued message').props.disabled).toBe(true)
+  const verification = root.findAll('dialog').flatMap((dialog) => dialog.findAll('input'))[0]!
+  verification.value = 'ABCD1234'
+  verification.dispatchEvent(new Event('input'))
+  await vi.waitFor(() => expect(root.button('Delete queued message').props.disabled).toBe(false))
   root.button('Delete queued message').click()
   await vi.waitFor(() => expect(change).toEqual([{ token, operation: 'delete' }]))
   await vi.waitFor(() => expect(root.content).toContain('The mail queue is empty.'))

@@ -5,6 +5,7 @@ interface Confirmation {
   message: string
   action: string
   danger?: boolean
+  verification?: string
   run: () => void
 }
 

@@ -3,7 +3,7 @@ import { ref, shallowRef } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
@@ -66,6 +66,7 @@ function confirmDelete(message: Message) {
     title: `Delete message ${message.id}?`,
     message: 'This permanently removes the queued message and cancels any remaining deliveries.',
     action: 'Delete queued message',
+    verification: message.id,
     danger: true,
     run: () => change(message, 'delete'),
   }

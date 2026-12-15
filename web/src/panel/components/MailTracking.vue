@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import DataTable from '../../shared/components/DataTable.vue'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
 import { useClientApi } from '../api'
 

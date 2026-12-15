@@ -105,6 +105,8 @@ test.each(['client', 'admin'] as const)('the %s file manager browses and perform
       setInput(form.findAll('input')[0]!, value)
     } else {
       expect(form.content).toContain('Confirm delete')
+      expect(root.button('Confirm delete').props.disabled).toBe(true)
+      setInput(form.findAll('input')[0]!, 'DELETE')
     }
     await nextTick()
     submit(form)

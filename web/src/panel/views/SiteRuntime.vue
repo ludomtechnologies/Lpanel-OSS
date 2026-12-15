@@ -112,6 +112,7 @@ function enableRedis() {
 function disableRedis() {
   confirmation.value = {
     title: 'Remove Redis cache',
+    verification: 'DELETE',
     message: 'Redis data and credentials will be removed for this hosting account and all its sites.',
     action: 'Remove cache',
     danger: true,
@@ -190,7 +191,7 @@ function disableRedis() {
     </ResourceState>
     <ConfirmDialog
       v-if="confirmation" :title="confirmation.title" :message="confirmation.message"
-      :action="confirmation.action" :danger="confirmation.danger" @close="closeConfirmation" @confirm="confirmAction"
+      :action="confirmation.action" :danger="confirmation.danger" :verification="confirmation.verification" @close="closeConfirmation" @confirm="confirmAction"
     />
   </section>
 </template>
