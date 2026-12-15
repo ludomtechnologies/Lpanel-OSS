@@ -176,7 +176,7 @@ const activityName = (action: string) => ({
         <div :title="'One-minute load divided by the number of CPU cores. Below 40% is Smooth, below 70% Normal, below 90% Busy, and 90% or more Heavy.'">
           <UsageMeter label="Server workload" :percent="load?.percent ?? null" :detail="load ? `${load.label} · ${percent(load.percent)} of capacity` : 'Waiting for a reading'" />
         </div>
-        <UsageMeter label="CPU usage" :percent="values['cpu.total'] ?? null" :detail="percent(values['cpu.total'])" />
+        <UsageMeter label="CPU usage" :percent="values['cpu.total'] ?? null" :detail="values['cpu.total'] === undefined ? 'Waiting for a reading' : 'Processor time in use'" />
         <UsageMeter label="Memory (RAM)" :percent="values['memory.percent'] ?? null" :detail="memory" />
       </div>
       <p class="dashboard-meta">
@@ -302,6 +302,7 @@ const activityName = (action: string) => ({
 .counter-condition.medium { color: var(--warning-text); background: var(--warning-bg); }
 .counter-condition.critical { color: var(--danger-text); background: var(--danger-bg); }
 .dashboard-owner-graphs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.dashboard-owner-graphs .section-heading { min-block-size: 4.5rem; align-items: start; }
 .dashboard-device { margin-top: .6rem; max-inline-size: 15rem; }
 .owner-alerts { list-style: none; margin: .65rem 0 0; padding: 0; }
 .owner-alerts li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .65rem; align-items: center; padding-block: .8rem; border-bottom: 1px solid var(--border); }
@@ -315,6 +316,7 @@ const activityName = (action: string) => ({
 @media (max-width: 700px) {
   .dashboard-counters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dashboard-meters, .dashboard-owner-graphs { grid-template-columns: minmax(0, 1fr); }
+  .dashboard-owner-graphs .section-heading { min-block-size: 0; }
   .owner-alerts li { grid-template-columns: auto minmax(0, 1fr); }
   .owner-alerts li a { grid-column: 2; justify-self: start; }
   .counter-condition { min-height: 44px; }

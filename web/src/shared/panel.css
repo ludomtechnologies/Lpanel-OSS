@@ -443,5 +443,6 @@ progress::-moz-progress-bar { background: var(--primary-active); border-radius: 
   .easy-task, .easy-checklist button, .easy-checklist li a, .site-tabs a, .easy-touch a, .easy-touch button {
     min-block-size: 44px;
   }
-  .easy-checklist li a { display: flex; align-items: center; }
+  .easy-checklist li a, .easy-touch .site-preview a, .easy-touch .actions > a { display: inline-flex; align-items: center; }
+  .easy-touch .dashboard-counters .counter-link { min-block-size: 44px; }
 }

@@ -290,6 +290,13 @@ a.breadcrumb-home:hover { text-decoration: underline; }
   .app-shell { grid-template-columns: minmax(0, 1fr); transition: none; }
   .sidebar { display: none; }
   .mobile-toggle { display: inline-flex; }
+  .top-bar :is(button, .icon-button, .user-trigger),
+  .mobile-drawer :is(.nav-link, .nav-group-toggle, .icon-button),
+  .app-shell .page :is(button, .button-link, select, input[type="submit"]),
+  .app-dialog :is(button, .button-link) {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
 }
 
 @media (max-width: 580px) {
@@ -305,7 +312,8 @@ a.breadcrumb-home:hover { text-decoration: underline; }
 
 @media (max-width: 360px) {
   .breadcrumb-page { font-size: var(--text-sm); }
-  .top-bar { padding-inline: var(--space-2); gap: var(--space-1); }
+  .top-bar { padding-inline: var(--space-2); gap: var(--space-1); flex-wrap: wrap; }
+  .top-bar-actions { margin-inline-start: auto; }
   .user-trigger { gap: var(--space-1); }
 }
 
