@@ -55,7 +55,9 @@ watch([id, tab], () => {
 }, { immediate: true })
 const groupTabs = computed(() => siteTabs.filter(({ id }) => openGroup.value?.tabs.includes(id)))
 const installing = ref(false)
-watch([id, tab], () => { installing.value = false })
+watch([id, tab, () => route.query.install], () => {
+  installing.value = tab.value.id === 'apps' && typeof route.query.install === 'string' && /^\d+$/.test(route.query.install)
+}, { immediate: true })
 
 function installerClosed() {
   installing.value = false
@@ -107,7 +109,7 @@ function installerClosed() {
           <template v-else-if="tab.id === 'apps'">
             <button v-if="active" class="primary" type="button" @click="installing = true">Install app</button>
             <Apps :site="site" :active="active" />
-            <InstallAppWizard v-if="installing" :site="site" @close="installerClosed" />
+            <InstallAppWizard v-if="active && installing" :site="site" @close="installerClosed" />
           </template>
           <Files v-else-if="tab.id === 'files'" :account-id="String(account.id)" :initial-folder="`web/${site.domain}/public_html`" />
           <Git v-else-if="tab.id === 'git'" :site-id="site.id" :active="active && ready" />

@@ -1,0 +1,92 @@
+import type { Job } from './api/panel'
+import { appLabels } from './quick-apps'
+import { panelDate } from './resource'
+import { terminalPending, type TerminalEntry } from './terminal-jobs'
+
+type Tone = 'muted' | 'running' | 'ok' | 'failed'
+export type TerminalLine = { at: string; text: string; tone: Tone; label?: string }
+
+const jobTitles = new Map([
+  ['appinstall.run', 'Application installation'],
+  ['appinstall.update', 'Updating application'],
+  ['php.manage', 'Managing PHP versions'],
+  ['tools.phpmyadmin.install', 'Installing phpMyAdmin'],
+  ['postgresql.enable', 'Installing PostgreSQL'],
+  ['ftp.configure', 'Configuring FTPS'],
+  ['waf.enable', 'Installing ModSecurity'],
+  ['ssh.enable', 'Installing jailed SSH'],
+])
+const appPhases = new Map([
+  ['prepare', 'Preparing the installation'], ['tools', 'Preparing installation tools'],
+  ['download', 'Downloading and verifying the release'], ['extract', 'Extracting the release'],
+  ['composer_project', 'Creating the Laravel project'], ['create_database', 'Creating the database'],
+  ['run', 'Running the application setup'], ['copy', 'Copying WordPress files and database'],
+  ['write_file', 'Writing application settings'], ['set_docroot', 'Setting the document root'],
+  ['cron', 'Setting up the scheduler'], ['queue_worker', 'Setting up the queue worker'],
+  ['cleanup', 'Removing installation files'], ['publish', 'Publishing the application'],
+  ['rollback', 'Rolling back installation changes'], ['rollback_complete', 'Rollback completed'],
+  ['checking', 'Checking the installation outcome'], ['not_committed', 'No installation was published'],
+])
+
+export function installTarget(job?: Job) {
+  return job && 'install_target' in job && job.install_target ? job.install_target : undefined
+}
+
+export function terminalTitle(entry: TerminalEntry) {
+  const job = entry.snapshot?.job
+  const target = installTarget(job)
+  return entry.title || (target && `${target.is_copy ? 'Copying' : 'Installing'} ${appLabels[target.app]} on ${target.domain}`)
+    || (job && jobTitles.get(job.kind)) || 'Job progress'
+}
+
+export function terminalLines(entry: TerminalEntry): TerminalLine[] {
+  const { snapshot, source } = entry
+  const { job, status, finishedAt } = snapshot ?? {}
+  const at = snapshot?.startedAt || entry.startedAt
+  const pending = terminalPending(snapshot)
+  const lines: TerminalLine[] = [{ at, text: source === 'job' ? 'Job queued' : 'Request submitted', tone: 'muted' }]
+  if (job?.kind === 'appinstall.run') {
+    const events = ('install_steps' in job ? job.install_steps : undefined) ?? []
+    const steps = events.slice(-200).flatMap(({ at, phase }) => {
+      const text = appPhases.get(phase)
+      return text ? [{ at, phase, text }] : []
+    })
+    // Older jobs only carry their last phase.
+    const lastPhase = job.result?.phase
+    if (!steps.length && typeof lastPhase === 'string') {
+      const text = appPhases.get(lastPhase)
+      if (text) steps.push({ at, phase: lastPhase, text })
+    }
+    for (const [index, step] of steps.entries()) {
+      const next = steps[index + 1]?.phase
+      const failed = next === 'rollback'
+      const running = !next && pending && step.phase !== 'rollback_complete'
+      const done = next === 'rollback_complete' || step.phase === 'rollback_complete'
+        || (next && next !== 'rollback' && next !== 'checking' && next !== 'not_committed')
+        || (!next && status === 'ok')
+      lines.push({ at: step.at, text: step.text, tone: failed ? 'failed' : running ? 'running' : done ? 'ok' : 'muted',
+        ...(failed || done ? { label: failed ? 'failed' : 'done' } : {}) })
+    }
+  }
+  for (const event of entry.updatePhases ?? []) {
+    const last = event === entry.updatePhases?.at(-1)
+    lines.push({ at: event.at, text: event.phase === 'activate' ? 'Activating the release' : 'Downloading the release',
+      tone: pending && last ? 'running' : status === 'failed' && last ? 'muted' : 'ok',
+      ...(!last || status === 'ok' ? { label: 'done' } : {}) })
+  }
+  if ((pending && lines.length === 1) || (!pending && job?.kind !== 'appinstall.run' && lines.length === 1)) {
+    lines.push({ at, text: status === 'queued' || !snapshot ? 'Waiting for a worker' :
+      source === 'local' ? 'Creating the website' : 'Applying the change',
+    tone: pending ? 'running' : status === 'ok' ? 'ok' : 'muted' })
+  }
+  if (!pending) {
+    lines.push({ at: finishedAt || at, text: status === 'ok' ? 'Operation completed' : 'Operation failed',
+      tone: status === 'ok' ? 'ok' : 'failed' })
+  }
+  return lines
+}
+
+export function lineTime(value: string) {
+  const date = panelDate(value)
+  return Number.isNaN(date.valueOf()) ? '—' : date.toLocaleTimeString('en-GB', { hour12: false })
+}

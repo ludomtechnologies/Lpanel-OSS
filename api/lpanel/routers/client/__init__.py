@@ -86,6 +86,8 @@ class ClientPasswordChange(BaseModel):
 
 class ClientJobView(JobView):
     app_install_password_available: bool
+    install_steps: list[appinstall_service.InstallStepEvent]
+    install_target: appinstall_service.InstallTarget | None
 
 
 @http_router.get("/me")
@@ -146,15 +148,20 @@ def change_password(
 
 
 @http_router.get("/jobs/{id}")
-def get_job(id: JobId, user: Client, db: Db) -> ClientJobView | JobView:
+def get_job(
+    id: JobId, user: Client, db: Db, response: Response
+) -> ClientJobView | JobView:
     job = find_job(db, id, owner_user_id=user.id)
     if job is None:
         raise HTTPException(404, "Job not found.")
+    response.headers["Cache-Control"] = "no-store"
     view = JobView.model_validate(job)
     if job.kind != appinstall_service.INSTALL:
         return view
     return ClientJobView(
         **view.model_dump(),
+        install_steps=appinstall_service.step_events(job),
+        install_target=appinstall_service.install_target(db, job, user.id),
         app_install_password_available=appinstall_service.password_available(
             job, user.id
         ),

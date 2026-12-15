@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { PanelLeftClose, PanelLeftOpen } from '@lucide/vue'
+import { PanelLeftClose, PanelLeftOpen, Terminal } from '@lucide/vue'
 import { computed, nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 
@@ -8,6 +8,9 @@ import type { Command, NavigationGroup } from '../navigation'
 import { useNavigationPreference, useSidebarPreference, useTheme } from '../preferences'
 import { useSessionStore } from '../session'
 import { useToasts } from '../toasts'
+import { provideTerminalJobs, terminalPending, type UpdateLoader } from '../terminal-jobs'
+import { terminalTitle } from '../terminal-lines'
+import TerminalJobModal from './TerminalJobModal.vue'
 import AppDialog from './AppDialog.vue'
 import BrandMark from './BrandMark.vue'
 import CommandPalette from './CommandPalette.vue'
@@ -17,7 +20,7 @@ import ThemeControl from './ThemeControl.vue'
 import ToastRegion from './ToastRegion.vue'
 import TopBar from './TopBar.vue'
 
-const props = withDefaults(defineProps<{ title: string; pageLabel?: string; groups?: NavigationGroup[]; actions?: Command[]; extraCommands?: Command[] }>(), {
+const props = withDefaults(defineProps<{ title: string; pageLabel?: string; groups?: NavigationGroup[]; actions?: Command[]; extraCommands?: Command[]; loadUpdate?: UpdateLoader; keepTerminalId?: string }>(), {
   groups: () => [],
   actions: () => [],
   extraCommands: () => [],
@@ -36,6 +39,17 @@ const area = computed(() => api.role === 'admin' ? 'Administration' : session.us
 const roleLabel = computed(() => api.role === 'admin' ? 'Administrator' : session.user?.role === 'reseller' ? 'Reseller' : 'Client')
 const userName = computed(() => session.user?.name || session.user?.email || '')
 const userKey = () => session.user ? `${session.user.role}.${session.user.id}` : null
+const terminal = provideTerminalJobs(userKey, api.job, props.loadUpdate)
+const { active: activeTerminal, selected: selectedTerminal, entries: terminalEntries } = terminal
+
+async function closeTerminal() {
+  const key = activeTerminal.value
+  terminal.close()
+  await nextTick()
+  const chips = globalThis.document?.querySelectorAll?.<globalThis.HTMLElement>('[data-terminal-chip]')
+  Array.from(chips ?? []).find((chip) => chip.dataset.terminalChip === key)?.focus()
+}
+
 const { collapsed, toggleSidebar } = useSidebarPreference(userKey)
 const groupsItems = computed(() => props.groups.flatMap(({ items }) => items))
 const activeName = computed(() => {
@@ -186,5 +200,50 @@ async function signOut() {
 
     <CommandPalette v-if="commandOpen" :commands="commands" @select="runCommand" @close="commandOpen = false" />
   </div>
+  <template v-if="!authPage && terminalEntries.size">
+    <aside v-if="!selectedTerminal" class="terminal-chips" aria-label="Tracked operations">
+      <button v-for="[key, entry] in terminalEntries" :key="key" :data-terminal-chip="key"
+        type="button" :aria-label="`Open terminal for ${terminalTitle(entry)}`" @click="activeTerminal = key">
+        <Terminal :size="16" aria-hidden="true" />
+        <span><strong>{{ entry.unavailable ? 'Unavailable' : terminalPending(entry.snapshot) ? 'Installing…' :
+          entry.snapshot?.status === 'ok' ? 'Completed' : 'Failed' }}</strong> {{ terminalTitle(entry) }}</span>
+      </button>
+    </aside>
+    <TerminalJobModal v-else :key="activeTerminal" :entry="selectedTerminal" :keep="selectedTerminal.id === keepTerminalId"
+      @close="closeTerminal" @dismiss="terminal.dismiss(activeTerminal)">
+      <template #default="{ job }"><slot name="terminal-details" :job="job" :entry="selectedTerminal" /></template>
+      <template #actions><slot name="terminal-actions" :entry="selectedTerminal" /></template>
+    </TerminalJobModal>
+  </template>
   <ToastRegion />
 </template>
+
+
+<style scoped>
+.terminal-chips {
+  position: fixed;
+  z-index: 20;
+  right: 1rem;
+  bottom: 1rem;
+  display: grid;
+  gap: .45rem;
+  max-width: min(25rem, calc(100% - 2rem));
+  max-height: 38dvh;
+  overflow: auto;
+  padding: .25rem;
+}
+.terminal-chips button {
+  display: flex;
+  gap: .6rem;
+  align-items: center;
+  justify-self: end;
+  color: #edf3fc;
+  background: #192536;
+  border: 1px solid #465a75;
+  border-radius: 10px;
+  box-shadow: 0 4px 15px #05081055;
+  text-align: start;
+}
+.terminal-chips svg { flex-shrink: 0; color: #8bdcc8; }
+.terminal-chips strong { margin-inline-end: .25rem; }
+</style>

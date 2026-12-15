@@ -5,7 +5,7 @@ import logging
 import re
 import secrets
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic_ns
 from typing import Annotated, Literal, cast
@@ -44,23 +44,26 @@ INSTALL = "appinstall.run"
 PASSWORD_TTL = timedelta(minutes=10)
 COMPLETED_PASSWORD_TTL = timedelta(minutes=2)
 PHASES = {
-    "download",
-    "extract",
-    "composer_project",
-    "create_database",
-    "run",
-    "write_file",
-    "set_docroot",
-    "cron",
-    "queue_worker",
-    "cleanup",
-    "publish",
-    "rollback",
-    "rollback_complete",
-    "prepare",
-    "tools",
-    "copy",
+    "prepare": "Preparing the installation",
+    "tools": "Preparing installation tools",
+    "download": "Downloading and verifying the release",
+    "extract": "Extracting the release",
+    "composer_project": "Creating the Laravel project",
+    "create_database": "Creating the database",
+    "run": "Running the application setup",
+    "copy": "Copying WordPress files and database",
+    "write_file": "Writing application settings",
+    "set_docroot": "Setting the document root",
+    "cron": "Setting up the scheduler",
+    "queue_worker": "Setting up the queue worker",
+    "cleanup": "Removing installation files",
+    "publish": "Publishing the application",
+    "rollback": "Rolling back installation changes",
+    "rollback_complete": "Rollback completed",
+    "checking": "Checking the installation outcome",
+    "not_committed": "No installation was published",
 }
+MAX_STEP_EVENTS = 200
 ERRORS = {
     "validation": "The agent rejected the installation settings.",
     "not_found": "The site or requested release is unavailable.",
@@ -543,11 +546,89 @@ async def run_password_cleanup(engine: Engine, stop: asyncio.Event) -> None:
             pass
 
 
+class InstallStepEvent(BaseModel):
+    at: datetime
+    phase: str
+    message: str
+
+
+class InstallTarget(BaseModel):
+    site_id: int
+    domain: str
+    ssl_enabled: bool
+    app: quick_apps.QuickApp
+    path: quick_apps.AppPath
+    is_copy: bool
+
+
+def install_target(db: Session, job: Job, owner_id: int) -> InstallTarget | None:
+    site_id = job.params.get("site_id")
+    params = job.params.get("agent_params")
+    if type(site_id) is not int or not isinstance(params, dict):
+        return None
+    target = quick_apps.owned_site(db, site_id, owner_id)
+    if target is None:
+        return None
+    site, account = target
+    if account.id != job.account_id or params.get("site_id") != {
+        "user": account.username,
+        "domain": site.domain,
+    }:
+        return None
+    try:
+        return InstallTarget(
+            site_id=site.id,
+            domain=site.domain,
+            ssl_enabled=site.ssl_enabled,
+            app=TypeAdapter(quick_apps.QuickApp).validate_python(params.get("app")),
+            path=TypeAdapter(quick_apps.AppPath).validate_python(params.get("path")),
+            is_copy="wordpress_copy" in params,
+        )
+    except ValidationError:
+        return None
+
+
+def step_events(job: Job) -> list[InstallStepEvent]:
+    events = job.params.get("step_events")
+    if not isinstance(events, list):
+        return []
+    # Resolve each message from a fixed label. Never serialize agent payloads or job parameters.
+    steps: list[InstallStepEvent] = []
+    for event in events[-MAX_STEP_EVENTS:]:
+        if not isinstance(event, dict):
+            continue
+        phase, at = event.get("phase"), event.get("at")
+        if isinstance(phase, str) and phase in PHASES and isinstance(at, str):
+            try:
+                steps.append(
+                    InstallStepEvent(
+                        at=datetime.fromisoformat(at),
+                        phase=phase,
+                        message=PHASES[phase],
+                    )
+                )
+            except ValueError:
+                continue
+    return steps
+
+
 def _progress(engine: Engine, job_id: int, phase: str, step: int = 0) -> None:
+    if phase not in PHASES:
+        return
     with Session(engine) as db, write_transaction(db):
         job = db.get(Job, job_id)
-        if job is not None and job.status == "running":
+        if job is not None and job.kind == INSTALL and job.status == "running":
+            if job.result == {"phase": phase, "step": step}:
+                return
             job.result = {"phase": phase, "step": step}
+            events = job.params.get("step_events", [])
+            if not isinstance(events, list):
+                events = []
+            event = {"at": datetime.now(UTC).isoformat(), "phase": phase}
+            job.params = {
+                **job.params,
+                "step_events": [*events[-(MAX_STEP_EVENTS - 1) :], event],
+            }
 
 
 def _authorized_params(
@@ -896,9 +977,11 @@ async def recover(
     if isinstance(status, dict) and status.get("state") in ("installed", "committed"):
         return _outcome(current)
     if isinstance(status, dict) and status.get("state") == "absent":
+        final_phase = "rollback_complete" if phase == "rollback" else "not_committed"
+        await jobs.run_db_operation(_progress, engine, job.id, final_phase)
         return _outcome(
             current,
             error=message,
-            phase="rollback_complete" if phase == "rollback" else "not_committed",
+            phase=final_phase,
         )
     return None

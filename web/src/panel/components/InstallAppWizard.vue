@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 
-import { usePanelApi } from '../../shared/api/panel'
 import Card from '../../shared/components/PanelCard.vue'
-import JobProgress from '../../shared/components/JobProgress.vue'
-import { usePasswordCredential } from '../../shared/databaseCredential'
+import { useTerminalJobs } from '../../shared/terminal-jobs'
+import { useAppInstallPassword } from '../app-install-password'
 import { appLabels } from '../../shared/quick-apps'
 import { useAction, useResource } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
@@ -13,13 +12,10 @@ import { useClientApi, type ClientSchema } from '../api'
 const props = defineProps<{ site: ClientSchema['SiteView'] }>()
 const emit = defineEmits<{ close: [] }>()
 const { appCatalog, installApp } = useClientApi()
-const { job } = usePanelApi()
+const terminal = useTerminalJobs()
+const { receive, protectRequest } = useAppInstallPassword()
 const session = useSessionStore()
 const { busy, run } = useAction()
-const { credential, passwordProtected, copyPassword } = usePasswordCredential<
-  { username: string; password: string }
->('sites', busy, 'app administrator')
-
 type App = ClientSchema['AppInstallRequest']['app']
 const { data: catalog, pending, error, refresh } = useResource(appCatalog, 'Could not load available apps.')
 const app = ref<App | null>(null)
@@ -61,12 +57,15 @@ function submit() {
     ...(app.value !== 'laravel' ? { admin_user: username.value, admin_email: email.value } : {}),
     ...(app.value === 'wordpress' && extensionSet.value ? { wordpress_set: extensionSet.value } : {}),
   }
-  void run(async (signal) => {
+  const label = appLabels[body.app]
+  void run((signal) => protectRequest(async () => {
     const queued = await installApp(props.site.id, body, signal)
     if (signal.aborted) return
-    if (queued.password !== null) credential.value = { username: username.value, password: queued.password }
+    receive(queued.job_id, queued.password, { username: username.value })
     jobId.value = queued.job_id
-  }, 'Could not start the installation. Check the version, path, and administrator details.')
+    terminal.track(queued.job_id, `Installing ${label} on ${props.site.domain}`)
+    emit('close')
+  }), 'Could not start the installation. Check the version, path, and administrator details.')
 }
 </script>
 
@@ -131,22 +130,5 @@ function submit() {
       </fieldset>
     </form>
 
-    <template v-else>
-      <div v-if="credential">
-        <p>Save the password for <strong>{{ credential.username }}</strong> before selecting Done.</p>
-        <label class="field">Generated administrator password
-          <input :value="credential.password" readonly autocomplete="off" spellcheck="false">
-        </label>
-        <div class="actions">
-          <button type="button" @click="copyPassword">Copy password</button>
-          <button type="button" @click="credential = null">Done</button>
-        </div>
-      </div>
-      <JobProgress :job-id="jobId" :load-job="job" />
-      <div v-if="!passwordProtected" class="actions">
-        <RouterLink :to="{ name: 'job', params: { id: jobId } }">Open job details</RouterLink>
-        <button type="button" @click="emit('close')">Close</button>
-      </div>
-    </template>
   </Card>
 </template>

@@ -9,7 +9,7 @@ import Admin from '../src/admin/App.vue'
 import LoginView from '../src/admin/LoginView.vue'
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
 import { adminRoutes } from '../src/admin/routes'
-import { boundedRequest, waitForUpdate } from '../src/admin/update'
+import { boundedRequest, updateProgress } from '../src/admin/update'
 import BackupsView from '../src/admin/views/BackupsView.vue'
 import DirectoryView from '../src/admin/views/DirectoryView.vue'
 import EmailDeliverySettings from '../src/admin/views/EmailDeliverySettings.vue'
@@ -26,6 +26,7 @@ import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
 import { useToasts } from '../src/shared/toasts'
 import { renderer, TestNode } from './renderer'
+import { mountAdminTerminal } from './terminal-fixture'
 
 const origin = 'https://admin.example.test'
 const baseline: AdminSchema['UpdateStatus'] = {
@@ -833,11 +834,7 @@ test.each([
     }
   })
 
-  const app = renderer.createApp(ToolsView)
-  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
-  const root = new TestNode('root')
-  app.mount(root)
-  onTestFinished(() => app.unmount())
+  const root = await mountAdminTerminal(ToolsView, '/settings/phpmyadmin')
   await vi.advanceTimersByTimeAsync(0)
   if (!resumed) root.button('Update').click()
   await vi.advanceTimersByTimeAsync(0)
@@ -912,8 +909,7 @@ test.each([false, true])('a failed order can be edited for retry with the review
   expect(await rejection.json()).toEqual({ revision: latest.revision, admin_note: null })
 })
 
-test('update polling shows activation progress and waits through a restart for the manual result', async () => {
-  vi.useFakeTimers()
+test('panel update progress matches the manual attempt across a restart', async () => {
   const attemptId = 'a'.repeat(32)
   const manualStatus = { ...committed, attempt_id: attemptId }
   const updates = vi.fn()
@@ -923,24 +919,17 @@ test('update polling shows activation progress and waits through a restart for t
       current_version: committed.current, status: committed, manual_status: { ...manualStatus, attempt_id: 'b'.repeat(32) },
     })
     .mockResolvedValue({ current_version: committed.current, status: committed, manual_status: manualStatus })
-  const progress = vi.fn()
-  const finished = vi.fn()
-  const done = waitForUpdate(updates, attemptId, new AbortController().signal, progress)
-  void done.then(finished)
-
-  await vi.advanceTimersByTimeAsync(4_000)
-  expect(updates).toHaveBeenCalledTimes(3)
-  expect(finished).not.toHaveBeenCalled()
-  expect(progress).toHaveBeenCalledWith(updating.message)
-  expect(progress).toHaveBeenCalledWith('Waiting for the panel to reconnect…')
-
-  await vi.advanceTimersByTimeAsync(2_000)
-  await expect(done).resolves.toMatchObject({ manual_status: manualStatus })
+  const load = updateProgress(updates)
+  const signal = new AbortController().signal
+  await expect(load(attemptId, signal)).resolves.toMatchObject({ status: 'running', phase: 'activate' })
+  await expect(load(attemptId, signal)).rejects.toThrow('Panel is restarting')
+  await expect(load(attemptId, signal)).resolves.toMatchObject({ status: 'running' })
+  await expect(load(attemptId, signal)).resolves.toMatchObject({ status: 'ok', reload: true })
 })
 
 test.each([
   ['rolled_back', 'Update rolled back to Lpanel 1.0.0.'],
-  ['rollback_failed', 'Rollback failed. Restored release could not be verified.'],
+  ['rollback_failed', 'Rollback failed. The restored release could not be verified.'],
   ['up_to_date', 'You are running the latest release.'],
 ] as const)('the Updates screen displays the %s result and stops watching', async (state, expected) => {
   const attemptId = 'a'.repeat(32)
@@ -954,11 +943,7 @@ test.each([
     .mockResolvedValueOnce(Response.json(result))
     .mockResolvedValueOnce(Response.json(result))
 
-  const app = renderer.createApp(UpdatesView)
-  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
-  const root = new TestNode('root')
-  app.mount(root)
-  onTestFinished(() => app.unmount())
+  const root = await mountAdminTerminal(UpdatesView, '/updates')
   await vi.waitFor(() => expect(root.button('Update now').props.disabled).toBe(false))
 
   root.button('Update now').click()
@@ -979,11 +964,7 @@ test('the Updates screen unlocks a stale status after the updater stops', async 
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
     .mockResolvedValueOnce(Response.json({ exit_code: 10 }))
     .mockResolvedValueOnce(Response.json({ ...observed, status: baseline, updater_running: false }))
-  const app = renderer.createApp(UpdatesView)
-  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
-  const root = new TestNode('root')
-  app.mount(root)
-  onTestFinished(() => app.unmount())
+  const root = await mountAdminTerminal(UpdatesView, '/updates')
 
   await vi.waitFor(() => expect(root.button('Check now').props.disabled).toBe(true))
   await vi.advanceTimersByTimeAsync(2_000)
@@ -1006,11 +987,7 @@ test('a stopped manual update without a result leaves Check now and Reconnect av
     .mockResolvedValueOnce(Response.json({ started: true, attempt_id: attemptId }, { status: 202 }))
     .mockResolvedValueOnce(Response.json(interrupted))
     .mockResolvedValueOnce(Response.json(interrupted))
-  const app = renderer.createApp(UpdatesView)
-  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
-  const root = new TestNode('root')
-  app.mount(root)
-  onTestFinished(() => app.unmount())
+  const root = await mountAdminTerminal(UpdatesView, '/updates')
 
   await vi.waitFor(() => expect(root.button('Update now').props.disabled).toBe(false))
   root.button('Update now').click()
@@ -1117,11 +1094,7 @@ test.each([
       default: throw new Error('Unexpected request')
     }
   })
-  const app = renderer.createApp(PhpVersions)
-  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
-  const root = new TestNode('root')
-  app.mount(root)
-  onTestFinished(() => app.unmount())
+  const root = await mountAdminTerminal(PhpVersions, '/settings/php')
 
   await vi.waitFor(() => expect(root.content).toContain('Ubuntu (resolute)'))
   expect(root.content).toContain('Distribution')

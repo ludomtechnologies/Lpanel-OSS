@@ -10,9 +10,12 @@ import { useAdminApi } from './api'
 import { licenseKey, licenseStateLabel } from './license'
 import { useResource } from './resource'
 import { actions, groups, settingsCommands } from './navigation'
+import { updateProgress } from './update'
 import './styles.css'
 
 const api = useAdminApi()
+const loadUpdate = updateProgress(api.updates)
+function reloadPanel() { globalThis.location.reload() }
 const session = useSessionStore()
 const route = useRoute()
 const authenticated = computed(() => Boolean(session.user && route.name && route.name !== 'login' && !route.meta.public))
@@ -63,7 +66,10 @@ onScopeDispose(() => globalThis.clearInterval(poll))
 
 <template>
   <div class="admin">
-    <AppShell title="Lpanel Admin" :groups="navGroups" :actions="actions" :extra-commands="settingsCommands">
+    <AppShell title="Lpanel Admin" :groups="navGroups" :actions="actions" :extra-commands="settingsCommands" :load-update="loadUpdate">
+      <template #terminal-actions="{ entry }">
+        <button v-if="entry.snapshot?.reload" type="button" @click="reloadPanel">Reload panel</button>
+      </template>
       <template #banner>
         <aside
           v-if="authenticated && data && data.state !== 'active'"

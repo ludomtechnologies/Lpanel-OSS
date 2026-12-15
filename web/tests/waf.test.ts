@@ -8,6 +8,7 @@ import ModSecurity from '../src/admin/views/ModSecurity.vue'
 import WafView from '../src/panel/views/WafView.vue'
 import { createPanelApi, panelApiKey, type PanelRole } from '../src/shared/api/panel'
 import { renderer, TestNode } from './renderer'
+import { mountAdminTerminal } from './terminal-fixture'
 
 function mount(view: Component, role: PanelRole) {
   const panel = renderer.createApp(view)
@@ -27,7 +28,7 @@ test('the administrator enables ModSecurity through a tracked job', async () => 
     .mockResolvedValueOnce(Response.json({ job_id: '42' }, { status: 202 }))
     .mockResolvedValueOnce(Response.json({ id: '42', kind: 'waf.enable', status: 'ok', result: null }))
     .mockResolvedValueOnce(Response.json({ enabled: true, pending_job_id: null, unavailable_reason: null }))
-  const root = mount(ModSecurity, 'admin')
+  const root = await mountAdminTerminal(ModSecurity, '/settings/modsecurity')
   await vi.waitFor(() => expect(root.content).toContain('Enable ModSecurity'))
   root.button('Enable ModSecurity').click()
   await vi.waitFor(() => expect(root.content).toContain('Clients can configure'))
@@ -45,7 +46,7 @@ test('the administrator sees why ModSecurity is unavailable and cannot start ins
   const reason = 'ModSecurity requires a distribution build of libModSecurity v3 (3.0.9 or later).'
   const fetchMock = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json({ enabled: false, pending_job_id: null, unavailable_reason: reason }))
-  const root = mount(ModSecurity, 'admin')
+  const root = await mountAdminTerminal(ModSecurity, '/settings/modsecurity')
   await vi.waitFor(() => expect(root.content).toContain(reason))
   expect(root.content).not.toContain('Enable ModSecurity')
   expect(fetchMock).toHaveBeenCalledTimes(1)

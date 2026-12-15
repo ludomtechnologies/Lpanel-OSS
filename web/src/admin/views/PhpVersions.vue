@@ -1,38 +1,29 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
-import JobProgress from '../../shared/components/JobProgress.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { useAction, useResource } from '../../shared/resource'
 import { useAdminApi, type AdminSchema } from '../api'
-import { usePanelApi } from '../../shared/api/panel'
+import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 
 const api = useAdminApi()
-const { job } = usePanelApi()
 const { data, pending, error, refresh } = useResource(api.phpVersions, 'Could not load PHP versions.')
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
-const jobId = ref<string>()
-const tracking = ref(false)
 const disabled = computed(() => busy.value || pending.value || tracking.value)
 
-function track(id: string) {
-  jobId.value = id
-  tracking.value = true
-}
-
-watch(() => data.value?.pending_job_id, (id) => {
-  if (id) track(id)
-})
+const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Managing PHP versions', '/settings/php', settled)
 
 function apply(change: AdminSchema['PhpChangeRequest']['change']) {
   if (disabled.value) return
+  const title = change.action === 'enable_source' ? 'Enabling the PHP package repository'
+    : `${{ install: 'Installing', remove: 'Removing', set_default: 'Setting default' }[change.action]} PHP ${change.version}`
   void run(async (signal) => {
     const result = await api.managePhpVersion({ change }, signal)
-    if (!signal.aborted) track(result.job_id)
+    if (!signal.aborted) track(result.job_id, title)
   }, 'Could not queue the PHP version change.')
 }
 
@@ -47,7 +38,6 @@ function remove(version: string) {
 }
 
 async function settled() {
-  tracking.value = false
   await refresh()
 }
 </script>
@@ -106,7 +96,6 @@ async function settled() {
         <p v-else>No installed PHP versions or package offers were found.</p>
       </template>
     </ResourceState>
-    <JobProgress v-if="jobId" :job-id="jobId" :load-job="job" @settled="settled" />
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
   </section>
 </template>

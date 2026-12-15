@@ -546,6 +546,9 @@ Added in M12–M17:
   App login requires HTTPS. WordPress writes the grant, lints the mu-plugin with the site's PHP and publishes the plugin atomically. Laravel probes for GET `/login` in HTTP mode and links to the site with a note when the route is absent. Managed Laravel updates stay within the installed framework's major version. The maintenance window drains the managed queue worker before staging. A single journal covers `vendor`, `composer.lock` and `bootstrap/cache`. The updater verifies staged and live HTTP kernel boot, verifies the worker restart and records the commit before reopening the site.
   *Done when:* component and API tests cover update, login-as-admin link (one-time, own sites only) and the admin settings.
 
+- [x] **T14.6c Installation terminal**
+  Share a terminal dialog across client quick-app installs, website creation and admin installs with existing progress APIs. Keep a bounded history of allowlisted app installer phases on the existing, owner-scoped job and restore tracked jobs when the panel reloads.
+
 ## MH — Hardening before release (follow-ups)
 
 - [x] **H1 Agent follow-up hardening**

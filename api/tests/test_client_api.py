@@ -507,10 +507,23 @@ def test_client_install_job_reserves_a_database_and_displays_progress(
         assert params["site_id"] == {"user": "alice", "domain": "alice.example.test"}
         assert params["db_name"] == db_name
         assert params["max_user_connections"] == 7
+        await on_progress(1, "download")
+        await on_progress(2, f"{password} {db_name} /etc/lpanel/secrets.env")
         await on_progress(3, "create_database")
         progress = browser.get(BASE + f"/jobs/{job_id}")
         assert progress.json()["result"] == {"phase": "create_database", "step": 3}
         assert password not in progress.text
+        assert db_name not in progress.text
+        assert "/etc/lpanel" not in progress.text
+        assert [event["message"] for event in progress.json()["install_steps"]] == [
+            "Preparing the installation",
+            "Downloading and verifying the release",
+            "Creating the database",
+        ]
+        assert progress.json()["install_target"]["domain"] == "alice.example.test"
+        denied = browser.get(BASE + f"/jobs/{job_id}", headers=headers("bob"))
+        assert denied.status_code == 404
+        assert "install_steps" not in denied.json()
         if fails:
             await on_progress(0, "rollback")
             assert (
@@ -541,6 +554,16 @@ def test_client_install_job_reserves_a_database_and_displays_progress(
     jobs.finish_job(app.state.db, job_id, outcome)
     final = browser.get(BASE + f"/jobs/{job_id}")
     assert password not in final.text
+    assert db_name not in final.text
+    steps = final.json()["install_steps"]
+    assert [event["phase"] for event in steps] == [
+        "prepare",
+        "download",
+        "create_database",
+        *(["rollback", "rollback_complete"] if fails else []),
+    ]
+    assert all(set(event) == {"at", "phase", "message"} for event in steps)
+    assert final.headers["cache-control"] == "no-store"
     assert final.json()["status"] == ("failed" if fails else "ok")
     assert final.json()["result"] == (
         {"phase": "rollback_complete"}
@@ -562,6 +585,22 @@ def test_client_install_job_reserves_a_database_and_displays_progress(
                 AuditLog.action == "job.enqueue", AuditLog.target == f"job:{job_id}"
             )
         )
+
+
+def test_app_install_step_history_keeps_only_recent_events(app: FastAPI) -> None:
+    with Session(app.state.db) as db, db.begin():
+        job = jobs.enqueue(db, appinstall.INSTALL, {})
+        job_id = job.id
+    claimed = jobs.claim_next_job(app.state.db)
+    assert claimed is not None and claimed.id == job_id
+    appinstall._progress(app.state.db, job_id, "prepare")
+    for step in range(1, appinstall.MAX_STEP_EVENTS + 1):
+        appinstall._progress(app.state.db, job_id, "run", step)
+    jobs.finish_job(app.state.db, job_id, jobs.JobOutcome())
+    with Session(app.state.db) as db:
+        events = appinstall.step_events(db.get_one(Job, job_id))
+    assert len(events) == appinstall.MAX_STEP_EVENTS
+    assert all(event.phase == "run" for event in events)
 
 
 @pytest.mark.parametrize("final_state", ["installed", "absent"])

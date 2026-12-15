@@ -6,9 +6,8 @@ import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { computed, ref, watch } from 'vue'
-import JobProgress from '../../shared/components/JobProgress.vue'
-import { usePanelApi } from '../../shared/api/panel'
+import { computed, ref } from 'vue'
+import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
 import { useDatabaseCredential } from '../../shared/databaseCredential'
@@ -25,10 +24,7 @@ const session = useSessionStore()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.databases, 'Could not load databases.')
 const component = useResource(api.postgresql, 'Could not load PostgreSQL status.')
-const { job } = usePanelApi()
 const { busy: enabling, run: runEnable } = useAction()
-const enableJob = ref<string>()
-const tracking = ref(false)
 const engine = ref<AdminSchema['DatabaseView']['engine']>('mariadb')
 const accounts = useResource(api.accounts, 'Could not load accounts.')
 const { busy: generatingPassword, run: runWithPassword } = useAction()
@@ -43,14 +39,7 @@ const { credential, passwordProtected, copyPassword } = useDatabaseCredential('d
 const busy = computed(() => generatingPassword.value || deleting.value || opening.value)
 const locked = computed(() => passwordProtected.value || deleting.value || opening.value || session.signingOut)
 
-function trackEnable(id: string) {
-  enableJob.value = id
-  tracking.value = true
-}
-
-watch(() => component.data.value?.pending_job_id, (id) => {
-  if (id) trackEnable(id)
-})
+const { track, tracking } = useManagedTerminalJob(() => component.data.value?.pending_job_id, 'Installing PostgreSQL', '/databases', enableSettled)
 
 function requestEnable() {
   confirmation.value = {
@@ -59,13 +48,12 @@ function requestEnable() {
     action: 'Enable PostgreSQL',
     run: () => runEnable(async (signal) => {
       const result = await api.enablePostgresql(signal)
-      if (!signal.aborted) trackEnable(result.job_id)
+      if (!signal.aborted) track(result.job_id)
     }, 'Could not queue PostgreSQL installation.'),
   }
 }
 
 function enableSettled() {
-  tracking.value = false
   void component.refresh()
 }
 
@@ -154,7 +142,6 @@ function remove(database: AdminSchema['DatabaseView']) {
           <button v-else type="button" :disabled="enabling || tracking || locked" @click="requestEnable">Enable PostgreSQL</button>
         </template>
       </ResourceState>
-      <JobProgress v-if="enableJob" :job-id="enableJob" :load-job="job" @settled="enableSettled" />
     </section>
 
     <DatabaseCredential v-if="credential" v-bind="credential" class="admin-surface admin-form"
