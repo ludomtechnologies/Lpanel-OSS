@@ -928,7 +928,7 @@ test('panel update progress matches the manual attempt across a restart', async 
 })
 
 test.each([
-  ['rolled_back', 'Update rolled back to Lpanel 1.0.0.'],
+  ['rolled_back', 'Update rolled back to LUDOM PANEL 1.0.0.'],
   ['rollback_failed', 'Rollback failed. The restored release could not be verified.'],
   ['up_to_date', 'You are running the latest release.'],
 ] as const)('the Updates screen displays the %s result and stops watching', async (state, expected) => {
@@ -1079,7 +1079,7 @@ const phpListFailure = 'Read APT source policy failed because command output exc
 
 test.each([
   { detail: phpListFailure, message: phpListFailure },
-  { detail: undefined, message: 'Could not load PHP versions. Retry or check the Lpanel agent log for details.' },
+  { detail: undefined, message: 'Could not load PHP versions. Retry or check the LUDOM PANEL agent log for details.' },
 ])('PHP versions shows "$message" and retries the catalog', async ({ detail, message }) => {
   const path = '/api/admin/tools/php-versions'
   const fetchMock = vi.spyOn(globalThis, 'fetch')

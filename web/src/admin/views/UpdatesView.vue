@@ -51,8 +51,8 @@ function check() {
 function requestApply() {
   if (!canApply.value) return
   confirmation.value = {
-    title: 'Update Lpanel',
-    message: 'Update Lpanel now? The panel may be briefly unavailable.',
+    title: 'Update LUDOM PANEL',
+    message: 'Update LUDOM PANEL now? The panel may be briefly unavailable.',
     action: 'Confirm update',
     run: () => apply(),
   }
@@ -75,13 +75,13 @@ function apply() {
       throw new Error('The updater did not confirm that it started.')
     }
     watchAttempt.value = attempt_id
-    terminal.track(attempt_id, 'Updating Lpanel', '/updates', true, 'update')
+    terminal.track(attempt_id, 'Updating LUDOM PANEL', '/updates', true, 'update')
   }, 'Could not start the update. Refresh the update status before trying again.')
 }
 
 function resume() {
   terminal.dismiss(`update:${watchAttempt.value}`)
-  terminal.track(watchAttempt.value, 'Updating Lpanel', '/updates', true, 'update')
+  terminal.track(watchAttempt.value, 'Updating LUDOM PANEL', '/updates', true, 'update')
 }
 </script>
 

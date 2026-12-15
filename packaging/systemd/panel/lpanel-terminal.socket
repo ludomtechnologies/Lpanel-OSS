@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel private web terminal listener
+Description=LUDOM PANEL private web terminal listener
 # Activation verifies this listener before restarting the API out of maintenance.
 
 [Socket]

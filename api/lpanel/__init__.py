@@ -1,1 +1,1 @@
-"""Lpanel's HTTP API and command-line interface."""
+"""LUDOM PANEL's HTTP API and command-line interface."""

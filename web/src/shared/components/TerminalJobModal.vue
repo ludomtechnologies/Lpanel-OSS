@@ -151,12 +151,12 @@ async function retryLocal() {
   color: #edf3fc;
   background: #111925;
   border-color: #3b4a5f;
-  border-radius: 15px;
   overflow: auto;
-  box-shadow: 0 26px 80px #050810ad;
   font: 0.875rem/1.55 ui-monospace, 'Cascadia Code', Consolas, monospace;
   --text: #edf3fc;
   --muted: #acbad0;
+  --control-border: var(--control-border-dark);
+  --focus: var(--focus-dark);
   --border: #40516a;
   --surface: #192536;
   --surface-raised: #111925;
@@ -168,8 +168,7 @@ async function retryLocal() {
   min-height: 2.25rem;
   padding: .3rem .65rem;
   color: #edf3fc;
-  border: 1px solid #40516a;
-  border-radius: 7px;
+  border-color: var(--control-border);
   background: #1e2b3d;
   font: inherit;
 }
@@ -192,7 +191,7 @@ async function retryLocal() {
 .terminal-state.failed { color: #ffacb0; }
 .terminal-copy { margin-inline-start: auto; }
 .terminal-elapsed, .line-time { color: #a0b1ca; font-variant-numeric: tabular-nums; }
-.terminal-spinner { width: .9rem; height: .9rem; border: 2px solid #465f82; border-top-color: #b5d4ff; border-radius: 50%; animation: terminal-spin .85s linear infinite; }
+.terminal-spinner { width: .9rem; height: .9rem; border: 2px solid #465f82; border-top-color: #b5d4ff; border-radius: var(--radius-circle); animation: terminal-spin .85s linear infinite; }
 .terminal-log {
   min-height: min(13rem, 29dvh);
   max-height: min(20rem, 34dvh);
@@ -200,7 +199,7 @@ async function retryLocal() {
   padding: .8rem .85rem;
   overflow: auto;
   overscroll-behavior: contain;
-  border-radius: 9px;
+  border-radius: var(--radius-surface);
   border: 1px solid #2d3c52;
   background: #0b121c;
 }
@@ -214,7 +213,7 @@ async function retryLocal() {
 .terminal-cursor { display: inline-block; width: .58em; height: .96em; margin-inline-start: .6em; vertical-align: -.12em; background: #91dfcf; animation: terminal-blink 1.1s steps(2, start) infinite; }
 .terminal-log-controls { min-height: 2.7rem; justify-content: space-between; color: #bac8dc; padding-block: .25rem; }
 .terminal-log-controls button { background: transparent; border-color: transparent; padding-inline: .25rem; }
-.terminal-result, .terminal-notice { margin: 0 1.15rem .75rem; padding: .75rem .9rem; border-radius: 9px; }
+.terminal-result, .terminal-notice { margin: 0 1.15rem .75rem; padding: .75rem .9rem; border-radius: var(--radius-surface); }
 .terminal-result { display: flex; align-items: flex-start; gap: .65rem; border: 1px solid; }
 .terminal-result > svg { flex-shrink: 0; margin-top: .12rem; }
 .terminal-result h3 { font-size: .95rem; }

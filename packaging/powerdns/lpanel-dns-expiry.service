@@ -1,5 +1,5 @@
 [Unit]
-Description=Withdraw expired Lpanel DNS replicas
+Description=Withdraw expired LUDOM PANEL DNS replicas
 OnFailure=lpanel-dns-expiry-failed.service
 
 [Service]

@@ -259,7 +259,7 @@ test('admin dashboard shows attention from live data and the actions go to the r
     .flatMap(({ children }) => children.filter(({ tag }) => tag === 'article'))
   expect(tiles.map((tile) => tile.findAll('a')[0].content)).toEqual([
     'Users', 'Accounts', 'Sites', 'Databases', 'FTP accounts', 'Mailboxes', 'Orders', 'License',
-    'Services', 'Lpanel Guard', 'Firewall', 'Backups', 'Updates',
+    'Services', 'LUDOM PANEL Guard', 'Firewall', 'Backups', 'Updates',
   ])
   expect(tiles[4].content).toContain('Medium')
   expect(tiles[9].content).toContain('Critical')

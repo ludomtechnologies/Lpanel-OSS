@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh Lpanel Cloudflare proxy IP ranges daily
+Description=Refresh LUDOM PANEL Cloudflare proxy IP ranges daily
 
 [Timer]
 OnCalendar=daily

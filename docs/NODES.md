@@ -19,7 +19,7 @@ Use **Admin → Servers** to enroll nodes and check heartbeat status. The instal
    - **Server name**
    - **How the panel connects to this server.** Pick a detected private IP (same LAN, VPC or VPN), the public IP, or type another address. For a forwarded address, the installer binds to the node's local IPv4. If the node has several local IPv4 addresses, choose the forwarding destination when prompted or pass `--node-bind-address IP`.
    - **How website visitors reach the apps:** through the panel server, or directly to this server's public IP.
-3. The installer checks it can reach the panel and installs the **same Lpanel version as the panel**. It then links to the panel, locks down the firewall, and waits until the panel's heartbeat reaches it. If the install is interrupted before activation, rerun it on the same server with the same token and enrollment settings before the token expires. The installer keeps the original key and CSR locally for that retry.
+3. The installer checks it can reach the panel and installs the **same LUDOM PANEL version as the panel**. It then links to the panel, locks down the firewall, and waits until the panel's heartbeat reaches it. If the install is interrupted before activation, rerun it on the same server with the same token and enrollment settings before the token expires. The installer keeps the original key and CSR locally for that retry.
 
 For non-interactive installation, put the token in a mode-0600 file and redirect it to the installer’s stdin.
 ```bash

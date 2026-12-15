@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel jailed SSH connection
+Description=LUDOM PANEL jailed SSH connection
 PartOf=lpanel-ssh.socket
 CollectMode=inactive-or-failed
 ConditionFileIsExecutable=/usr/sbin/sshd

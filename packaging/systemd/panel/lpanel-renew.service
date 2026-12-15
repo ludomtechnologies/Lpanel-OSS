@@ -1,5 +1,5 @@
 [Unit]
-Description=Renew Lpanel hosted-site certificates
+Description=Renew LUDOM PANEL hosted-site certificates
 After=network-online.target lpanel-agent.service
 Wants=network-online.target lpanel-agent.service
 # Activation can leave the installed timer present after rolling back.

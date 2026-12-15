@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel jailed SSH listener
+Description=LUDOM PANEL jailed SSH listener
 
 [Socket]
 ListenStream=2222

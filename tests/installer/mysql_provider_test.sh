@@ -325,7 +325,7 @@ for stage in update download isolation loopback packages signal config missing-i
   provider_state "$fixture" >"$work/before.tar"
   verification=1
   case "$stage" in
-    missing-include) diagnostic='does not include the Lpanel drop-in directory' ;;
+    missing-include) diagnostic='does not include the LUDOM PANEL drop-in directory' ;;
     admin|listener) diagnostic='effective configuration does not match' ;;
     override) diagnostic='unexpected MySQL service overrides' ;;
     authentication) verification=0; diagnostic='failed the local configuration and authentication check' ;;

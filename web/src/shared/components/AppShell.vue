@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { PanelLeftClose, PanelLeftOpen, Terminal } from '@lucide/vue'
-import { computed, nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onScopeDispose, ref, watch, watchEffect } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 
 import { apiErrorMessage, usePanelApi } from '../api/panel'
+import { DEFAULT_BRAND_NAME, panelBrandingKey, sameOriginLogo } from '../branding'
 import type { Command, NavigationGroup } from '../navigation'
 import { useNavigationPreference, useSidebarPreference, useTheme } from '../preferences'
 import { useSessionStore } from '../session'
@@ -34,8 +35,12 @@ const toast = useToasts()
 const theme = useTheme()
 const loggedIn = computed(() => Boolean(session.user))
 const authPage = computed(() => !loggedIn.value || route.name === 'login' || route.meta.public === true)
-const title = computed(() => String(props.pageLabel ?? route.meta.label ?? (route.name === 'job' ? 'Job progress' : route.name === 'login' ? 'Sign in' : props.title)))
 const area = computed(() => api.role === 'admin' ? 'Administration' : session.user?.role === 'reseller' ? 'Reseller panel' : 'Client panel')
+const branding = inject(panelBrandingKey, null)
+const brandName = computed(() => branding?.data.value?.brand_name?.trim() || DEFAULT_BRAND_NAME)
+const brandLogo = computed(() => sameOriginLogo(branding?.data.value?.logo_url, globalThis.location?.origin ?? ''))
+const shellTitle = computed(() => props.title.replace(DEFAULT_BRAND_NAME, () => brandName.value))
+const title = computed(() => String(props.pageLabel ?? route.meta.label ?? (route.name === 'job' ? 'Job progress' : route.name === 'login' ? 'Sign in' : shellTitle.value)))
 const roleLabel = computed(() => api.role === 'admin' ? 'Administrator' : session.user?.role === 'reseller' ? 'Reseller' : 'Client')
 const userName = computed(() => session.user?.name || session.user?.email || '')
 const userKey = () => session.user ? `${session.user.role}.${session.user.id}` : null
@@ -100,6 +105,8 @@ function onShortcut(event: globalThis.KeyboardEvent) {
 }
 
 onMounted(() => {
+  const document = globalThis.document
+  if (document) watchEffect(() => { document.title = `${brandName.value} · ${area.value}` })
   globalThis.addEventListener?.('keydown', onShortcut)
   desktop?.addEventListener('change', onDesktop)
 })
@@ -141,8 +148,9 @@ async function signOut() {
   <div :class="{ 'app-shell': loggedIn, 'sidebar-collapsed': loggedIn && collapsed }">
     <a v-if="loggedIn" class="skip-link" href="#main-content" @click.prevent="main?.focus()">Skip to content</a>
     <aside v-if="loggedIn" class="sidebar" aria-label="Sidebar">
-      <RouterLink class="brand" :to="{ name: 'home' }">
-        <BrandMark /><span class="brand-copy"><strong>Lpanel</strong><small>{{ area }}</small></span>
+      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="brandName">
+        <BrandMark :logo="brandLogo" :name="brandName" :compact="collapsed" />
+        <span v-if="!collapsed" class="brand-copy"><strong>{{ brandName }}</strong><small>{{ area }}</small></span>
       </RouterLink>
       <SidebarNav :groups="groups" :collapsed="collapsed" :active-name="activeName" :active-group="activeGroup"
         :expanded="expanded" @toggle="setExpanded($event, !expanded($event))" @expand="expandFromRail" />
@@ -181,17 +189,19 @@ async function signOut() {
       <ThemeControl v-if="!loggedIn" v-model="theme" class="auth-theme" />
       <div :class="{ 'auth-stack': authPage }">
         <div v-if="authPage" class="brand auth-brand">
-          <BrandMark /><span class="brand-copy"><strong>Lpanel</strong><small>{{ area }}</small></span>
+          <BrandMark :logo="brandLogo" :name="brandName" />
+          <span class="brand-copy"><strong>{{ brandName }}</strong><small>{{ area }}</small></span>
         </div>
-        <h1 class="sr-only">{{ props.title }}</h1>
+        <h1 class="sr-only">{{ shellTitle }}</h1>
         <slot name="banner" />
         <RouterView />
       </div>
     </main>
 
     <AppDialog v-if="drawerOpen" class="mobile-drawer" label="Panel navigation" close-button @close="drawerOpen = false">
-      <RouterLink class="brand" :to="{ name: 'home' }" @click="drawerOpen = false">
-        <BrandMark /><span class="brand-copy"><strong>Lpanel</strong><small>{{ area }}</small></span>
+      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="brandName" @click="drawerOpen = false">
+        <BrandMark :logo="brandLogo" :name="brandName" />
+        <span class="brand-copy"><strong>{{ brandName }}</strong><small>{{ area }}</small></span>
       </RouterLink>
       <SidebarNav :groups="groups" :active-name="activeName" :active-group="activeGroup" :expanded="expanded"
         @toggle="setExpanded($event, !expanded($event))" @navigate="drawerOpen = false" />
@@ -240,8 +250,6 @@ async function signOut() {
   color: #edf3fc;
   background: #192536;
   border: 1px solid #465a75;
-  border-radius: 10px;
-  box-shadow: 0 4px 15px #05081055;
   text-align: start;
 }
 .terminal-chips svg { flex-shrink: 0; color: #8bdcc8; }

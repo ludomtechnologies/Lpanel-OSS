@@ -150,7 +150,7 @@ const statusTiles = computed(() => {
       condition: servicesDown.value ? 'critical' : !total ? undefined : active === total ? 'very-good'
         : serviceRows.value?.some(({ status }) => !status) ? 'medium' : 'good',
       rule: 'All services running is Very good. Optional services stopped is Good. Unavailable states are Medium. A failed service or a stopped essential service is Critical.', icon: Activity, to: 'services' },
-    { label: 'Lpanel Guard', value: open?.length, detail: open ? (open.length === 1 ? 'Open finding' : 'Open findings') : 'Findings unavailable',
+    { label: 'LUDOM PANEL Guard', value: open?.length, detail: open ? (open.length === 1 ? 'Open finding' : 'Open findings') : 'Findings unavailable',
       condition: securityCondition(open, policy?.policy.enabled), rule: securityRule, icon: ShieldCheck, to: 'guard' },
     { label: 'Firewall', detail: policy ? policy.pending ? 'Confirmation needed' : policy.policy.enabled ? 'On' : 'Off' : 'Status unavailable',
       condition: policy?.pending ? 'medium' : policy?.policy.enabled === true ? 'very-good' : policy ? 'critical' : undefined,
@@ -429,9 +429,9 @@ const activityName = (action: string) => ({
 .dashboard-details-title { margin-block-start: var(--space-4); }
 .system-details { margin-block: var(--space-2) 0; }
 .sample-status { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; margin-block-start: var(--space-2); color: var(--muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.sample-badge { display: inline-flex; gap: var(--space-1); align-items: center; padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); font-weight: 650; }
+.sample-badge { display: inline-flex; gap: var(--space-1); align-items: center; padding: var(--space-1) var(--space-2); border-radius: var(--radius-control); font-weight: 650; }
 .sample-badge.live { background: var(--success-bg); color: var(--success-text); }
-.sample-badge.live span { width: .45rem; height: .45rem; background: currentColor; border-radius: 50%; }
+.sample-badge.live span { width: .45rem; height: .45rem; background: currentColor; border-radius: var(--radius-circle); }
 .sample-badge.stale { background: var(--warning-bg); color: var(--warning-text); }
 .dashboard-select { margin: 0; font-size: var(--text-sm); max-width: 100%; }
 .dashboard-select select { min-height: 2rem; max-inline-size: 100%; }
@@ -453,13 +453,13 @@ const activityName = (action: string) => ({
 .dashboard-counts .tile-reading { display: grid; }
 .tile-rule { margin-top: auto; max-width: 100%; }
 .tile-rule small { display: block; margin-top: .4rem; color: var(--muted); font-size: var(--text-xs); }
-.tile-condition { display: inline-flex; align-items: center; gap: .25rem; width: fit-content; font-size: var(--text-xs); font-weight: 680; border-radius: var(--radius-sm); padding: .2rem .35rem; cursor: pointer; color: var(--muted); background: var(--subtle); }
+.tile-condition { display: inline-flex; align-items: center; gap: .25rem; width: fit-content; font-size: var(--text-xs); font-weight: 680; border-radius: var(--radius-control); padding: .2rem .35rem; cursor: pointer; color: var(--muted); background: var(--subtle); }
 .tile-condition.very-good { color: var(--success-text); background: var(--success-bg); }
 .tile-condition.good { color: var(--info-text); background: var(--info-bg); }
 .tile-condition.medium { color: var(--warning-text); background: var(--warning-bg); }
 .tile-condition.critical { color: var(--danger-text); background: var(--danger-bg); }
 .dashboard-attention { border-inline-start: 3px solid var(--meter-warning); }
-.attention-empty { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3); margin-block-start: var(--space-2); border-radius: var(--radius-md); color: var(--success-text); background: var(--success-bg); }
+.attention-empty { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3); margin-block-start: var(--space-2); border-radius: var(--radius-surface); color: var(--success-text); background: var(--success-bg); }
 .attention-empty svg { flex: none; }
 .attention-empty p { margin: 0; font-size: var(--text-sm); }
 .owner-alerts { list-style: none; margin: var(--space-2) 0 0; padding: 0; }

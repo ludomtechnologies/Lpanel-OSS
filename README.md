@@ -1,4 +1,4 @@
-# Lpanel
+# LUDOM PANEL
 
 An open-source web hosting control panel with an admin panel, a client panel and a public landing page for your hosting plans. It installs on a fresh server and updates itself from GitHub releases. Extra servers can be linked to run clients' Node.js apps, add PHP web servers, or **load balance** sites. Each panel server needs a license key from the account portal (free for now).
 
@@ -46,7 +46,7 @@ For a panel server it asks for:
 It checks DNS and activates the license, shows a summary and asks you to confirm. It then:
 
 - installs nginx, PHP-FPM, the selected MySQL-compatible server, Postfix and certbot
-- downloads and verifies the latest Lpanel release
+- downloads and verifies the latest LUDOM PANEL release
 - starts the services and creates an admin account
 - requests Let's Encrypt certificates for every domain whose DNS already points at the server
 
@@ -76,7 +76,7 @@ MySQL-compatible databases on either provider.
 Restoring MySQL-compatible databases through account backups requires the same
 enforced XFS project quota on `/var/lib/mysql` for either provider.
 
-Existing panels keep their installed provider on updates, and Lpanel does not
+Existing panels keep their installed provider on updates, and LUDOM PANEL does not
 migrate databases between providers. Choose the provider on a fresh server
 before creating accounts. On a Percona panel, updates and rollbacks require a
 release that supports Percona. Use `--mysql-provider percona` again to retry
@@ -95,7 +95,7 @@ For plan-based client shell access, see [Jailed SSH setup](docs/JAILED-SSH.md).
 
 ## Author install
 
-The Lpanel author can install the panel and the private account/licensing portal together on one server. Using the downloaded installer:
+The LUDOM PANEL author can install the panel and the private account/licensing portal together on one server. Using the downloaded installer:
 
 ```bash
 sudo bash install.sh --with-account-portal \
@@ -105,7 +105,7 @@ sudo bash install.sh --with-account-portal \
      --mail-host mail.domain.com --landing-domain domain.com
 ```
 
-Before tagging the Lpanel release, commit the Ed25519 signing key's **public key** as `packaging/license-keys/<kid>.pem`. Keep the private PEM key outside the repo. The installer asks for a GitHub token with read-only Contents access to `Lpanel-Account` (or reads `LPANEL_ACCOUNT_GITHUB_TOKEN` from its environment); the portal must provide its `deploy/cohost/` scripts. Point the additional account domain at this server too. No existing license key is needed: the local portal issues and activates a lifetime author license for this server.
+Before tagging the LUDOM PANEL release, commit the Ed25519 signing key's **public key** as `packaging/license-keys/<kid>.pem`. Keep the private PEM key outside the repo. The installer asks for a GitHub token with read-only Contents access to `Lpanel-Account` (or reads `LPANEL_ACCOUNT_GITHUB_TOKEN` from its environment); the portal must provide its `deploy/cohost/` scripts. Point the additional account domain at this server too. No existing license key is needed: the local portal issues and activates a lifetime author license for this server.
 
 Use `sudo lpanel-account-update --check` to check for portal updates and `sudo lpanel-account-update` to apply them. See [Author server](docs/LICENSING.md#author-server) for bootstrap details and the signing-key risk of hosting customer sites and the portal together.
 
@@ -120,7 +120,7 @@ Run clients' Node.js apps on separate VMs. They can sit on a private network beh
 1. In the panel: **Admin → Servers → Add server** to get a one-time join token.
 2. On the new VM: run the installer above and choose **Additional server**. Pick what it does (Node.js apps / PHP web server / load balancer) and enter the panel URL and the token. Then choose how the panel reaches this server (private or public IP) and how visitors reach the apps (through the panel, or directly).
 
-Nodes always run the same Lpanel version as their panel and update with it. Full details: [docs/NODES.md](docs/NODES.md). *(Node app hosting is on the roadmap: the installer side is ready, and the panel features arrive in v1.1 and v1.2.)*
+Nodes always run the same LUDOM PANEL version as their panel and update with it. Full details: [docs/NODES.md](docs/NODES.md). *(Node app hosting is on the roadmap: the installer side is ready, and the panel features arrive in v1.1 and v1.2.)*
 
 ## PostgreSQL
 

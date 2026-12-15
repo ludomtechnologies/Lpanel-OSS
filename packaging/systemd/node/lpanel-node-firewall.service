@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel node firewall (only the panel may reach the node agent and app proxy)
+Description=LUDOM PANEL node firewall (only the panel may reach the node agent and app proxy)
 Documentation=https://github.com/ludomtechnologies/Lpanel-OSS/blob/main/docs/NODES.md
 Before=network-pre.target lpanel-node.service
 Wants=network-pre.target

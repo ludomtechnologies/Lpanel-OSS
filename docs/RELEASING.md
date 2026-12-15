@@ -1,6 +1,11 @@
-# Releasing Lpanel (and how auto-update works)
+# Releasing LUDOM PANEL (and how auto-update works)
 
 Every GitHub release is an update. Servers check once a day (`lpanel-update.timer`, around 03:00–06:00 server time), download the release for their CPU, verify it, and switch to it. Activation rolls back when it can safely restore the previous release.
+
+## Unreleased
+
+- The admin and client panels use flatter surfaces, clearer control borders, and the LUDOM PANEL wordmark. The storefront shares the new wordmark and icons. Existing branding settings continue to supply the site name and same-origin logo.
+- Product copy in the panels, emails, installer, and command help uses LUDOM PANEL. Automation can continue to use the existing commands, service names, and configuration paths.
 
 ## v0.1.0-beta.10 fixes
 
@@ -23,7 +28,7 @@ For a deliberately unsigned development release, give the installer or updater `
 
 ```bash
 git switch main && git pull
-git tag -a v0.1.0 -m "Lpanel 0.1.0"
+git tag -a v0.1.0 -m "LUDOM PANEL 0.1.0"
 git push origin v0.1.0
 ```
 
@@ -45,7 +50,7 @@ During 0.x, a minor bump (`0.3.x` → `0.4.0`) counts as a major bump and also n
 
 Use `[manual-update]` for releases that need admin attention (big migrations, config changes):
 ```bash
-git tag -a v1.6.0 -m "Lpanel 1.6.0 [manual-update]"
+git tag -a v1.6.0 -m "LUDOM PANEL 1.6.0 [manual-update]"
 ```
 
 ## What a release tarball must contain
@@ -93,7 +98,7 @@ On a disconnected server, disable the GitHub update timer with `sudo systemctl d
 
 License-token signing uses Ed25519 separately from the minisign release-signing key above. Commit only public license keys in `packaging/license-keys/<kid>.pem`; JWS tokens carry the matching protected `kid` header. Panels trust only keys shipped in the installed release, with no network key discovery. See [LICENSING.md](LICENSING.md) for token bounds and the shared portal contract.
 
-Rotate in order: generate a new portal key without changing the signer → ship an Lpanel release containing old + new public keys → wait until refresh stats show panels on that version (or a later version carrying both) → switch portal signing to the new `kid` → remove the old public key in a later release after its tokens no longer need trust. Do not switch the signer before panels receive the new public key. Keep private signing keys offline in a password manager and on paper as well as the protected portal file; never put them in release artifacts or database backups.
+Rotate in order: generate a new portal key without changing the signer → ship a LUDOM PANEL release containing old + new public keys → wait until refresh stats show panels on that version (or a later version carrying both) → switch portal signing to the new `kid` → remove the old public key in a later release after its tokens no longer need trust. Do not switch the signer before panels receive the new public key. Keep private signing keys offline in a password manager and on paper as well as the protected portal file; never put them in release artifacts or database backups.
 
 ## What happens on a server during an update
 

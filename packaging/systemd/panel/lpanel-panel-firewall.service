@@ -1,5 +1,5 @@
 [Unit]
-Description=Restore the confirmed Lpanel host firewall
+Description=Restore the confirmed LUDOM PANEL host firewall
 DefaultDependencies=no
 RequiresMountsFor=/opt/lpanel /var/lib/lpanel-agent
 After=local-fs.target nftables.service

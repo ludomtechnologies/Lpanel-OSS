@@ -155,5 +155,5 @@ onBeforeUnmount(() => {
 .terminal-controls { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
 .terminal-controls .field { flex: 1 1 12rem; max-width: 24rem; }
 .terminal-panel p { margin: 0; }
-.terminal-screen { height: min(60vh, 36rem); min-height: 14rem; min-width: 0; overflow: hidden; border-radius: .4rem; padding: .75rem; background: #000; }
+.terminal-screen { height: min(60vh, 36rem); min-height: 14rem; min-width: 0; overflow: hidden; border-radius: var(--radius-surface); padding: .75rem; background: #000; }
 </style>

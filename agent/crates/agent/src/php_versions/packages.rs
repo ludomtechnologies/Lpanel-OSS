@@ -1143,7 +1143,9 @@ pub(super) async fn plan_additions(
         .iter()
         .find_map(|(key, version)| (package_name(key) == package).then_some(version))
         .ok_or_else(|| {
-            conflict("The optional component is unavailable or is already managed outside Lpanel.")
+            conflict(
+                "The optional component is unavailable or is already managed outside LUDOM PANEL.",
+            )
         })?;
     requests[0] = format!("{package}={version}");
     Ok(InstallPlan {

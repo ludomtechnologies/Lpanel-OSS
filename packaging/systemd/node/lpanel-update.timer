@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for Lpanel updates daily
+Description=Check for LUDOM PANEL updates daily
 
 [Timer]
 OnCalendar=*-*-* 03:00:00

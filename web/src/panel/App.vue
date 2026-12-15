@@ -27,7 +27,7 @@ const commands = computed(() => {
 
 <template>
   <div class="client-panel">
-    <AppShell :title="reseller ? 'Lpanel Reseller Panel' : 'Lpanel Client Panel'" :page-label="pageLabel" :groups="reseller ? resellerGroups : groups" :actions="reseller ? [] : actions" :extra-commands="commands" :keep-terminal-id="credential?.id">
+    <AppShell :title="reseller ? 'LUDOM PANEL Reseller Panel' : 'LUDOM PANEL Client Panel'" :page-label="pageLabel" :groups="reseller ? resellerGroups : groups" :actions="reseller ? [] : actions" :extra-commands="commands" :keep-terminal-id="credential?.id">
       <template #terminal-details="{ entry }"><AppInstallResult :entry="entry" /></template>
     </AppShell>
   </div>

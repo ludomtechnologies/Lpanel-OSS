@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Remove Lpanel from this server.
+# Remove LUDOM PANEL from this server.
 set -Eeuo pipefail
 umask 077
 shopt -s nullglob
@@ -48,7 +48,7 @@ directory = Path(sys.argv[1])
 try:
     parent = directory.lstat()
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-        sys.exit("Untrusted Lpanel configuration directory")
+        sys.exit("Untrusted LUDOM PANEL configuration directory")
     for name in ("lpanel.conf", "secrets.env"):
         path = directory / name
         try:
@@ -58,7 +58,7 @@ try:
                 continue
             raise
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            sys.exit(f"Untrusted Lpanel configuration file: {path}")
+            sys.exit(f"Untrusted LUDOM PANEL configuration file: {path}")
         data = path.read_bytes().decode("utf-8")
         if "\0" in data or "\ufeff" in data:
             sys.exit(f"Invalid environment file: {path}")
@@ -110,11 +110,11 @@ try:
         sys.exit("Invalid LPANEL_MYSQL_PROVIDER")
     for field in (role, domain, socket, database, mysql_provider):
         if "\n" in field or "\r" in field:
-            sys.exit("Invalid line break in Lpanel uninstall settings")
+            sys.exit("Invalid line break in LUDOM PANEL uninstall settings")
         print(field)
     print("end")
 except (OSError, UnicodeError) as error:
-    sys.exit(f"Could not read Lpanel configuration: {error}")
+    sys.exit(f"Could not read LUDOM PANEL configuration: {error}")
 PY
 }
 
@@ -190,7 +190,7 @@ account_records() {
     users+=("$user")
   done
   if (( ${#users[@]} )); then
-    [[ -f "$SYSTEMD_DIR/lpanel-agent.service" ]] || die "the Lpanel agent must be installed to purge hosting accounts"
+    [[ -f "$SYSTEMD_DIR/lpanel-agent.service" ]] || die "the LUDOM PANEL agent must be installed to purge hosting accounts"
   fi
 }
 
@@ -629,7 +629,7 @@ for user in users:
                         time.sleep(0.1)
                 credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                 if struct.unpack("3i", credentials)[1] != os.geteuid():
-                    sys.exit("Untrusted Lpanel agent peer")
+                    sys.exit("Untrusted LUDOM PANEL agent peer")
                 connection.sendall(json.dumps(request).encode() + b"\n")
                 with connection.makefile("rb") as response:
                     line = response.readline(65537)
@@ -763,7 +763,7 @@ remove_data() {
   if [[ "$purge" == 1 ]]; then
     if [[ "$purge_config" == 0 ]] && exists "$ETC"; then
       # Retained secrets must stay private after the service GID can be reused.
-      [[ -d "$ETC" && ! -L "$ETC" ]] || die "untrusted Lpanel configuration directory: $ETC"
+      [[ -d "$ETC" && ! -L "$ETC" ]] || die "untrusted LUDOM PANEL configuration directory: $ETC"
       chmod 0700 -- "$ETC"
       sync -- "$ETC"
     fi
@@ -784,7 +784,7 @@ finish_success() {
   if [[ "$purge" == 0 ]] && exists "$CREDENTIALS"; then
     printf 'Installer credentials retained at /root/lpanel-credentials.txt.\n'
   fi
-  printf 'Lpanel uninstalled.\n'
+  printf 'LUDOM PANEL uninstalled.\n'
 }
 
 save_runner() {
@@ -835,7 +835,7 @@ main() {
         fi
         purge="${fields[0]}"
         exec 9>>"$UPDATE_LOCK"
-        flock -n 9 || die "another Lpanel update or uninstall is running"
+        flock -n 9 || die "another LUDOM PANEL update or uninstall is running"
         finish_success
         return
       fi
@@ -882,7 +882,7 @@ main() {
       # Configured mail services require this unit even after the panel is removed.
       if exists "$ETC/mail-recover-on-start.py"; then
         if [[ "$purge_config" == 1 ]]; then
-          die "detach the mail services from Lpanel recovery and remove $ETC/mail-recover-on-start.py before using --purge-config"
+          die "detach the mail services from LUDOM PANEL recovery and remove $ETC/mail-recover-on-start.py before using --purge-config"
         fi
       else
         services+=(lpanel-smtp-policy-recovery.service)
@@ -907,7 +907,7 @@ main() {
       services+=(lpanel-node.service lpanel-node-firewall.service)
       links+=(bin/lpanel-node sbin/lpanel-node-firewall)
       ;;
-    *) die "unknown Lpanel role: $role" ;;
+    *) die "unknown LUDOM PANEL role: $role" ;;
   esac
   local units=("${timers[@]}" "${services[@]}" "${terminal_units[@]}" "${unit_templates[@]}"
     "${agent_unit[@]}" "${post_nginx_services[@]}" "${firewall_unit[@]}")
@@ -937,7 +937,7 @@ main() {
   fi
   if [[ "$resume" == 0 && ( "$purge" == 1 || "$purge_config" == 1 ) ]]; then
     [[ "$domain" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || die "no valid panel domain configured"
-    if [[ "$purge" == 1 ]]; then printf 'Purge permanently deletes local Lpanel data and managed hosting accounts.\n' >&2; fi
+    if [[ "$purge" == 1 ]]; then printf 'Purge permanently deletes local LUDOM PANEL data and managed hosting accounts.\n' >&2; fi
     if [[ "$purge_config" == 1 ]]; then printf 'Purge-config permanently deletes /etc/lpanel, including credentials.\n' >&2; fi
     printf 'Type %s to continue: ' "$domain" >&2
     IFS= read -r confirmation && [[ "$confirmation" == "$domain" ]] ||
@@ -948,7 +948,7 @@ main() {
   if [[ ! /proc/self/fd/9 -ef "$UPDATE_LOCK" ]]; then
     exec 9>>"$UPDATE_LOCK"
   fi
-  flock -n 9 || die "another Lpanel update or uninstall is running"
+  flock -n 9 || die "another LUDOM PANEL update or uninstall is running"
   if [[ "$resume" == 0 ]]; then
     # Another invocation may have published its journal during preflight.
     [[ "$(read_config)" == "$config" ]] || die "service configuration changed during preflight; re-run uninstall"
@@ -959,7 +959,7 @@ main() {
       check_mounts strict "$STATE"
       rm -rf --one-file-system -- "$STATE"
     fi
-    [[ -f "$PREFIX/current/uninstall.sh" ]] || die "no Lpanel release found"
+    [[ -f "$PREFIX/current/uninstall.sh" ]] || die "no LUDOM PANEL release found"
     save_runner
   fi
   if [[ ! "$self" -ef "$STATE/uninstall.sh" ]]; then

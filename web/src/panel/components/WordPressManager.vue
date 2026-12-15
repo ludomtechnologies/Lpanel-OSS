@@ -119,7 +119,7 @@ function copy() {
             <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
               <template v-if="destinations.length">
                 <template v-if="copyMode === 'push'">
-                  <p>Lpanel backs up your account, then replaces WordPress on {{ stagingFor }} with this copy. The push uses another database slot and keeps the former live database.</p>
+                  <p>LUDOM PANEL backs up your account, then replaces WordPress on {{ stagingFor }} with this copy. The push uses another database slot and keeps the former live database.</p>
                   <label><input v-model="confirmed" type="checkbox" required> Replace the live WordPress files and database content</label>
                 </template>
                 <label v-else class="field">Destination site
@@ -140,7 +140,7 @@ function copy() {
           <button type="button" :disabled="locked" @click="change({ action: 'disable_native_updates' })">Disable native updates</button>
         </div>
         <label>
-          Lpanel core automatic updates
+          LUDOM PANEL core automatic updates
           <select :value="data.core_auto_updates" :disabled="locked || (data.native_updates !== 'off' && data.core_auto_updates === 'off')" @change="setCoreAutoUpdates">
             <option v-for="mode in coreModes" :key="mode.value" :value="mode.value">{{ mode.label }}</option>
           </select>
@@ -152,7 +152,7 @@ function copy() {
             <thead role="rowgroup">
               <tr role="row">
                 <th scope="col">Name</th><th scope="col">Status</th><th scope="col">Version</th>
-                <th scope="col">Lpanel automatic updates</th>
+                <th scope="col">LUDOM PANEL automatic updates</th>
                 <th scope="col">Actions</th>
               </tr>
             </thead>
@@ -181,7 +181,7 @@ function copy() {
                     <button
                       type="button" :disabled="locked || (!item.scheduled && data.native_updates !== 'off')"
                       @click="change({ action: 'auto_updates', kind: section.kind, slug: item.name, enabled: !item.scheduled })"
-                    >{{ item.scheduled ? 'Disable' : 'Enable' }} Lpanel automatic updates</button>
+                    >{{ item.scheduled ? 'Disable' : 'Enable' }} LUDOM PANEL automatic updates</button>
                   </RowActions>
                 </td>
               </tr>

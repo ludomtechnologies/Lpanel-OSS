@@ -581,7 +581,7 @@ async fn execute(ops: &Operations, due: &Due) -> Result<bool, ResponseError> {
         recipient.filter(|_| !output.stdout.is_empty() || !output.stderr.is_empty())
     {
         let body = format!(
-            "To: {recipient}\nSubject: Lpanel cron output for {}\nContent-Type: text/plain; charset=UTF-8\n\n{}{}",
+            "To: {recipient}\nSubject: LUDOM PANEL cron output for {}\nContent-Type: text/plain; charset=UTF-8\n\n{}{}",
             due.user,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

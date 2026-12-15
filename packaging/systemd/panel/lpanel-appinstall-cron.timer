@@ -1,5 +1,5 @@
 [Unit]
-Description=Run Lpanel quick app schedules every minute
+Description=Run LUDOM PANEL quick app schedules every minute
 
 [Timer]
 OnCalendar=*-*-* *:*:00

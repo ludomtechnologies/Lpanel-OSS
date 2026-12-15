@@ -182,7 +182,7 @@ function keydown(event: globalThis.KeyboardEvent) {
 .trend-cursor .trend-marker { stroke-width: 8; stroke-dasharray: none; }
 .trend-tooltip { display: grid; position: absolute; inset: var(--space-2) auto auto var(--space-2); z-index: 1; gap: var(--space-1);
   max-inline-size: calc(100% - var(--space-4)); padding: var(--space-2); pointer-events: none; border: 1px solid var(--border);
-  border-radius: var(--radius-md); background: var(--surface-raised); box-shadow: var(--shadow-md); font-size: var(--text-xs); }
+  border-radius: var(--radius-surface); background: var(--surface-raised); box-shadow: var(--shadow-overlay); font-size: var(--text-xs); }
 .trend-tooltip.right { inset-inline: auto var(--space-2); }
 .trend-tooltip time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .trend-tooltip span { display: flex; flex-wrap: wrap; gap: 0 var(--space-2); justify-content: space-between; }

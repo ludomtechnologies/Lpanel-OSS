@@ -1,9 +1,9 @@
-# Lpanel plugin system
+# LUDOM PANEL plugin system
 
-This design covers optional, Lpanel-maintained plugins on the panel server. A first
+This design covers optional, plugins maintained by LUDOM PANEL on the panel server. A first
 release would support post-commit events, presentation filters, and declarative
 cards in the admin and client panels. The plugin API is a small, versioned
-contract independent of Lpanel's internal Python, Rust, database, and Vue APIs.
+contract independent of LUDOM PANEL's internal Python, Rust, database, and Vue APIs.
 Plugin execution is disabled by default on new and upgraded panels. An admin
 installs and enables each plugin explicitly. Support for independently published
 plugins would require a separate trust and distribution review.
@@ -17,13 +17,13 @@ fixed operations and paths derived from validated plugin IDs and digests. The
 agent uses built-in worker launch policy with fixed sandbox settings and
 agent-derived artifact paths. Each worker executes one invocation as a dedicated
 unprivileged identity. The browser renders declarations and validated results
-with Lpanel components.
+with LUDOM PANEL components.
 
 Treat a valid signature as evidence of publisher and package integrity. Assume
 the signed module may still be hostile or compromised, its inputs may be chosen
 by a tenant, and its output may target another tenant or the admin browser. A
 panel admin is authorized to manage plugins under these controls. Host root and
-the signed Lpanel release remain part of the trusted computing base. A plugin
+the signed LUDOM PANEL release remain part of the trusted computing base. A plugin
 compromise should be limited to computation and the explicitly shared fields
 for that invocation, plus the plugin's own contribution to the allowed UI slot.
 
@@ -65,7 +65,7 @@ only fields from the result schema of its declared point. The panel applies the
 existing design system, identifies the contributing plugin, and keys cards by
 plugin ID and card ID.
 
-Lpanel renders labels and returned strings as text and restricts status values to
+LUDOM PANEL renders labels and returned strings as text and restricts status values to
 a fixed enum. A declarative-only card supplies fixed values in the same schema.
 The schema accepts only supported display components. Scripts, HTML, CSS,
 iframes, links, and remote assets are outside that schema. Core owns
@@ -96,7 +96,7 @@ followed by a NUL byte, then the exact UTF-8 manifest bytes. The signature file
 supplies a bounded key ID selector that must match the signed key ID. Resolve it
 in a release-bundled map authorizing specific publisher keys for specific plugin
 IDs or namespaces. Plugin keys are separate from release, license, and node
-keys. Trust changes ship through signed Lpanel releases. An unsigned
+keys. Trust changes ship through signed LUDOM PANEL releases. An unsigned
 development release leaves plugin execution disabled. See
 [release signing](RELEASING.md#release-signing-setup).
 

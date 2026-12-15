@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh Lpanel Cloudflare proxy IP ranges
+Description=Refresh LUDOM PANEL Cloudflare proxy IP ranges
 After=network-online.target nginx.service
 Wants=network-online.target
 

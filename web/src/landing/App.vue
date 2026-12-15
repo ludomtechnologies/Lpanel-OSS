@@ -4,6 +4,7 @@ import { computed, onMounted, provide, watchEffect } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 
 import BrandMark from '../shared/components/BrandMark.vue'
+import { DEFAULT_BRAND_NAME } from '../shared/branding'
 import { useTheme } from '../shared/preferences'
 import { useResource } from '../shared/resource'
 import { useLandingApi } from './api'
@@ -15,7 +16,7 @@ const settings = useResource(useLandingApi().site, 'Could not load site settings
 provide(landingSiteKey, settings)
 
 const { data: site, pending, error, refresh } = settings
-const brand = computed(() => site.value?.brand_name.trim() || 'Lpanel Hosting')
+const brand = computed(() => site.value?.brand_name.trim() || DEFAULT_BRAND_NAME)
 const home = computed(() => route.name === 'home')
 const closed = computed(() => site.value?.signups_open === false && ['plan', 'signup'].includes(String(route.name)))
 const contactHref = computed(() => {
@@ -44,9 +45,8 @@ onMounted(() => {
   <div v-if="site?.promo_text" class="promo-bar">{{ site.promo_text }}</div>
   <header class="landing-header">
     <nav class="landing-width landing-nav" aria-label="Main">
-      <RouterLink class="landing-brand" :to="{ name: 'home' }">
-        <img v-if="site?.logo_url" :src="site.logo_url" alt="" width="38" height="38">
-        <BrandMark v-else />
+      <RouterLink class="landing-brand" :to="{ name: 'home' }" :aria-label="brand">
+        <BrandMark :logo="site?.logo_url" :name="brand" />
         <span>{{ brand }}</span>
       </RouterLink>
       <div v-if="home && site" class="landing-nav-links">
@@ -75,9 +75,8 @@ onMounted(() => {
   </main>
   <footer v-if="site" class="landing-footer">
     <div class="landing-width footer-inner">
-      <RouterLink class="landing-brand" :to="{ name: 'home' }">
-        <img v-if="site.logo_url" :src="site.logo_url" alt="" width="38" height="38">
-        <BrandMark v-else />
+      <RouterLink class="landing-brand" :to="{ name: 'home' }" :aria-label="brand">
+        <BrandMark :logo="site.logo_url" :name="brand" />
         <span>{{ brand }}</span>
       </RouterLink>
       <div class="footer-links">

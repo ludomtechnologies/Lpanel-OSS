@@ -12,7 +12,7 @@ import { useAdminApi, type AdminSchema } from '../api'
 const api = useAdminApi()
 const { data, pending, error, refresh } = useResource(
   api.phpVersions,
-  'Could not load PHP versions. Retry or check the Lpanel agent log for details.',
+  'Could not load PHP versions. Retry or check the LUDOM PANEL agent log for details.',
 )
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()

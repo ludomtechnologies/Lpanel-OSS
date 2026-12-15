@@ -1,1 +1,1 @@
-"""Business operations shared by Lpanel entry points."""
+"""Business operations shared by LUDOM PANEL entry points."""

@@ -172,7 +172,7 @@ exec 6<>"$liveness"
 exec 9>>"$LOCK"
 flock -n 9 || { echo "another lpanel-update is running" >&2; exit 1; }
 if [[ -d "$UNINSTALL_STATE" && ! -f "$UNINSTALL_STATE/files.done" ]]; then
-  printf 'Lpanel uninstall is in progress. Re-run sudo bash %s/uninstall.sh to resume.\n' "$UNINSTALL_STATE" >&2
+  printf 'LUDOM PANEL uninstall is in progress. Re-run sudo bash %s/uninstall.sh to resume.\n' "$UNINSTALL_STATE" >&2
   exit 1
 fi
 CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
@@ -439,7 +439,7 @@ elif [[ "$MODE" == auto ]]; then
     exit 0
   fi
 elif [[ $YES -eq 0 && -t 0 ]]; then
-  printf 'Update Lpanel %s -> %s? [y/N]: ' "$CURRENT_VERSION" "$LATEST_VERSION"
+  printf 'Update LUDOM PANEL %s -> %s? [y/N]: ' "$CURRENT_VERSION" "$LATEST_VERSION"
   read -r ans; [[ "$ans" =~ ^[Yy] ]] || { echo "aborted"; exit 0; }
 fi
 

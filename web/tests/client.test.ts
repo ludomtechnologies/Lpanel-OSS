@@ -1068,7 +1068,7 @@ test.each([
     const onChange = select.props.onChange as (event: { target: TestNode }) => void
     onChange({ target: select })
   } else if (change.action === 'auto_updates') {
-    root.button(`${change.enabled ? 'Enable' : 'Disable'} Lpanel automatic updates`).click()
+    root.button(`${change.enabled ? 'Enable' : 'Disable'} LUDOM PANEL automatic updates`).click()
   } else if (change.action === 'disable_native_updates') {
     root.button('Disable native updates').click()
   } else {

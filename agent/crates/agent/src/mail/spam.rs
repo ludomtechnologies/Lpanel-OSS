@@ -305,7 +305,7 @@ async fn require_startup_recovery(
 ) -> Result<(), ResponseError> {
     if read_file(&ops.fs, RECOVERY_HOOK, 8192).as_deref().ok() != Some(RECOVERY_PROGRAM) {
         return Err(conflict(
-            "install the current Lpanel mail recovery hook first",
+            "install the current LUDOM PANEL mail recovery hook first",
         ));
     }
     let postfix = postfix_unit(ops, deadline).await?;

@@ -1,5 +1,5 @@
 [Unit]
-Description=Check Lpanel hosted-site certificates daily
+Description=Check LUDOM PANEL hosted-site certificates daily
 
 [Timer]
 OnCalendar=daily

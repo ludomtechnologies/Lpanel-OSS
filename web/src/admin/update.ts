@@ -28,11 +28,11 @@ export function updateProgress(loadUpdates: ReturnType<typeof createAdminApi>['u
       const finishedAt = manual.checked_at
       switch (manual.state) {
         case 'updated':
-          return { status: 'ok', startedAt, finishedAt, reload: true, summary: `Updated to Lpanel ${manual.current}.` }
+          return { status: 'ok', startedAt, finishedAt, reload: true, summary: `Updated to LUDOM PANEL ${manual.current}.` }
         case 'up_to_date':
           return { status: 'ok', startedAt, finishedAt, summary: 'You are running the latest release.' }
         case 'rolled_back':
-          return { status: 'failed', startedAt, finishedAt, failure: `Update rolled back to Lpanel ${manual.current}.` }
+          return { status: 'failed', startedAt, finishedAt, failure: `Update rolled back to LUDOM PANEL ${manual.current}.` }
         case 'rollback_failed':
           return { status: 'failed', startedAt, finishedAt, failure: 'Rollback failed. The restored release could not be verified.' }
         case 'blocked':

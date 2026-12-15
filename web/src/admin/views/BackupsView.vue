@@ -252,7 +252,7 @@ function removeTarget() {
                 <li>Enable the Drive API in your Google Cloud project. Create a web OAuth client and register the HTTPS URL for <code>developers.google.com/oauthplayground</code> as an authorized redirect URI.</li>
                 <li>For an external OAuth app, set its publishing status to In production before obtaining the refresh token. Tokens issued for Drive access while the app is in Testing expire after seven days. If you already created a Testing token, obtain a new one after publishing.</li>
                 <li>In the OAuth Playground settings, select offline access and use your own OAuth credentials. Under Drive API v3, authorize the scope ending in <code>drive.file</code> and exchange the authorization code for a refresh token.</li>
-                <li>In the Playground, send a POST request over HTTPS to <code>www.googleapis.com/drive/v3/files</code> with a JSON body of <code>{"name":"Lpanel backups","mimeType":"application/vnd.google-apps.folder"}</code>. Use the returned <code>id</code> as the Drive folder ID.</li>
+                <li>In the Playground, send a POST request over HTTPS to <code>www.googleapis.com/drive/v3/files</code> with a JSON body of <code>{"name":"LUDOM PANEL backups","mimeType":"application/vnd.google-apps.folder"}</code>. Use the returned <code>id</code> as the Drive folder ID.</li>
               </ol>
             </details>
             <p v-if="kind === 'ftp' || kind === 'ftps' || kind === 'drive'">Remote cleanup follows local retention and keeps the last verified recovery point for active accounts. Cleanup pauses when this destination is disabled or replaced.</p>

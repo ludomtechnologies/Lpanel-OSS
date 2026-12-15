@@ -38,7 +38,7 @@ const runs = computed(() => {
 
 <style scoped>
 .status-reading { display: grid; grid-template-rows: auto auto 1fr 2rem; align-items: start; gap: var(--space-1);
-  padding: var(--space-3); min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--subtle); }
+  padding: var(--space-3); min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-surface); background: var(--subtle); }
 .status-reading h3 { font-size: var(--text-sm); }
 .status-reading strong { font-size: 1.25rem; font-variant-numeric: tabular-nums; line-height: 1.2; }
 .status-reading small { color: var(--muted); font-size: var(--text-xs); }

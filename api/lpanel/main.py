@@ -287,7 +287,7 @@ def create_app(
                     return_exceptions=True,
                 )
 
-    app = FastAPI(title="Lpanel", lifespan=lifespan)
+    app = FastAPI(title="LUDOM PANEL", lifespan=lifespan)
     app.state.settings = settings
     app.state.agent = agent
     app.state.db = engine

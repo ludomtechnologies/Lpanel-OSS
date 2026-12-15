@@ -255,7 +255,7 @@ EOF
 }
 
 panel_csp() {
-  printf '%s' "default-src 'none'; script-src 'self'; style-src 'self'${1:-}; img-src 'self' data:; font-src 'self'; connect-src 'self'${2:-}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+  printf '%s' "default-src 'none'; script-src 'self'; style-src 'self'${1:-}; img-src 'self' data:; font-src 'self'; connect-src 'self'${2:-}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; manifest-src 'self'"
 }
 
 proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY_SETTINGS]
@@ -1086,7 +1086,7 @@ lock_system_config() {
   fi
   local uninstall="${UNINSTALL_STATE:-/var/lib/lpanel-uninstall}"
   if [[ "${1:-}" != uninstall && -d "$uninstall" && ! -f "$uninstall/files.done" ]]; then
-    die "Lpanel uninstall is in progress; re-run $uninstall/uninstall.sh to resume"
+    die "LUDOM PANEL uninstall is in progress; re-run $uninstall/uninstall.sh to resume"
   fi
   recover_nginx_render
 }
@@ -2241,7 +2241,7 @@ def migrate(profile, directory):
         exact = f"{key} = {hook}".encode()
         matches = [index for index, line in enumerate(lines) if line.rstrip(b"\r\n") == exact]
         if len(matches) != 1:
-            raise ValueError("could not identify a unique exact Lpanel deploy hook line")
+            raise ValueError("could not identify a unique exact LUDOM PANEL deploy hook line")
         del lines[matches[0]]
         del params[key]
     temp = Path(tempfile.mkdtemp(prefix=".lpanel-hook-", dir=renewal))

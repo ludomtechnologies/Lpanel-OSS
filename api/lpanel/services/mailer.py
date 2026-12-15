@@ -25,9 +25,9 @@ from sqlalchemy import ColumnElement, Engine, and_, case, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from lpanel.config import Settings
+from lpanel.config import DEFAULT_BRAND_NAME, Settings
 from lpanel.db import write_transaction
-from lpanel.models import AccountInvitation, OutboxEmail
+from lpanel.models import AccountInvitation, OutboxEmail, Setting
 from lpanel.services.auth import email_token_for_delivery, token_hash, utcnow
 
 MAX_ATTEMPTS = 5
@@ -48,16 +48,16 @@ templates = Environment(
     keep_trailing_newline=True,
 )
 SUBJECTS = {
-    "verify_email": "Verify your Lpanel email address",
-    "password_reset": "Reset your Lpanel password",
-    "order_received": "Your Lpanel order was received",
-    "order_approved": "Your Lpanel order was approved",
-    "order_rejected": "Your Lpanel order was rejected",
-    "hosting_quota_reached": "Lpanel hosting quota reached",
-    "disk_quota_exceeded": "Lpanel account over disk quota",
-    "disk_quota_recovered": "Lpanel account back within disk quota",
-    "guard_findings": "Lpanel Guard found files that need review",
-    "monitoring_threshold": "Lpanel server resource alert",
+    "verify_email": "Verify your {brand} email address",
+    "password_reset": "Reset your {brand} password",
+    "order_received": "Your {brand} order was received",
+    "order_approved": "Your {brand} order was approved",
+    "order_rejected": "Your {brand} order was rejected",
+    "hosting_quota_reached": "{brand} hosting quota reached",
+    "disk_quota_exceeded": "{brand} account over disk quota",
+    "disk_quota_recovered": "{brand} account back within disk quota",
+    "guard_findings": "{brand} Guard found files that need review",
+    "monitoring_threshold": "{brand} server resource alert",
 }
 AUTH_PATHS = {"verify_email": "verify-email", "password_reset": "reset-password"}
 SIGNUP_QUEUE_LIMIT = 100
@@ -244,14 +244,23 @@ def _auth_url(settings: Settings, context: dict[str, object], path: str) -> str:
     return f"{origin}/{path}#{fragment_key}={token}"
 
 
-def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMessage:
+def _render(
+    settings: Settings,
+    email: OutboxEmail,
+    sender: Address,
+    *,
+    brand: str | None = None,
+) -> EmailMessage:
     """Render a queued message using the data needed by its template."""
     subject = SUBJECTS.get(email.template)
     if subject is None:
         raise MailError("Unknown email template.")
     if not isinstance(email.context, dict):
         raise MailError("Email template context is invalid.")
-    context = {"name": "", **email.context}
+    brand = (settings.brand_name if brand is None else brand).strip()
+    if not brand.isprintable():
+        brand = DEFAULT_BRAND_NAME
+    context = {"name": "", **email.context, "brand": brand}
     path = AUTH_PATHS.get(email.template)
     if email.template == "verify_email" and context.get("confirm_order") is True:
         path = "confirm-order"
@@ -264,7 +273,7 @@ def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMes
     try:
         text = templates.get_template(f"{email.template}.txt").render(context)
         html = templates.get_template(f"{email.template}.html").render(context)
-        message = _message(sender, email.to, subject, text)
+        message = _message(sender, email.to, subject.format(brand=brand), text)
         message.add_alternative(html, subtype="html")
     except (TemplateError, UnicodeError):
         raise MailError("Email template could not be rendered.") from None
@@ -292,7 +301,10 @@ def send_test(settings: Settings, to: str) -> None:
     """Send a diagnostic message and report whether the relay accepted it."""
     host, sender = validate_relay(settings)
     message = _message(
-        sender, to, "Lpanel test email", "This is a test of the Lpanel SMTP relay."
+        sender,
+        to,
+        "LUDOM PANEL test email",
+        "This is a test of the LUDOM PANEL SMTP relay.",
     )
     _send(host, settings.smtp_port, message)
 
@@ -371,10 +383,14 @@ def _save_outcome(
 
 
 def _deliver(
-    settings: Settings, host: str, sender: Address, email: OutboxEmail
+    settings: Settings,
+    host: str,
+    sender: Address,
+    email: OutboxEmail,
+    brand: str | None,
 ) -> tuple[str | None, bool]:
     try:
-        _send(host, settings.smtp_port, _render(settings, email, sender))
+        _send(host, settings.smtp_port, _render(settings, email, sender, brand=brand))
     except MailError as exc:
         return str(exc), isinstance(exc, SMTPDeliveryError)
     except Exception as exc:  # noqa: BLE001 - Unexpected row errors are retryable.
@@ -451,6 +467,8 @@ def _process_due(
             if email.attempts >= MAX_ATTEMPTS:
                 _record_failure(email, "Email attempt limit reached.", retry=False)
                 return True
+            stored_brand = db.get(Setting, "brand_name")
+            brand = stored_brand.value if stored_brand is not None else None
             email.status = "sending"
             email.attempts += 1
             email.next_attempt_at = None
@@ -458,7 +476,9 @@ def _process_due(
         # The claim is committed. Revocation can proceed during SMTP, and a
         # revoked token will fail at redemption even if the relay accepts it.
         db.expunge(email)
-        error, retry = _deliver(settings, host, sender, email)
+        error, retry = _deliver(
+            settings, host, sender, email, brand if isinstance(brand, str) else None
+        )
         _save_outcome(db, email_id, email.attempts, error, retry=retry)
         return True
 

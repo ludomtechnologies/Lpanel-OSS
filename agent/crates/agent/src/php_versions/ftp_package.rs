@@ -117,7 +117,7 @@ pub(crate) async fn install(ops: &Operations, deadline: Instant) -> Result<(), R
     }
     if masked(&host, deadline).await? {
         return Err(conflict(
-            "The distribution FTP service is already masked outside Lpanel.",
+            "The distribution FTP service is already masked outside LUDOM PANEL.",
         ));
     }
     let platform = distribution(host.fs)

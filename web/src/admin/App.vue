@@ -66,7 +66,7 @@ onScopeDispose(() => globalThis.clearInterval(poll))
 
 <template>
   <div class="admin">
-    <AppShell title="Lpanel Admin" :groups="navGroups" :actions="actions" :extra-commands="settingsCommands" :load-update="loadUpdate">
+    <AppShell title="LUDOM PANEL Admin" :groups="navGroups" :actions="actions" :extra-commands="settingsCommands" :load-update="loadUpdate">
       <template #terminal-actions="{ entry }">
         <button v-if="entry.snapshot?.reload" type="button" @click="reloadPanel">Reload panel</button>
       </template>

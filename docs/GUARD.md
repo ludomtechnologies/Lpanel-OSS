@@ -1,4 +1,4 @@
-# Lpanel Guard
+# LUDOM PANEL Guard
 
 Guard scans local hosting account homes. Admins can set the daily schedule,
 auto-quarantine severities and retention period. Daily scans, high-severity

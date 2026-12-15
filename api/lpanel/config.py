@@ -4,7 +4,7 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_BRAND_NAME = "Lpanel Hosting"
+DEFAULT_BRAND_NAME = "LUDOM PANEL"
 
 
 class Settings(BaseSettings):

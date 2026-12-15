@@ -40,7 +40,7 @@ pub(crate) fn parse_config(config: &str, adopt: bool) -> Result<RelayConfig, Res
         let marker = line.trim_end();
         if let Some(name) = marker.strip_prefix("# BEGIN LPANEL ") {
             if block.replace(name).is_some() || (marker == BEGIN && relay_seen) {
-                return Err(conflict("Invalid Lpanel block in Postfix main.cf."));
+                return Err(conflict("Invalid LUDOM PANEL block in Postfix main.cf."));
             }
             relay_seen |= marker == BEGIN;
             skip_continuation = false;
@@ -295,7 +295,7 @@ async fn test_delivery(
         .filter(|value| validate::relay_address(value));
     let from = sender.as_deref().unwrap_or("postmaster");
     let message = format!(
-        "From: {from}\nTo: {to}\nMessage-ID: <{message_id}>\nSubject: Lpanel email delivery test\n\nThis is a test message from Lpanel.\n"
+        "From: {from}\nTo: {to}\nMessage-ID: <{message_id}>\nSubject: LUDOM PANEL email delivery test\n\nThis is a test message from LUDOM PANEL.\n"
     );
     let mut command = Command::new("/usr/sbin/sendmail", Duration::from_secs(5))
         .clear_environment()

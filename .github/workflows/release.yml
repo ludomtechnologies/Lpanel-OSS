@@ -141,7 +141,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          flags=(--title "Lpanel ${GITHUB_REF_NAME}" --generate-notes --verify-tag)
+          flags=(--title "LUDOM PANEL ${GITHUB_REF_NAME}" --generate-notes --verify-tag)
           # An annotated tag whose message contains [manual-update] is never auto-applied by servers.
           git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           tagmsg="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}")"

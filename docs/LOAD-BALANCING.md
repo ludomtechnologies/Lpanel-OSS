@@ -1,6 +1,6 @@
 # Load balancing
 
-Lpanel can spread a site's traffic over several servers. This works for **PHP sites** hosted on the main server (WordPress, Laravel, Joomla, any PHP) and for **Node.js apps**. It is opt-in per site or app. Single-server sites are unaffected.
+LUDOM PANEL can spread a site's traffic over several servers. This works for **PHP sites** hosted on the main server (WordPress, Laravel, Joomla, any PHP) and for **Node.js apps**. It is opt-in per site or app. Single-server sites are unaffected.
 
 Status: the installer side exists (`install.sh` → Additional server → types `web`, `app`, `lb`). The rest is milestone MLB (LB1–LB9) in `PLAN.md`.
 

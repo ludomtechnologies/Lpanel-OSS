@@ -1310,7 +1310,7 @@ impl ScopedCommand<'_> {
             "--collect".to_owned(),
             "--no-ask-password".to_owned(),
             format!("--unit={unit}"),
-            "--description=Lpanel hosting command".to_owned(),
+            "--description=LUDOM PANEL hosting command".to_owned(),
             format!("--property=MemoryMax={}M", self.memory),
             format!("--property=RuntimeMaxSec={}s", self.seconds),
             "--property=TasksMax=64".to_owned(),

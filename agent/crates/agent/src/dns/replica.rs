@@ -309,7 +309,7 @@ async fn verify_expiry_supervision(runner: &dyn CommandRunner) -> Result<(), Res
     {
         return Err(ResponseError::new(
             ErrorCode::CommandFailed,
-            "PowerDNS is missing its Lpanel serving lease drop-in",
+            "PowerDNS is missing its LUDOM PANEL serving lease drop-in",
         ));
     }
     let timer =

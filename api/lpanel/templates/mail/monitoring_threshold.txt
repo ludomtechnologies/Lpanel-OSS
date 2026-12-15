@@ -1,4 +1,4 @@
-Lpanel recorded a resource threshold change on {{ server }}.
+{{ brand }} recorded a resource threshold change on {{ server }}.
 
 {% for change in changes %}
 {{ change }}

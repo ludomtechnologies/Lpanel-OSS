@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel quick app scheduled jobs
+Description=LUDOM PANEL quick app scheduled jobs
 After=lpanel-agent.service
 ConditionPathExists=/opt/lpanel/current/packaging/systemd/panel/lpanel-appinstall-cron.service
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel phpMyAdmin sign-on exchange
+Description=LUDOM PANEL phpMyAdmin sign-on exchange
 
 [Socket]
 ListenStream=/run/lpanel-pma/exchange.sock

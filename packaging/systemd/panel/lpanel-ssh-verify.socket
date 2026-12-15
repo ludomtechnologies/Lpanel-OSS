@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel root-only jailed SSH verification listener
+Description=LUDOM PANEL root-only jailed SSH verification listener
 
 [Socket]
 ListenStream=/run/lpanel-ssh-verify/connection

@@ -1,6 +1,6 @@
 # PostgreSQL
 
-Enable PostgreSQL from **Admin → Databases**. Lpanel creates a dedicated Debian
+Enable PostgreSQL from **Admin → Databases**. LUDOM PANEL creates a dedicated Debian
 or Ubuntu cluster named `lpanel`. Applications connect over the Unix socket in
 `/run/postgresql` on port `55432`. The cluster listens only on the local socket.
 Use the database name and SCRAM credentials shown in the client panel.
@@ -31,7 +31,7 @@ finishes removing the journal. [Debian cluster startup controls](https://manpage
   PostgreSQL lets object owners name other roles in object grants and policies.
   Those grants do not let the other roles connect. Deletion disables the target
   logins, terminates their sessions, and runs `DROP OWNED` in managed databases
-  with dependencies before dropping the roles. Lpanel preserves the target
+  with dependencies before dropping the roles. LUDOM PANEL preserves the target
   database contents through dependency cleanup and drops databases after the
   roles are gone. [PostgreSQL DROP OWNED](https://www.postgresql.org/docs/current/sql-drop-owned.html)
 - The cluster provides 128 connections. The agent budgets 124 for tenant login

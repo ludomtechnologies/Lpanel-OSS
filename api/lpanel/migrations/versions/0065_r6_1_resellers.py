@@ -9,7 +9,7 @@ down_revision = "0064"
 
 def _require_batch_connection() -> None:
     if op.get_bind().exec_driver_sql("PRAGMA foreign_keys").scalar():
-        raise RuntimeError("Use the Lpanel migration connection to rebuild users.")
+        raise RuntimeError("Use the LUDOM PANEL migration connection to rebuild users.")
 
 
 def upgrade() -> None:

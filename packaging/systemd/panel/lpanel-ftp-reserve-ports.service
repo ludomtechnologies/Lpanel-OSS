@@ -1,5 +1,5 @@
 [Unit]
-Description=Exclude Lpanel FTPS ports from automatic local port allocation
+Description=Exclude LUDOM PANEL FTPS ports from automatic local port allocation
 DefaultDependencies=no
 RequiresMountsFor=/opt/lpanel
 After=systemd-sysctl.service

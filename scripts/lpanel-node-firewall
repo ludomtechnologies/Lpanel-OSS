@@ -18,7 +18,7 @@ die() { printf '[lpanel-node-firewall] ERROR: %s\n' "$*" >&2; exit 1; }
 
 # shellcheck disable=SC1091
 . "$ETC/lpanel.conf"
-[[ "${LPANEL_ROLE:-}" == node ]] || die "this server is not an Lpanel node"
+[[ "${LPANEL_ROLE:-}" == node ]] || die "this server is not a LUDOM PANEL node"
 
 valid_ipv4() {
   local IFS=. o; local -a p

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lpanel installer — installs either the PANEL server or a NODE app server.
+# LUDOM PANEL installer — installs either the PANEL server or a NODE app server.
 #
 #   curl -fsSL https://github.com/ludomtechnologies/Lpanel-OSS/releases/latest/download/install.sh -o install.sh
 #   sudo bash install.sh                      # asks which role to install
@@ -10,7 +10,7 @@
 #        --mail-host mail.example.com --landing-domain example.com \
 #        [--web-stack fpm|ols] [--mysql-provider mariadb|percona] [--admin-email you@example.com] [--channel stable] [--yes]
 #
-# AUTHOR install (only the Lpanel author): panel + the account/licensing portal on this server.
+# AUTHOR install (only the LUDOM PANEL author): panel + the account/licensing portal on this server.
 #   LPANEL_ACCOUNT_GITHUB_TOKEN=github_pat_xxx sudo -E bash install.sh --with-account-portal \
 #        --signing-key /root/lpanel-signing.key [--account-domain account.example.com] [--author-email you@example.com]
 #
@@ -59,7 +59,7 @@ trap 'die "installer failed at line $LINENO (see $LOG/install.log)"' ERR
 
 usage() {
   cat <<EOF
-Lpanel installer
+LUDOM PANEL installer
 
   --role panel|node         What to install (asked if not given)
 
@@ -87,12 +87,12 @@ Panel server options:
   --cloudflare-token TOKEN  Cloudflare DNS API token (or env LPANEL_CLOUDFLARE_TOKEN).
                             Optional hidden prompt when a domain is proxied; used for DNS-01 SSL.
 
-Author install (Lpanel author only; also installs the account/licensing portal):
+Author install (LUDOM PANEL author only; also installs the account/licensing portal):
   --with-account-portal     Install the account portal on this server and give this panel
                             a lifetime author license from it (no license key needed)
   --account-domain DOMAIN   Account portal domain (e.g. account.example.com)
   --signing-key FILE        Ed25519 license signing key (PEM). Its public key must already be
-                            in packaging/license-keys/ of the Lpanel release being installed
+                            in packaging/license-keys/ of the LUDOM PANEL release being installed
   --author-email EMAIL      Legacy portal author email (also the default admin email)
   --account-repo OWNER/NAME Private account portal repo (default: ludomtechnologies/Lpanel-Account)
   (GitHub token: env LPANEL_ACCOUNT_GITHUB_TOKEN, read-only access to that repo; asked if unset)
@@ -431,7 +431,7 @@ preflight() {
   command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die "systemd is required"
 
   if [[ -e "$PREFIX/current" ]]; then
-    die "Lpanel is already installed. Use 'lpanel-update' to update, or 'lpanel-update --check' to see available versions."
+    die "LUDOM PANEL is already installed. Use 'lpanel-update' to update, or 'lpanel-update --check' to see available versions."
   fi
 
   if [[ $FORCE -eq 0 ]]; then
@@ -445,7 +445,7 @@ preflight() {
     [[ -d /usr/local/CyberCP ]]    && conflicts+=("CyberPanel")
     [[ -d /usr/local/psa ]]        && conflicts+=("Plesk")
     if [[ ${#conflicts[@]} -gt 0 ]]; then
-      die "this server already has: ${conflicts[*]}. Lpanel needs a fresh server (use --force to override at your own risk)."
+      die "this server already has: ${conflicts[*]}. LUDOM PANEL needs a fresh server (use --force to override at your own risk)."
     fi
     if ss -Htlnp 2>/dev/null | awk '{print $4}' | grep -Eq '(^|:)(80|443)$'; then
       if ! ss -Htlnp 2>/dev/null | grep -E ':(80|443)\s' | grep -q nginx; then
@@ -481,7 +481,7 @@ ask_questions() {
 
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     if [[ -z "$AUTHOR_EMAIL" ]]; then
-      prompt_value AUTHOR_EMAIL "Your email" "Lpanel admin email and legacy portal author email" \
+      prompt_value AUTHOR_EMAIL "Your email" "LUDOM PANEL admin email and legacy portal author email" \
         "" valid_email_input "Enter a valid email address"
     fi
     valid_email "$AUTHOR_EMAIL" || die "invalid author email (from --author-email or --admin-email)"
@@ -560,7 +560,7 @@ ask_questions() {
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     if [[ -z "$ACCOUNT_DOMAIN" ]]; then
       prompt_domain ACCOUNT_DOMAIN "Account Portal Domain" \
-        "Where your Lpanel customers manage licenses (e.g. account.domain.com)" \
+        "Where your LUDOM PANEL customers manage licenses (e.g. account.domain.com)" \
         "${base:+account.$base}"
     fi
     ACCOUNT_DOMAIN="$(lower "$ACCOUNT_DOMAIN")"
@@ -838,7 +838,7 @@ print_summary_and_confirm() {
   printf '\n'
   if [[ $ASSUME_YES -eq 0 ]]; then
     have_tty || die "no terminal for confirmation; pass --yes"
-    confirm "Install Lpanel with these settings?" || die "aborted"
+    confirm "Install LUDOM PANEL with these settings?" || die "aborted"
   fi
 }
 
@@ -945,7 +945,7 @@ validate_percona_config() {
     $1 == "!includedir" && ($2 == directory || $2 == directory "/") { included = 1 }
     END { exit !included }
   ' /etc/mysql/my.cnf ||
-    die "Percona my.cnf does not include the Lpanel drop-in directory"
+    die "Percona my.cnf does not include the LUDOM PANEL drop-in directory"
   # Use the same option file and arguments for the checks and the service.
   # Exclude ambient MYSQLD_OPTS, home option files and persisted overrides.
   local args=(--defaults-file=/etc/mysql/my.cnf --defaults-group-suffix=
@@ -1402,7 +1402,7 @@ os.execvp(sys.argv[1], sys.argv[1:])
 install_database_packages() (
   # Serialize the provider check and package transaction with other installs.
   exec 9>>/run/lpanel-update.lock
-  flock -n 9 || die "another Lpanel installation or update is running"
+  flock -n 9 || die "another LUDOM PANEL installation or update is running"
   check_mysql_provider
   if [[ "$MYSQL_PROVIDER" == percona ]]; then
     install_percona
@@ -1481,11 +1481,11 @@ install_openlitespeed() {
   apt-get update -qq
   apt-get install -y -qq openlitespeed lsphp83 lsphp83-common lsphp83-mysql >>"$LOG/install.log" 2>&1 \
     || die "OpenLiteSpeed packages failed to install (see $LOG/install.log)"
-  # Lpanel writes OpenLiteSpeed's config itself (listening on 127.0.0.1 behind nginx). Keep it stopped
+  # LUDOM PANEL writes OpenLiteSpeed's config itself (listening on 127.0.0.1 behind nginx). Keep it stopped
   # until then so its stock listeners (8088 example site, 7080 WebAdmin) are never exposed.
   systemctl disable --now lshttpd >/dev/null 2>&1 || true
   systemctl disable --now lsws >/dev/null 2>&1 || true
-  ok "OpenLiteSpeed installed (Lpanel configures it on first start)"
+  ok "OpenLiteSpeed installed (LUDOM PANEL configures it on first start)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1506,7 +1506,7 @@ check_account_repo_access() {
   ok "GitHub token can read $ACCOUNT_REPO"
 }
 
-# The panel trusts only license-signing keys shipped in the Lpanel release
+# The panel trusts only license-signing keys shipped in the LUDOM PANEL release
 # (packaging/license-keys/*.pem). Check the author's key before provisioning the portal.
 check_signing_key_trusted() {
   local mine listing url pem
@@ -1531,7 +1531,7 @@ check_signing_key_trusted() {
       fi
     done < <(jq -r '.[]? | select(.name | endswith(".pem")) | .download_url' <<<"$listing" 2>/dev/null)
   fi
-  die "Lpanel $REL_TAG does not trust this signing key. Add its public key to packaging/license-keys/ in $REPO
+  die "LUDOM PANEL $REL_TAG does not trust this signing key. Add its public key to packaging/license-keys/ in $REPO
        (openssl pkey -in $SIGNING_KEY_FILE -pubout), tag a new release, then run the installer again."
 }
 
@@ -1662,7 +1662,7 @@ setup_base() {
 
   umask 027
   cat >"$ETC/lpanel.conf" <<EOF
-# Lpanel configuration — read by the installer, updater and systemd units.
+# LUDOM PANEL configuration — read by the installer, updater and systemd units.
 LPANEL_PANEL_DOMAIN="$PANEL_DOMAIN"
 LPANEL_ADMIN_DOMAIN="$ADMIN_DOMAIN"
 LPANEL_ACCOUNT_PORTAL_DOMAIN="$ACCOUNT_DOMAIN"
@@ -1870,7 +1870,7 @@ setup_postfix() {
   install -d -m 0700 /var/lib/lpanel-agent /var/lib/lpanel-agent/transactions
   "$driver" install-postfix || die "could not configure Postfix (including authorized_mailq_users = root)"
   systemctl enable postfix >/dev/null 2>&1
-  ok "Postfix ready (full mailboxes come in a later Lpanel release)"
+  ok "Postfix ready (full mailboxes come in a later LUDOM PANEL release)"
 }
 
 setup_nginx_base() {
@@ -1950,7 +1950,7 @@ resolve_release() {
     return
   fi
 
-  info "Looking up the Lpanel release on github.com/$REPO"
+  info "Looking up the LUDOM PANEL release on github.com/$REPO"
   if [[ -n "$WANT_VERSION" ]]; then
     json=$(gh_api "releases/tags/v$WANT_VERSION") || die "release v$WANT_VERSION not found in $REPO"
   elif [[ "$CHANNEL" == "beta" ]]; then
@@ -1982,13 +1982,13 @@ cleanup_release() {
 download_and_verify() {
   if [[ -n "$LOCAL_RELEASE" ]]; then
     WORK=$(mktemp -d /tmp/lpanel-install.XXXXXX)
-    info "Staging local Lpanel $REL_VERSION ($ARCH)"
+    info "Staging local LUDOM PANEL $REL_VERSION ($ARCH)"
     cp -- "$LOCAL_RELEASE" "$WORK/$REL_ASSET"
     cp -- "$LOCAL_RELEASE_DIR/SHA256SUMS" "$WORK/SHA256SUMS"
   else
     install -d -m 0755 /var/cache/lpanel
     WORK=$(mktemp -d /var/cache/lpanel/install.XXXXXX)
-    info "Downloading Lpanel $REL_VERSION ($ARCH)"
+    info "Downloading LUDOM PANEL $REL_VERSION ($ARCH)"
     curl -fsSL --retry 3 -o "$WORK/$REL_ASSET" "$REL_TARBALL_URL"
     curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$REL_SUMS_URL"
   fi
@@ -2159,7 +2159,7 @@ create_admin() {
   fi
   umask 077
   cat >/root/lpanel-credentials.txt <<EOF
-Lpanel admin login
+LUDOM PANEL admin login
   URL:      https://$ADMIN_DOMAIN/
   Username: $ADMIN_USER
   Password: $ADMIN_PASS
@@ -2182,7 +2182,7 @@ print_done() {
   local v; v=$(cat "$PREFIX/current/VERSION")
   cat <<EOF
 
-${C_GREEN}${C_BOLD}Lpanel $v is installed.${C_RESET}
+${C_GREEN}${C_BOLD}LUDOM PANEL $v is installed.${C_RESET}
 
   Admin panel    https://$ADMIN_DOMAIN/
   Client panel   https://$PANEL_DOMAIN/
@@ -2265,7 +2265,7 @@ panel_main() {
   setup_nginx_base
   install_panel_license
 
-  info "Activating Lpanel $REL_VERSION"
+  info "Activating LUDOM PANEL $REL_VERSION"
   if ! activate_release 2>&1 | tee -a "$LOG/install.log"; then
     die "activation failed (see $LOG/install.log)"
   fi
@@ -2391,7 +2391,7 @@ node_ask_questions() {
   fi
 
   if [[ -z "$PANEL_URL" ]]; then
-    prompt_value PANEL_URL "Panel URL" "The address of your Lpanel panel (e.g. https://panel.domain.com)" "" \
+    prompt_value PANEL_URL "Panel URL" "The address of your LUDOM PANEL panel (e.g. https://panel.domain.com)" "" \
       valid_panel_url "Enter the panel's https:// address, e.g. https://panel.domain.com"
   fi
   PANEL_URL="$(normalize_panel_url "$PANEL_URL")" || die "invalid panel URL (must be https://<domain>)"
@@ -2546,8 +2546,8 @@ node_check_panel() {
   done
   PANEL_VERSION="$(jq -r '.version // empty' <<<"$body" 2>/dev/null || true)"
   [[ "$PANEL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
-    || die "$PANEL_URL did not answer like an Lpanel panel (got: ${body:0:120})"
-  ok "panel reachable (Lpanel $PANEL_VERSION)${PANEL_IP:+ via private IP $PANEL_IP}"
+    || die "$PANEL_URL did not answer like a LUDOM PANEL panel (got: ${body:0:120})"
+  ok "panel reachable (LUDOM PANEL $PANEL_VERSION)${PANEL_IP:+ via private IP $PANEL_IP}"
   # A node always runs the same version as its panel.
   [[ -n "$WANT_VERSION" ]] || WANT_VERSION="$PANEL_VERSION"
 }
@@ -2555,7 +2555,7 @@ node_check_panel() {
 node_summary_and_confirm() {
   printf '\n%sSummary%s\n' "$C_BOLD" "$C_RESET"
   printf '  Role                 additional server: %s\n' "$(type_labels)"
-  printf '  Panel                %s%s (Lpanel %s)\n' "$PANEL_URL" "${PANEL_IP:+ via $PANEL_IP}" "$PANEL_VERSION"
+  printf '  Panel                %s%s (LUDOM PANEL %s)\n' "$PANEL_URL" "${PANEL_IP:+ via $PANEL_IP}" "$PANEL_VERSION"
   printf '  Server name          %s\n' "$NODE_NAME"
   printf '  Panel connects to    %s:%s  (%s network, mutual TLS)\n' "$NODE_ADDRESS" "$NODE_AGENT_PORT" "$NODE_NETWORK"
   if [[ "$NODE_BIND_ADDRESS" != "$NODE_ADDRESS" ]]; then
@@ -2570,7 +2570,7 @@ node_summary_and_confirm() {
   printf '  Firewall             port %s and %s accept connections from the panel only\n\n' "$NODE_AGENT_PORT" "$NODE_PROXY_PORT"
   if [[ $ASSUME_YES -eq 0 ]]; then
     have_tty || die "no terminal for confirmation; pass --yes"
-    confirm "Install the Lpanel server agent and link this server to the panel?" || die "aborted"
+    confirm "Install the LUDOM PANEL server agent and link this server to the panel?" || die "aborted"
   fi
 }
 
@@ -2722,7 +2722,7 @@ node_join() {
 node_write_config() (
   umask 027
   cat >"$NODE_INSTALL_DIR/lpanel.conf" <<EOF
-# Lpanel NODE configuration — read by the node agent, updater and systemd units.
+# LUDOM PANEL NODE configuration — read by the node agent, updater and systemd units.
 LPANEL_ROLE="node"
 LPANEL_NODE_TYPES="$SERVER_TYPES"
 LPANEL_WEB_STACK="$WEB_STACK"
@@ -2781,7 +2781,7 @@ node_print_done() {
   [[ "$NODE_INGRESS" == via-panel ]] && dns_ip="${PANEL_RESOLVED_IP:-<panel public IP>}"
   cat <<EOF
 
-${C_GREEN}${C_BOLD}Lpanel server agent $v is installed and linked to $PANEL_URL.${C_RESET}
+${C_GREEN}${C_BOLD}LUDOM PANEL server agent $v is installed and linked to $PANEL_URL.${C_RESET}
 
   Server name     $NODE_NAME   (node id $NODE_ID)
   Server types    $(type_labels)
@@ -2796,8 +2796,8 @@ EOF
 
 node_main() {
   exec 9>>/run/lpanel-update.lock
-  flock -n 9 || die "another Lpanel installation or update is running"
-  [[ ! -e "$PREFIX/current" && ! -L "$PREFIX/current" ]] || die "Lpanel is already installed"
+  flock -n 9 || die "another LUDOM PANEL installation or update is running"
+  [[ ! -e "$PREFIX/current" && ! -L "$PREFIX/current" ]] || die "LUDOM PANEL is already installed"
   node_prune_join_identities
   ensure_bootstrap_tools
   node_ask_questions

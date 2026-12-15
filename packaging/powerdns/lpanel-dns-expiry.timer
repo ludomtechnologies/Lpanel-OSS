@@ -1,5 +1,5 @@
 [Unit]
-Description=Check serving leases for Lpanel DNS replicas
+Description=Check serving leases for LUDOM PANEL DNS replicas
 
 [Timer]
 OnBootSec=10s

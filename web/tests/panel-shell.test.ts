@@ -6,10 +6,11 @@ import { runInNewContext } from 'node:vm'
 import { LayoutDashboard, Settings, Users } from '@lucide/vue'
 import { createPinia } from 'pinia'
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
-import { h, nextTick } from 'vue'
+import { h, nextTick, shallowRef } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
+import { panelBrandingKey } from '../src/shared/branding'
 import AppShell from '../src/shared/components/AppShell.vue'
 import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
@@ -22,9 +23,10 @@ function browser() {
   }
   const media = Object.assign(new EventTarget(), { matches: true })
   const events = new EventTarget()
-  const document = { documentElement: { dataset: { theme: undefined as string | undefined } }, querySelector: () => null, getElementById: () => null }
+  const document = { title: '', documentElement: { dataset: { theme: undefined as string | undefined } }, querySelector: () => null, getElementById: () => null }
   vi.stubGlobal('localStorage', storage)
   vi.stubGlobal('document', document)
+  vi.stubGlobal('location', { origin: 'https://admin.example.test' })
   vi.stubGlobal('matchMedia', (query: string) => query === '(prefers-color-scheme: dark)' ? media : undefined)
   vi.stubGlobal('addEventListener', events.addEventListener.bind(events))
   vi.stubGlobal('removeEventListener', events.removeEventListener.bind(events))
@@ -42,7 +44,7 @@ const user = {
   email_verified_at: null,
 }
 
-async function mount() {
+async function mount(branding = { brand_name: 'LUDOM PANEL', logo_url: null as string | null }) {
   const pinia = createPinia()
   const session = useSessionStore(pinia)
   session.user = user
@@ -58,7 +60,7 @@ async function mount() {
   })
   const app = renderer.createApp({
     render: () => h(AppShell, {
-      title: 'Lpanel Admin',
+      title: 'LUDOM PANEL Admin',
       groups: [{
         label: 'Workspace',
         items: [
@@ -76,6 +78,7 @@ async function mount() {
     }),
   })
   app.provide(panelApiKey, createPanelApi('admin', 'https://admin.example.test')).use(pinia).use(router)
+  app.provide(panelBrandingKey, { data: shallowRef(branding), refresh: vi.fn() })
   await router.push('/')
   const root = new TestNode('root')
   app.mount(root)
@@ -94,6 +97,15 @@ function keydown(key: string, modifiers?: { ctrlKey?: boolean; metaKey?: boolean
 }
 
 afterEach(() => vi.unstubAllGlobals())
+
+test('the configured same-origin logo and brand name take precedence in the panel', async () => {
+  const { document } = browser()
+  const { root } = await mount({ brand_name: 'Northstar Hosting', logo_url: 'https://admin.example.test/logo.png' })
+  await vi.waitFor(() => expect(document.title).toBe('Northstar Hosting · Administration'))
+  expect(root.findAll('img')[0]?.props).toMatchObject({
+    src: 'https://admin.example.test/logo.png', alt: 'Northstar Hosting',
+  })
+})
 
 test('theme selection persists and System responds to OS changes', async () => {
   const { prefs, media, document } = browser()

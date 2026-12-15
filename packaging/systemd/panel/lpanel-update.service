@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel automatic update
+Description=LUDOM PANEL automatic update
 Documentation=https://github.com/ludomtechnologies/Lpanel-OSS
 After=network-online.target
 Wants=network-online.target

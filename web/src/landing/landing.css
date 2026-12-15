@@ -80,8 +80,6 @@ a { color: var(--link); text-underline-offset: .2em; }
   text-decoration: none;
 }
 
-.landing-brand img, .landing-brand .brand-mark { flex: none; }
-.landing-brand img { object-fit: contain; }
 .landing-nav > .landing-brand { flex: 1 1 0; }
 .landing-nav .landing-brand > span:last-child {
   overflow: hidden;
@@ -89,15 +87,6 @@ a { color: var(--link); text-underline-offset: .2em; }
   white-space: nowrap;
 }
 
-.landing-brand .brand-mark {
-  display: grid;
-  place-items: center;
-  width: 2.375rem;
-  height: 2.375rem;
-  border-radius: 11px;
-  background: var(--gradient-accent);
-  color: var(--on-primary);
-}
 
 .landing-nav-links, .landing-nav-actions, .footer-links {
   display: flex;
@@ -253,7 +242,6 @@ button:disabled { opacity: .7; cursor: not-allowed; }
   border-radius: 1rem;
   padding: clamp(1.1rem, 3vw, 1.65rem);
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
 }
 
 .plan-card { position: relative; display: flex; flex-direction: column; }
@@ -266,7 +254,6 @@ button:disabled { opacity: .7; cursor: not-allowed; }
 
 .plan-featured {
   border-color: var(--focus);
-  box-shadow: 0 0 0 1px var(--focus), var(--shadow-md);
   background: linear-gradient(145deg, var(--hero-start), var(--surface) 53%);
   padding-top: 2.75rem;
 }
@@ -361,7 +348,7 @@ button:disabled { opacity: .7; cursor: not-allowed; }
   gap: 1.2rem 2rem;
   padding: clamp(1.6rem, 4vw, 3rem);
   border-radius: 1.2rem;
-  background: var(--gradient-accent);
+  background: var(--primary-active);
   color: var(--on-primary);
 }
 .final-cta .landing-cta { background: #fff; border-color: #fff; color: #312477; }

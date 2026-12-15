@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel managed Pure-FTPd
+Description=LUDOM PANEL managed Pure-FTPd
 BindsTo=lpanel-agent.service
 After=network.target lpanel-agent.service
 

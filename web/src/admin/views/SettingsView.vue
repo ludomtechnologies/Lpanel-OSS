@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
+import { panelBrandingKey } from '../../shared/branding'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
@@ -12,6 +13,7 @@ import { landingDraft, type LandingDraft } from './landing-settings'
 const props = defineProps<{ section: 'general' | 'landing' }>()
 
 const api = useAdminApi()
+const branding = inject(panelBrandingKey, null)
 const toast = useToasts()
 const { data: settings, pending, error, refresh } = useResource(api.settings, 'Could not load settings.')
 const save = useAction()
@@ -55,6 +57,7 @@ function saveSettings() {
       const current = await api.saveSettings(changes, signal)
       if (signal.aborted) return
       settings.value = current
+      if ('brand_name' in changes || 'logo_url' in changes) void branding?.refresh()
       toast.show('Settings saved.')
     } catch (error) {
       if (!signal.aborted && error instanceof ApiError && error.status === 409) stale.value = true
@@ -82,7 +85,7 @@ async function reloadSettings() {
               </label>
               <label class="field">Logo URL
                 <input v-model.trim="logoUrl" type="url" maxlength="2083">
-                <small>The public storefront displays logos hosted on its own domain.</small>
+                <small>Each panel and storefront displays a logo hosted on its own domain.</small>
               </label>
             </div>
             <label class="actions">

@@ -466,7 +466,7 @@ defer_phpmyadmin_revocation() (
     sync -- "$recovery" "$AGENT_STATE" || return 1
   cat >"$work/lpanel-phpmyadmin-recovery.service" <<EOF
 [Unit]
-Description=Retry revoking temporary database logins after Lpanel recovery
+Description=Retry revoking temporary database logins after LUDOM PANEL recovery
 After=$MYSQL_UNIT
 ConditionPathExists=$recovery/agent
 
@@ -2087,7 +2087,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
   if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
 
-  log "Lpanel $new_ver is active"
+  log "LUDOM PANEL $new_ver is active"
   prune_releases
   return 0
 )

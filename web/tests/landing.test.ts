@@ -162,7 +162,10 @@ test('editable storefront content renders as plain text and unsafe link schemes 
     privacy_url: 'https://hosting.example.test/privacy',
   })
   await vi.waitFor(() => expect(root.findAll('h1')[0]?.content).toBe(markup))
-  expect(root.findAll('img')).toHaveLength(0)
+  expect(root.findAll('img').map(({ props }) => props.src)).toEqual([
+    '/brand/wordmark-light.webp', '/brand/wordmark-dark.webp',
+    '/brand/wordmark-light.webp', '/brand/wordmark-dark.webp',
+  ])
   expect(root.findAll('script')).toHaveLength(0)
   expect(root.findAll('summary')[0].content.trim()).toBe(markup)
   expect(root.findAll('a').find(({ content }) => content === 'Terms')).toBeUndefined()
@@ -236,7 +239,10 @@ test('closed signups show the branded notice on the home page and signup deep li
   expect(document.title).toBe('A better home for your website | Example Hosting')
   expect(root.findAll('article')).toHaveLength(0)
   expect(root.findAll('a').some(({ content }) => content === 'Log in')).toBe(false)
-  expect(root.findAll('img')).toHaveLength(0)
+  expect(root.findAll('img').map(({ props }) => props.src)).toEqual([
+    '/brand/wordmark-light.webp', '/brand/wordmark-dark.webp',
+    '/brand/wordmark-light.webp', '/brand/wordmark-dark.webp',
+  ])
 
   await router.push('/signup/starter')
   await vi.waitFor(() => expect(root.content).toContain('Signups are currently closed.'))

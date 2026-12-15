@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel jailed web terminal connection
+Description=LUDOM PANEL jailed web terminal connection
 PartOf=lpanel-terminal.socket
 CollectMode=inactive-or-failed
 ConditionFileIsExecutable=/var/lib/lpanel-agent/ssh/busybox

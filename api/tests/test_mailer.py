@@ -26,7 +26,15 @@ from typer.testing import CliRunner
 from lpanel import cli, db
 from lpanel.config import Settings
 from lpanel.main import create_app
-from lpanel.models import AccountInvitation, EmailToken, Order, OutboxEmail, Plan, User
+from lpanel.models import (
+    AccountInvitation,
+    EmailToken,
+    Order,
+    OutboxEmail,
+    Plan,
+    Setting,
+    User,
+)
 from lpanel.routers.dependencies import CSRF_HEADER
 from lpanel.services import auth, mailer, orders, plans
 from lpanel.services.admin import create_admin
@@ -230,6 +238,8 @@ def test_app_delivers_redeemable_auth_email(
     email = "user.ops+recovery@example.test"
     if role == "admin":
         create_admin(settings.db_url, "administrator", email, "initial-password")
+        with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+            session.add(Setting(key="brand_name", value="Northstar & Co"))
     else:
         with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
             session.add(
@@ -248,6 +258,9 @@ def test_app_delivers_redeemable_auth_email(
         assert (sender, recipient) == (f"<{settings.smtp_from}>", f"<{email}>")
         text = message.get_body(preferencelist=("plain",)).get_content()
         html = message.get_body(preferencelist=("html",)).get_content()
+        brand = "Northstar & Co" if role == "admin" else "LUDOM PANEL"
+        assert brand in message["Subject"] and brand in text
+        assert ("Northstar &amp; Co" if role == "admin" else brand) in html
         link = next(line for line in text.splitlines() if line.startswith("https://"))
         assert f'href="{link}"' in html
         assert ("administrator" if role == "admin" else "&lt;User&gt;") in html
@@ -813,7 +826,7 @@ def test_mail_test_cli_reports_relay_result(
     assert "accepted by the SMTP relay" in result.stdout
     sender, recipient, message = smtp.attempts.get_nowait()
     assert (sender, recipient) == ("<no-reply@example.test>", "<admin@example.test>")
-    assert message["Subject"] == "Lpanel test email"
+    assert message["Subject"] == "LUDOM PANEL test email"
 
     smtp.replies.append(b"554 private-smtp-details")
     result = runner.invoke(cli.app, args)

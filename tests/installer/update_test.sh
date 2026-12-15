@@ -106,7 +106,7 @@ jq -e '.state == "up_to_date" and .current == "1.2.3"' "$status" >/dev/null
 
 mkdir -m 0700 "$test_root/var/lpanel-uninstall"
 if bash "$test_root/update" --check >"$test_root/uninstall-block" 2>&1; then exit 1; fi
-grep -Fq 'Lpanel uninstall is in progress' "$test_root/uninstall-block"
+grep -Fq 'LUDOM PANEL uninstall is in progress' "$test_root/uninstall-block"
 touch "$test_root/var/lpanel-uninstall/files.done"
 
 # A failed publication does not change either result of a release check.

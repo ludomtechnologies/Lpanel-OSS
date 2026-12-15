@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel jailed SSH connection resources
+Description=LUDOM PANEL jailed SSH connection resources
 
 [Slice]
 CPUQuota=50%

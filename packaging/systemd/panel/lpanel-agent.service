@@ -1,6 +1,6 @@
 # lpanel-panel-firewall-v1
 [Unit]
-Description=Lpanel privileged agent
+Description=LUDOM PANEL privileged agent
 Documentation=https://github.com/ludomtechnologies/Lpanel-OSS
 After=network.target mariadb.service lpanel-phpmyadmin-storage.service
 After=lpanel-panel-firewall.service

@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel node agent (runs Node.js apps, managed by the panel)
+Description=LUDOM PANEL node agent (runs Node.js apps, managed by the panel)
 Documentation=https://github.com/ludomtechnologies/Lpanel-OSS/blob/main/docs/NODES.md
 After=network-online.target lpanel-node-firewall.service
 Wants=network-online.target

@@ -1,5 +1,5 @@
 [Unit]
-Description=Lpanel jailed web terminal resource budget
+Description=LUDOM PANEL jailed web terminal resource budget
 
 [Slice]
 CPUQuota=50%

@@ -57,7 +57,7 @@ from lpanel.services.admin import create_admin, reset_password
 from lpanel.services.hosted_config import HostedConfigConflict
 
 app = typer.Typer(
-    help="Lpanel control panel commands.", pretty_exceptions_show_locals=False
+    help="LUDOM PANEL control panel commands.", pretty_exceptions_show_locals=False
 )
 db_app = typer.Typer(help="Manage panel schema and hosted databases.")
 admin_app = typer.Typer(help="Manage panel administrators.")
@@ -240,12 +240,12 @@ AdminNote = Annotated[str | None, typer.Option(callback=_check_admin_note)]
 
 @app.callback()
 def main() -> None:
-    """Manage the Lpanel API."""
+    """Manage the LUDOM PANEL API."""
 
 
 @app.command()
 def serve() -> None:
-    """Start the Lpanel API."""
+    """Start the LUDOM PANEL API."""
     try:
         _prepare_db_access()
     except (OSError, RuntimeError) as exc:
@@ -893,12 +893,13 @@ def replace_license_key() -> None:
 
 @app.command()
 def doctor() -> None:
-    """Report panel health and exit with an error if any check fails."""
+    """Report LUDOM PANEL health and exit with an error if any check fails."""
     try:
         settings = _read_command_settings()
     except ValueError as exc:
         raise _fail(str(exc)) from None
 
+    typer.echo("LUDOM PANEL health check")
     name, healthy, detail = diagnostics.nginx_check()
     outcome = "OK" if healthy else "check failed"
     typer.echo(f"{name} {outcome}. {detail}")

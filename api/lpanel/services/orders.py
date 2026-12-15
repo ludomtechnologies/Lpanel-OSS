@@ -774,7 +774,7 @@ def _cli_actor_id(db: Session) -> int:
     if actor is None:
         actor = User(
             username=CLI_ACTOR_USERNAME,
-            name="Lpanel CLI",
+            name="LUDOM PANEL CLI",
             role="admin",
             status="disabled",
             password_hash="!",

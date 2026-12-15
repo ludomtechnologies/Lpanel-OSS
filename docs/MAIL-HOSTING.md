@@ -1,6 +1,6 @@
 # Hosted mail
 
-R4.1 adds incoming SMTP routing, TLS-protected IMAP and POP3, per-mailbox quotas, forwarding, catch-all delivery, and automatic replies. A mail domain is the primary name of a provisioned Lpanel site. Clients manage authorized domains in **Mail**. In **Mailboxes**, administrators authorize domains, check mailbox usage, and clear mail settings.
+R4.1 adds incoming SMTP routing, TLS-protected IMAP and POP3, per-mailbox quotas, forwarding, catch-all delivery, and automatic replies. A mail domain is the primary name of a provisioned LUDOM PANEL site. Clients manage authorized domains in **Mail**. In **Mailboxes**, administrators authorize domains, check mailbox usage, and clear mail settings.
 
 ## Enable on a panel server
 

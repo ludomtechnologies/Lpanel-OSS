@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { gzipSync } from 'node:zlib'
 
 import ts from 'typescript'
 import { expect, test } from 'vitest'
@@ -17,6 +18,21 @@ const namespaceIds = new Set([
   'http://www.w3.org/1999/xlink',
   'https://schema.org',
 ])
+const technicalPanelNames = [
+  /\/etc\/lpanel\/lpanel\.conf\b/g,
+  /\blpanel-api\b/g,
+  /\.lpanel-(?:deploy\.json|ftp\/)/g,
+  /\blpanel\.(?:theme|table-density|nginx-restart-job|service-operations|(?:terminal-jobs|sidebar|navigation)\.)/g,
+  /\blpanel:(?:admin|client)-setup:/g,
+  /\blpanel-terminal-v1\b/g,
+  /("code",null,)"lpanel"(?=\))/g, // Git's literal username in a code element.
+]
+const brandAssets = [
+  'brand/wordmark-light.webp', 'brand/wordmark-light@2x.webp',
+  'brand/wordmark-dark.webp', 'brand/wordmark-dark@2x.webp',
+  'favicon.ico', 'favicon-16.png', 'favicon-32.png', 'apple-touch-icon.png',
+  'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'site.webmanifest',
+]
 
 function externalUrls(source: string, file: string): string[] {
   if (file.endsWith('.js')) {
@@ -60,14 +76,28 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
     const files = await readdir(output, { recursive: true })
     const assets = files.filter((file) => /\.(?:html|css|js)$/.test(file))
     expect(assets.some((file) => file.endsWith('.js'))).toBe(true)
+    let hasBundledBrand = false
     for (const file of assets) {
       const source = await readFile(join(output, file), 'utf8')
       expect(externalUrls(source, file), file).toEqual([])
+      const visible = technicalPanelNames.reduce((content, allowed) => content.replace(allowed, ''), source)
+      expect(visible.match(/\blpanel\b/gi), file).toBeNull()
+      if (file.endsWith('.js') && source.includes('LUDOM PANEL')) hasBundledBrand = true
       if (file.endsWith('.html')) {
         expect(source).not.toMatch(/<style\b|\sstyle\s*=|<script\b(?![^>]*\bsrc\s*=)/i)
       }
     }
     const html = await readFile(join(output, 'index.html'), 'utf8')
+    expect(html).toMatch(/<title>[^<]*LUDOM PANEL[^<]*<\/title>/)
+    expect(hasBundledBrand).toBe(true)
+    expect(files).toEqual(expect.arrayContaining(brandAssets))
+    for (const file of brandAssets.filter((asset) => /^(?:favicon|apple-touch|site\.)/.test(asset))) {
+      expect(html).toContain(`href="/${file}"`)
+    }
+    const manifest = JSON.parse(await readFile(join(output, 'site.webmanifest'), 'utf8'))
+    expect(manifest.name).toBe('LUDOM PANEL')
+    const bytes = await Promise.all(brandAssets.map(async (file) => gzipSync(await readFile(join(output, file))).length))
+    expect(bytes.reduce((total, size) => total + size, 0)).toBeLessThan(60_000)
     expect(html).toMatch(/<script src="\/theme-init\.js"><\/script>[\s\S]*<script type="module"/)
     expect(files).toContain('theme-init.js')
     expect(files.some((file) => file.endsWith('.woff2'))).toBe(true)
