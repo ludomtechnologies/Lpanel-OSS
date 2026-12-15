@@ -352,6 +352,10 @@ Added in M12–M17:
 - [x] **T8.6a Organize the admin and client panels**
   Group navigation by workload, split administration settings into addressable sections, and place client site controls behind site-specific tabs. Preserve old entry points and the panel authorization and CSP requirements. Extend the shared list and confirmation components and show operational health and hosting usage on the dashboards.
 
+- [x] **T8.6b Guide website owners through common hosting tasks**
+  Add task-first client home and data-driven setup checklists, short website, email, domain connection and backup restore flows, and an admin dashboard led by live server status, hosting counts and activity charts. Guide administrators through hosting setup for registered customers. Preserve existing URLs, creation permissions and confirmation checks.
+  *Done when:* web workflow and monitoring tests pass, owner views are captured in both themes at desktop and mobile widths, and fullcheck passes.
+
 - [x] **T8.7 Redesign the public hosting storefront**
   Build a branded landing page with public plan pricing and comparison, signup links, hosting features, FAQ, and revisioned content settings.
 
@@ -777,6 +781,10 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+
+- T8.6b — Support creating or inviting a brand-new customer from the admin panel. The hosting wizard uses registered clients and the existing account and website APIs.
+- T8.6b — Expose admin-wide FTP account totals and allow an on-demand Guard scan across hosting accounts. The dashboard shows file transfer availability and links to the existing per-account scan.
+- T8.6b — Provide a transactional whole-site restore and surface outbound mail submission settings when those server capabilities exist. The current wizards use separate account-file and database restores and show the configured hostname and secure IMAP port.
 
 - [x] **T16.4 — Hosted mail and child-process paths** (12-06 live, beta.10). Resolved. Postfix's staged config and the other affected command and config paths use names available after exec. The fake command runner rejects process-local descriptor paths in argv by default.
 - [x] **T16.5 — Hosted log directory trust on Ubuntu** (12-06 live, beta.10). Resolved. Quota sync and site traffic accept a dedicated `syslog` write group on `/var/log` while enforcing private hosted logs. Doctor reports unsafe paths.
