@@ -232,16 +232,16 @@ function remove(site: ClientSchema['SiteView']) {
       <DataTable v-if="!scope && data?.sites.length" label="Sites" :rows="filteredSites" :search-text="siteSearch" :sort-text="site => site.domain">
         <template #filters>
           <label>
-            <span class="sr-only">Filter sites by SSL</span>
+            <span class="sr-only">Filter websites by certificate status</span>
             <select v-model="certificateFilter">
-              <option value="all">Any SSL status</option>
-              <option value="enabled">SSL enabled</option>
-              <option value="disabled">SSL disabled</option>
+              <option value="all">Any certificate status</option>
+              <option value="enabled">Secure browsing on</option>
+              <option value="disabled">Secure browsing off</option>
             </select>
           </label>
         </template>
         <template #default="{ rows }">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">PHP</th><th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Parked domains</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">PHP</th><th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Parked domains</th><th role="columnheader" scope="col">Secure browsing</th><th role="columnheader" scope="col">Actions</th></tr></thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="site in rows" :key="site.id">
             <th role="rowheader" scope="row">
@@ -251,7 +251,7 @@ function remove(site: ClientSchema['SiteView']) {
             <td role="cell" data-label="Account">{{ data.accounts.find(({ id }) => id === site.account_id)?.username || '—' }}</td>
             <td role="cell" data-label="PHP">{{ site.php_version }}</td><td class="mono" role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
             <td class="mono" role="cell" data-label="Parked domains">{{ site.pointers.join(', ') || '—' }}</td>
-            <td role="cell" data-label="SSL"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge></td>
+            <td role="cell" data-label="Secure browsing"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'On' : 'Needs setup' }}</Badge></td>
             <td role="cell" data-label="Actions"><RowActions :label="`Actions for ${site.domain}`">
               <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
                 type="button" :disabled="busy || (!!site.pending_action && site.pending_action !== 'set_aliases')"

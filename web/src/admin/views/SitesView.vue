@@ -74,8 +74,8 @@ function issue(site: AdminSchema['AdminSiteView']) {
     const result = await api.issueSsl(site.id)
     if (signal.aborted) return
     job.value = String(result.id)
-    toast.show('SSL issuance queued.')
-  }, 'Could not issue SSL.')
+    toast.show('We’re requesting a free security certificate.')
+  }, 'Could not request a certificate. Check that the website address points here and try again.', false)
 }
 </script>
 
@@ -86,7 +86,7 @@ function issue(site: AdminSchema['AdminSiteView']) {
       <template #secondary><button type="button" :disabled="busy || pending || !!editing" @click="refreshSites"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button></template>
     </PageHeader>
     <p v-if="job" class="admin-banner" role="status">
-      SSL issuance queued. <RouterLink :to="{ name: 'job', params: { id: job } }">View job #{{ job }}</RouterLink>
+      We’re requesting a free certificate. <RouterLink :to="{ name: 'job', params: { id: job } }">Check request details</RouterLink>
     </p>
     <form v-if="editing" class="admin-surface admin-form" @submit.prevent="save">
       <h3>Edit {{ editing.site.domain }}</h3>
@@ -115,12 +115,12 @@ function issue(site: AdminSchema['AdminSiteView']) {
       <DataTable v-if="data?.length" label="Sites" :rows="filteredSites" :search-text="siteSearch" :sort-text="site => site.domain">
         <template #filters>
           <label>
-            <span class="sr-only">Filter sites by SSL</span>
+            <span class="sr-only">Filter websites by certificate status</span>
             <select v-model="certificateFilter">
               <option value="all">Any certificate status</option>
               <option value="expiring">Expiring certificates</option>
-              <option value="enabled">SSL enabled</option>
-              <option value="disabled">SSL disabled</option>
+              <option value="enabled">Secure browsing on</option>
+              <option value="disabled">Secure browsing off</option>
             </select>
           </label>
         </template>
@@ -128,7 +128,7 @@ function issue(site: AdminSchema['AdminSiteView']) {
         <thead role="rowgroup">
           <tr role="row">
             <th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account ID</th><th role="columnheader" scope="col">PHP</th>
-            <th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Parked domains</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th>
+            <th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Parked domains</th><th role="columnheader" scope="col">Secure browsing</th><th role="columnheader" scope="col">Actions</th>
           </tr>
         </thead>
         <tbody role="rowgroup">
@@ -136,14 +136,14 @@ function issue(site: AdminSchema['AdminSiteView']) {
             <th class="mono" role="rowheader" scope="row">{{ site.domain }}</th><td class="mono" role="cell" data-label="Account ID">{{ site.account_id }}</td><td role="cell" data-label="PHP">{{ site.php_version }}</td>
             <td class="mono" role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
             <td class="mono" role="cell" data-label="Parked domains">{{ site.pointers.join(', ') || '—' }}</td>
-            <td role="cell" data-label="SSL">
-              <Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge>
+            <td role="cell" data-label="Secure browsing">
+              <Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'On' : 'Needs setup' }}</Badge>
               <small v-if="site.certificate?.expires_at">Expires {{ formatDate(site.certificate?.expires_at) }}</small>
             </td>
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${site.domain}`">
                 <button type="button" :disabled="busy || !!editing" @click="edit(site)">Edit</button>
-                <button type="button" :disabled="busy || !!editing" @click="issue(site)">Issue SSL</button>
+                <button type="button" :disabled="busy || !!editing" @click="issue(site)">{{ site.ssl_enabled ? 'Renew certificate' : 'Get free certificate' }}</button>
               </RowActions>
             </td>
           </tr>
