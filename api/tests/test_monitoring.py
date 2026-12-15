@@ -641,8 +641,9 @@ def test_uptime_workers_keep_checking_services_and_sites_while_a_probe_is_slow(
     asyncio.run(check())
 
 
-def test_monitoring_api_enforces_admin_host_and_client_ownership(panel):
-    now = int(time())
+def test_monitoring_api_enforces_admin_host_and_client_ownership(panel, monkeypatch):
+    now = int(time()) // 15 * 15 + 8
+    monkeypatch.setattr("lpanel.routers.admin.monitoring.time", lambda: now)
     with Session(panel.state.db) as db, write_transaction(db):
         db.add(
             Plan(
@@ -698,6 +699,32 @@ def test_monitoring_api_enforces_admin_host_and_client_ownership(panel):
         db.flush()
         for ident in (1, 2):
             uptime.record(db, f"site:{ident}", ident, now, DOWN)
+        for index in range(65):
+            at = now - (64 - index) * 15
+            metrics.record_server_sample(
+                db,
+                panel.state.settings,
+                "panel",
+                "Panel server",
+                metrics.Sample(
+                    at=at,
+                    values={
+                        "cpu.total": float(index),
+                        "cpu.core.0": float(index),
+                        "load.1m": 0.25,
+                        "memory.percent": 60.0,
+                        "disk.space.root /.percent": 75.0,
+                        "network.eno1.rx_bytes_per_s": 2_000_000.0,
+                        "network.eno1.tx_bytes_per_s": 1_000_000.0,
+                        "network.eth0.rx_bytes_per_s": 2.0,
+                        "network.lo.rx_bytes_per_s": 10_000_000.0,
+                        "disk.io.sda.read_bytes_per_s": 3_000_000.0,
+                        "disk.io.sda.write_bytes_per_s": 4_000_000.0,
+                        "disk.io.sdb.write_ops_per_s": 10.0,
+                    },
+                ),
+                now=at,
+            )
         metrics.record_server_sample(
             db,
             panel.state.settings,
@@ -722,6 +749,61 @@ def test_monitoring_api_enforces_admin_host_and_client_ownership(panel):
     history = admin.get(f"{servers_url}/node:01?window=1h&metric=cpu.total")
     assert history.status_code == 200
     assert history.json()["points"][0]["value"] == 32.0
+    samples_url = f"{servers_url}/panel/samples"
+    assert client("panel", "admin").get(samples_url).status_code == 403
+    assert client("admin", "alice").get(samples_url).status_code == 401
+    assert (
+        TestClient(panel, base_url="https://admin.example.test")
+        .get(samples_url)
+        .status_code
+        == 401
+    )
+    assert admin.get(f"{servers_url}/unknown/samples").status_code == 404
+    assert admin.get(samples_url, params={"window": "30d"}).status_code == 422
+    assert admin.get(samples_url, params={"after": -1}).status_code == 422
+    response = admin.get(samples_url)
+    assert response.headers["Cache-Control"] == "no-store"
+    sample = response.json()
+    assert (
+        sample["step"],
+        len(sample["buckets"]),
+        sample["sampled_at"],
+        sample["cores"],
+    ) == (15, 60, now, 1)
+    assert (sample["interfaces"], sample["disks"]) == (["eno1", "eth0"], ["sda"])
+    newest = sample["buckets"][-1]
+    assert newest == {
+        "at": now - 8,
+        "values": {
+            "cpu.total": 64.0,
+            "load.1m": 0.25,
+            "memory.percent": 60.0,
+            "disk.space.root /.percent": 75.0,
+            "network.eno1.rx_bytes_per_s": 2_000_000.0,
+            "network.eno1.tx_bytes_per_s": 1_000_000.0,
+            "disk.io.sda.read_bytes_per_s": 3_000_000.0,
+            "disk.io.sda.write_bytes_per_s": 4_000_000.0,
+        },
+    }
+    delta = admin.get(
+        samples_url, params={"after": newest["at"], "network": "eno1", "disk": "sda"}
+    ).json()
+    assert delta["buckets"] == [newest]
+    changed = admin.get(
+        samples_url, params={"after": newest["at"], "network": "missing", "disk": "sda"}
+    ).json()
+    assert len(changed["buckets"]) == 60
+    other = admin.get(samples_url, params={"network": "eth0"}).json()
+    assert other["latest"]["network.eth0.rx_bytes_per_s"] == 2.0
+    assert "network.eno1.rx_bytes_per_s" not in other["latest"]
+    for window, step in [("1h", 15), ("24h", 120), ("7d", 900)]:
+        result = admin.get(samples_url, params={"window": window}).json()
+        assert result["step"] == step
+        assert result["buckets"][-1]["at"] == now // step * step
+        assert result["latest"] == sample["latest"]
+    node = admin.get(f"{servers_url}/node:01/samples").json()
+    assert node["sampled_at"] == now
+    assert node["buckets"] == [{"at": now - 8, "values": {"cpu.total": 32.0}}]
     assert (
         admin.get("/api/admin/monitoring/uptime/site:2/incidents").json()["items"][0][
             "reason"

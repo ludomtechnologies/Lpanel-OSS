@@ -1,6 +1,7 @@
 use std::{env, fs, future::IntoFuture, io, net::SocketAddr, path::Path, path::PathBuf};
 
 use axum::{Json, Router, extract::State, routing::get};
+use lpanel_agent::{fs_root::FsRoot, monitoring};
 use serde::Serialize;
 use tokio::net::TcpListener;
 
@@ -85,15 +86,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_or_else(|| PathBuf::from("/etc/lpanel/pki"), PathBuf::from);
             let tls = heartbeat::load_tls(&pki)?;
             let remote = TcpListener::bind(address.parse::<SocketAddr>()?).await?;
-            tokio::try_join!(
+            let dns = lpanel_agent::DnsReplicaService::from_env()?;
+            let metrics = monitoring::Latest::default();
+            let sampler = tokio::spawn(monitoring::sample(FsRoot::from_env()?, metrics.clone()));
+            let result = tokio::try_join!(
                 axum::serve(listener, local).into_future(),
-                heartbeat::serve(
-                    remote,
-                    tls,
-                    version,
-                    lpanel_agent::DnsReplicaService::from_env()?
-                ),
-            )?;
+                heartbeat::serve(remote, tls, version, dns, metrics),
+            );
+            sampler.abort();
+            result?;
         }
         Err(env::VarError::NotPresent) => axum::serve(listener, local).await?,
         Err(error) => return Err(error.into()),

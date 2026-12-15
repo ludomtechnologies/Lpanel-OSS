@@ -1,6 +1,7 @@
+import { readFileSync } from 'node:fs'
 import { expect, test } from 'vitest'
 
-import { adminChecklist, capacityCondition, dashboardAttention, graphData, graphMetrics, loadStatus, securityCondition } from '../src/admin/dashboard'
+import { adminChecklist, capacityCondition, chartValue, dashboardAttention, graphData, loadStatus, securityCondition, type Samples } from '../src/admin/dashboard'
 import { registrarRecords } from '../src/panel/domain-flow'
 import { restoreSummary } from '../src/panel/restore-flow'
 import { readSchedule, scheduleExpression } from '../src/panel/schedule'
@@ -8,6 +9,11 @@ import { clientChecklist } from '../src/panel/tasks'
 import { appRequest } from '../src/panel/website-flow'
 import { ApiError } from '../src/shared/api/panel'
 import { wizardError } from '../src/shared/wizard'
+
+test('the admin shell removes the page width cap for the dashboard and lists', () => {
+  const styles = readFileSync(new URL('../src/admin/styles.css', import.meta.url), 'utf8')
+  expect(styles).toMatch(/\.admin \.page\s*\{\s*max-width:\s*none/)
+})
 
 test.each([[0, 'Smooth'], [39, 'Smooth'], [40, 'Normal'], [70, 'Busy'], [90, 'Heavy'], [200, 'Heavy']])('load at %i percent of CPU cores is %s', (percent, label) => {
   expect(loadStatus(percent / 25, 4)).toEqual({ percent, label })
@@ -32,15 +38,20 @@ test('unavailable measurements stay unknown and security escalates each conditio
 })
 
 test('graphs group corresponding traffic and disk rates, retain timestamps, and handle missing series', () => {
-  expect(graphMetrics({ 'network.lo.rx_bytes_per_s': 500, 'network.eth0.rx_bytes_per_s': 2, 'network.eth0.tx_bytes_per_s': 1 }, 'traffic'))
-    .toEqual([{ device: 'eth0', keys: ['network.eth0.rx_bytes_per_s', 'network.eth0.tx_bytes_per_s'] }])
-  expect(graphMetrics({ 'disk.io.sda.read_bytes_per_s': 2, 'disk.io.sda.write_ops_per_s': 1 }, 'disk'))
-    .toEqual([{ device: 'sda', keys: ['disk.io.sda.read_bytes_per_s', 'disk.io.sda.write_bytes_per_s'] }])
-  const empty = { step: 15, start: 0, end: 60, latest: {}, metric: 'rate', points: [] }
-  expect(graphData([empty, empty], ['Read', 'Write'])).toBeUndefined()
-  expect(graphData([empty, { ...empty, points: [{ at: 30, value: 4 }] }], ['Read', 'Write'])).toEqual({
-    start: 0, end: 60, step: 15, series: [{ label: 'Write', points: [{ at: 30, value: 4 }] }],
+  const write = 'disk.io.sda.write_bytes_per_s'
+  const keys: [string, string][] = [['Read', 'disk.io.sda.read_bytes_per_s'], ['Write', write]]
+  const empty: Samples = { step: 15, start: 0, end: 60, latest: {}, cores: 0,
+    network: null, disk: 'sda', interfaces: [], disks: ['sda'], sampled_at: null, buckets: [] }
+  expect(graphData(empty, keys)).toBeUndefined()
+  expect(graphData({ ...empty, buckets: [{ at: 30, values: { [write]: 4 } }], latest: { [write]: 4 } }, keys)).toEqual({
+    start: 0, end: 60, step: 15, series: [
+      { label: 'Read', latest: undefined, points: [] }, { label: 'Write', latest: 4, points: [{ at: 30, value: 4 }] },
+    ],
   })
+  expect(chartValue(2_887_500, 'Mbit/s')).toBe(23.1)
+  expect(chartValue(1_275_000, 'Mbit/s')).toBe(10.2)
+  expect(chartValue(7_300_000, 'MB/s')).toBe(7.3)
+  expect(chartValue(1_800_000, 'MB/s')).toBe(1.8)
 })
 
 test('attention and checklists reflect false, complete, and unknown independently', () => {

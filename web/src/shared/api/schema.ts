@@ -1035,6 +1035,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/monitoring/servers/{server}/samples": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dashboard Samples */
+        get: operations["dashboard_samples_api_admin_monitoring_servers__server__samples_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/monitoring/uptime": {
         parameters: {
             query?: never;
@@ -4690,6 +4707,15 @@ export interface components {
             /** Csrf Token */
             csrf_token: string;
         };
+        /** DashboardBucket */
+        DashboardBucket: {
+            /** At */
+            at: number;
+            /** Values */
+            values: {
+                [key: string]: number;
+            };
+        };
         /** DashboardCounts */
         DashboardCounts: {
             /** Failed Jobs */
@@ -4698,6 +4724,33 @@ export interface components {
             orders: number;
             /** Pending Orders */
             pending_orders: number;
+        };
+        /** DashboardSamples */
+        DashboardSamples: {
+            /** Buckets */
+            buckets: components["schemas"]["DashboardBucket"][];
+            /** Cores */
+            cores: number;
+            /** Disk */
+            disk: string | null;
+            /** Disks */
+            disks: string[];
+            /** End */
+            end: number;
+            /** Interfaces */
+            interfaces: string[];
+            /** Latest */
+            latest: {
+                [key: string]: number;
+            };
+            /** Network */
+            network: string | null;
+            /** Sampled At */
+            sampled_at: number | null;
+            /** Start */
+            start: number;
+            /** Step */
+            step: number;
         };
         /** DatabaseCreate */
         DatabaseCreate: {
@@ -10395,6 +10448,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MetricHistory"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dashboard_samples_api_admin_monitoring_servers__server__samples_get: {
+        parameters: {
+            query?: {
+                after?: number | null;
+                disk?: string | null;
+                network?: string | null;
+                window?: "live" | "1h" | "24h" | "7d";
+            };
+            header?: never;
+            path: {
+                server: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DashboardSamples"];
                 };
             };
             /** @description Validation Error */

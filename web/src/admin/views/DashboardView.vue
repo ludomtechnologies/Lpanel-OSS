@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Activity, ArrowUpRight, Archive, BadgeCheck, CircleAlert, CircleCheck, CircleHelp, ClipboardList, Database, Globe, HardDrive, KeyRound, Mail, RefreshCw, Server, Shield, ShieldCheck, TriangleAlert, Users } from '@lucide/vue'
+import { Activity, ArrowUpRight, Archive, BadgeCheck, CircleAlert, CircleCheck, CircleHelp, ClipboardList, Database, Globe, HardDrive, KeyRound, Mail, RefreshCw, Server, Shield, ShieldCheck, Smile, TriangleAlert, Users } from '@lucide/vue'
 import { computed, watch } from 'vue'
 
 import { useGuardApi, type GuardFinding } from '../../shared/api/guard'
@@ -7,14 +7,14 @@ import GettingStarted from '../../shared/components/GettingStarted.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import StatusPill from '../../shared/components/StatusPill.vue'
-import UsageMeter from '../../shared/components/UsageMeter.vue'
 import { formatMetric } from '../../shared/monitoring'
 import { formatDate, panelDate } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
 import { useAdminApi, type AdminSchema } from '../api'
 import { useAttention } from '../attention'
+import DashboardSparkline from '../components/DashboardSparkline.vue'
 import DashboardTrend from '../components/DashboardTrend.vue'
-import { adminChecklist, adminTasks, capacityCondition, capacityRule, conditionLabel, dashboardAttention, securityCondition, securityRule } from '../dashboard'
+import { adminChecklist, adminTasks, capacityCondition, capacityRule, conditionLabel, dashboardAttention, rootDiskMetric, securityCondition, securityRule } from '../dashboard'
 import { useDashboardMonitoring } from '../dashboard-monitoring'
 import { licenseStateLabel, useLicense } from '../license'
 import { useResource } from '../resource'
@@ -24,9 +24,8 @@ const guardApi = useGuardApi()
 const session = useSessionStore()
 const license = useLicense()
 const attention = useAttention()
-const monitor = useDashboardMonitoring()
-const { server, period, trafficDevice, diskDevice, selectedTraffic, selectedDisk } = monitor
-const { latest, history, graphs, traffic, disks, serverOptions, selected, load, values } = monitor
+const { server, period, trafficDevice, diskDevice, graphs, serverOptions, load, values, trends,
+  live, age, stale, pending, liveError, chartError, refresh } = useDashboardMonitoring()
 const accounts = useResource(api.accounts, 'Could not load account totals.')
 const plans = useResource(api.plans, 'Could not load hosting plans.')
 const sites = useResource(api.sites, 'Could not load website totals.')
@@ -123,6 +122,7 @@ const counterTiles = computed(() => {
 const emailConfigured = computed(() => relay.data.value?.enabled ? true : settings.data.value ? Boolean(settings.data.value.smtp_sender) : undefined)
 const remoteBackup = computed(() => target.pending.value || target.error.value ? undefined : target.data.value !== null)
 const diskPercent = computed(() => {
+  if (server.value === 'panel' && values.value[rootDiskMetric] !== undefined) return values.value[rootDiskMetric]
   const disk = system.data.value?.disk
   return disk && disk.total_bytes > 0 ? 100 * (disk.total_bytes - disk.available_bytes) / disk.total_bytes : undefined
 })
@@ -193,19 +193,28 @@ const alerts = computed(() => dashboardAttention({
   recovery: Boolean(system.data.value?.health?.recovery_errors.length),
 }))
 const checks = [target, firewall, attention.counts, attention.updates, findings, system, relay, settings, sites, license, services]
+const checksFailed = computed(() => checks.some(({ error }) => error.value))
+const checking = computed(() => checks.some(({ pending }) => pending.value))
 const memory = computed(() => {
   const used = values.value['memory.used']
   const total = values.value['memory.total']
   return used !== undefined && total !== undefined ? `${formatMetric('memory.used', used)} of ${formatMetric('memory.total', total)} used` : 'Waiting for a reading'
 })
-const percent = (value?: number) => value === undefined ? 'Waiting for a reading' : `${value.toFixed(1)}%`
-const serverDiskPercent = computed(() => Object.entries(values.value).find(([key]) => /^disk\.space\..+ \/\.percent$/.test(key))?.[1]
-  ?? (server.value === 'panel' ? diskPercent.value : undefined))
-const serverRamPercent = computed(() => {
-  const memory = system.data.value?.memory
-  return values.value['memory.percent'] ?? (server.value === 'panel' && memory && memory.total_bytes > 0
-    ? 100 * (memory.total_bytes - memory.available_bytes) / memory.total_bytes : undefined)
-})
+const percent = (value?: number) => value === undefined ? '—' : `${value.toFixed(1)}%`
+const systemTiles = computed(() => [
+  { id: 'load', label: 'Load', reading: load.value ? `${load.value.label} · ${percent(load.value.percent)}` : '—',
+    detail: 'One-minute load per CPU core', description: 'CPU load over the last 15 minutes',
+    rule: 'Below 40% is Smooth, 40% to below 70% is Normal, 70% to below 90% is Busy, and 90% or above is Heavy.' },
+  { id: 'cpu', label: 'CPU', reading: percent(values.value['cpu.total']),
+    detail: 'Processor time in use', description: 'CPU utilization over the last 15 minutes' },
+  { id: 'memory', label: 'Memory (RAM)', reading: percent(values.value['memory.percent']),
+    detail: memory.value, description: 'Memory utilization over the last 15 minutes' },
+  { id: 'disk', label: 'Disk', reading: percent(values.value[rootDiskMetric]),
+    detail: trends.value?.showDiskIo ? 'Root filesystem used · chart shows disk I/O' : 'Root filesystem used',
+    description: trends.value?.showDiskIo ? 'Disk read and write throughput over the last 15 minutes' : 'Root filesystem used percentage over the last 15 minutes' },
+] as const)
+const loadAverages = computed(() => ['load.1m', 'load.5m', 'load.15m'].map((key) => values.value[key]?.toFixed(2) ?? '—').join(' / '))
+const sampleAge = computed(() => age.value === undefined ? '' : age.value < 120 ? `${age.value} s` : `${Math.floor(age.value / 60)} min`)
 function uptime(seconds?: number | null) {
   if (seconds == null) return 'Unavailable'
   const days = Math.floor(seconds / 86_400)
@@ -251,66 +260,75 @@ const activityName = (action: string) => ({
       </article>
     </section>
 
-    <section v-if="alerts.length" class="card dashboard-section dashboard-attention" aria-labelledby="dashboard-attention">
-      <h2 id="dashboard-attention">Needs attention</h2>
-      <ul class="owner-alerts">
-        <li v-for="item in alerts" :key="item.title">
-          <CircleAlert :size="18" aria-hidden="true" />
-          <div><strong>{{ item.title }}</strong><p>{{ item.help }}</p></div>
-          <RouterLink class="button-link" :to="item.to">{{ item.action }}</RouterLink>
-        </li>
-      </ul>
-      <p v-if="checks.some(({ error }) => error.value)" class="dashboard-meta">Some other checks could not be completed.</p>
-    </section>
-
     <div class="dashboard-columns" aria-label="System information and resource history">
-      <section class="card dashboard-section" aria-labelledby="dashboard-system">
-        <div class="section-heading">
-          <h2 id="dashboard-system">System information</h2>
-          <label v-if="serverOptions.length > 1" class="field dashboard-select">Server
-            <select v-model="server"><option v-for="item in serverOptions" :key="item.key" :value="item.key">{{ item.label }}</option></select>
-          </label>
-        </div>
-        <h3>System status</h3>
-        <div class="dashboard-meters">
-          <div title="One-minute load divided by CPU cores. Below 40% is Smooth, 40% to below 70% is Normal, 70% to below 90% is Busy, and 90% or above is Heavy.">
-            <UsageMeter label="Load" :percent="load?.percent ?? null" :detail="load ? `${load.label} · ${percent(load.percent)} of capacity` : 'Waiting for a reading'" />
+      <div class="dashboard-left">
+        <section :class="['card', 'dashboard-section', { 'dashboard-attention': alerts.length }]" aria-labelledby="dashboard-attention">
+          <h2 id="dashboard-attention">Needs attention</h2>
+          <ul v-if="alerts.length" class="owner-alerts">
+            <li v-for="item in alerts" :key="item.title">
+              <CircleAlert :size="18" aria-hidden="true" />
+              <div><strong>{{ item.title }}</strong><p>{{ item.help }}</p></div>
+              <RouterLink class="button-link" :to="item.to">{{ item.action }}</RouterLink>
+            </li>
+          </ul>
+          <p v-if="checksFailed" class="dashboard-meta">Some checks could not be completed.</p>
+          <p v-else-if="checking && !alerts.length" class="dashboard-meta">Checking for alerts…</p>
+          <div v-else-if="!alerts.length" class="attention-empty">
+            <Smile :size="24" aria-hidden="true" />
+            <div><strong>No alerts</strong><p>Everything is running smoothly.</p></div>
           </div>
-          <UsageMeter label="CPU" :percent="values['cpu.total'] ?? null" :detail="values['cpu.total'] === undefined ? 'Waiting for a reading' : 'Processor time in use'" />
-          <UsageMeter label="Memory (RAM)" :percent="serverRamPercent ?? null" :detail="memory" />
-          <UsageMeter label="Disk" :percent="serverDiskPercent ?? null" detail="Root filesystem" />
-        </div>
-        <p class="dashboard-meta" aria-live="polite">
-          {{ latest.error.value || (selected?.live ? 'Live readings refresh about every 10 seconds.' : 'Waiting for live readings from this server.') }}
-        </p>
-        <div class="dashboard-links">
-          <RouterLink :to="{ name: 'monitoring' }">Open monitoring</RouterLink>
-          <RouterLink :to="{ name: 'disk-usage' }">Panel disk usage</RouterLink>
-        </div>
-        <h3 class="dashboard-details-title">Panel server details</h3>
-        <ResourceState :pending="system.pending.value" :error="system.error.value" @retry="system.refresh">
-          <template v-if="system.data.value">
-            <dl class="system-details admin-details">
-              <dt>Distribution</dt><dd>{{ system.data.value.distro ?? 'Unavailable' }}</dd>
-              <dt>Kernel</dt><dd>{{ system.data.value.kernel ?? 'Unavailable' }}</dd>
-              <dt>Panel version</dt><dd>{{ system.data.value.version ?? 'Unavailable' }}</dd>
-              <dt>Uptime</dt><dd>{{ uptime(system.data.value.uptime_seconds) }}</dd>
-              <dt>Load averages</dt><dd>{{ system.data.value.load?.map((item) => item.toFixed(2)).join(' / ') || 'Unavailable' }} <small v-if="system.data.value.load?.length">(1, 5, 15 min)</small></dd>
-              <dt>PHP versions</dt><dd>{{ system.data.value.php_versions?.join(', ') || 'Unavailable' }}</dd>
-            </dl>
-            <p v-for="issue in system.data.value.health?.recovery_errors" :key="issue.service + issue.message" class="error">{{ issue.service }} · {{ issue.message }}</p>
-          </template>
-        </ResourceState>
-      </section>
+        </section>
 
-      <section class="card dashboard-section" aria-labelledby="dashboard-history">
+        <section class="card dashboard-section" aria-labelledby="dashboard-system">
+          <div class="section-heading">
+            <h2 id="dashboard-system">System information</h2>
+            <label v-if="serverOptions.length > 1" class="field dashboard-select">Server
+              <select v-model="server"><option v-for="item in serverOptions" :key="item.key" :value="item.key">{{ item.label }}</option></select>
+            </label>
+          </div>
+          <div class="dashboard-readings">
+            <DashboardSparkline v-for="tile in systemTiles" :key="tile.id" :label="tile.label" :reading="tile.reading"
+              :detail="tile.detail" :description="tile.description" :title="'rule' in tile ? tile.rule : undefined" :points="trends?.[tile.id]"
+            :start="trends?.start" :step="trends?.step" :rate="tile.id === 'disk' && trends?.showDiskIo" />
+          </div>
+          <div class="sample-status">
+            <span v-if="stale" class="sample-badge stale" role="status"><TriangleAlert :size="14" aria-hidden="true" /> Stale readings</span>
+            <span v-else-if="sampleAge" class="sample-badge live"><span aria-hidden="true" />Live</span>
+            <span v-if="sampleAge">updated {{ sampleAge }} ago</span>
+            <span v-else>{{ stale ? 'No sample received in the last 60 s.' : 'Waiting for the first sample…' }}</span>
+          </div>
+          <p v-if="liveError && period !== 'live'" class="dashboard-meta">{{ liveError }}</p>
+          <p v-if="values['load.1m'] !== undefined" class="dashboard-meta">Load averages {{ loadAverages }} (1, 5, 15 min)</p>
+          <div class="dashboard-links">
+            <RouterLink :to="{ name: 'monitoring' }">Open monitoring</RouterLink>
+            <RouterLink :to="{ name: 'disk-usage' }">Panel disk usage</RouterLink>
+          </div>
+          <h3 class="dashboard-details-title">Panel server details</h3>
+          <ResourceState :pending="system.pending.value" :error="system.error.value" @retry="system.refresh">
+            <template v-if="system.data.value">
+              <dl class="system-details admin-details">
+                <dt>Distribution</dt><dd>{{ system.data.value.distro ?? 'Unavailable' }}</dd>
+                <dt>Kernel</dt><dd>{{ system.data.value.kernel ?? 'Unavailable' }}</dd>
+                <dt>Panel version</dt><dd>{{ system.data.value.version ?? 'Unavailable' }}</dd>
+                <dt>Uptime</dt><dd>{{ uptime(system.data.value.uptime_seconds) }}</dd>
+                <dt>PHP versions</dt><dd>{{ system.data.value.php_versions?.join(', ') || 'Unavailable' }}</dd>
+              </dl>
+              <p v-for="issue in system.data.value.health?.recovery_errors" :key="issue.service + issue.message" class="error">{{ issue.service }} · {{ issue.message }}</p>
+            </template>
+          </ResourceState>
+        </section>
+      </div>
+
+      <section class="card dashboard-section dashboard-history" aria-labelledby="dashboard-history">
         <div class="section-heading">
           <h2 id="dashboard-history">Resource history</h2>
           <label class="field dashboard-select">Time range
-            <select v-model="period"><option value="1h">Last hour</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option></select>
+            <select v-model="period"><option value="live">Live · 15 minutes</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option></select>
           </label>
         </div>
-        <ResourceState :pending="history.pending.value && !graphs" :error="history.error.value" @retry="history.refresh">
+        <ResourceState v-if="!graphs && (pending || chartError)" :pending="pending" :error="chartError" @retry="refresh" />
+        <template v-else>
+          <p v-if="chartError" class="dashboard-meta" role="status">{{ chartError }} <button type="button" @click="refresh">Retry</button></p>
           <div class="resource-charts">
             <section v-for="chart in [
               { id: 'cpu', name: 'CPU', unit: '%' },
@@ -320,21 +338,22 @@ const activityName = (action: string) => ({
             ] as const" :key="chart.id" :aria-label="chart.name">
               <div class="chart-heading">
                 <h3>{{ chart.name }}</h3>
-                <label v-if="chart.id === 'traffic' && traffic.length > 1" class="field dashboard-select">Network connection
-                  <select :value="selectedTraffic?.device" @change="trafficDevice = ($event.target as HTMLSelectElement).value">
-                    <option v-for="item in traffic" :key="item.device">{{ item.device }}</option>
+                <label v-if="chart.id === 'traffic' && (live?.interfaces.length ?? 0) > 1" class="field dashboard-select">Network connection
+                  <select :value="live?.network" @change="trafficDevice = ($event.target as HTMLSelectElement).value">
+                    <option v-for="item in live?.interfaces" :key="item">{{ item }}</option>
                   </select>
                 </label>
-                <label v-if="chart.id === 'disk' && disks.length > 1" class="field dashboard-select">Disk
-                  <select :value="selectedDisk?.device" @change="diskDevice = ($event.target as HTMLSelectElement).value">
-                    <option v-for="item in disks" :key="item.device">{{ item.device }}</option>
+                <label v-if="chart.id === 'disk' && (live?.disks.length ?? 0) > 1" class="field dashboard-select">Disk
+                  <select :value="live?.disk" @change="diskDevice = ($event.target as HTMLSelectElement).value">
+                    <option v-for="item in live?.disks" :key="item">{{ item }}</option>
                   </select>
                 </label>
               </div>
-              <DashboardTrend :title="chart.name" :unit="chart.unit" :data="graphs?.[chart.id]" />
+              <DashboardTrend :key="[server, period, chart.id === 'traffic' ? live?.network : chart.id === 'disk' ? live?.disk : ''].join('|')"
+                :title="chart.name" :unit="chart.unit" :data="graphs?.[chart.id]" />
             </section>
           </div>
-        </ResourceState>
+        </template>
       </section>
     </div>
 
@@ -389,29 +408,42 @@ const activityName = (action: string) => ({
 </template>
 
 <style scoped>
-.owner-dashboard { display: grid; gap: 1rem; }
+.owner-dashboard {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  display: grid;
+  gap: var(--space-4);
+}
 .owner-dashboard :deep(.page-header) { margin-bottom: 0; }
-.dashboard-section { padding: clamp(1rem, 1.7vw, 1.35rem); min-width: 0; }
+.dashboard-section { padding: var(--space-4); min-width: 0; }
 .dashboard-section h2, .easy-tasks h2 { font-size: 1.18rem; }
-.dashboard-section .section-heading { margin-bottom: .85rem; }
-.dashboard-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
-.dashboard-bottom { align-items: stretch; }
-.dashboard-meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; margin-block: .65rem; }
-.dashboard-meters > * { min-width: 0; }
-.dashboard-meters :deep(.usage-meter) { padding: .75rem; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--subtle); }
+.dashboard-section .section-heading { margin-bottom: var(--space-4); }
+.dashboard-columns { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: var(--space-4); }
+.dashboard-left { display: grid; grid-template-rows: auto 1fr; gap: var(--space-4); min-width: 0; }
+.dashboard-bottom { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dashboard-readings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); margin-block: var(--space-2); }
 .dashboard-meta { color: var(--muted); font-size: var(--text-sm); margin-bottom: 0; }
-.dashboard-links { display: flex; gap: .35rem 1.1rem; flex-wrap: wrap; margin-top: .3rem; }
-.dashboard-details-title { margin-top: 1.2rem; }
-.system-details { margin-block: .3rem 0; }
-.system-details dd small { color: var(--muted); }
+.dashboard-links { display: flex; gap: var(--space-2) var(--space-4); flex-wrap: wrap; margin-block-start: var(--space-2); }
+.dashboard-details-title { margin-block-start: var(--space-4); }
+.system-details { margin-block: var(--space-2) 0; }
+.sample-status { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; margin-block-start: var(--space-2); color: var(--muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.sample-badge { display: inline-flex; gap: var(--space-1); align-items: center; padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); font-weight: 650; }
+.sample-badge.live { background: var(--success-bg); color: var(--success-text); }
+.sample-badge.live span { width: .45rem; height: .45rem; background: currentColor; border-radius: 50%; }
+.sample-badge.stale { background: var(--warning-bg); color: var(--warning-text); }
 .dashboard-select { margin: 0; font-size: var(--text-sm); max-width: 100%; }
-.dashboard-select select { min-height: 2.35rem; }
-.resource-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: .85rem; }
-.resource-charts > section + section { border-top: 1px solid var(--border); padding-top: .8rem; }
-.chart-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .4rem; }
-.dashboard-tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .6rem; }
+.dashboard-select select { min-height: 2rem; max-inline-size: 100%; }
+.dashboard-history { display: flex; flex-direction: column; }
+.resource-charts { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr); grid-auto-rows: 1fr; gap: var(--space-4); }
+.resource-charts > section { display: flex; flex-direction: column; min-width: 0; border-top: 1px solid var(--border); padding-block-start: var(--space-2); }
+.resource-charts > section:first-child { border-color: transparent; }
+.chart-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-2); min-height: 32px; }
+.chart-heading .dashboard-select { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.dashboard-tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-2); }
 .dashboard-counts { grid-template-columns: repeat(8, minmax(0, 1fr)); }
-.dashboard-tile { display: flex; flex-direction: column; align-items: start; gap: .4rem; padding: .75rem; min-width: 0; }
+.dashboard-tile { display: flex; flex-direction: column; align-items: start; gap: var(--space-2); padding: var(--space-3); min-width: 0; }
 .tile-title { display: inline-flex; align-items: center; gap: .35rem; color: var(--text); font-size: var(--text-sm); font-weight: 680; text-decoration: none; }
 .tile-title:hover { color: var(--link); text-decoration: underline; }
 .tile-title svg { color: var(--link); flex: none; }
@@ -427,11 +459,14 @@ const activityName = (action: string) => ({
 .tile-condition.medium { color: var(--warning-text); background: var(--warning-bg); }
 .tile-condition.critical { color: var(--danger-text); background: var(--danger-bg); }
 .dashboard-attention { border-inline-start: 3px solid var(--meter-warning); }
-.owner-alerts { list-style: none; margin: .45rem 0 0; padding: 0; }
-.owner-alerts li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .65rem; align-items: center; padding-block: .6rem; border-bottom: 1px solid var(--border); }
+.attention-empty { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3); margin-block-start: var(--space-2); border-radius: var(--radius-md); color: var(--success-text); background: var(--success-bg); }
+.attention-empty svg { flex: none; }
+.attention-empty p { margin: 0; font-size: var(--text-sm); }
+.owner-alerts { list-style: none; margin: var(--space-2) 0 0; padding: 0; }
+.owner-alerts li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--space-2); align-items: center; padding-block: var(--space-2); border-bottom: 1px solid var(--border); }
 .owner-alerts li:last-child { border: 0; padding-bottom: 0; }
 .owner-alerts li svg { color: var(--warning-text); }
-.owner-alerts p { margin: .12rem 0 0; color: var(--muted); }
+.owner-alerts p { margin: 0; color: var(--muted); font-size: var(--text-sm); }
 .owner-dashboard :deep(.easy-checklist), .owner-dashboard .easy-tasks { margin: 0; }
 .owner-dashboard .easy-task-grid { margin-top: .65rem; }
 .admin-task { grid-template-columns: minmax(0, 1fr) auto; }
@@ -440,13 +475,14 @@ const activityName = (action: string) => ({
 @media (max-width: 1320px) {
   .dashboard-counts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
-@media (max-width: 780px) {
-  .dashboard-tiles, .dashboard-counts, .dashboard-columns { grid-template-columns: minmax(0, 1fr); }
-  .dashboard-tile { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .2rem .5rem; }
-  .tile-title { grid-column: 1; }
-  .tile-reading, .dashboard-counts .tile-reading { grid-column: 1; display: flex; }
-  .tile-rule { grid-column: 2; grid-row: 1 / 3; text-align: right; margin: 0; }
-  .tile-rule[open] { grid-column: 1 / -1; grid-row: 3; text-align: start; }
+@media (max-width: 1100px) {
+  .dashboard-columns { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 899.98px) {
+  .chart-heading { min-height: 44px; }
+}
+@media (max-width: 620px) {
+  .dashboard-tiles, .dashboard-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tile-condition { min-height: 44px; }
   .owner-alerts li { grid-template-columns: auto minmax(0, 1fr); }
   .owner-alerts li a { grid-column: 2; justify-self: start; }

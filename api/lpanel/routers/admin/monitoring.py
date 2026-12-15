@@ -1,7 +1,7 @@
 from time import time
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Response
 
 from lpanel.routers.admin.pagination import BeforeId
 from lpanel.routers.dependencies import Db
@@ -10,6 +10,7 @@ from lpanel.services.monitoring import metrics, uptime
 router = APIRouter(prefix="/monitoring")
 Month = Annotated[str, Query(pattern=r"^[1-9][0-9]{3}-(?:0[1-9]|1[0-2])$")]
 IncidentCursor = Annotated[int, Query(ge=1, le=2**63 - 1)]
+Device = Annotated[str, Query(min_length=1, max_length=255)]
 
 
 @router.get("/servers")
@@ -28,6 +29,25 @@ def metric_history(
     if history is None:
         raise HTTPException(404, "Monitoring server not found.")
     return history
+
+
+@router.get("/servers/{server}/samples")
+def dashboard_samples(
+    server: Annotated[str, Path(min_length=1, max_length=128)],
+    db: Db,
+    response: Response,
+    window: metrics.DashboardWindow = "live",
+    after: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
+    network: Device | None = None,
+    disk: Device | None = None,
+) -> metrics.DashboardSamples:
+    samples = metrics.dashboard_samples(
+        db, server, window, int(time()), after, network, disk
+    )
+    if samples is None:
+        raise HTTPException(404, "Monitoring server not found.")
+    response.headers["Cache-Control"] = "no-store"
+    return samples
 
 
 @router.get("/uptime")

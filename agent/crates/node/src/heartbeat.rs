@@ -7,7 +7,7 @@ use axum::{
 };
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
-use lpanel_agent::DnsReplicaService;
+use lpanel_agent::{DnsReplicaService, monitoring};
 use lpanel_proto::{ErrorCode, Request, Response, ResponseError, validate::dns::MAX_REPLICA_BYTES};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig,
@@ -19,6 +19,7 @@ use rustls::{
         danger::{ClientCertVerified, ClientCertVerifier},
     },
 };
+use serde::Serialize;
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 use tokio_rustls::TlsAcceptor;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -26,6 +27,24 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_CONNECTIONS: usize = 32;
+
+#[derive(Serialize)]
+struct Heartbeat {
+    status: &'static str,
+    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    monitoring: Option<monitoring::Sample>,
+}
+
+async fn heartbeat(
+    State((version, latest)): State<(String, monitoring::Latest)>,
+) -> Json<Heartbeat> {
+    Json(Heartbeat {
+        status: "ok",
+        version,
+        monitoring: latest.read().await.clone(),
+    })
+}
 
 #[derive(Debug)]
 struct PanelVerifier(Arc<dyn ClientCertVerifier>);
@@ -96,13 +115,14 @@ pub(crate) async fn serve(
     acceptor: TlsAcceptor,
     version: String,
     dns: Option<DnsReplicaService>,
+    metrics: monitoring::Latest,
 ) -> io::Result<()> {
     if let Some(service) = dns.clone() {
         tokio::spawn(async move { service.recover().await });
     }
     let app = Router::new()
-        .route("/v1/heartbeat", get(super::health))
-        .with_state(version)
+        .route("/v1/heartbeat", get(heartbeat))
+        .with_state((version, metrics))
         .route(
             "/v1/ops",
             post(operation).layer(DefaultBodyLimit::max(MAX_REPLICA_BYTES)),
@@ -241,7 +261,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let tls = load_tls(pki.path()).unwrap();
-        let server = tokio::spawn(serve(listener, tls, "1.2.3-beta.1".into(), None));
+        let metrics = monitoring::Latest::default();
+        let server = tokio::spawn(serve(
+            listener,
+            tls,
+            "1.2.3-beta.1".into(),
+            None,
+            metrics.clone(),
+        ));
         for denied in [
             None,
             Some(leaf(
@@ -263,6 +290,29 @@ mod tests {
             .unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
         assert!(response.ends_with(r#"{"status":"ok","version":"1.2.3-beta.1"}"#));
+        fs::create_dir(pki.path().join("proc")).unwrap();
+        fs::write(
+            pki.path().join("proc/loadavg"),
+            "0.25 0.22 0.30 1/120 133\n",
+        )
+        .unwrap();
+        let sampler = tokio::spawn(monitoring::sample(
+            lpanel_agent::fs_root::FsRoot::new(pki.path()).unwrap(),
+            metrics.clone(),
+        ));
+        timeout(Duration::from_secs(2), async {
+            while metrics.read().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let response = request(address, &pem, Some(panel.clone()), HEARTBEAT)
+            .await
+            .unwrap();
+        assert!(response.contains(r#""monitoring":{"at":"#));
+        assert!(response.contains(r#""load.1m":0.25"#));
+        sampler.abort();
         let request_body = r#"{"id":"dns","op":"dns.replicate","params":{}}"#;
         let operation = format!(
             "POST /v1/ops HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request_body}",

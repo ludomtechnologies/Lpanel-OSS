@@ -16,11 +16,11 @@ use crate::{fs_root::FsRoot, system_info};
 
 type Metrics = BTreeMap<String, f64>;
 type Counters<const N: usize> = BTreeMap<String, [u64; N]>;
-pub(crate) type Latest = Arc<RwLock<Option<Sample>>>;
+pub type Latest = Arc<RwLock<Option<Sample>>>;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Sample {
+pub struct Sample {
     at: u64,
     values: Metrics,
 }
@@ -34,7 +34,7 @@ struct Reading {
     net: Counters<6>,
 }
 
-pub(crate) async fn sample(fs: FsRoot, latest: Latest) {
+pub async fn sample(fs: FsRoot, latest: Latest) {
     let mut ticks = interval(Duration::from_secs(15));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut previous = None;

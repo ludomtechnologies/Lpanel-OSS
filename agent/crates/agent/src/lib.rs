@@ -35,7 +35,7 @@ pub use modsecurity::{
     prepare_audit_storage as prepare_waf_audit_storage,
     prune_audit_storage as prune_waf_audit_storage,
 };
-mod monitoring;
+pub mod monitoring;
 mod operations;
 mod php_versions;
 mod phpmyadmin;

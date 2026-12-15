@@ -8,7 +8,7 @@ import { createMemoryHistory } from 'vue-router'
 import Admin from '../src/admin/App.vue'
 import AdminLogin from '../src/admin/LoginView.vue'
 import { adminRoutes } from '../src/admin/routes'
-import { adminTasks } from '../src/admin/dashboard'
+import { adminTasks, rootDiskMetric } from '../src/admin/dashboard'
 import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
 import { clientPanelRoutes } from '../src/panel/routes'
@@ -30,6 +30,14 @@ const mailDomain = {
 const domainConnection = '/api/client/sites/8/domain-connection'
 const metrics = { 'load.1m': 1, 'cpu.core.0': 25, 'cpu.core.1': 20, 'cpu.total': 22.5, 'memory.percent': 50,
   'memory.used': 1024 ** 3, 'memory.total': 2 * 1024 ** 3 }
+const liveMetrics = { ...metrics, [rootDiskMetric]: 48.1, 'network.eth0.rx_bytes_per_s': 2_887_500,
+  'network.eth0.tx_bytes_per_s': 1_275_000, 'disk.io.sda.read_bytes_per_s': 7_300_000, 'disk.io.sda.write_bytes_per_s': 1_800_000 }
+const samplesPath = '/api/admin/monitoring/servers/panel/samples'
+const firstSample = new Date(2026, 11, 15, 20, 14, 30).getTime() / 1000
+const readings = {
+  step: 15, start: firstSample - 885, end: firstSample + 5, sampled_at: firstSample,
+  network: 'eth0', disk: 'sda', interfaces: ['eth0'], disks: ['sda'], cores: 2,
+}
 
 beforeEach(() => {
   vi.stubGlobal('Document', class {})
@@ -37,6 +45,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -70,7 +79,7 @@ function getData(path: string) {
     '/api/admin/audit-log': { items: [] },
     '/api/admin/nodes': { items: [] },
     '/api/admin/monitoring/servers': [{ key: 'panel', label: 'Panel server', live: true }],
-    '/api/admin/monitoring/servers/panel': { points: [], latest: metrics, start: 0, end: 60, step: 15 },
+    [samplesPath]: { ...readings, latest: metrics, buckets: [], interfaces: [], disks: [], network: null, disk: null },
     '/api/client/accounts': [account],
     '/api/client/sites': [site],
     '/api/client/sites/php-versions': { versions: ['8.4'], default_version: '8.4' },
@@ -109,6 +118,14 @@ async function mount(role: 'client' | 'admin', path: string, override?: (request
 function input(node: TestNode, value: string) {
   node.value = value
   node.dispatchEvent(new Event('input'))
+}
+
+function labelledPlot(root: TestNode, label: string): TestNode | undefined {
+  if (root.props['aria-label'] === label) return root
+  for (const child of root.children) {
+    const plot = labelledPlot(child, label)
+    if (plot) return plot
+  }
 }
 
 function submit(root: TestNode) {
@@ -229,13 +246,15 @@ test('admin dashboard shows attention from live data and the actions go to the r
   expect(dashboard.children.filter(({ tag }) => ['section', 'div'].includes(tag)).map(({ props }) =>
     props['aria-label'] ?? props['aria-labelledby'],
   )).toEqual([
-    'Hosting overview', 'Operational status', 'dashboard-attention', 'System information and resource history',
+    'Hosting overview', 'Operational status', 'System information and resource history',
     undefined, 'admin-actions', 'Service status and recent activity',
   ])
-  const children = (label: string) => dashboard.children.find(({ props }) => props['aria-label'] === label)!.children
-    .filter(({ tag }) => tag === 'section').map(({ props }) => props['aria-labelledby'])
-  expect(children('System information and resource history')).toEqual(['dashboard-system', 'dashboard-history'])
-  expect(children('Service status and recent activity')).toEqual(['dashboard-services', 'dashboard-recent'])
+  const columns = dashboard.children.find(({ props }) => props['aria-label'] === 'System information and resource history')!.children
+    .filter(({ tag }) => tag !== '#comment')
+  expect(columns[0].findAll('section').map(({ props }) => props['aria-labelledby'])).toEqual(['dashboard-attention', 'dashboard-system'])
+  expect(columns[1].props['aria-labelledby']).toBe('dashboard-history')
+  const bottom = dashboard.children.find(({ props }) => props['aria-label'] === 'Service status and recent activity')!
+  expect(bottom.findAll('section').map(({ props }) => props['aria-labelledby'])).toEqual(['dashboard-services', 'dashboard-recent'])
   const tiles = dashboard.children.filter(({ props }) => ['Hosting overview', 'Operational status'].includes(String(props['aria-label'])))
     .flatMap(({ children }) => children.filter(({ tag }) => tag === 'article'))
   expect(tiles.map((tile) => tile.findAll('a')[0].content)).toEqual([
@@ -260,6 +279,86 @@ test('admin dashboard shows attention from live data and the actions go to the r
     const card = root.findAll('a').find(({ content }) => content.startsWith(task.label) && content.includes(task.help))
     expect(card?.props.href).toBe(router.resolve(task.to).fullPath)
   }
+})
+
+test('the all-clear dashboard plots current host samples and reads every series with a pointer or keyboard', async () => {
+  const { root, requests } = await mount('admin', '/', (_request, path) => {
+    const clear: Record<string, unknown> = {
+      '/api/admin/system/dashboard-counts': { orders: 10, pending_orders: 0, failed_jobs: 0 },
+      '/api/admin/updates': { status: { state: 'up_to_date', auto_update: true } },
+      '/api/admin/backups/target': { type: 'sftp' },
+      '/api/admin/firewall': { policy: { enabled: true } },
+      '/api/admin/guard/accounts/7/findings': { items: [] },
+      '/api/admin/settings': { smtp_sender: 'panel@example.test' },
+      [samplesPath]: { ...readings, latest: liveMetrics, buckets: [
+        { at: firstSample - 15, values: { ...liveMetrics, 'network.eth0.rx_bytes_per_s': 2_000_000 } },
+        { at: firstSample, values: liveMetrics },
+      ] },
+    }
+    if (Object.hasOwn(clear, path)) return Response.json(clear[path])
+  })
+  await vi.waitFor(() => expect(root.content).toContain('Everything is running smoothly.'))
+  expect(root.content).toContain('No alerts')
+  expect(root.content).not.toContain('Disk 91% full')
+  expect(root.content).toContain('updated 5 s ago')
+  expect(root.content).toContain('48.1%Root filesystem used')
+  expect(root.content).toContain('chart shows disk I/O')
+  expect(root.findAll('svg').filter(({ props }) => String(props['aria-label']).endsWith('over the last 15 minutes'))
+    .flatMap((svg) => svg.findAll('polyline'))).toHaveLength(4)
+  expect(new URL(requests.find(({ url }) => new URL(url).pathname === samplesPath)!.url).searchParams.get('window')).toBe('live')
+  const plot = labelledPlot(root, 'Traffic history, Mbit/s')!
+  expect(plot.props.tabindex).toBe('0')
+  Object.assign(plot, { getBoundingClientRect: () => ({ left: 0, width: 100 }) })
+  const move = plot.props.onPointermove as (event: { clientX: number }) => void
+  move({ clientX: 100 })
+  await nextTick()
+  expect(plot.content).toMatch(/20:14:30.*In 23[.,]1 Mbit\/s.*Out 10[.,]2 Mbit\/s/)
+  const keydown = plot.props.onKeydown as (event: { key: string; preventDefault: () => void }) => void
+  keydown({ key: 'ArrowLeft', preventDefault: () => undefined })
+  await nextTick()
+  expect(plot.content).toMatch(/20:14:15.*In 16 Mbit\/s.*Out 10[.,]2 Mbit\/s/)
+  expect(root.findAll('span').find(({ props, content }) => props['aria-live'] === 'polite' && content.includes('20:14:15'))).toBeDefined()
+  expect(root.content).toMatch(/Read · 7[.,]3 MB\/s.*Write · 1[.,]8 MB\/s/)
+})
+
+test('live updates append a bucket in place, pause while hidden, and report stale samples on return', async () => {
+  const document = Object.assign(new EventTarget(), { hidden: false })
+  vi.stubGlobal('document', document)
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+  vi.setSystemTime(readings.end * 1000)
+  const { root, requests } = await mount('admin', '/', (request, path) => {
+    if (path !== samplesPath) return
+    const after = new URL(request.url).searchParams.get('after')
+    const end = Date.now() / 1000
+    const next = firstSample + 15
+    const points = [
+      { at: firstSample - 15, values: { ...liveMetrics, 'cpu.total': 20 } },
+      { at: firstSample, values: liveMetrics },
+      ...(end >= next ? [{ at: next, values: { ...liveMetrics, 'cpu.total': 24 } }] : []),
+    ].filter(({ at }) => after === null || at >= Number(after))
+    return Response.json({ ...readings, end, sampled_at: Math.min(next, Math.floor(end / 15) * 15), latest: liveMetrics, buckets: points })
+  })
+  const plot = () => labelledPlot(root, 'CPU history, %')
+  const lines = () => plot()?.findAll('line').filter(({ props }) => String(props.class).includes('trend-line')) ?? []
+  const polls = () => requests.map(({ url }) => new URL(url)).filter(({ pathname }) => pathname === samplesPath)
+  await vi.waitFor(() => expect(lines()).toHaveLength(1))
+  const original = plot()
+  const oldLine = lines()[0]
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(polls()).toHaveLength(2)
+  expect(polls()[1].searchParams.get('after')).toBe(String(firstSample))
+  expect(plot()).toBe(original)
+  expect(lines()).toHaveLength(2)
+  expect(lines()[0]).toBe(oldLine)
+  document.hidden = true
+  document.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(61_000)
+  expect(polls()).toHaveLength(2)
+  document.hidden = false
+  document.dispatchEvent(new Event('visibilitychange'))
+  await vi.waitFor(() => expect(polls()).toHaveLength(3))
+  expect(root.content).toContain('Stale readings')
+  expect(plot()).toBe(original)
 })
 
 test('admin customer wizard uses defaults and retries the website without recreating the hosting account', async () => {

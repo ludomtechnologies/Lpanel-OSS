@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import ssl
 import subprocess
@@ -7,6 +8,7 @@ from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import time
 
 import pytest
 from conftest import AgentReply, FakeAgent
@@ -27,6 +29,7 @@ from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import node_health, nodes
 from lpanel.services.auth import token_hash, utcnow
+from lpanel.services.monitoring.metrics import Sample
 
 ADMIN_URL = "https://admin.example.test"
 PANEL_URL = "https://panel.example.test"
@@ -267,25 +270,36 @@ def test_server_token_lifecycle_and_revocation(
                 secret not in listing.text
                 for secret in (install_secret, token, signed_cert["fingerprint"])
             )
+            readings_url = f"/api/admin/monitoring/servers/node:{node_id}/samples"
+            no_data = await admin.get(readings_url, headers=ADMIN_HEADERS)
+            assert no_data.status_code == 200 and no_data.json()["sampled_at"] is None
             stop = asyncio.Event()
+            sampled_at = int(time())
 
             async def respond(
                 target: Node, _context: ssl.SSLContext
             ) -> node_health.Heartbeat:
                 assert target.id == node_id
                 stop.set()
-                return node_health.Heartbeat(status="ok", version="0.4.1")
+                return node_health.Heartbeat(
+                    status="ok",
+                    version="0.4.1",
+                    monitoring=Sample(at=sampled_at, values={"cpu.total": 42.0}),
+                )
 
             with monkeypatch.context() as patch:
                 patch.setattr(node_health, "read_heartbeat", respond)
                 await node_health.run(app.state.db, settings, stop)
+            readings = (await admin.get(readings_url, headers=ADMIN_HEADERS)).json()
+            assert readings["sampled_at"] == sampled_at
+            assert readings["buckets"][-1]["values"] == {"cpu.total": 42.0}
             assert (await node.get(f"{JOIN}/status", headers=status_headers)).json()[
                 "status"
             ] == "online"
             # A node can report a heartbeat before its local activation commits.
             assert (await node.post(JOIN, json=payload)).json() == result
             for expected in ("degraded", "degraded", "offline"):
-                node_health._record_results(app.state.db, [(server, None)])
+                node_health._record_results(app.state.db, settings, [(server, None)])
                 row = (await admin.get(LIST, headers=ADMIN_HEADERS)).json()["items"][0]
                 assert row["status"] == expected
                 assert row["version"] == "0.4.1"
@@ -302,6 +316,7 @@ def test_server_token_lifecycle_and_revocation(
             ).status_code == 204
             node_health._record_results(
                 app.state.db,
+                settings,
                 [(server, node_health.Heartbeat(status="ok", version="0.4.2"))],
             )
             assert (await admin.get(LIST, headers=ADMIN_HEADERS)).json()["items"] == []
@@ -742,6 +757,8 @@ def test_heartbeat_checks_pin_before_sending_http(
         context.load_verify_locations(cafile=settings.node_pki / "ca.pem")
         context.verify_mode = ssl.CERT_REQUIRED
         requests = []
+        values = {f"cpu.core.{core}": 33.5 for core in range(256)}
+        readings = {"at": int(time()), "values": values}
 
         async def heartbeat(
             reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -749,7 +766,10 @@ def test_heartbeat_checks_pin_before_sending_http(
             try:
                 data = await reader.readuntil(b"\r\n\r\n")
                 requests.append(data.splitlines()[0])
-                result = b'{"status":"ok","version":"0.4.2"}'
+                result = json.dumps(
+                    {"status": "ok", "version": "0.4.2", "monitoring": readings}
+                ).encode()
+                assert len(result) > 4096
                 writer.write(
                     b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(result)
                     + result
@@ -773,6 +793,7 @@ def test_heartbeat_checks_pin_before_sending_http(
             node.cert_fingerprint = pki[1]["fingerprint"]
             result = await node_health.read_heartbeat(node, panel)
             assert result is not None and result.version == "0.4.2"
+            assert result.monitoring is not None and result.monitoring.values == values
             assert requests == [b"GET /v1/heartbeat HTTP/1.1"]
 
     asyncio.run(scenario())

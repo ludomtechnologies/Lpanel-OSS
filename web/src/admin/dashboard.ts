@@ -85,24 +85,25 @@ export function adminChecklist(state: { email?: boolean; plan?: boolean; backup?
   ]
 }
 
-type History = AdminSchema['MetricHistory']
-export type GraphSeries = { label: string; points: History['points'] }
+export type Samples = AdminSchema['DashboardSamples']
+export const rootDiskMetric = 'disk.space.root /.percent'
+export type ChartUnit = '%' | 'Mbit/s' | 'MB/s'
 
-export function graphMetrics(latest: History['latest'], kind: 'traffic' | 'disk') {
-  const pattern = kind === 'traffic' ? /^network\.(.+)\.rx_bytes_per_s$/ : /^disk\.io\.(.+)\.read_bytes_per_s$/
-  return Object.keys(latest).flatMap((key) => {
-    const device = pattern.exec(key)?.[1]
-    if (!device || (kind === 'traffic' && device === 'lo')) return []
-    const other = key.replace(kind === 'traffic' ? /\.rx_bytes_per_s$/ : /\.read_bytes_per_s$/,
-      kind === 'traffic' ? '.tx_bytes_per_s' : '.write_bytes_per_s')
-    return [{ device, keys: [key, other] }]
-  }).sort((a, b) => b.keys.reduce((sum, key) => sum + (latest[key] ?? 0), 0) - a.keys.reduce((sum, key) => sum + (latest[key] ?? 0), 0))
+export function chartValue(value: number, unit: ChartUnit) {
+  if (unit === 'Mbit/s') return value * 8 / 1_000_000
+  if (unit === 'MB/s') return value / 1_000_000
+  return value
 }
 
-export function graphData(histories: History[], labels: readonly string[]) {
-  const available = histories.flatMap((history, index) => history.points.length ? [{ label: labels[index], points: history.points }] : [])
-  if (!available.length) return
-  return { start: histories[0].start, end: histories[0].end, step: histories[0].step, series: available }
+export function metricPoints(samples: Samples, metric: string) {
+  return samples.buckets.flatMap(({ at, values }) => Object.hasOwn(values, metric) ? [{ at, value: values[metric] }] : [])
+}
+
+export function graphData(samples: Samples, metrics: [string, string][]) {
+  const series = metrics.map(([label, key]) => ({ label, latest: samples.latest[key], points: metricPoints(samples, key) }))
+  if (!series.some(({ points }) => points.length)) return
+  const end = Math.max(Math.floor(samples.end / samples.step) * samples.step, samples.buckets.at(-1)?.at ?? 0)
+  return { start: samples.start, end: Math.max(samples.start + samples.step, end), step: samples.step, series }
 }
 
 export const adminTasks = [

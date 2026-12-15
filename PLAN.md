@@ -356,6 +356,7 @@ Added in M12–M17:
   Add task-first client home and data-driven setup checklists, short website, email, domain connection and backup restore flows, and an admin dashboard led by live server status, hosting counts and activity charts. Guide administrators through hosting setup for registered customers. Preserve existing URLs, creation permissions and confirmation checks.
   The final dashboard puts hosting counts, operational status and any items needing attention above system information and stacked CPU, memory, traffic and disk I/O charts. Service status and recent activity share the bottom row. Site details group the existing sections and show account usage, recent backups, site uptime and installed apps on the overview.
   *Done when:* web workflow and monitoring tests pass, owner views are captured in both themes at desktop and mobile widths, and fullcheck passes.
+  - [x] Apply the admin dashboard owner feedback. Use the full admin workspace, group attention and system information beside resource history, and show a 15-minute live view with sparkline tiles, interactive charts and stale-sample detection for the panel and joined servers.
 
 - [x] **T8.7 Redesign the public hosting storefront**
   Build a branded landing page with public plan pricing and comparison, signup links, hosting features, FAQ, and revisioned content settings.
@@ -1132,7 +1133,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from R7.2 security review) P3 — Distinguish an expired preview from a preview confirmed in another tab before displaying the rollback message.
 - (from R7.2 security review) P3 — Count all failed authentication attempts reported by each Dovecot disconnect record toward the temporary-ban threshold. (Resolved in R7.2.)
 - (from R8.1 security review) P3 — Keep historical metrics for removed disks and interfaces selectable while their samples remain in retention.
-- (from R8.1 security review, for T10.3) Ingest joined-node monitoring samples after authenticating the node heartbeat.
+- (from R8.1 security review, resolved in the T8.6b dashboard follow-up) Ingest joined-node monitoring samples after authenticating the node heartbeat.
 - (from R8.1 security review) P3 — Include local dataset mounts in disk and inode monitoring when their mount source is a dataset name.
 - (from R8.1 security review) P3 — Recover monitoring ingestion and freshness after a backward system clock step.
 - (from R8.1 review) **P2 — The diff adds a machine-specific Cargo target symlink.** `agent/target` points to `/home/lpanel-build/lanes-r81`. If committed, it can break clean builds on runners where that path is absent or unwritable. The release script also reads both binaries through that path. Keep the symlink local. [agent/target](/root/LPanel/lanes/r81/Lpanel-OSS/agent/target), [build-release.sh](/root/LPanel/lanes/r81/Lpanel-OSS/scripts/build-release.sh:56)

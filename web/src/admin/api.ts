@@ -178,6 +178,11 @@ export function createAdminApi({ role, client: api }: PanelApi) {
         params: { path: { server }, query: { window, metric } }, signal,
       }))
     },
+    async dashboardSamples(server: string, query: paths['/api/admin/monitoring/servers/{server}/samples']['get']['parameters']['query'], signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/servers/{server}/samples', {
+        params: { path: { server }, query }, signal,
+      }))
+    },
     async uptimeReport(month: string, before: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/monitoring/uptime', {
         params: { query: { month, before_id: before } }, signal,

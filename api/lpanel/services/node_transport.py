@@ -30,6 +30,7 @@ async def request(
     *,
     body: bytes = b"",
     timeout: float = 4.0,
+    max_body_bytes: int = MAX_RESPONSE_BYTES,
 ) -> bytes | None:
     try:
         async with asyncio.timeout(timeout):
@@ -83,7 +84,7 @@ async def request(
                 ):
                     return None
                 length = int(lengths[0])
-                if not 0 < length <= MAX_RESPONSE_BYTES:
+                if not 0 < length <= max_body_bytes:
                     return None
                 return await reader.readexactly(length)
             finally:

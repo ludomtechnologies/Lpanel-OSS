@@ -1,64 +1,186 @@
-import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import { useAdminApi } from './api'
-import { graphData, graphMetrics, loadStatus } from './dashboard'
+import { graphData, loadStatus, metricPoints, rootDiskMetric, type Samples } from './dashboard'
 import { useResource } from './resource'
+
+type Window = NonNullable<NonNullable<Parameters<ReturnType<typeof useAdminApi>['dashboardSamples']>[1]>['window']>
+type Snapshot = { server: string; window: Window; samples: Samples }
+
+const interval = 15_000
+
+function mergeSamples(previous: Samples | undefined, next: Samples): Samples {
+  if (!previous || previous.network !== next.network || previous.disk !== next.disk || previous.step !== next.step) return next
+  const from = next.buckets[0]?.at ?? Infinity
+  return { ...next, buckets: [
+    ...previous.buckets.filter(({ at }) => at >= next.start && at < from),
+    ...next.buckets,
+  ] }
+}
 
 export function useDashboardMonitoring() {
   const api = useAdminApi()
   const server = ref('panel')
-  const period = ref<'1h' | '24h' | '7d'>('1h')
+  const period = ref<Window>('live')
+  const trafficDevice = ref('')
+  const diskDevice = ref('')
   const servers = useResource(api.monitoringServers, 'Could not load monitoring servers.', { keepDataOnError: true })
   const nodes = useResource(api.servers, 'Could not load joined servers.')
   const serverOptions = computed(() => {
-    const reported = servers.data.value ?? [{ key: 'panel', label: 'Panel server', live: false }]
-    return [...reported, ...(nodes.data.value?.items ?? []).filter(({ id, name }) =>
-      !reported.some(({ key, label }) => key === id || key === `node:${id}` || label === name),
-    ).map(({ id, name }) => ({ key: `node:${id}`, label: name, live: false }))]
+    const reported = servers.data.value ?? [{ key: 'panel', label: 'Panel server' }]
+    return [...reported, ...(nodes.data.value?.items ?? []).filter(({ id }) =>
+      !reported.some(({ key }) => key === 'node:' + id),
+    ).map(({ id, name }) => ({ key: 'node:' + id, label: name }))]
   })
-  const selected = computed(() => servers.data.value?.find(({ key }) => key === server.value))
-  const latest = useResource(async (signal) => {
-    if (server.value !== 'panel' && !selected.value) return null
-    return { server: server.value, values: (await api.metricHistory(server.value, '1h', undefined, signal)).latest }
-  }, 'Could not load current usage. Try refreshing the dashboard.', { keepDataOnError: true })
-  const values = computed(() => latest.data.value?.server === server.value ? latest.data.value?.values ?? {} : {})
-  const load = computed(() => loadStatus(values.value['load.1m'], Object.keys(values.value).filter((key) => /^cpu\.core\.\d+$/.test(key)).length))
-  const traffic = computed(() => graphMetrics(values.value, 'traffic'))
-  const disks = computed(() => graphMetrics(values.value, 'disk'))
-  const trafficDevice = ref('')
-  const diskDevice = ref('')
-  const selectedTraffic = computed(() => traffic.value.find(({ device }) => device === trafficDevice.value) ?? traffic.value[0])
-  const selectedDisk = computed(() => disks.value.find(({ device }) => device === diskDevice.value) ?? disks.value[0])
-  const chartKey = computed(() => [server.value, period.value, selectedTraffic.value?.device, selectedDisk.value?.device].join('|'))
+  const recent = shallowRef<Snapshot>()
+  const history = shallowRef<Snapshot>()
+  const liveError = ref('')
+  const historyError = ref('')
+  const pending = ref(true)
+  const live = computed(() => recent.value?.server === server.value ? recent.value.samples : undefined)
+  const chartSamples = computed(() => {
+    if (period.value === 'live') return live.value
+    return history.value?.server === server.value && history.value.window === period.value ? history.value.samples : undefined
+  })
+  const values = computed(() => live.value?.latest ?? {})
+  const load = computed(() => loadStatus(values.value['load.1m'], live.value?.cores))
+  const trends = computed(() => {
+    const samples = live.value
+    if (!samples) return
+    const disk = metricPoints(samples, rootDiskMetric)
+    const flatDisk = disk.length > 1 && disk.every(({ value }) => Math.round(value * 10) === Math.round(disk[0].value * 10))
+    const diskIo = flatDisk && samples.disk ? samples.buckets.flatMap(({ at, values }) => {
+      const read = values['disk.io.' + samples.disk + '.read_bytes_per_s']
+      const write = values['disk.io.' + samples.disk + '.write_bytes_per_s']
+      return read !== undefined && write !== undefined ? [{ at, value: read + write }] : []
+    }) : []
+    const showDiskIo = diskIo.length > 1 && diskIo.some(({ value }) => value > 0)
+    return {
+      start: samples.start,
+      step: samples.step,
+      load: metricPoints(samples, 'load.1m').flatMap(({ at, value }) => {
+        const status = loadStatus(value, samples.cores)
+        return status ? [{ at, value: status.percent }] : []
+      }),
+      cpu: metricPoints(samples, 'cpu.total'),
+      memory: metricPoints(samples, 'memory.percent'),
+      disk: showDiskIo ? diskIo : disk,
+      showDiskIo,
+    }
+  })
+  const graphs = computed(() => {
+    const samples = chartSamples.value
+    if (!samples) return
+    return {
+      cpu: graphData(samples, [['CPU usage', 'cpu.total']]),
+      memory: graphData(samples, [['Memory usage', 'memory.percent']]),
+      traffic: samples.network ? graphData(samples, [
+        ['In', 'network.' + samples.network + '.rx_bytes_per_s'], ['Out', 'network.' + samples.network + '.tx_bytes_per_s'],
+      ]) : undefined,
+      disk: samples.disk ? graphData(samples, [
+        ['Read', 'disk.io.' + samples.disk + '.read_bytes_per_s'], ['Write', 'disk.io.' + samples.disk + '.write_bytes_per_s'],
+      ]) : undefined,
+    }
+  })
+  const now = ref(Date.now())
+  const receivedAt = ref(now.value)
+  const waitingSince = ref(now.value)
+  const age = computed(() => live.value?.sampled_at == null ? undefined
+    : Math.max(0, live.value.end - live.value.sampled_at + Math.floor((now.value - receivedAt.value) / 1000)))
+  const stale = computed(() => (age.value ?? (now.value - waitingSince.value) / 1000) > 60)
+  const chartError = computed(() => period.value === 'live' ? liveError.value : historyError.value)
 
-  const history = useResource(async (signal) => {
-    const key = chartKey.value
-    const current = server.value
-    const window = period.value
-    const loadGraph = async (keys: string[], labels: string[]) =>
-      graphData(await Promise.all(keys.map((metric) => api.metricHistory(current, window, metric, signal))), labels)
-    if (current !== 'panel' && !selected.value) return { key }
-    const [cpu, memory, traffic, disk] = await Promise.all([
-      loadGraph(['cpu.total'], ['CPU usage']),
-      loadGraph(['memory.percent'], ['Memory usage']),
-      loadGraph(selectedTraffic.value?.keys ?? [], ['In', 'Out']),
-      loadGraph(selectedDisk.value?.keys ?? [], ['Read', 'Write']),
-    ])
-    return { key, cpu, memory, traffic, disk }
-  }, 'Could not load monitoring history. Choose a period or try again.', { keepDataOnError: true })
-  const graphs = computed(() => history.data.value?.key === chartKey.value ? history.data.value : undefined)
-  watch([server, () => selected.value?.key], latest.refresh)
-  watch([chartKey, () => selected.value?.key], history.refresh)
+  let request: AbortController | undefined
   let timer: ReturnType<typeof globalThis.setInterval> | undefined
-  let count = 0
-  onMounted(() => {
-    timer = globalThis.setInterval(() => {
-      if (!servers.pending.value) void servers.refresh()
-      if (!latest.pending.value) void latest.refresh()
-      if (++count % 3 === 0 && !history.pending.value) void history.refresh()
-    }, 10_000)
-  })
-  onScopeDispose(() => globalThis.clearInterval(timer))
+  let nextPoll = 0
 
-  return { server, period, serverOptions, selected, values, load, latest, history, graphs, traffic, disks, trafficDevice, diskDevice, selectedTraffic, selectedDisk }
+  async function refresh() {
+    if (globalThis.document?.hidden) return
+    request?.abort()
+    const controller = request = new globalThis.AbortController()
+    const { signal } = controller
+    const source = server.value
+    const window = period.value
+    nextPoll = Date.now() + interval
+    liveError.value = historyError.value = ''
+    pending.value = true
+
+    async function read(range: Window, previous: Samples | undefined, known: Samples | undefined) {
+      const network = trafficDevice.value || known?.network || undefined
+      const disk = diskDevice.value || known?.disk || undefined
+      const baseline = previous && previous.network === (network ?? null) && previous.disk === (disk ?? null) ? previous : undefined
+      const after = baseline?.buckets.at(-1)?.at
+      const samples = await api.dashboardSamples(source, { window: range, network, disk, after },
+        globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(10_000)]))
+      return mergeSamples(baseline, samples)
+    }
+
+    try {
+      const samples = await read('live', live.value, live.value)
+      if (signal.aborted) return
+      receivedAt.value = now.value = Date.now()
+      recent.value = { server: source, window: 'live', samples }
+    } catch {
+      if (signal.aborted) return
+      liveError.value = 'Could not refresh live readings.'
+    }
+
+    if (window !== 'live') {
+      try {
+        const previous = history.value?.server === source && history.value.window === window ? history.value.samples : undefined
+        const samples = await read(window, previous, live.value)
+        if (signal.aborted) return
+        history.value = { server: source, window, samples }
+      } catch {
+        if (signal.aborted) return
+        historyError.value = 'Could not refresh resource history.'
+      }
+    }
+    pending.value = false
+    request = undefined
+  }
+
+  watch(server, () => {
+    waitingSince.value = Date.now()
+    trafficDevice.value = diskDevice.value = ''
+  })
+  watch([server, period, trafficDevice, diskDevice], () => { void refresh() })
+
+  function poll() {
+    now.value = Date.now()
+    if (now.value >= nextPoll && !request) {
+      if (!servers.pending.value) void servers.refresh()
+      void refresh()
+    }
+  }
+
+  function visibilityChanged() {
+    if (globalThis.document?.hidden) {
+      globalThis.clearInterval(timer)
+      timer = undefined
+      request?.abort()
+      request = undefined
+      return
+    }
+    if (timer === undefined) {
+      timer = globalThis.setInterval(poll, 1000)
+      nextPoll = 0
+    }
+    poll()
+  }
+
+  onMounted(() => {
+    globalThis.document?.addEventListener('visibilitychange', visibilityChanged)
+    globalThis.addEventListener?.('focus', visibilityChanged)
+    visibilityChanged()
+  })
+  onScopeDispose(() => {
+    globalThis.document?.removeEventListener('visibilitychange', visibilityChanged)
+    globalThis.removeEventListener?.('focus', visibilityChanged)
+    globalThis.clearInterval(timer)
+    request?.abort()
+  })
+
+  return { server, period, serverOptions, values, load, trends, live, liveError, graphs, trafficDevice, diskDevice,
+    age, stale, pending, chartError, refresh }
 }

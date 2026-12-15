@@ -11,10 +11,11 @@ from sqlalchemy.orm import Session
 from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import MetricBucket, MonitoringServer, OutboxEmail
+from lpanel.models import MetricBucket, MonitoringServer, Node, OutboxEmail
 
 log = logging.getLogger(__name__)
 Window = Literal["1h", "24h", "7d", "30d"]
+DashboardWindow = Literal["live", "1h", "24h", "7d"]
 WINDOWS: dict[Window, tuple[int, int]] = {
     "1h": (15, 3600),
     "24h": (120, 86400),
@@ -25,6 +26,11 @@ SAMPLE_MAX_AGE = 45
 POLL_INTERVAL = 15
 PRUNE_INTERVAL = 60
 PANEL = "panel"
+ROOT_DISK = "disk.space.root /.percent"
+DASHBOARD_GAUGES = ("cpu.total", "memory.percent", "load.1m", ROOT_DISK)
+DASHBOARD_LATEST = ("memory.used", "memory.total", "load.5m", "load.15m")
+NETWORK_RATES = ("rx_bytes_per_s", "tx_bytes_per_s")
+DISK_RATES = ("read_bytes_per_s", "write_bytes_per_s")
 ALERTS = {
     "cpu": "CPU",
     "memory": "Memory",
@@ -67,6 +73,25 @@ class MetricHistory(BaseModel):
     metric: str | None
     latest: dict[str, float]
     points: list[MetricPoint]
+
+
+class DashboardBucket(BaseModel):
+    at: int
+    values: dict[str, float]
+
+
+class DashboardSamples(BaseModel):
+    step: int
+    start: int
+    end: int
+    sampled_at: int | None
+    latest: dict[str, float]
+    cores: int
+    interfaces: list[str]
+    disks: list[str]
+    network: str | None
+    disk: str | None
+    buckets: list[DashboardBucket]
 
 
 def _alert_values(values: dict[str, float]) -> dict[str, float | None]:
@@ -263,6 +288,102 @@ def history(
         ]
     return MetricHistory(
         step=step, start=start, end=now, metric=metric, latest=latest, points=points
+    )
+
+
+def _devices(
+    latest: dict[str, float], prefix: str, rates: tuple[str, str]
+) -> list[str]:
+    available = {
+        key.removeprefix(prefix).removesuffix(f".{rate}")
+        for key in latest
+        for rate in rates
+        if key.startswith(prefix) and key.endswith(f".{rate}")
+    }
+    if prefix == "network.":
+        available.discard("lo")
+    return sorted(
+        available,
+        key=lambda device: (
+            -sum(latest.get(f"{prefix}{device}.{rate}", 0.0) for rate in rates),
+            device,
+        ),
+    )[:256]
+
+
+def dashboard_samples(
+    db: Session,
+    server: str,
+    window: DashboardWindow,
+    now: int,
+    after: int | None,
+    network: str | None,
+    disk: str | None,
+) -> DashboardSamples | None:
+    registered = db.get(MonitoringServer, server)
+    if (
+        registered is None
+        and server != PANEL
+        and (not server.startswith("node:") or db.get(Node, server[5:]) is None)
+    ):
+        return None
+    latest = registered.latest if registered else {}
+    interfaces = _devices(latest, "network.", NETWORK_RATES)
+    disks = _devices(latest, "disk.io.", DISK_RATES)
+    selected_network = (
+        network if network in interfaces else next(iter(interfaces), None)
+    )
+    selected_disk = disk if disk in disks else next(iter(disks), None)
+    step, keep = (15, 900) if window == "live" else WINDOWS[window]
+    # Include the newest bucket plus the previous buckets within the window.
+    end = max(now, registered.sampled_at if registered else 0) // step * step
+    start = end - keep + step
+    cursor = start
+    if after is not None and network == selected_network and disk == selected_disk:
+        # An open rollup bucket can change at the same timestamp.
+        cursor = max(start, min(after, end))
+    keys = [*DASHBOARD_GAUGES]
+    if selected_network is not None:
+        keys.extend(f"network.{selected_network}.{rate}" for rate in NETWORK_RATES)
+    if selected_disk is not None:
+        keys.extend(f"disk.io.{selected_disk}.{rate}" for rate in DISK_RATES)
+    entry = func.json_each(MetricBucket.values).table_valued(
+        "key", "value", joins_implicitly=True
+    )
+    rows: dict[int, dict[str, float]] = {}
+    for at, key, amount, count in db.execute(
+        select(
+            MetricBucket.start,
+            entry.c.key,
+            func.json_extract(entry.c.value, "$[0]"),
+            func.json_extract(entry.c.value, "$[1]"),
+        )
+        .where(
+            MetricBucket.server == server,
+            MetricBucket.step == step,
+            MetricBucket.start.between(cursor, end),
+            entry.c.key.in_(keys),
+        )
+        .order_by(MetricBucket.start)
+    ):
+        rows.setdefault(at, {})[key] = amount / count
+    return DashboardSamples(
+        step=step,
+        start=start,
+        end=now,
+        sampled_at=registered.sampled_at if registered else None,
+        latest={
+            key: latest[key] for key in (*keys, *DASHBOARD_LATEST) if key in latest
+        },
+        cores=sum(
+            key.startswith("cpu.core.") and key[9:].isascii() and key[9:].isdigit()
+            for key in latest
+        ),
+        interfaces=interfaces,
+        disks=disks,
+        network=selected_network,
+        disk=selected_disk,
+        buckets=[DashboardBucket(at=at, values=values) for at, values in rows.items()],
     )
 
 
