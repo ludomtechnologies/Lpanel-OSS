@@ -17,7 +17,7 @@ async def ftp_settings(
     request: Request, agent: Agent, db: Db, user: Admin
 ) -> ftp.FtpSettingsView:
     status = await system.call_agent(
-        agent, "ftp.manage", ftp.FtpStatus, {"action": "status"}
+        agent, "ftp.manage", ftp.FtpOverview, {"action": "status"}
     )
     pending = ftp.pending_job(db)
     return ftp.FtpSettingsView(

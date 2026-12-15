@@ -13,7 +13,7 @@ import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
 import { extraCommands, groups as clientGroups, resellerGroups } from '../src/panel/navigation'
 import { clientPanelRoutes, clientRoutes } from '../src/panel/routes'
-import { siteRoute, siteTabs } from '../src/panel/site-tabs'
+import { siteRoute, siteTabGroups, siteTabs } from '../src/panel/site-tabs'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import ConfirmDialog from '../src/shared/components/ConfirmDialog.vue'
 import { createPanelRouter } from '../src/shared/router'
@@ -107,9 +107,15 @@ test('client site tabs are directly addressable, scope actions to the URL site, 
   expect(root.content).not.toContain('other.example.test')
   expect(root.findAll('select')).toHaveLength(0)
   const tabs = root.findAll('nav').find(({ props }) => props['aria-label'] === 'Sections for selected.example.test')
-  root.button('Advanced').click()
-  await nextTick()
-  expect(tabs?.findAll('a').map(({ props }) => props.href)).toEqual(siteTabs.map(({ id }) => router.resolve(siteRoute(2, id)).href))
+  expect(siteTabGroups.flatMap(({ tabs }) => [...tabs]).sort()).toEqual(siteTabs.map(({ id }) => id).sort())
+  expect(tabs?.button('Domains & SSL').props['aria-expanded']).toBe(true)
+  for (const label of ['Website', 'Stats', 'Domains & SSL']) {
+    tabs?.button(label).click()
+    await nextTick()
+    const group = siteTabGroups.find((group) => group.label === label)!
+    expect(tabs?.findAll('a').filter(({ props }) => props['data-site-tab']).map(({ props }) => props.href))
+      .toEqual(group.tabs.map((id) => router.resolve(siteRoute(2, id)).href))
+  }
   root.button('Get free certificate').click()
   await vi.waitFor(() => expect(requests).toContain('POST /api/client/sites/2/ssl'))
   expect(requests).not.toContain('POST /api/client/sites/1/ssl')

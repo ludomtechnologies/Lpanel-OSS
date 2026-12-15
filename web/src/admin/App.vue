@@ -27,8 +27,8 @@ provide(attentionKey, attention)
 provide(guardFindingsKey, (hasFindings) => { attention.guardFindings.value = hasFindings })
 const navGroups = computed(() => {
   const badges: Record<string, string | undefined> = {
-    orders: attention.pending.value ? `${attention.pending.value}${attention.orders.data.value?.next_before_id ? '+' : ''}` : undefined,
-    jobs: attention.failed.value ? `${attention.failed.value}${attention.jobs.data.value?.next_before_id ? '+' : ''}` : undefined,
+    orders: attention.pending.value ? String(attention.pending.value) : undefined,
+    jobs: attention.failed.value ? String(attention.failed.value) : undefined,
     updates: attention.updateAvailable.value ? 'New' : undefined,
     guard: attention.guardFindings.value ? '!' : undefined,
   }

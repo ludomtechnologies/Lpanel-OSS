@@ -43,7 +43,7 @@ const activeName = computed(() => {
   return groupsItems.value.some((item) => item.name === name) ? name : typeof route.meta.nav === 'string' ? route.meta.nav : name
 })
 const activeGroup = computed(() => props.groups.find(({ items }) => items.some(({ name }) => name === activeName.value))?.label)
-const { expanded, setExpanded } = useNavigationPreference(userKey, () => activeGroup.value, () => route.path)
+const { expanded, setExpanded } = useNavigationPreference(userKey, () => activeGroup.value, () => route.path, api.role === 'admin')
 const commands = computed(() => {
   const pages = new Map([...groupsItems.value, ...props.extraCommands].map((command) => [router.resolve(command.to).fullPath, command]))
   return [...pages.values(), ...props.actions]
@@ -179,7 +179,7 @@ async function signOut() {
       <RouterLink class="brand" :to="{ name: 'home' }" @click="drawerOpen = false">
         <BrandMark /><span class="brand-copy"><strong>Lpanel</strong><small>{{ area }}</small></span>
       </RouterLink>
-      <SidebarNav :groups="groups" :active-name="activeName" :expanded="expanded"
+      <SidebarNav :groups="groups" :active-name="activeName" :active-group="activeGroup" :expanded="expanded"
         @toggle="setExpanded($event, !expanded($event))" @navigate="drawerOpen = false" />
       <SidebarWorkspace :name="userName" :role="roleLabel" />
     </AppDialog>

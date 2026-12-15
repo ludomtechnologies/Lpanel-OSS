@@ -21,4 +21,11 @@ export function siteRoute(id: number | string, tab: SiteTab = 'overview') {
   return { name: tab === 'overview' ? 'site-detail' : 'site-tab', params: { id, ...(tab === 'overview' ? {} : { tab }) } }
 }
 
-export const advancedSiteTabs: readonly SiteTab[] = ['runtime', 'git', 'cron', 'security']
+export const siteTabGroups = [
+  { label: 'Overview', tabs: ['overview'] },
+  { label: 'Domains & SSL', tabs: ['domains', 'ssl'] },
+  { label: 'Website', tabs: ['runtime', 'apps', 'files', 'git', 'cron'] },
+  { label: 'Backups', tabs: ['backups'] },
+  { label: 'Security', tabs: ['security'] },
+  { label: 'Stats', tabs: ['uptime', 'traffic'] },
+] as const satisfies readonly { label: string; tabs: readonly SiteTab[] }[]

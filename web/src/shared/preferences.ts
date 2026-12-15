@@ -95,7 +95,7 @@ export function useTableDensity() {
   })
 }
 
-export function useNavigationPreference(userKey: () => string | null, activeGroup: () => string | undefined, activePath: () => string) {
+export function useNavigationPreference(userKey: () => string | null, activeGroup: () => string | undefined, activePath: () => string, expandedByDefault: boolean) {
   const choices = ref<Record<string, boolean>>({})
   const storageKey = () => {
     const user = userKey()
@@ -110,7 +110,7 @@ export function useNavigationPreference(userKey: () => string | null, activeGrou
         choices.value = Object.fromEntries(Object.entries(stored).filter(([, value]) => typeof value === 'boolean'))
       }
     } catch {
-      // Use the active group when stored preferences cannot be read.
+      // Use default expansion when stored preferences cannot be read.
     }
   }, { immediate: true })
 
@@ -118,7 +118,7 @@ export function useNavigationPreference(userKey: () => string | null, activeGrou
   watch([storageKey, activeGroup, activePath], ([, group]) => { opened.value = group }, { immediate: true })
 
   function expanded(label: string) {
-    return opened.value === label || choices.value[label] === true
+    return opened.value === label || (Object.hasOwn(choices.value, label) ? choices.value[label] : expandedByDefault)
   }
 
   function setExpanded(label: string, value: boolean) {

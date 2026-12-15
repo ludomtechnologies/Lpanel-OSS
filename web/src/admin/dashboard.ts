@@ -55,13 +55,13 @@ export function dashboardAttention(state: AttentionState) {
   if (state.remoteBackup === false) add('Backups have no remote destination', 'A server failure could take your websites and local backups with it.', 'Set up backups', { name: 'backups', hash: '#remote-backup-destination' })
   if (state.firewallPending) add('Firewall changes need confirmation', 'The previous rules return automatically if the changes expire.', 'Review firewall', 'firewall')
   else if (state.firewall === false) add('Firewall is off', 'Unwanted connections can reach more services on this server.', 'Turn on firewall', 'firewall')
-  if (state.orders) add(`${state.orders} ${state.orders === 1 ? 'order' : 'orders'} waiting`, 'Customers are waiting for their hosting to be approved.', 'Review orders', 'orders')
+  if (state.orders) add(`${state.orders} ${state.orders === 1 ? 'order' : 'orders'} waiting for review`, 'Customers are waiting for their hosting to be approved.', 'Review orders', 'orders')
   if (state.update) add('Panel update available', 'Install the latest fixes and improvements.', 'Install update', { name: 'updates', hash: '#install-update' })
   if (state.failedUpdate) add('An update needs attention', 'Check the last attempt before updating again.', 'Review update', 'updates')
   if (state.guard) add(`Guard found ${state.guard} ${state.guard === 1 ? 'threat to review' : 'threats to review'}`, 'Review suspicious files to protect the websites on this server.', 'View findings', { name: 'guard', query: state.guardAccount ? { account: state.guardAccount } : undefined })
   if (state.disk !== undefined && state.disk >= 90) add(`Disk ${Math.floor(state.disk)}% full`, 'Websites, email, and backups may stop saving new data when storage fills up.', 'See disk usage', 'disk-usage')
   if (state.email === false) add('Email sending needs setup', 'Customers may miss sign-in and order emails.', 'Set up email', 'settings-email')
-  if (state.failedJobs) add(`${state.failedJobs} ${state.failedJobs === 1 ? 'recent task failed' : 'recent tasks failed'}`, 'Review what happened and check whether the task needs to run again.', 'Review tasks', 'jobs')
+  if (state.failedJobs) add(`${state.failedJobs} ${state.failedJobs === 1 ? 'task failed' : 'tasks failed'}`, 'Review what happened and check whether the task needs to run again.', 'Review tasks', 'jobs')
   if (state.certificates) add(`${state.certificates} website ${state.certificates === 1 ? 'certificate needs renewal' : 'certificates need renewal'}`,
     'Visitors may see a security warning if a certificate expires.', 'Review certificates', { name: 'sites', query: { certificate: state.certificateDomain ?? 'all' } })
   if (state.license === 'grace' || state.license === 'restricted') {

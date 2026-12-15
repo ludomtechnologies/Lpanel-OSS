@@ -30,6 +30,7 @@ export function mailAppSettings(address: string, host: string) {
   return [
     { label: 'Username', value: address },
     { label: 'Incoming mail (IMAP)', value: `${host}, port 993, SSL/TLS` },
+    { label: 'Incoming mail (POP3)', value: `${host}, port 995, SSL/TLS` },
     { label: 'Outgoing mail (SMTP)', value: 'Use the outgoing server and secure settings supplied by your email provider.' },
   ]
 }

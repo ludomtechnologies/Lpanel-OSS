@@ -2,11 +2,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictBool
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
-from lpanel.models import User
+from lpanel.models import Job, Order, User
 from lpanel.routers.dependencies import (
     Agent,
     DatabasePath,
@@ -33,6 +34,30 @@ class ServiceConfirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirmed: StrictBool = False
+
+
+class DashboardCounts(BaseModel):
+    orders: int
+    pending_orders: int
+    failed_jobs: int
+
+
+@router.get("/system/dashboard-counts")
+def dashboard_counts(db: Db) -> DashboardCounts:
+    orders, pending = db.execute(
+        select(
+            func.count(),
+            func.count().filter(
+                Order.status == "pending", Order.confirmed_at.is_not(None)
+            ),
+        ).select_from(Order)
+    ).one()
+    failed = db.scalar(
+        select(func.count()).select_from(Job).where(Job.status == "failed")
+    )
+    return DashboardCounts(
+        orders=orders, pending_orders=pending, failed_jobs=failed or 0
+    )
 
 
 def record_request(

@@ -129,7 +129,14 @@ pub(crate) async fn dispatch(
         ));
     }
     match request {
-        FtpRequest::Status {} => return status(ops).await,
+        FtpRequest::Status {} => {
+            let mut result = status(ops).await?;
+            if let Ok(records) = logins(&ops.fs) {
+                result["login_count"] = json!(records.len());
+                result["login_limit"] = json!(MAX_RECORDS);
+            }
+            return Ok(result);
+        }
         FtpRequest::List { user } => {
             let (owner, _) = ready_account(&ops.fs, &user)?;
             let entries = logins(&ops.fs).map_err(storage_error)?;
@@ -512,6 +519,56 @@ mod tests {
             stdout: Vec::new(),
             stderr: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn status_reports_only_aggregate_login_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(dir.path()).unwrap();
+        fs.durable_private_directory(Path::new(DIR)).unwrap();
+        let login = Login {
+            user: "alice".into(),
+            name: "publish".into(),
+            site: "site.example.org".into(),
+            uid: 1001,
+            gid: 1001,
+            hash: format!(
+                "$argon2id$v=19$m=7168,t=5,p=1${}${}",
+                "a".repeat(22),
+                "b".repeat(43)
+            ),
+            quota_mb: 32,
+            quota_files: 100,
+            sessions: 2,
+            uses_staging: true,
+        };
+        fs.write_atomic(
+            RECORDS,
+            &serde_json::to_vec(&[login]).unwrap(),
+            0o600,
+            agent_owner(),
+        )
+        .unwrap();
+        let ops = Operations::new(
+            fs,
+            std::sync::Arc::new(FakeRunner::new([])),
+            RecoveryHealth::default(),
+        );
+        let reply = dispatch(
+            &ops,
+            &Map::from_iter([("action".into(), json!("status"))]),
+            Instant::now() + Duration::from_secs(10),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply,
+            json!({
+                "enabled": false, "running": false, "installed": false,
+                "login_count": 1, "login_limit": MAX_RECORDS,
+            })
+        );
     }
 
     #[tokio::test]

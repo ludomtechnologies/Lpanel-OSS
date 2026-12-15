@@ -22,7 +22,7 @@ from lpanel.db import (
     migration_transaction,
 )
 from lpanel.main import create_app
-from lpanel.models import Account, AuditLog, Job, Plan, Site, User
+from lpanel.models import Account, AuditLog, Job, Order, Plan, Site, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.admin import pagination
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
@@ -368,6 +368,20 @@ def test_job_status_requires_role_host_and_account_ownership(
         )
         job_id, account_id = job.id, account.id
         unscoped_id = jobs.enqueue(db, "test.run", {}).id
+        db.get_one(Job, unscoped_id).status = "failed"
+        for index, status in enumerate(
+            ["pending", "pending", "pending", "provisioned"]
+        ):
+            db.add(
+                Order(
+                    user_id=owner.id,
+                    plan_id=plan.id,
+                    primary_domain=f"site{index}.example.test",
+                    plan_snapshot={},
+                    status=status,
+                    confirmed_at=None if index == 0 else auth.utcnow(),
+                )
+            )
         full_width_id = 2**63 - 1
         db.add(Job(id=full_width_id, kind="test.run", params={"secret": "private"}))
 
@@ -413,6 +427,15 @@ def test_job_status_requires_role_host_and_account_ownership(
     first = admin_browser.get("/api/admin/jobs", headers=headers("admin")).json()
     assert [item["id"] for item in first["items"]] == [str(full_width_id)]
     assert first["next_before_id"] == str(full_width_id)
+    counts_path = "/api/admin/system/dashboard-counts"
+    assert admin_browser.get(counts_path).status_code == 401
+    assert admin_browser.get(counts_path, headers=headers("owner")).status_code == 401
+    assert client_browser.get(counts_path, headers=headers("admin")).status_code == 403
+    assert admin_browser.get(counts_path, headers=headers("admin")).json() == {
+        "orders": 4,
+        "pending_orders": 2,
+        "failed_jobs": 1,
+    }
     # A deletion before the next request must not move the cursor past a job.
     with Session(engine) as db, db.begin():
         db.delete(db.get_one(Job, full_width_id))

@@ -49,8 +49,7 @@ function getData(path: string) {
     '/api/admin/settings': { smtp_sender: null },
     '/api/admin/settings/relay': { enabled: false },
     '/api/v1/admin/mail/relay': { enabled: false },
-    '/api/admin/orders': { items: [{ status: 'pending' }] },
-    '/api/admin/jobs': { items: [{ status: 'failed' }] },
+    '/api/admin/system/dashboard-counts': { orders: 10, pending_orders: 2, failed_jobs: 3 },
     '/api/admin/updates': { status: { state: 'available', auto_update: true } },
     '/api/admin/clients': { items: [client] },
     '/api/admin/plans': [plan],
@@ -58,7 +57,7 @@ function getData(path: string) {
     '/api/admin/sites': [site],
     '/api/admin/databases': [],
     '/api/admin/mail': { domains: [mailDomain], enabled: true, host: 'mail.example.test' },
-    '/api/admin/tools/ftp': { enabled: true },
+    '/api/admin/tools/ftp': { enabled: true, login_count: 7, login_limit: 10 },
     '/api/admin/tools/waf': { enabled: true },
     '/api/admin/guard/policy': { scheduled: false },
     '/api/admin/guard/accounts': { items: [{ id: '7' }] },
@@ -194,6 +193,8 @@ test('email wizard checks for duplicates, preserves existing mailbox settings an
   submit(root)
   await vi.waitFor(() => expect(root.content).toContain('Copy settings to send'))
   expect(root.content).toContain('port 993, SSL/TLS')
+  expect(root.content).toContain('port 995, SSL/TLS')
+  expect(root.content).toContain('supplied by your email provider')
   const write = requests.filter(({ method }) => method === 'PUT').at(-1)!
   const body = await write.json()
   expect(body.revision).toBe(7)
@@ -220,6 +221,33 @@ test('admin dashboard shows attention from live data and the actions go to the r
   await vi.waitFor(() => expect(root.content).toContain('Guard found 1 threat to review'))
   expect(root.content).toContain('Normal · 50.0%')
   expect(root.content).toContain('No samples yet for this period')
+  expect(root.content).toContain('2 orders waiting for review')
+  expect(root.content).toContain('3 tasks failed')
+  expect(root.content).not.toContain('latest page')
+  const dashboard = root.findAll('main')[0].children.find(({ tag }) => tag === 'div')!.children
+    .find(({ tag, props }) => tag === 'section' && String(props.class).includes('owner-dashboard'))!
+  expect(dashboard.children.filter(({ tag }) => ['section', 'div'].includes(tag)).map(({ props }) =>
+    props['aria-label'] ?? props['aria-labelledby'],
+  )).toEqual([
+    'Hosting overview', 'Operational status', 'dashboard-attention', 'System information and resource history',
+    undefined, 'admin-actions', 'Service status and recent activity',
+  ])
+  const children = (label: string) => dashboard.children.find(({ props }) => props['aria-label'] === label)!.children
+    .filter(({ tag }) => tag === 'section').map(({ props }) => props['aria-labelledby'])
+  expect(children('System information and resource history')).toEqual(['dashboard-system', 'dashboard-history'])
+  expect(children('Service status and recent activity')).toEqual(['dashboard-services', 'dashboard-recent'])
+  const tiles = dashboard.children.filter(({ props }) => ['Hosting overview', 'Operational status'].includes(String(props['aria-label'])))
+    .flatMap(({ children }) => children.filter(({ tag }) => tag === 'article'))
+  expect(tiles.map((tile) => tile.findAll('a')[0].content)).toEqual([
+    'Users', 'Accounts', 'Sites', 'Databases', 'FTP accounts', 'Mailboxes', 'Orders', 'License',
+    'Services', 'Lpanel Guard', 'Firewall', 'Backups', 'Updates',
+  ])
+  expect(tiles[4].content).toContain('Medium')
+  expect(tiles[9].content).toContain('Critical')
+  expect(tiles[0].content).toContain('Very good')
+  const chartLabels = dashboard.children.flatMap((child) => child.children).find(({ props }) => props['aria-labelledby'] === 'dashboard-history')!
+    .children.flatMap((child) => child.findAll('h3')).map(({ content }) => content)
+  expect(chartLabels).toEqual(['CPU', 'Memory', 'Traffic', 'Disk I/O'])
   for (const [action, destination] of [
     ['Set up backups', '/backups#remote-backup-destination'], ['Turn on firewall', '/firewall'], ['Review orders', '/orders'],
     ['Install update', '/updates#install-update'], ['View findings', '/guard?account=7'], ['See disk usage', '/disk-usage'],

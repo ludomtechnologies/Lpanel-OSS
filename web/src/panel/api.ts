@@ -177,6 +177,14 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { query: { month, before_id: before } }, signal,
       }))
     },
+    async siteUptimeReport(siteId: number, month: string, signal: AbortSignal) {
+      // The report is ordered by descending ID and uses an exclusive cursor.
+      const before_id = Number.isSafeInteger(siteId + 1) ? String(siteId + 1) : undefined
+      const report = responseData(await api.GET('/api/client/sites/uptime', {
+        params: { query: { month, before_id } }, signal,
+      }))
+      return { ...report, sites: report.sites.filter(({ key }) => key === `site:${siteId}`), next_before_id: null }
+    },
     async uptimeIncidents(target: string, before: number | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites/{id}/uptime/incidents', {
         params: { path: { id: target.slice('site:'.length) }, query: { before } }, signal,

@@ -35,18 +35,20 @@ export function useDashboardMonitoring() {
     const key = chartKey.value
     const current = server.value
     const window = period.value
-    const loadGraph = async (metrics: typeof selectedTraffic.value, labels: readonly string[]) => metrics
-      ? graphData(await Promise.all(metrics.keys.map((metric) => api.metricHistory(current, window, metric, signal))), labels)
-      : undefined
-    const [traffic, disk] = await Promise.all([
-      loadGraph(selectedTraffic.value, ['Received', 'Sent']),
-      loadGraph(selectedDisk.value, ['Read', 'Written']),
+    const loadGraph = async (keys: string[], labels: string[]) =>
+      graphData(await Promise.all(keys.map((metric) => api.metricHistory(current, window, metric, signal))), labels)
+    if (current !== 'panel' && !selected.value) return { key }
+    const [cpu, memory, traffic, disk] = await Promise.all([
+      loadGraph(['cpu.total'], ['CPU usage']),
+      loadGraph(['memory.percent'], ['Memory usage']),
+      loadGraph(selectedTraffic.value?.keys ?? [], ['In', 'Out']),
+      loadGraph(selectedDisk.value?.keys ?? [], ['Read', 'Write']),
     ])
-    return { key, traffic, disk }
+    return { key, cpu, memory, traffic, disk }
   }, 'Could not load monitoring history. Choose a period or try again.', { keepDataOnError: true })
   const graphs = computed(() => history.data.value?.key === chartKey.value ? history.data.value : undefined)
   watch([server, () => selected.value?.key], latest.refresh)
-  watch(chartKey, history.refresh)
+  watch([chartKey, () => selected.value?.key], history.refresh)
   let timer: ReturnType<typeof globalThis.setInterval> | undefined
   let count = 0
   onMounted(() => {

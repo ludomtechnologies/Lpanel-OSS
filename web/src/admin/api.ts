@@ -167,6 +167,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async system(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/system/info', { signal }))
     },
+    async dashboardCounts(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/system/dashboard-counts', { signal }))
+    },
     async monitoringServers(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/monitoring/servers', { signal }))
     },

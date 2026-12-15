@@ -27,7 +27,7 @@ defineEmits<{ navigate: []; toggle: [label: string]; expand: [label: string] }>(
         @click="$emit('expand', group.label)"
       >
         <component :is="group.items[0].icon" :size="20" aria-hidden="true" />
-        <span v-if="group.items.some(({ badge }) => badge)" class="nav-indicator" aria-hidden="true" />
+        <span v-if="group.items.some(({ badge }) => badge)" class="nav-group-alert rail-alert" aria-hidden="true">!</span>
       </button>
       <button
         v-else-if="!collapsed && group.items.length > 1"
@@ -38,7 +38,7 @@ defineEmits<{ navigate: []; toggle: [label: string]; expand: [label: string] }>(
       >
         {{ group.label }}
         <span v-if="!expanded(group.label) && group.items.some(({ badge }) => badge)" class="nav-group-alert">
-          <span aria-hidden="true">•</span><span class="sr-only">Has alerts</span>
+          Alerts
         </span>
         <ChevronDown :size="15" aria-hidden="true" />
       </button>

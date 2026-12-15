@@ -1,16 +1,16 @@
 <script setup lang="ts">
-import { ArrowUpRight } from '@lucide/vue'
-import { computed, defineAsyncComponent, ref, watch, watchPostEffect } from 'vue'
+import { ArrowUpRight, ChevronDown } from '@lucide/vue'
+import { computed, defineAsyncComponent, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
-import StatusPill from '../../shared/components/StatusPill.vue'
 import { useResource } from '../../shared/resource'
 import { useClientApi } from '../api'
-import { advancedSiteTabs, siteRoute, siteTabs } from '../site-tabs'
+import { siteRoute, siteTabGroups, siteTabs, type SiteTab } from '../site-tabs'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
+import SiteOverview from './SiteOverview.vue'
 
 const SiteEditing = defineAsyncComponent(() => import('./SitesView.vue'))
 const Dns = defineAsyncComponent(() => import('../../shared/views/DnsView.vue'))
@@ -46,21 +46,15 @@ const visitUrl = computed(() => {
   url.port = ''
   return url.hostname === site.value.domain ? url.href : undefined
 })
-const advancedLink = ref(false)
-watch(tab, (item) => { if (advancedSiteTabs.includes(item.id)) advancedLink.value = true }, { immediate: true })
+const groups = siteTabGroups.map(({ label, tabs }) => ({ label, tabs: tabs as readonly SiteTab[] }))
+const activeGroup = computed(() => groups.find(({ tabs }) => tabs.includes(tab.value.id)))
+const openGroup = shallowRef<typeof groups[number]>()
+watch([id, tab], () => {
+  const group = activeGroup.value
+  openGroup.value = group && group.tabs.length > 1 ? group : undefined
+}, { immediate: true })
+const groupTabs = computed(() => siteTabs.filter(({ id }) => openGroup.value?.tabs.includes(id)))
 const installing = ref(false)
-const navigation = ref<globalThis.HTMLElement>()
-watchPostEffect(() => {
-  const current = tab.value.id
-  const list = navigation.value
-  const link = list?.querySelector?.<globalThis.HTMLElement>(`[data-site-tab="${current}"]`)
-  if (!list || !link || list.scrollWidth <= list.clientWidth) return
-  const bounds = list.getBoundingClientRect()
-  const target = link.getBoundingClientRect()
-  if (target.left < bounds.left || target.right > bounds.right) {
-    list.scrollLeft += target.left - bounds.left - (bounds.width - target.width) / 2
-  }
-})
 watch([id, tab], () => { installing.value = false })
 
 function installerClosed() {
@@ -78,26 +72,25 @@ function installerClosed() {
     </PageHeader>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <template v-if="site && account">
-        <nav ref="navigation" class="site-tabs" :aria-label="`Sections for ${site.domain}`">
-          <RouterLink v-for="item in siteTabs.filter(({ id }) => advancedLink || !advancedSiteTabs.includes(id))" :key="item.id" :to="siteRoute(site.id, item.id)" :data-site-tab="item.id">
-            {{ item.label }}
-          </RouterLink>
-          <button type="button" class="ghost" :aria-expanded="advancedLink" @click="advancedLink = !advancedLink">Advanced</button>
+        <nav class="site-tabs" :aria-label="`Sections for ${site.domain}`">
+          <div class="site-tab-groups">
+            <template v-for="group in groups" :key="group.label">
+              <RouterLink v-if="group.tabs.length === 1" :to="siteRoute(site.id, group.tabs[0])">{{ group.label }}</RouterLink>
+              <button v-else type="button" class="ghost" :class="{ 'site-group-active': activeGroup === group }"
+                :aria-expanded="openGroup === group" aria-controls="site-tab-links"
+                @click="openGroup = openGroup === group ? undefined : group">
+                {{ group.label }}<ChevronDown :size="15" aria-hidden="true" />
+              </button>
+            </template>
+          </div>
+          <div id="site-tab-links" :hidden="!openGroup" class="site-tab-links" role="group" :aria-label="openGroup?.label">
+            <RouterLink v-for="item in groupTabs" :key="item.id" :to="siteRoute(site.id, item.id)" :data-site-tab="item.id">
+              {{ item.id === 'runtime' ? 'PHP settings' : item.label }}
+            </RouterLink>
+          </div>
         </nav>
         <div :key="`${site.id}-${tab.id}`" class="site-tab-content">
-          <section v-if="tab.id === 'overview'" class="client-surface">
-            <h3>Website at a glance</h3>
-            <dl class="site-summary">
-              <div><dt>Status</dt><dd><StatusPill :tone="active && ready ? 'success' : 'warning'">{{ !ready ? 'We’re applying a change' : active ? 'Ready to use' : 'Ask your provider to activate hosting' }}</StatusPill></dd></div>
-              <div><dt>Security certificate (HTTPS)</dt><dd><RouterLink :to="siteRoute(site.id, 'ssl')">{{ site.ssl_enabled ? 'Secure browsing is on' : site.ssl_pending ? 'We’re requesting a free certificate' : 'Set up secure browsing' }}</RouterLink></dd></div>
-              <div><dt>Website addresses</dt><dd><RouterLink :to="siteRoute(site.id, 'domains')">{{ 1 + site.aliases.length + site.pointers.length }} attached</RouterLink></dd></div>
-            </dl>
-            <div class="actions">
-              <RouterLink class="button-link" :to="siteRoute(site.id, 'files')">Open file manager</RouterLink>
-              <RouterLink class="button-link" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>
-              <RouterLink v-if="site.app_install_job_id" :to="{ name: 'job', params: { id: site.app_install_job_id } }">Installation job</RouterLink>
-            </div>
-          </section>
+          <SiteOverview v-if="tab.id === 'overview'" :site="site" :account="account" />
           <template v-else-if="tab.id === 'domains'">
             <SiteEditing :scope="{ id: site.id, editor: 'domains' }" @changed="refresh" />
             <RouterLink class="button-link primary" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>

@@ -33,7 +33,12 @@ class FtpStatus(FtpSetting):
     installed: bool
 
 
-class FtpSettingsView(FtpStatus):
+class FtpOverview(FtpStatus):
+    login_count: int | None = None
+    login_limit: int | None = None
+
+
+class FtpSettingsView(FtpOverview):
     host: str
     port: int
     passive_ports: str

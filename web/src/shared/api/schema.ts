@@ -1437,6 +1437,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/system/dashboard-counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dashboard Counts */
+        get: operations["dashboard_counts_api_admin_system_dashboard_counts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/system/info": {
         parameters: {
             query?: never;
@@ -4673,6 +4690,15 @@ export interface components {
             /** Csrf Token */
             csrf_token: string;
         };
+        /** DashboardCounts */
+        DashboardCounts: {
+            /** Failed Jobs */
+            failed_jobs: number;
+            /** Orders */
+            orders: number;
+            /** Pending Orders */
+            pending_orders: number;
+        };
         /** DatabaseCreate */
         DatabaseCreate: {
             /** Account Id */
@@ -5411,6 +5437,10 @@ export interface components {
             host: string;
             /** Installed */
             installed: boolean;
+            /** Login Count */
+            login_count?: number | null;
+            /** Login Limit */
+            login_limit?: number | null;
             /** Passive Ports */
             passive_ports: string;
             /** Pending Job Id */
@@ -11370,6 +11400,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dashboard_counts_api_admin_system_dashboard_counts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DashboardCounts"];
                 };
             };
         };

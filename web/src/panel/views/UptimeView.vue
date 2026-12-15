@@ -6,13 +6,9 @@ import { useClientApi } from '../api'
 const props = defineProps<{ siteId?: number }>()
 const api = useClientApi()
 
-const load: typeof api.uptimeReport = async (month, before, signal) => {
-  if (props.siteId === undefined) return api.uptimeReport(month, before, signal)
-  // The report is ordered by descending ID and uses an exclusive cursor.
-  const cursor = Number.isSafeInteger(props.siteId + 1) ? String(props.siteId + 1) : undefined
-  const report = await api.uptimeReport(month, cursor, signal)
-  return { ...report, sites: report.sites.filter(({ key }) => key === `site:${props.siteId}`), next_before_id: null }
-}
+const load: typeof api.uptimeReport = (month, before, signal) => props.siteId === undefined
+  ? api.uptimeReport(month, before, signal)
+  : api.siteUptimeReport(props.siteId, month, signal)
 </script>
 
 <template>
