@@ -106,6 +106,7 @@ test.each(panels)('every $role section resolves through the guarded history rout
   for (const { path, name, meta } of sections) {
     await router.push(path)
     expect(router.currentRoute.value.name).toBe(name)
-    expect(await renderToString(app)).toMatch(new RegExp(`<h2[^>]*>${meta.label}</h2>`))
+    const html = await renderToString(app)
+    expect([...html.matchAll(/<h2[^>]*>(.*?)<\/h2>/g)].map((match) => match[1])).toContain(meta.label)
   }
 }, 30000)

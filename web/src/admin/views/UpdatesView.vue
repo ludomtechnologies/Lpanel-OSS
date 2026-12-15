@@ -150,7 +150,7 @@ function resume() {
           </dl>
           <div class="actions">
             <button id="check-updates" type="button" :disabled="busy || pending || updateInProgress" @click="check">Check now</button>
-            <button class="primary" type="button" :disabled="busy || pending || !canApply" @click="requestApply">Update now</button>
+            <button id="install-update" class="primary" type="button" :disabled="busy || pending || !canApply" @click="requestApply">Update now</button>
           </div>
         </template>
       </ResourceState>

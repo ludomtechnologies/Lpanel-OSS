@@ -13,7 +13,7 @@ export const adminSections = [
   { path: '/plans', name: 'plans', meta: { label: 'Plans' }, component: () => import('./views/PlansView.vue') },
   { path: '/accounts', name: 'accounts', meta: { label: 'Accounts' }, props: { section: 'accounts' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/disk-usage', name: 'disk-usage', meta: { label: 'Disk usage' }, component: () => import('../shared/views/DiskUsageView.vue') },
-  { path: '/sites', name: 'sites', meta: { label: 'Sites' }, component: () => import('./views/SitesView.vue') },
+  { path: '/sites', name: 'sites', meta: { label: 'Websites' }, component: () => import('./views/SitesView.vue') },
   { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
   { path: '/dns', name: 'dns', meta: { label: 'DNS' }, component: () => import('../shared/views/DnsView.vue') },
   { path: '/databases', name: 'databases', meta: { label: 'Databases' }, component: () => import('./views/DatabasesView.vue') },
@@ -32,6 +32,8 @@ export const adminSections = [
 
 export const adminRoutes = [
   ...adminSections,
+  { path: '/customers/new', name: 'new-customer', meta: { label: 'New customer', nav: 'clients' }, component: () => import('./views/NewCustomerView.vue') },
+  { path: '/sites/new', name: 'admin-new-website', meta: { label: 'Create website', nav: 'sites' }, props: { websiteOnly: true }, component: () => import('./views/NewCustomerView.vue') },
   {
     path: '/settings',
     component: () => import('./views/SettingsHub.vue'),

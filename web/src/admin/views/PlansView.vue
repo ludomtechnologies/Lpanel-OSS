@@ -7,6 +7,7 @@ import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 
 import { ApiError } from '../../shared/api/panel'
 import { useToasts } from '../../shared/toasts'
@@ -20,6 +21,7 @@ type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_orde
 
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
+const route = useRoute()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.plans, 'Could not load plans.')
 const { busy, run } = useAction()
@@ -64,6 +66,10 @@ function edit(plan?: Plan) {
     },
   }
 }
+
+watch([data, () => route?.query.create], ([catalog, create], previous) => {
+  if (catalog && create === '1' && (!previous?.[0] || previous[1] !== create) && !locked.value && !dirty.value) edit()
+}, { immediate: true })
 
 function toggleLaravel() {
   if (!editing.value) return

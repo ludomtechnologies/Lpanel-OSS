@@ -292,6 +292,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/accounts', { signal }))
     },
+    async createAccount(body: AdminSchema['AccountCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/accounts', { body, signal }))
+    },
     async setDedicatedIp(id: AdminSchema['AccountView']['id'], dedicated_ip: string | null, signal: AbortSignal) {
       return responseData(await api.PATCH('/api/admin/accounts/{id}', { params: { path: { id } }, body: { dedicated_ip }, signal }))
     },
@@ -301,14 +304,17 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/sites', { signal }))
     },
+    async createSite(body: AdminSchema['SiteCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/sites', { body, signal }))
+    },
     async setSitePhp(id: number, body: AdminSchema['SitePhp'], signal: AbortSignal) {
       return responseData(await api.PATCH('/api/admin/sites/{id}/php', { params: { path: { id } }, body, signal }))
     },
     async setSiteAliases(id: number, body: AdminSchema['SiteAliases'], signal: AbortSignal) {
       return responseData(await api.PATCH('/api/admin/sites/{id}/aliases', { params: { path: { id } }, body, signal }))
     },
-    async issueSsl(id: number) {
-      return responseData(await api.POST('/api/admin/sites/{id}/ssl', { params: { path: { id } } }))
+    async issueSsl(id: number, signal?: AbortSignal) {
+      return responseData(await api.POST('/api/admin/sites/{id}/ssl', { params: { path: { id } }, signal }))
     },
     async postgresql(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/databases/postgresql', { signal }))

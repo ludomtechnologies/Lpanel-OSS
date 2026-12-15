@@ -195,7 +195,7 @@ function removeTarget() {
     </section>
 
     <section class="admin-surface remote-target">
-      <h2>Remote backup target</h2>
+      <h2 id="remote-backup-destination">Remote backup destination</h2>
       <p v-if="driveAuthorizationFailed" role="alert">Google Drive authorization failed. Authorize Drive access again and save the new refresh token below.</p>
       <p v-else-if="target.data.value?.kind === 'drive'">Google Drive is configured.</p>
       <p v-else-if="destination">Uploading to {{ destination }}.</p>

@@ -67,8 +67,10 @@ export const settingsCommands: Command[] = settingsSections.map(({ label, id }) 
 }))
 
 export const actions: Command[] = [
+  { label: 'New customer', to: { name: 'new-customer' }, icon: Users, action: true },
+  { label: 'Create website', to: { name: 'admin-new-website' }, icon: Globe, action: true },
   { label: 'Review hosting orders', to: { name: 'orders' }, icon: ClipboardList, action: true },
-  { label: 'Create a hosting plan', to: { name: 'plans', hash: '#new-plan' }, icon: Package, action: true },
+  { label: 'Create a hosting plan', to: { name: 'plans', query: { create: '1' } }, icon: Package, action: true },
   { label: 'Create a database', to: { name: 'databases', hash: '#new-database' }, icon: Database, action: true },
   { label: 'Check for panel updates', to: { name: 'updates', hash: '#check-updates' }, icon: ArrowUpCircle, action: true },
   { label: 'Manage quick app settings', to: { name: 'settings-quick-apps' }, icon: Wrench, action: true },

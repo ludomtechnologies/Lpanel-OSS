@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { guardFindingsKey, useGuardApi, type GuardAction, type GuardFinding, type GuardPolicy } from '../api/guard'
 import { useConfirmation } from '../confirmation'
 import { formatDate, useAction, useResource } from '../resource'
@@ -14,12 +15,14 @@ import RowActions from './RowActions.vue'
 import StatusPill from './StatusPill.vue'
 
 const api = useGuardApi()
+const route = useRoute()
 const flagFindings = inject(guardFindingsKey, () => undefined)
 const toast = useToasts()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const { busy, run } = useAction()
 const { busy: saving, run: runSave } = useAction()
-const accountId = ref('')
+const requestedAccount = api.admin && typeof route?.query.account === 'string' && /^\d+$/.test(route.query.account) ? route.query.account : ''
+const accountId = ref(requestedAccount)
 const before = ref<string>()
 const policyDraft = ref<GuardPolicy | null>(null)
 const severities = ['high', 'medium', 'low'] as const
@@ -131,7 +134,7 @@ function tone(severity: GuardFinding['severity']) {
 <template>
   <section aria-labelledby="guard-title">
     <PageHeader title="Guard" description="Scan hosting accounts and review suspicious files." heading-id="guard-title">
-      <button class="primary" type="button" :disabled="!accountId || pending || busy || scanPending" @click="scan">Scan account</button>
+      <button id="scan-account" class="primary" type="button" :disabled="!accountId || pending || busy || scanPending" @click="scan">Scan account</button>
       <template #secondary>
         <button type="button" :disabled="!accountId || pending || busy" @click="refresh">Refresh</button>
       </template>
@@ -164,6 +167,7 @@ function tone(severity: GuardFinding['severity']) {
         <div v-if="accounts.data.value?.items.length">
           <label class="field">Hosting account
             <select v-model="accountId" :disabled="busy">
+              <option v-if="accountId && !accounts.data.value.items.some(({ id }) => id === accountId)" :value="accountId">Account {{ accountId }}</option>
               <option v-for="account in accounts.data.value.items" :key="account.id" :value="account.id">{{ account.username }}</option>
             </select>
           </label>

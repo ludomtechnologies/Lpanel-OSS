@@ -1,287 +1,322 @@
 <script setup lang="ts">
-import { Activity, ArrowUpCircle, ArrowUpRight, ClipboardList, Database, Globe, KeyRound, Package, Server, Settings, ShieldCheck, UserRound } from '@lucide/vue'
-import { computed, defineAsyncComponent, onMounted, onScopeDispose, ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { ArrowUpRight, Archive, CircleAlert, CircleCheck, CircleHelp, Database, Globe, HardDrive, Mail, ShieldCheck, Users } from '@lucide/vue'
+import { computed, watch } from 'vue'
 
-import { useAdminApi, type AdminSchema } from '../api'
-import { useResource } from '../resource'
-import { useAttention } from '../attention'
-import { useGuardApi } from '../../shared/api/guard'
-import { licenseStateLabel, useLicense } from '../license'
-import Badge from '../../shared/components/StatusPill.vue'
-import Card from '../../shared/components/PanelCard.vue'
-import EmptyState from '../../shared/components/EmptyState.vue'
+import { useGuardApi, type GuardFinding } from '../../shared/api/guard'
+import GettingStarted from '../../shared/components/GettingStarted.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
-import StatTile from '../../shared/components/StatTile.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import UsageMeter from '../../shared/components/UsageMeter.vue'
+import { formatMetric } from '../../shared/monitoring'
 import { panelDate } from '../../shared/resource'
+import { useSessionStore } from '../../shared/session'
+import { useAdminApi, type AdminSchema } from '../api'
+import { useAttention } from '../attention'
+import DashboardTrend from '../components/DashboardTrend.vue'
+import { adminChecklist, adminTasks, capacityCondition, capacityRule, conditionLabel, dashboardAttention, securityCondition, securityRule } from '../dashboard'
+import { useDashboardMonitoring } from '../dashboard-monitoring'
+import { useLicense } from '../license'
+import { useResource } from '../resource'
 
 const api = useAdminApi()
+const guardApi = useGuardApi()
+const session = useSessionStore()
 const license = useLicense()
-const accounts = useResource(api.accounts, 'Could not load account totals.')
-const sites = useResource(api.sites, 'Could not load site totals.')
-const databases = useResource(api.databases, 'Could not load database totals.')
 const attention = useAttention()
-const { orders, updates } = attention
-const activity = useResource(async (signal) => (await api.auditLog(undefined, signal)).items.slice(0, 5), 'Could not load recent activity.')
-const licenseTone = { active: 'success', grace: 'warning', restricted: 'danger' } as const
-const licenseState = computed(() => license.data.value?.state)
-
-const tiles = computed(() => {
-  const orderPage = orders.data.value
-  const pending = orderPage?.items.filter(({ status }) => status === 'pending').length
-  const active = accounts.data.value?.filter(({ status }) => status === 'active').length
-  const secured = sites.data.value?.filter(({ ssl_enabled }) => ssl_enabled).length
-  const phpMyAdmin = databases.data.value?.filter(({ phpmyadmin_available }) => phpmyadmin_available).length
-  const expiry = license.data.value?.expires_at
-
-  return [
-    { label: 'Accounts', value: accounts.data.value?.length, hint: active == null ? undefined : `${active} active`, resource: accounts, icon: Server, to: 'accounts' },
-    { label: 'Sites', value: sites.data.value?.length, hint: secured == null ? undefined : `${secured} with SSL`, resource: sites, icon: Globe, to: 'sites' },
-    { label: 'Databases', value: databases.data.value?.length, hint: phpMyAdmin ? `${phpMyAdmin} with phpMyAdmin` : undefined, resource: databases, icon: Database, to: 'databases' },
-    {
-      label: 'Orders',
-      value: orderPage?.next_before_id ? `${orderPage.items.length}+` : orderPage?.items.length,
-      hint: pending == null ? undefined : `${pending} pending${orderPage?.next_before_id ? ' on latest page' : ''}`,
-      warning: Boolean(pending),
-      resource: orders, icon: ClipboardList, to: 'orders',
-    },
-    { label: 'License', hint: expiry ? `Expires ${panelDate(expiry).toLocaleDateString()}` : undefined, resource: license, icon: KeyRound, to: 'license' },
-  ]
-})
-const system = useResource(api.system, 'Could not load system information.')
-const services = useResource(async (signal) => {
-  const { php_versions } = system.data.value ?? await api.system(signal)
-  const names = ['nginx', 'mariadb', 'postfix', ...(php_versions ?? []).map((version) => `php${version}-fpm`)]
-  return Promise.all(names.map((name) => api.serviceStatus(name, signal)))
-}, 'Could not load service status.')
-const guard = useResource(useGuardApi().policy, 'Could not load Guard policy.')
+const monitor = useDashboardMonitoring()
+const { server, period, trafficDevice, diskDevice, selectedTraffic, selectedDisk } = monitor
+const { latest, history, graphs, traffic, disks, serverOptions, selected, load, values } = monitor
+const accounts = useResource(api.accounts, 'Could not load account totals.')
+const plans = useResource(api.plans, 'Could not load hosting plans.')
+const sites = useResource(api.sites, 'Could not load website totals.')
+const databases = useResource(api.databases, 'Could not load database totals.')
+const mail = useResource(api.mail, 'Could not load mailboxes.')
+const ftp = useResource(api.ftpSettings, 'Could not load file transfer settings.')
 const firewall = useResource(api.firewall, 'Could not load the firewall status.')
+const waf = useResource(api.waf, 'Could not load website firewall settings.')
+const target = useResource(api.backupTarget, 'Could not load the remote backup destination.')
 const backups = useResource(api.backupSchedules, 'Could not load backup schedules.')
-const charts = useResource((signal) => Promise.all(['cpu.total', 'memory.percent'].map(
-  (metric) => api.metricHistory('panel', '1h', metric, signal),
-)), 'Could not load resource history.')
-const MonitoringChart = defineAsyncComponent(() => import('../../shared/components/MonitoringChart.vue'))
-const { data: settings, pending, error, refresh } = useResource(api.settings, 'Could not load the setup checklist.')
-const checklist = computed(() => {
-  const site = settings.value
-  if (!site) return []
+const relay = useResource(api.mailRelay, 'Could not load outbound mail settings.')
+const settings = useResource(api.settings, 'Could not load server setup settings.')
+const guard = useResource(guardApi.policy, 'Could not load the scan policy.')
+const system = useResource(api.system, 'Could not load system information.')
+const services = useResource(async (signal) => (await api.managedServices(signal)).services, 'Could not load service status.')
+const activity = useResource(async (signal) => (await api.auditLog(undefined, signal)).items.slice(0, 5), 'Could not load recent activity.')
+
+const clients = useResource(async (signal) => {
+  const rows: AdminSchema['ClientView'][] = []
+  let cursor: string | undefined
+  do {
+    const page = await api.clients(cursor, signal)
+    rows.push(...page.items.filter(({ role }) => role === 'client'))
+    cursor = page.next_before_id ?? undefined
+  } while (cursor)
+  return rows
+}, 'Could not load customer totals.')
+
+const findings = useResource(async (signal) => {
+  const open: { finding: GuardFinding; account: string }[] = []
+  async function readAccount(account: string) {
+    let before: string | undefined
+    do {
+      const page = await guardApi.findings(account, before, signal)
+      open.push(...page.items.filter(({ status }) => status === 'detected' || status === 'conflict').map((finding) => ({ finding, account })))
+      before = page.next_before ?? undefined
+    } while (before)
+  }
+  let after: string | undefined
+  do {
+    const page = await guardApi.accounts(after, signal)
+    for (let i = 0; i < page.items.length; i += 4) {
+      await Promise.all(page.items.slice(i, i + 4).map(({ id }) => readAccount(id)))
+    }
+    after = page.next_after ?? undefined
+  } while (after)
+  return open
+}, 'Could not check Guard findings.')
+watch(findings.data, (items) => { if (items) attention.guardFindings.value = items.length > 0 })
+
+const accountPlans = computed(() => accounts.data.value && plans.data.value
+  ? accounts.data.value.map(({ plan_id }) => plans.data.value?.plans.find(({ id }) => String(id) === String(plan_id))) : null)
+function totalCapacity(limit: 'max_sites' | 'max_databases' | 'mail_quota_mb') {
+  if (!accountPlans.value?.every((item) => item)) return
+  return accountPlans.value.reduce((total, plan) => total + (limit === 'mail_quota_mb'
+    ? plan?.mail_quota_mb ?? Math.min(1024, plan?.disk_mb ?? 1024) : plan?.[limit] ?? 0), 0)
+}
+const mailboxRows = computed(() => mail.data.value?.domains.flatMap(({ mailboxes }) => mailboxes))
+const counterTiles = computed(() => {
+  const open = findings.data.value?.map(({ finding }) => finding)
+  const customers = clients.data.value
+  const disabled = customers?.filter(({ status }) => status !== 'active').length
+  const siteCount = sites.data.value?.length
+  const dbCount = databases.data.value?.length
+  const boxCount = mailboxRows.value?.length
+  const mailboxCapacity = mailboxRows.value?.reduce((total, row) => total + row.quota_mb, 0)
   return [
-    { label: 'Set your branding', to: { name: 'settings' }, done: site.branding_configured },
-    { label: 'Publish a hosting plan', to: { name: 'plans' }, done: site.has_public_plan },
-    { label: 'Configure the SMTP sender', to: { name: 'settings-email' }, done: Boolean(site.smtp_sender) },
-    { label: 'Open signups to clients', to: { name: 'settings' }, done: site.signups_open },
+    { label: 'Customers', value: customers?.length, detail: disabled !== undefined ? `${disabled} disabled` : 'Count unavailable',
+      condition: capacityCondition(disabled, customers?.length), rule: `Share of customer sign-ins disabled. ${capacityRule}`, icon: Users, to: 'clients' },
+    { label: 'Websites', value: siteCount, detail: totalCapacity('max_sites') === undefined ? 'Plan limits unavailable' : `${totalCapacity('max_sites')} plan slots`,
+      condition: capacityCondition(siteCount, totalCapacity('max_sites')), rule: `Website count divided by hosting plan slots. ${capacityRule}`, icon: Globe, to: 'sites' },
+    { label: 'FTP accounts', value: undefined, detail: ftp.data.value ? (ftp.data.value.enabled ? 'File transfer is on' : 'File transfer is off') : 'Service status unavailable',
+      condition: undefined, rule: 'Server-wide file transfer account totals are not available from the panel.', icon: Archive, to: 'settings-ftp' },
+    { label: 'Databases', value: dbCount, detail: totalCapacity('max_databases') === undefined ? 'Plan limits unavailable' : `${totalCapacity('max_databases')} plan slots`,
+      condition: capacityCondition(dbCount, totalCapacity('max_databases')), rule: `Database count divided by hosting plan slots. ${capacityRule}`, icon: Database, to: 'databases' },
+    { label: 'Mailboxes', value: boxCount, detail: mailboxCapacity === undefined ? 'Count unavailable' : `${mailboxCapacity} MiB allocated`,
+      condition: capacityCondition(mailboxCapacity, totalCapacity('mail_quota_mb')),
+      rule: `Storage set aside for mailboxes divided by the total plan mail allowance. ${capacityRule}`, icon: Mail, to: 'mail' },
+    { label: 'Security', value: open?.length, detail: `Firewall ${firewall.data.value ? firewall.data.value.policy.enabled ? 'on' : 'off' : 'unknown'} · Web firewall ${waf.data.value ? waf.data.value.enabled ? 'on' : 'off' : 'unknown'}`,
+      condition: securityCondition(open, firewall.data.value?.policy.enabled), rule: securityRule + ' Web firewall shows the optional ModSecurity component.', icon: ShieldCheck, to: 'guard' },
   ]
 })
 
-function capacity(value: AdminSchema['Capacity'] | null) {
-  if (!value) return '—'
-  const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1)
-  return `${gib(value.total_bytes - value.available_bytes)} / ${gib(value.total_bytes)} GiB used`
-}
-
-function capacityPercent(value: AdminSchema['Capacity'] | null) {
-  return value && value.total_bytes > 0 ? (value.total_bytes - value.available_bytes) * 100 / value.total_bytes : null
-}
-
-function uptime(seconds: number | null) {
-  if (seconds == null) return '—'
-  return `${Math.floor(seconds / 86400)}d ${Math.floor(seconds / 3600) % 24}h ${Math.floor(seconds / 60) % 60}m`
-}
-
-const activityIcons = new Map([
-  ['account', Server], ['appinstall', Package], ['auth', UserRound], ['db', Database],
-  ['license', KeyRound], ['order', ClipboardList], ['plan', Package], ['service', Server],
-  ['settings', Settings], ['site', Globe], ['ssl', ShieldCheck], ['update', ArrowUpCircle], ['user', UserRound],
-])
-const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' })
-const now = ref(Date.now())
-let clock: ReturnType<typeof globalThis.setInterval> | undefined
-onMounted(() => { clock = globalThis.setInterval(() => { now.value = Date.now() }, 30_000) })
-onScopeDispose(() => globalThis.clearInterval(clock))
-
-function relativeTime(date: Date) {
-  const elapsed = (date.getTime() - now.value) / 1000
-  if (Math.abs(elapsed) < 60) return relative.format(0, 'second')
-  if (Math.abs(elapsed) < 3600) return relative.format(Math.trunc(elapsed / 60), 'minute')
-  if (Math.abs(elapsed) < 86400) return relative.format(Math.trunc(elapsed / 3600), 'hour')
-  return relative.format(Math.trunc(elapsed / 86400), 'day')
-}
-
-const timeline = computed(() => activity.data.value?.map((entry) => {
-  const date = panelDate(entry.created_at)
-  const valid = Number.isFinite(date.getTime())
-  return {
-    ...entry,
-    icon: activityIcons.get(entry.action.split('.')[0]) ?? Activity,
-    dateTime: valid ? date.toISOString() : undefined,
-    absolute: valid ? date.toLocaleString() : '—',
-    relative: valid ? relativeTime(date) : '—',
-  }
+const emailConfigured = computed(() => relay.data.value?.enabled ? true : settings.data.value ? Boolean(settings.data.value.smtp_sender) : undefined)
+const remoteBackup = computed(() => target.pending.value || target.error.value ? undefined : target.data.value !== null)
+const diskPercent = computed(() => {
+  const disk = system.data.value?.disk
+  return disk && disk.total_bytes > 0 ? 100 * (disk.total_bytes - disk.available_bytes) / disk.total_bytes : undefined
+})
+const expiring = computed(() => sites.data.value?.filter(({ certificate }) =>
+  certificate?.expires_at && panelDate(certificate.expires_at).getTime() <= Date.now() + 14 * 86_400_000,
+))
+const checklist = computed(() => adminChecklist({
+  email: emailConfigured.value,
+  plan: plans.data.value ? plans.data.value.plans.length > 0 : undefined,
+  backup: remoteBackup.value === undefined || !backups.data.value ? undefined
+    : remoteBackup.value && backups.data.value.some(({ frequency }) => frequency === 'daily' || frequency === 'weekly'),
+  firewall: firewall.data.value?.policy.enabled,
+  scan: guard.data.value?.scheduled,
+  updates: attention.updates.data.value?.status?.auto_update,
 }))
-
-const activeServices = computed(() => services.data.value?.filter(({ status }) => status === 'active').length ?? 0)
-const scheduledBackups = computed(() => backups.data.value?.filter(({ frequency }) => frequency !== 'disabled').length)
-const health = computed(() => [
-  { label: 'Services', to: 'services', resource: services, status: services.data.value && `${activeServices.value}/${services.data.value.length} active`,
-    warning: services.data.value?.some(({ status }) => status !== 'active') },
-  { label: 'Lpanel Guard', to: 'guard', resource: guard, status: guard.data.value && (guard.data.value.scheduled || guard.data.value.on_upload ? 'Scanning enabled' : 'Manual scans'), warning: attention.guardFindings.value },
-  { label: 'Firewall', to: 'firewall', resource: firewall, status: firewall.data.value && (firewall.data.value.pending ? 'Review changes' : firewall.data.value.policy.enabled ? 'Enabled' : 'Disabled'),
-    warning: firewall.data.value && (Boolean(firewall.data.value.pending) || !firewall.data.value.policy.enabled) },
-  { label: 'Backups', to: 'backups', resource: backups, status: scheduledBackups.value === undefined ? null : `${scheduledBackups.value} scheduled` },
-  { label: 'Updates', to: 'updates', resource: updates, status: updates.data.value && (attention.updateAvailable.value ? 'Available' : 'View status'), warning: attention.updateAvailable.value },
-])
-const alerts = computed(() => [
-  { count: attention.pending.value, label: 'Pending orders on the latest page', to: 'orders' },
-  { count: attention.failed.value, label: 'Failed jobs on the latest page', to: 'jobs' },
-  { count: Number(attention.guardFindings.value), label: 'Guard findings to review', to: 'guard' },
-  { count: services.data.value?.filter(({ status }) => status === 'failed').length, label: 'Failed services', to: 'services' },
-  { count: Number(Boolean(firewall.data.value?.pending)), label: 'Firewall changes awaiting confirmation', to: 'firewall' },
-  { count: Number(attention.updateAvailable.value), label: updates.data.value?.status?.latest ? `Lpanel ${updates.data.value.status.latest} is available` : 'Panel update available', to: 'updates' },
-].filter(({ count }) => count))
-const loadPercent = computed(() => system.data.value?.load ? system.data.value.load[0] * 100 : null)
+const alerts = computed(() => dashboardAttention({
+  remoteBackup: remoteBackup.value, email: emailConfigured.value,
+  firewall: firewall.data.value?.policy.enabled, firewallPending: Boolean(firewall.data.value?.pending),
+  disk: diskPercent.value, orders: attention.pending.value, failedJobs: attention.failed.value,
+  update: attention.updateAvailable.value,
+  failedUpdate: ['failed', 'rolled_back', 'rollback_failed', 'needs_attention'].includes(attention.updates.data.value?.manual_status?.state ?? ''),
+  guard: findings.data.value?.length, guardAccount: findings.data.value?.[0]?.account,
+  certificates: expiring.value?.length, certificateDomain: expiring.value?.length === 1 ? expiring.value[0].domain : undefined,
+  license: license.data.value?.state, services: services.data.value?.filter(({ critical, status }) => status === 'failed' || (critical && status === 'inactive')).length,
+  recovery: Boolean(system.data.value?.health?.recovery_errors.length),
+}))
+const checks = [target, firewall, attention.orders, attention.jobs, attention.updates, findings, system, relay, settings, sites, license, services]
+const healthText = computed(() => alerts.value.length
+  ? `${alerts.value.length} ${alerts.value.length === 1 ? 'thing needs' : 'things need'} your attention`
+  : checks.some(({ pending }) => pending.value) ? 'Checking your server…'
+    : checks.some(({ error }) => error.value) ? 'Some checks are unavailable' : 'Everything is running')
+const memory = computed(() => {
+  const used = values.value['memory.used']
+  const total = values.value['memory.total']
+  return used !== undefined && total !== undefined ? `${formatMetric('memory.used', used)} of ${formatMetric('memory.total', total)} used` : 'Waiting for a reading'
+})
+const percent = (value?: number) => value === undefined ? 'Waiting for a reading' : `${value.toFixed(1)}%`
+const activityName = (action: string) => ({
+  'site.create': 'Website created', 'ssl.issue': 'Security certificate requested', 'order.approve': 'Hosting order approved',
+  'account.create': 'Hosting account created', 'update.apply': 'Panel update started',
+}[action] ?? 'Panel activity')
 </script>
 
 <template>
-  <section>
-    <PageHeader title="Dashboard" description="Monitor server health, hosting resources, and recent activity.">
-      <RouterLink class="button-link primary" :to="{ name: 'updates' }">Updates <ArrowUpRight :size="15" aria-hidden="true" /></RouterLink>
-    </PageHeader>
-
-    <section class="dashboard-health-row" aria-label="Health summary">
-      <RouterLink v-for="item in health" :key="item.to" class="card health-link" :to="{ name: item.to }">
-        <strong>{{ item.label }}</strong>
-        <Badge :tone="item.warning || item.resource.error.value ? 'warning' : item.status ? 'info' : undefined">
-          {{ item.resource.error.value ? 'Unavailable' : item.resource.pending.value ? 'Loading…' : item.status ?? 'Unknown' }}
-        </Badge>
-      </RouterLink>
-    </section>
-
-    <div class="dashboard-health dashboard-primary">
-      <section class="admin-surface">
-        <div class="section-heading dashboard-card-heading">
-          <h3>Resource history <small>· Last hour</small></h3>
-          <RouterLink :to="{ name: 'monitoring' }">Monitoring</RouterLink>
+  <section class="owner-dashboard easy-touch">
+    <PageHeader title="Dashboard" description="See how your server is running and take care of your hosting." />
+    <section class="card dashboard-section" aria-labelledby="system-status">
+      <div class="section-heading">
+        <div>
+          <h2 id="system-status">System status</h2>
+          <p class="dashboard-health-line" aria-live="polite">
+            <CircleAlert v-if="alerts.length" :size="18" aria-hidden="true" />
+            <CircleCheck v-else-if="healthText === 'Everything is running'" :size="18" aria-hidden="true" />
+            {{ healthText }}
+          </p>
         </div>
-        <ResourceState :pending="charts.pending.value" :error="charts.error.value" @retry="charts.refresh">
-          <div v-if="charts.data.value?.some(({ points }) => points.length)" class="dashboard-charts">
-            <MonitoringChart v-for="chart in charts.data.value" :key="chart.metric ?? ''" :history="chart" />
-          </div>
-          <EmptyState v-else title="No recent metrics" text="Charts appear after monitoring collects its first samples." />
-        </ResourceState>
-      </section>
-      <div class="dashboard-operations">
-        <section class="admin-surface attention-card">
-          <h3>Needs attention</h3>
-          <ul v-if="alerts.length" class="attention-list">
-            <li v-for="alert in alerts" :key="alert.to">
-              <RouterLink :to="{ name: alert.to }">{{ alert.label }}</RouterLink>
-              <Badge tone="warning">{{ alert.count }}</Badge>
-            </li>
-          </ul>
-          <p v-else>{{ attention.orders.error.value || attention.jobs.error.value ? 'Some sources are unavailable.' : 'No alerts from the latest checks.' }}</p>
-        </section>
-        <Card class="activity-card" aria-labelledby="recent-activity-title">
-          <div class="section-heading dashboard-card-heading">
-            <h3 id="recent-activity-title" class="actions"><Activity :size="17" aria-hidden="true" /> Recent activity</h3>
-            <RouterLink :to="{ name: 'audit-log' }">View audit log</RouterLink>
-          </div>
-          <ResourceState :pending="activity.pending.value" :error="activity.error.value" @retry="activity.refresh">
-            <ol v-if="timeline?.length" class="activity-list">
-              <li v-for="entry in timeline" :key="entry.id">
-                <span class="activity-icon"><component :is="entry.icon" :size="15" aria-hidden="true" /></span>
-                <div class="activity-entry">
-                  <div><strong>{{ entry.action }}</strong><small v-if="entry.target" class="activity-target">{{ entry.target }}</small></div>
-                  <time v-if="entry.dateTime" :datetime="entry.dateTime" :title="entry.absolute">{{ entry.relative }}</time>
-                  <small v-else>—</small>
-                </div>
-              </li>
-            </ol>
-            <EmptyState v-else title="No recent activity." />
-          </ResourceState>
-        </Card>
+        <label v-if="serverOptions.length > 1" class="field">Server
+          <select v-model="server"><option v-for="item in serverOptions" :key="item.key" :value="item.key">{{ item.label }}</option></select>
+        </label>
       </div>
-    </div>
-
-    <section aria-label="Workspace summary" class="stat-grid">
-      <StatTile
-        v-for="tile in tiles"
-        :key="tile.label"
-        :label="tile.label"
-        :value="tile.value ?? '—'"
-        :hint="tile.resource.pending.value ? 'Loading…' : tile.hint"
-        :warning="tile.warning && !tile.resource.pending.value"
-        :icon="tile.icon"
-      >
-        <template v-if="tile.to === 'license' && licenseState" #value>
-          <Badge :tone="licenseTone[licenseState]">{{ licenseStateLabel[licenseState] }}</Badge>
-        </template>
-        <button v-if="tile.resource.error.value" class="ghost tile-retry" type="button" :aria-label="`Retry ${tile.label.toLowerCase()}`" @click="tile.resource.refresh">
-          Retry
-        </button>
-        <RouterLink v-else class="tile-link" :to="{ name: tile.to }">View {{ tile.label.toLowerCase() }} <ArrowUpRight :size="13" aria-hidden="true" /></RouterLink>
-      </StatTile>
+      <div class="dashboard-meters">
+        <div :title="'One-minute load divided by the number of CPU cores. Below 40% is Smooth, below 70% Normal, below 90% Busy, and 90% or more Heavy.'">
+          <UsageMeter label="Server workload" :percent="load?.percent ?? null" :detail="load ? `${load.label} · ${percent(load.percent)} of capacity` : 'Waiting for a reading'" />
+        </div>
+        <UsageMeter label="CPU usage" :percent="values['cpu.total'] ?? null" :detail="percent(values['cpu.total'])" />
+        <UsageMeter label="Memory (RAM)" :percent="values['memory.percent'] ?? null" :detail="memory" />
+      </div>
+      <p class="dashboard-meta">
+        {{ latest.error.value || (selected?.live ? 'Live readings refresh about every 10 seconds.' : 'Waiting for live readings from this server.') }}
+        <RouterLink :to="{ name: 'monitoring' }">Open monitoring</RouterLink>
+        <RouterLink :to="{ name: 'disk-usage' }"><HardDrive :size="15" aria-hidden="true" /> {{ diskPercent !== undefined ? `Panel disk ${percent(diskPercent)} used` : 'Disk usage' }}</RouterLink>
+      </p>
     </section>
 
-    <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <section v-if="checklist.some(({ done }) => !done)" class="admin-surface setup-checklist">
-        <h3>Get ready for clients</h3>
-        <ul>
-          <li v-for="item in checklist" :key="item.label">
-            <RouterLink :to="item.to">{{ item.label }}</RouterLink>
-            <Badge :tone="item.done ? 'success' : 'warning'">{{ item.done ? 'Complete' : 'To do' }}</Badge>
-          </li>
-        </ul>
-      </section>
-    </ResourceState>
+    <section class="dashboard-counters" aria-label="Hosting at a glance">
+      <article v-for="tile in counterTiles" :key="tile.label" class="card dashboard-counter">
+        <RouterLink :to="{ name: tile.to }" class="counter-link">
+          <component :is="tile.icon" :size="17" aria-hidden="true" /><span>{{ tile.label }}</span>
+          <strong>{{ tile.value ?? '—' }}</strong>
+          <small>{{ tile.detail }}</small>
+        </RouterLink>
+        <details class="counter-rule">
+          <summary :title="tile.rule" :class="['counter-condition', tile.condition]">
+            <CircleHelp v-if="!tile.condition" :size="15" aria-hidden="true" />
+            <CircleAlert v-else-if="tile.condition === 'critical' || tile.condition === 'medium'" :size="15" aria-hidden="true" />
+            <CircleCheck v-else :size="15" aria-hidden="true" />
+            {{ tile.condition ? conditionLabel[tile.condition] : 'Status unavailable' }}
+          </summary>
+          <small>{{ tile.rule }}</small>
+        </details>
+      </article>
+    </section>
 
-    <div class="dashboard-health">
-      <section class="admin-surface system-card">
-        <h3 class="actions"><Server :size="17" aria-hidden="true" /> System information</h3>
-        <ResourceState :pending="system.pending.value" :error="system.error.value" @retry="system.refresh">
-          <template v-if="system.data.value">
-            <div class="system-meters">
-              <UsageMeter ring label="Memory" :percent="capacityPercent(system.data.value.memory)" :detail="capacity(system.data.value.memory)" />
-              <UsageMeter ring label="Disk" :percent="capacityPercent(system.data.value.disk)" :detail="capacity(system.data.value.disk)" />
-              <UsageMeter ring label="Load" :percent="loadPercent" detail="1 min · 1.0 load = 100%" />
-            </div>
-            <dl class="admin-details system-details">
-              <dt>Distribution</dt><dd>{{ system.data.value.distro ?? '—' }}</dd>
-              <dt>Kernel</dt><dd>{{ system.data.value.kernel ?? '—' }}</dd>
-              <dt>Lpanel version</dt><dd>{{ system.data.value.version ?? '—' }}</dd>
-              <dt>Uptime</dt><dd>{{ uptime(system.data.value.uptime_seconds) }}</dd>
-              <dt>Load averages</dt><dd>{{ system.data.value.load?.join(' / ') ?? '—' }}</dd>
-              <dt>Memory</dt><dd>{{ capacity(system.data.value.memory) }}</dd>
-              <dt>Disk</dt><dd>{{ capacity(system.data.value.disk) }}</dd>
-              <dt>PHP versions</dt><dd>{{ system.data.value.php_versions?.join(', ') || '—' }}</dd>
-            </dl>
-            <ul v-if="system.data.value.health.recovery_errors.length" class="error" aria-label="Health alerts">
-              <li v-for="error in system.data.value.health.recovery_errors" :key="error.service + error.message">
-                {{ error.service }} · {{ error.message }}
-              </li>
-            </ul>
-          </template>
+    <div class="dashboard-owner-graphs">
+      <section class="card dashboard-section">
+        <div class="section-heading">
+          <h2>Network traffic</h2>
+          <label class="field">Time range
+            <select v-model="period"><option value="1h">Last hour</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option></select>
+          </label>
+        </div>
+        <label v-if="traffic.length > 1" class="field dashboard-device">Network connection
+          <select :value="selectedTraffic?.device" @change="trafficDevice = ($event.target as HTMLSelectElement).value">
+            <option v-for="item in traffic" :key="item.device">{{ item.device }}</option>
+          </select>
+        </label>
+        <ResourceState :pending="history.pending.value && !graphs" :error="history.error.value" @retry="history.refresh">
+          <DashboardTrend title="Network traffic" :data="graphs?.traffic" />
         </ResourceState>
       </section>
-
-      <div class="dashboard-operations">
-        <section class="admin-surface services-card">
-          <div class="section-heading dashboard-card-heading">
-            <h3 class="actions"><ShieldCheck :size="17" aria-hidden="true" /> Service status</h3>
-            <small v-if="services.data.value?.length">{{ activeServices }} of {{ services.data.value.length }} active</small>
-          </div>
-          <ResourceState :pending="services.pending.value" :error="services.error.value" @retry="services.refresh">
-            <ul v-if="services.data.value?.length" class="service-grid" aria-label="System services">
-              <li v-for="service in services.data.value" :key="service.service" class="service-chip">
-                <span class="service-dot" :class="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : 'warning'" aria-hidden="true" />
-                <div><strong>{{ service.service === 'mariadb' ? 'MySQL / MariaDB' : service.service }}</strong><small>{{ service.status }}</small></div>
-              </li>
-            </ul>
-            <p v-else>No services reported.</p>
-          </ResourceState>
-        </section>
-      </div>
+      <section class="card dashboard-section">
+        <div class="section-heading"><h2>Disk activity</h2><small>Data read and written</small></div>
+        <label v-if="disks.length > 1" class="field dashboard-device">Disk
+          <select :value="selectedDisk?.device" @change="diskDevice = ($event.target as HTMLSelectElement).value">
+            <option v-for="item in disks" :key="item.device">{{ item.device }}</option>
+          </select>
+        </label>
+        <ResourceState :pending="history.pending.value && !graphs" :error="history.error.value" @retry="history.refresh">
+          <DashboardTrend title="Disk activity" :data="graphs?.disk" />
+        </ResourceState>
+      </section>
     </div>
+
+    <section class="card dashboard-section">
+      <h2>Needs attention</h2>
+      <ul v-if="alerts.length" class="owner-alerts">
+        <li v-for="item in alerts" :key="item.title">
+          <CircleAlert :size="19" aria-hidden="true" />
+          <div><strong>{{ item.title }}</strong><p>{{ item.help }}</p></div>
+          <RouterLink class="button-link" :to="item.to">{{ item.action }}</RouterLink>
+        </li>
+      </ul>
+      <p v-else>{{ healthText === 'Everything is running' ? 'There are no issues to act on right now.' : healthText }}</p>
+      <p v-if="alerts.length && checks.some(({ error }) => error.value)" class="dashboard-meta">Some other checks could not be completed.</p>
+    </section>
+
+    <GettingStarted title="Server setup checklist" :storage-key="`lpanel:admin-setup:${session.user?.id}`" :items="checklist" />
+    <section class="easy-tasks" aria-labelledby="admin-actions">
+      <h2 id="admin-actions">Quick actions</h2>
+      <nav class="easy-task-grid" aria-labelledby="admin-actions">
+        <RouterLink v-for="task in adminTasks" :key="task.label" class="card easy-task admin-task" :to="task.to">
+          <span><strong>{{ task.label }}</strong><small>{{ task.help }}</small></span><ArrowUpRight :size="16" aria-hidden="true" />
+        </RouterLink>
+      </nav>
+    </section>
+
+    <details class="card dashboard-section easy-advanced">
+      <summary>Advanced server details and activity</summary>
+      <dl v-if="system.data.value" class="guided-summary">
+        <div><dt>Panel version</dt><dd>{{ system.data.value.version ?? 'Unavailable' }}</dd></div>
+        <div><dt>Operating system</dt><dd>{{ system.data.value.distro ?? 'Unavailable' }}</dd></div>
+        <div><dt>Kernel</dt><dd>{{ system.data.value.kernel ?? 'Unavailable' }}</dd></div>
+      </dl>
+      <p v-for="issue in system.data.value?.health?.recovery_errors" :key="issue.service + issue.message" class="error">{{ issue.service }} · {{ issue.message }}</p>
+      <p><RouterLink :to="{ name: 'services' }">Manage services</RouterLink> · <RouterLink :to="{ name: 'audit-log' }">View all activity</RouterLink></p>
+      <ResourceState :pending="activity.pending.value" :error="activity.error.value" @retry="activity.refresh">
+        <ul v-if="activity.data.value?.length"><li v-for="entry in activity.data.value" :key="entry.id" :title="entry.action">
+          {{ activityName(entry.action) }}{{ entry.target ? ` · ${entry.target}` : '' }}
+        </li></ul>
+        <p v-else>No activity to show.</p>
+      </ResourceState>
+    </details>
   </section>
 </template>
+
+<style scoped>
+.owner-dashboard { display: grid; gap: 1rem; }
+.dashboard-section { padding: clamp(1rem, 2vw, 1.5rem); min-width: 0; }
+.dashboard-section h2, .owner-dashboard h2 { margin: 0; font-size: 1.15rem; }
+.section-heading { flex-wrap: wrap; }
+.dashboard-health-line, .dashboard-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; }
+.dashboard-health-line { margin: .4rem 0 0; font-weight: 650; }
+.dashboard-meta { color: var(--muted); font-size: .875rem; margin-bottom: 0; }
+.dashboard-meta a { display: inline-flex; gap: .3rem; align-items: center; }
+.dashboard-meters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-block: 1.1rem; }
+.dashboard-counters { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .65rem; align-items: start; }
+.dashboard-counter { padding: .85rem; min-width: 0; }
+.counter-link { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .3rem .4rem; align-items: center; color: inherit; text-decoration: none; }
+.counter-link:hover span { text-decoration: underline; }
+.counter-link strong, .counter-link small { grid-column: 1 / -1; }
+.counter-link strong { font-size: 1.6rem; }
+.counter-link small { color: var(--muted); }
+.counter-rule { margin-top: .65rem; }
+.counter-rule small { display: block; margin-top: .4rem; color: var(--muted); }
+.counter-condition { display: flex; align-items: center; gap: .3rem; width: fit-content; font-size: .8rem; font-weight: 650; border-radius: .4rem; padding: .3rem; cursor: pointer; color: var(--muted); }
+.counter-condition.very-good { color: var(--success-text); background: var(--success-bg); }
+.counter-condition.good { color: var(--info-text); background: var(--info-bg); }
+.counter-condition.medium { color: var(--warning-text); background: var(--warning-bg); }
+.counter-condition.critical { color: var(--danger-text); background: var(--danger-bg); }
+.dashboard-owner-graphs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.dashboard-device { margin-top: .6rem; max-inline-size: 15rem; }
+.owner-alerts { list-style: none; margin: .65rem 0 0; padding: 0; }
+.owner-alerts li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .65rem; align-items: center; padding-block: .8rem; border-bottom: 1px solid var(--border); }
+.owner-alerts li:last-child { border: 0; }
+.owner-alerts li svg { color: var(--warning-text); align-self: start; }
+.owner-alerts p { margin: .13rem 0 0; color: var(--muted); }
+.owner-dashboard .easy-checklist, .owner-dashboard .easy-tasks, .owner-dashboard .easy-advanced { margin: 0; }
+.owner-dashboard .easy-task-grid { margin-top: .7rem; }
+.admin-task { grid-template-columns: minmax(0, 1fr) auto; }
+@media (max-width: 1090px) { .dashboard-counters { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 700px) {
+  .dashboard-counters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dashboard-meters, .dashboard-owner-graphs { grid-template-columns: minmax(0, 1fr); }
+  .owner-alerts li { grid-template-columns: auto minmax(0, 1fr); }
+  .owner-alerts li a { grid-column: 2; justify-self: start; }
+  .counter-condition { min-height: 44px; }
+}
+</style>

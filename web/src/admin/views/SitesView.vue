@@ -5,8 +5,8 @@ import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { computed, ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { computed, ref, watch } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
@@ -14,13 +14,20 @@ import { formatDate, splitLines, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 const api = useAdminApi()
+const route = useRoute()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.sites, 'Could not load sites.')
 const system = useResource(api.system, 'Could not load installed PHP versions.')
 const { busy, run } = useAction()
 const certificateFilter = ref('all')
+watch(() => route?.query.certificate, (value) => {
+  if (typeof value === 'string') certificateFilter.value = 'expiring'
+}, { immediate: true })
 const filteredSites = computed(() => (data.value ?? []).filter(
-  (site) => certificateFilter.value === 'all' || site.ssl_enabled === (certificateFilter.value === 'enabled'),
+  (site) => certificateFilter.value === 'all' || (certificateFilter.value === 'expiring'
+    ? site.certificate?.expires_at && Date.parse(site.certificate.expires_at) <= Date.now() + 14 * 86_400_000
+      && (typeof route?.query.certificate !== 'string' || route.query.certificate === 'all' || route.query.certificate === site.domain)
+    : site.ssl_enabled === (certificateFilter.value === 'enabled')),
 ))
 const siteSearch = (site: { domain: string; aliases: string[]; pointers: string[] }) => [site.domain, ...site.aliases, ...site.pointers].join(' ')
 const editing = ref<{ site: AdminSchema['AdminSiteView']; php: string; aliases: string; pointers: string } | null>(null)
@@ -74,8 +81,9 @@ function issue(site: AdminSchema['AdminSiteView']) {
 
 <template>
   <section>
-    <PageHeader title="Sites" description="Manage hosted domains, PHP versions, and SSL certificates.">
-      <button class="primary" type="button" :disabled="busy || pending || !!editing" @click="refreshSites"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
+    <PageHeader title="Websites" description="Manage website addresses and security certificates.">
+      <RouterLink v-if="route" class="button-link primary" :to="{ name: 'admin-new-website' }">Create website</RouterLink>
+      <template #secondary><button type="button" :disabled="busy || pending || !!editing" @click="refreshSites"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button></template>
     </PageHeader>
     <p v-if="job" class="admin-banner" role="status">
       SSL issuance queued. <RouterLink :to="{ name: 'job', params: { id: job } }">View job #{{ job }}</RouterLink>
@@ -109,7 +117,8 @@ function issue(site: AdminSchema['AdminSiteView']) {
           <label>
             <span class="sr-only">Filter sites by SSL</span>
             <select v-model="certificateFilter">
-              <option value="all">Any SSL status</option>
+              <option value="all">Any certificate status</option>
+              <option value="expiring">Expiring certificates</option>
               <option value="enabled">SSL enabled</option>
               <option value="disabled">SSL disabled</option>
             </select>
