@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::{
     account::config_error,
-    command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
+    command::{Command, CommandRunner},
     config_txn::{ConfigGuard, ConfigTxn, managed_php_probe, php_host},
     fs_root::FsRoot,
     operations::Operations,
@@ -34,9 +34,12 @@ const REPOSITORY: &str = "https://packages.sury.org/php";
 const REPOSITORY_KEY: &str = include_str!("../templates/php-sury-signing-key.asc");
 // Allow versioned PHP packages and the shared helper. Prefer the distro's
 // packages whenever it ships the same PHP branch.
+// APT expands the package glob into individual pins (including debug-symbol
+// packages). An origin-wide positive pin would also allow unrelated packages.
 const PREFERENCES: &[u8] = b"Package: php[0-9]* php-common\nPin: release o=deb.sury.org\nPin-Priority: 100\n\nPackage: *\nPin: release o=deb.sury.org\nPin-Priority: -1\n";
 pub(crate) const APT_CACHE: &str = "/usr/bin/apt-cache";
 pub(crate) const APT_GET: &str = "/usr/bin/apt-get";
+const APT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const BASE_PACKAGES: &[&str] = &[
     "fpm", "cli", "mysql", "curl", "gd", "mbstring", "xml", "zip", "intl", "bcmath",
 ];
@@ -362,6 +365,9 @@ pub(crate) fn official_indexes<'a>(policy: &'a str, platform: &Distribution) -> 
     let mut indexes = HashSet::new();
     let mut index = None;
     for line in policy.lines().map(str::trim) {
+        if line == "Pinned packages:" {
+            break;
+        }
         if let Some(release) = line.strip_prefix("release ") {
             let fields: BTreeMap<_, _> = release
                 .split(',')
@@ -1183,27 +1189,15 @@ pub(crate) async fn apt_output(
     deadline: Instant,
     step: &str,
 ) -> Result<String, ResponseError> {
-    let command = apt_command(program, args.iter().copied(), Duration::from_secs(90));
-    let output = run_checked(ops, command, deadline, step).await?;
-    if output.stdout.len() == MAX_CAPTURE_BYTES {
-        return Err(package_failed(step));
-    }
-    String::from_utf8(output.stdout).map_err(|_| package_failed(step))
-}
-
-async fn inventory_output(
-    host: &PhpHost<'_>,
-    program: &str,
-    args: &[&str],
-    deadline: Instant,
-    step: &str,
-) -> Result<String, ResponseError> {
-    const INVENTORY_LIMIT: usize = 4 * 1024 * 1024;
+    // Capture one extra byte to distinguish a full result from truncation.
     let command = apt_command(program, args.iter().copied(), Duration::from_secs(90))
-        .stdout_limit(INVENTORY_LIMIT);
-    let output = run_checked(host, command, deadline, step).await?;
-    if output.stdout.len() >= INVENTORY_LIMIT {
-        return Err(package_failed(step));
+        .stdout_limit(APT_OUTPUT_LIMIT + 1);
+    let output = run_checked(ops, command, deadline, step).await?;
+    if output.stdout.len() > APT_OUTPUT_LIMIT {
+        return Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            format!("{step} failed because command output exceeded 4 MiB."),
+        ));
     }
     String::from_utf8(output.stdout).map_err(|_| package_failed(step))
 }

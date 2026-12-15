@@ -1098,6 +1098,25 @@ const phpCatalog: AdminSchema['PhpVersionsView'] = {
   ],
 }
 
+test('PHP versions displays the agent failure reason and retries the catalog', async () => {
+  const reason = 'Read APT source policy failed because command output exceeded 4 MiB.'
+  const path = '/api/admin/tools/php-versions'
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ code: 'command_failed', detail: reason }, { status: 502 }))
+    .mockResolvedValueOnce(Response.json(phpCatalog))
+  const app = renderer.createApp(PhpVersions)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain(reason))
+  root.button('Retry').click()
+  await vi.waitFor(() => expect(root.content).toContain('Ubuntu (resolute)'))
+  expect(root.content).not.toContain(reason)
+  expect(fetchMock.mock.calls.map(([input]) => new URL((input as Request).url).pathname)).toEqual([path, path])
+})
+
 test.each([
   { button: 'Enable third-party repository', change: { action: 'enable_source' } },
   { button: 'Install', change: { action: 'install', version: '8.3' } },
