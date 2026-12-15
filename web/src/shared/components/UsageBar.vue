@@ -5,7 +5,7 @@ import UsageMeter from './UsageMeter.vue'
 
 const props = defineProps<{ label: string; used: number; limit: number; unit?: string }>()
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
-const detail = computed(() => `${number.format(props.used)} of ${number.format(props.limit)}${props.unit ? ` ${props.unit}` : ''} used`)
+const detail = computed(() => `You have used ${number.format(props.used)} of ${number.format(props.limit)} ${props.unit ?? props.label.toLowerCase()}`)
 </script>
 
 <template>

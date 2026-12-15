@@ -32,8 +32,9 @@ watch(
 
 <template>
   <section aria-labelledby="mail-title">
-    <PageHeader title="Mail" description="Manage mailboxes and forwarding for your sites." heading-id="mail-title">
-      <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
+    <PageHeader title="Email" description="Create email addresses and manage forwarding." heading-id="mail-title">
+      <RouterLink class="button-link primary" :to="{ name: 'new-email' }">Create an email address</RouterLink>
+      <template #secondary><button type="button" :disabled="pending" @click="refresh">Refresh</button></template>
     </PageHeader>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <EmptyState v-if="!data?.enabled" title="Mail hosting is disabled on this server." />

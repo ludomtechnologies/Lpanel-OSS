@@ -103,12 +103,14 @@ test('client site tabs are directly addressable, scope actions to the URL site, 
   sitesAvailable = true
   root.button('Retry').click()
   await vi.waitFor(() => expect(root.content).toContain('selected.example.test'))
-  await vi.waitFor(() => expect(root.content).toContain('Issue SSL'))
+  await vi.waitFor(() => expect(root.content).toContain('Get free certificate'))
   expect(root.content).not.toContain('other.example.test')
   expect(root.findAll('select')).toHaveLength(0)
   const tabs = root.findAll('nav').find(({ props }) => props['aria-label'] === 'Sections for selected.example.test')
+  root.button('Advanced').click()
+  await nextTick()
   expect(tabs?.findAll('a').map(({ props }) => props.href)).toEqual(siteTabs.map(({ id }) => router.resolve(siteRoute(2, id)).href))
-  root.button('Issue SSL').click()
+  root.button('Get free certificate').click()
   await vi.waitFor(() => expect(requests).toContain('POST /api/client/sites/2/ssl'))
   expect(requests).not.toContain('POST /api/client/sites/1/ssl')
 

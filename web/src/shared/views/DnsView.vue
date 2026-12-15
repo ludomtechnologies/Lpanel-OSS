@@ -116,7 +116,7 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
 
 <template>
   <section aria-labelledby="dns-title">
-    <PageHeader title="DNS" :description="admin ? 'View authoritative zones and set the default records for new zones.' : 'Manage authoritative DNS records for your hosted domains.'" heading-id="dns-title">
+    <PageHeader :title="admin ? 'DNS' : 'Domain settings'" :description="admin ? 'View authoritative zones and set the default records for new zones.' : 'Manage authoritative DNS records for your hosted domains.'" heading-id="dns-title">
       <button v-if="admin && zones.data.value" type="button" :disabled="busy" @click="select({ type: 'template' })">Default zone template</button>
       <template #secondary>
         <button type="button" :disabled="busy || zones.pending.value || details.pending.value" @click="refresh">Refresh</button>

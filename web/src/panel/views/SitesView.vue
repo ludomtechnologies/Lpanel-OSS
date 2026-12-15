@@ -169,8 +169,8 @@ function remove(site: ClientSchema['SiteView']) {
 
 <template>
   <section :aria-labelledby="scope ? undefined : 'sites-title'">
-    <PageHeader v-if="!scope" title="Sites" description="Manage your domains, PHP versions, and app installs." heading-id="sites-title">
-      <RouterLink v-if="available.length" class="button-link primary" :to="{ name: 'sites', hash: '#add-site' }">Add site</RouterLink>
+    <PageHeader v-if="!scope" title="Websites" description="Manage your website addresses, files, and apps." heading-id="sites-title">
+      <RouterLink v-if="available.length" class="button-link primary" :to="{ name: 'new-website' }">Create a website</RouterLink>
       <template #secondary>
         <button type="button" :disabled="pending || busy" @click="refreshSites">Refresh</button>
         <RouterLink v-for="report in siteReports" :key="report.name" :to="{ name: report.name }">{{ report.label }}</RouterLink>

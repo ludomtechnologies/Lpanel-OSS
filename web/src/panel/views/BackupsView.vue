@@ -8,6 +8,9 @@ import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { formatDate, useAction, useResource } from '../../shared/resource'
 import { useClientApi, type ClientSchema } from '../api'
+import { restoreOptions, restoreSummary } from '../restore-flow'
+import { wizardError } from '../../shared/wizard'
+import WizardCard from '../../shared/components/WizardCard.vue'
 
 type Account = ClientSchema['BackupAccountView']
 type Archive = ClientSchema['ArchiveView']
@@ -20,13 +23,14 @@ const restoreStatus = useResource(api.databaseRestoreStatus, 'Could not check da
 const databaseRestoreAvailable = computed(() => !restoreStatus.pending.value && restoreStatus.data.value?.reason === null)
 const { busy, run } = useAction()
 const latestJob = ref<{ id: string; label: string }>()
+const restoreError = ref('')
 const restoring = ref<{ account: Account; archive: Archive }>()
 const database = ref('')
 const password = ref('')
 const confirmingRestore = ref(false)
-const restoreMessage = computed(() => database.value
-  ? 'The restore replaces tables included in the dump. Changes made since the backup can be lost.'
-  : 'The restore overwrites matching files. Files added since the backup stay in place.')
+const restoreMessage = computed(() => restoring.value ? restoreSummary(restoring.value.account.username,
+  formatDate(restoring.value.archive.created_at),
+  restoring.value.archive.databases.find(({ id }) => id === database.value)?.name) : '')
 watch([accounts, pending], ([accounts, loading], _, onCleanup) => {
   if (loading || !accounts?.some((account) => account.backups.some(isPending))) return
   const timer = globalThis.setTimeout(refresh, 3_000)
@@ -47,6 +51,7 @@ function create(account: Account) {
 }
 
 function chooseRestore(account: Account, archive: Archive) {
+  restoreError.value = ''
   restoring.value = { account, archive }
   database.value = ''
   password.value = ''
@@ -65,11 +70,15 @@ function restore() {
   confirmingRestore.value = false
   return run(async (signal) => {
     const body = database.value ? { database_id: database.value, password: password.value } : {}
-    const job = await api.restoreBackup(selection.account.id, selection.archive.id, body, signal)
-    if (signal.aborted) return
-    closeRestore()
-    latestJob.value = { id: job.job_id, label: 'Restore queued.' }
-  }, 'Could not queue the restore.')
+    try {
+      const job = await api.restoreBackup(selection.account.id, selection.archive.id, body, signal)
+      if (signal.aborted) return
+      closeRestore()
+      latestJob.value = { id: job.job_id, label: 'Restore queued.' }
+    } catch (error) {
+      if (!signal.aborted) restoreError.value = wizardError(error, 'Check that the backup is ready and the database password is current, then try again.')
+    }
+  }, 'Could not start the restore. Check the backup and try again.', false)
 }
 
 async function refreshBackups() {
@@ -88,6 +97,7 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
 <template>
   <section>
     <PageHeader title="Backups" description="Create an archive of your account files and databases, download it, or restore its contents.">
+      <a class="button-link" href="#backup-dates">Restore a backup</a>
       <button type="button" :disabled="pending || busy" @click="refreshBackups">Refresh</button>
     </PageHeader>
     <p v-if="restoreStatus.data.value?.reason" class="notice" role="status">
@@ -97,34 +107,38 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
     <p v-if="latestJob" class="notice" role="status">
       {{ latestJob.label }} <RouterLink :to="{ name: 'job', params: { id: latestJob.id } }">View job</RouterLink>
     </p>
-    <form v-if="restoring" class="surface backup-form" method="post" @submit.prevent="confirmingRestore = true">
+    <WizardCard v-if="restoring" class="backup-form" focus-on-open :steps="['Choose a date', 'Choose what to restore', 'Confirm']"
+      :step="confirmingRestore ? 2 : 1" :error="restoreError">
+    <form method="post" @submit.prevent="confirmingRestore = true">
       <h2>Restore {{ restoring.account.username }}</h2>
       <p>From the backup created {{ formatDate(restoring.archive.created_at) }}.</p>
       <label class="field">Restore contents
         <select v-model="database" :disabled="busy" @change="password = ''">
-          <option value="">Account files</option>
-          <option v-for="item in restoring.archive.databases" :key="item.id" :value="item.id"
-            :disabled="!databaseRestoreAvailable || !!item.restore_unsupported_reason">{{ item.name }}</option>
+          <option value="">Files in this hosting account</option>
+          <option v-for="item in restoreOptions(restoring.archive, databaseRestoreAvailable)" :key="item.id" :value="item.id"
+            :disabled="item.disabled">{{ item.name }}</option>
         </select>
       </label>
       <label v-if="database" class="field">Current database password
         <input v-model="password" type="password" autocomplete="off" minlength="16" maxlength="128" required :disabled="busy">
       </label>
-      <p>{{ restoreMessage }}</p>
+      <p>To recover files and a database, restore each from the same date. File restores cover the hosting account.</p>
       <div class="actions">
         <button class="primary" type="submit" :disabled="busy || (!!database && !databaseRestoreAvailable)">Restore {{ database ? 'database' : 'files' }}</button>
         <button type="button" :disabled="busy" @click="closeRestore">Cancel</button>
       </div>
     </form>
+    </WizardCard>
     <ConfirmDialog v-if="restoring && confirmingRestore" :title="`Confirm restore for ${restoring.account.username}`"
       :message="restoreMessage" :action="database ? 'Confirm database restore' : 'Confirm file restore'"
       verification="RESTORE" danger @close="confirmingRestore = false" @confirm="restore" />
 
+    <h2 id="backup-dates">Available backup dates</h2>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <EmptyState v-if="!accounts?.length" title="You have no hosting accounts." />
       <section v-for="account in accounts" :key="account.id" class="surface backup-account">
         <div class="backup-heading">
-          <h2>{{ account.username }}</h2>
+          <div><h2>{{ account.username }}</h2><small>To restore, choose a backup date below.</small></div>
           <button class="primary" type="button"
             :disabled="busy || !account.available || account.backups.some(isPending)" @click="create(account)">Create backup</button>
         </div>

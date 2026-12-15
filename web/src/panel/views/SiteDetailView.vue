@@ -9,7 +9,7 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import StatusPill from '../../shared/components/StatusPill.vue'
 import { useResource } from '../../shared/resource'
 import { useClientApi } from '../api'
-import { siteRoute, siteTabs } from '../site-tabs'
+import { advancedSiteTabs, siteRoute, siteTabs } from '../site-tabs'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
 
 const SiteEditing = defineAsyncComponent(() => import('./SitesView.vue'))
@@ -46,6 +46,8 @@ const visitUrl = computed(() => {
   url.port = ''
   return url.hostname === site.value.domain ? url.href : undefined
 })
+const advancedLink = ref(false)
+watch(tab, (item) => { if (advancedSiteTabs.includes(item.id)) advancedLink.value = true }, { immediate: true })
 const installing = ref(false)
 const navigation = ref<globalThis.HTMLElement>()
 watchPostEffect(() => {
@@ -68,7 +70,7 @@ function installerClosed() {
 </script>
 
 <template>
-  <section>
+  <section class="easy-touch">
     <PageHeader :title="site?.domain ?? 'Site details'" :description="site ? `Hosting account ${account?.username ?? site.account_id}` : 'Manage a hosted site and its services.'">
       <a v-if="visitUrl && ready" class="button-link primary" :href="visitUrl" target="_blank" rel="noopener noreferrer">
         Visit site <ArrowUpRight :size="15" aria-hidden="true" />
@@ -77,28 +79,32 @@ function installerClosed() {
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <template v-if="site && account">
         <nav ref="navigation" class="site-tabs" :aria-label="`Sections for ${site.domain}`">
-          <RouterLink v-for="item in siteTabs" :key="item.id" :to="siteRoute(site.id, item.id)" :data-site-tab="item.id">
+          <RouterLink v-for="item in siteTabs.filter(({ id }) => advancedLink || !advancedSiteTabs.includes(id))" :key="item.id" :to="siteRoute(site.id, item.id)" :data-site-tab="item.id">
             {{ item.label }}
           </RouterLink>
+          <button type="button" class="ghost" :aria-expanded="advancedLink" @click="advancedLink = !advancedLink">Advanced</button>
         </nav>
         <div :key="`${site.id}-${tab.id}`" class="site-tab-content">
           <section v-if="tab.id === 'overview'" class="client-surface">
-            <h3>Site summary</h3>
+            <h3>Website at a glance</h3>
             <dl class="site-summary">
-              <div><dt>Status</dt><dd><StatusPill :tone="active && ready ? 'success' : 'warning'">{{ !ready ? 'Change pending' : active ? 'Active' : 'Inactive' }}</StatusPill></dd></div>
-              <div><dt>Certificate</dt><dd><RouterLink :to="siteRoute(site.id, 'ssl')">{{ site.ssl_enabled ? 'SSL enabled' : 'SSL disabled' }}</RouterLink></dd></div>
-              <div><dt>PHP version</dt><dd><RouterLink :to="siteRoute(site.id, 'runtime')">{{ site.php_version }}</RouterLink></dd></div>
-              <div><dt>Domain names</dt><dd><RouterLink :to="siteRoute(site.id, 'domains')">{{ 1 + site.aliases.length + site.pointers.length }} attached</RouterLink></dd></div>
+              <div><dt>Status</dt><dd><StatusPill :tone="active && ready ? 'success' : 'warning'">{{ !ready ? 'We’re applying a change' : active ? 'Ready to use' : 'Ask your provider to activate hosting' }}</StatusPill></dd></div>
+              <div><dt>Security certificate (HTTPS)</dt><dd><RouterLink :to="siteRoute(site.id, 'ssl')">{{ site.ssl_enabled ? 'Secure browsing is on' : site.ssl_pending ? 'We’re requesting a free certificate' : 'Set up secure browsing' }}</RouterLink></dd></div>
+              <div><dt>Website addresses</dt><dd><RouterLink :to="siteRoute(site.id, 'domains')">{{ 1 + site.aliases.length + site.pointers.length }} attached</RouterLink></dd></div>
             </dl>
             <div class="actions">
-              <RouterLink class="button-link" :to="siteRoute(site.id, 'files')">Browse files</RouterLink>
+              <RouterLink class="button-link" :to="siteRoute(site.id, 'files')">Open file manager</RouterLink>
+              <RouterLink class="button-link" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>
               <RouterLink v-if="site.app_install_job_id" :to="{ name: 'job', params: { id: site.app_install_job_id } }">Installation job</RouterLink>
             </div>
           </section>
           <template v-else-if="tab.id === 'domains'">
             <SiteEditing :scope="{ id: site.id, editor: 'domains' }" @changed="refresh" />
-            <Dns :domain="site.domain" />
-            <Tools :site-id="site.id" />
+            <RouterLink class="button-link primary" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>
+            <details class="easy-advanced"><summary>Advanced domain settings</summary>
+              <Dns :domain="site.domain" />
+              <Tools :site-id="site.id" />
+            </details>
           </template>
           <Ssl v-else-if="tab.id === 'ssl'" :site-id="site.id" />
           <template v-else-if="tab.id === 'runtime'">

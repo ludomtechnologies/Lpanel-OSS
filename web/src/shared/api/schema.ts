@@ -3065,6 +3065,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{id}/domain-connection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Check Domain Connection */
+        get: operations["check_domain_connection_api_client_sites__id__domain_connection_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{id}/domains": {
         parameters: {
             query?: never;
@@ -5010,6 +5027,16 @@ export interface components {
             approved: boolean;
             /** Domain */
             domain: string;
+        };
+        /** DomainConnection */
+        DomainConnection: {
+            /** Address */
+            address: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "connected" | "waiting" | "unavailable";
         };
         /** DriveConfig */
         DriveConfig: {
@@ -14604,6 +14631,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppUpdateJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_domain_connection_api_client_sites__id__domain_connection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainConnection"];
                 };
             };
             /** @description Validation Error */

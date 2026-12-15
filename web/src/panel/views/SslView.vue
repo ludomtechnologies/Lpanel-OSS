@@ -39,14 +39,14 @@ function issue(site: ClientSchema['SiteView']) {
         ? { ...item, ssl_issue_pending: true, ssl_job: { id: job_id, pending: true } }
         : item,
     ) ?? null
-    toast.show('SSL issuance queued.')
-  }, 'Could not issue SSL.')
+    toast.show('We’re requesting your free security certificate.')
+  }, 'Could not request a certificate. Connect your domain and try again.', false)
 }
 </script>
 
 <template>
   <section aria-labelledby="ssl-title">
-    <PageHeader title="SSL" description="Review and issue certificates for your domains." heading-id="ssl-title">
+    <PageHeader title="Security certificate (HTTPS)" description="Protect visitors with a free certificate for your website." heading-id="ssl-title">
       <button class="primary" type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
     </PageHeader>
     <p v-if="data && error" class="error" role="alert">{{ error }}</p>
@@ -56,19 +56,19 @@ function issue(site: ClientSchema['SiteView']) {
         <tbody role="rowgroup">
           <tr role="row" v-for="site in certificates" :key="site.id">
             <th class="mono" role="rowheader" scope="row">{{ site.domain }}</th>
-            <td role="cell" data-label="SSL status"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge></td>
+            <td role="cell" data-label="SSL status"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Secure browsing is on' : 'Not secure yet' }}</Badge></td>
             <td role="cell" data-label="Certificate expires">{{ formatDate(site.certificate_expires_at) }}</td>
             <td role="cell" data-label="Actions">
               <div class="actions">
-                <button type="button" :disabled="busy || pending || issuancePending(site)" @click="issue(site)">{{ site.ssl_enabled ? 'Reissue SSL' : 'Issue SSL' }}</button>
-                <RouterLink v-if="site.ssl_job" :to="{ name: 'job', params: { id: site.ssl_job.id } }">View SSL job</RouterLink>
-                <span v-if="issuancePending(site)">SSL issuance in progress.</span>
+                <button type="button" :disabled="busy || pending || issuancePending(site)" @click="issue(site)">{{ site.ssl_enabled ? 'Renew certificate' : 'Get free certificate' }}</button>
+                <RouterLink v-if="site.ssl_job" :to="{ name: 'job', params: { id: site.ssl_job.id } }">Check request details</RouterLink>
+                <span v-if="issuancePending(site)">We’re getting your free certificate. Check back in a minute.</span>
               </div>
             </td>
           </tr>
         </tbody>
       </DataTable>
-      <EmptyState v-else title="Add a site before issuing an SSL certificate." />
+      <EmptyState v-else title="Create a website before requesting a certificate." />
     </ResourceState>
   </section>
 </template>

@@ -164,7 +164,9 @@ function disableRedis() {
               <label class="field">App name<input v-model="name" required maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="my-app"><small>Place the app in apps/{{ name || 'my-app' }} in your home directory.</small></label>
               <label class="field">Site path<input v-model="route" required maxlength="201" placeholder="/app"></label>
               <label class="field">Start arguments<textarea v-model="command" required rows="2" placeholder='["server.js"]' /></label>
-              <label class="field">Environment variables<textarea v-model="variables" rows="2" placeholder='{"APP_MODE": "production"}' /></label>
+              <details class="easy-advanced"><summary>Advanced app settings</summary>
+                <label class="field">Environment variables<textarea v-model="variables" rows="2" placeholder='{"APP_MODE": "production"}' /></label>
+              </details>
             </div>
             <p>Pass arguments to the selected interpreter as a JSON array. Your app must serve HTTP on inherited file descriptor 3.</p>
             <p v-if="formError" role="alert">{{ formError }}</p>

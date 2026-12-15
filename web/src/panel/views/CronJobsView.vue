@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
+import SchedulePicker from '../components/SchedulePicker.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -51,7 +52,7 @@ function addJob() {
   if (!form.value || form.value.jobs.length >= limit.value) return
   form.value.jobs.push({
     id: globalThis.crypto.randomUUID().replaceAll('-', ''),
-    schedule: '',
+    schedule: '0 9 * * *',
     kind: phpVersions.value.length ? { type: 'php', php_version: phpVersions.value[0], script: '' } : { type: 'script', path: '' },
     args: [],
     mail_output: false,
@@ -72,14 +73,14 @@ function save() {
     const saved = await api.saveCronJobs(current.id, body, signal)
     if (signal.aborted) return
     load(saved)
-    toast.show('Cron jobs saved.')
-  }, 'Could not save cron jobs.')
+    toast.show('Scheduled tasks saved.')
+  }, 'Check the schedule and the file path, then try again.')
 }
 </script>
 
 <template>
   <section aria-labelledby="cron-title">
-    <PageHeader title="Cron jobs" description="Schedule PHP files or native executables in your account." heading-id="cron-title" />
+    <PageHeader title="Scheduled tasks" description="Run a website task automatically on a schedule." heading-id="cron-title" />
     <ResourceState :pending="accounts.pending.value" :error="accounts.error.value" @retry="accounts.refresh">
       <EmptyState v-if="!account" title="You have no hosting accounts." />
       <template v-else>
@@ -91,16 +92,14 @@ function save() {
         <ResourceState :pending="pending" :error="error" @retry="refresh">
           <form v-if="form" class="client-surface client-form" @submit.prevent="save">
             <p v-if="props.accountId !== undefined">These jobs apply to the entire {{ account.username }} account.</p>
-            <p>{{ form.jobs.length }} of {{ limit }} cron jobs. Schedules use UTC and jobs run from your account’s home directory.</p>
-            <p>Accounts take turns and run one job at a time. Each job can keep one run waiting across minute boundaries. Additional occurrences are counted as missed. Editing a job cancels its queued run. Run history and queues reset when the agent restarts.</p>
+            <p>{{ form.jobs.length }} of {{ limit }} scheduled tasks. Schedules use UTC and jobs run from your account’s home directory.</p>
+            <details class="easy-advanced"><summary>Advanced scheduling details</summary><p>Accounts take turns and run one job at a time. Each job can keep one run waiting across minute boundaries. Additional occurrences are counted as missed. Editing a job cancels its queued run. Run history and queues reset when the agent restarts.</p></details>
             <p v-if="legacyJobs" role="status">{{ legacyJobs }} legacy job(s) are disabled. Recreate them as PHP jobs or native executables. Saving removes the legacy entries.</p>
             <p v-if="account.status !== 'active'">Changes require an active account.</p>
             <fieldset :disabled="busy || account.status !== 'active'">
               <fieldset v-for="(job, index) in form.jobs" :key="job.id" class="form-grid">
                 <legend>Job {{ index + 1 }}</legend>
-                <label class="field">Schedule (minute, hour, day, month, weekday)
-                  <input v-model.trim="job.schedule" required maxlength="96" placeholder="*/15 * * * *">
-                </label>
+                <SchedulePicker v-model="job.schedule" />
                 <p>Last run: {{ formatRun(stats[job.id]?.last_run) }} · Missed runs: {{ stats[job.id]?.missed_runs ?? 0 }}</p>
                 <label class="field">Job type
                   <select :value="job.kind.type" @change="changeKind(job, ($event.target as HTMLSelectElement).value)">
@@ -133,8 +132,8 @@ function save() {
                 </div>
               </fieldset>
               <div class="actions">
-                <button type="button" :disabled="form.jobs.length >= limit" @click="addJob">Add job</button>
-                <button class="primary" type="submit">Save cron jobs</button>
+                <button type="button" :disabled="form.jobs.length >= limit" @click="addJob">Add scheduled task</button>
+                <button class="primary" type="submit">Save scheduled tasks</button>
                 <button type="button" @click="refresh">Reload</button>
               </div>
             </fieldset>

@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { ArrowUpRight, Database, Globe, Package, RefreshCw, ShieldCheck } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { ArrowUpRight, Package, RefreshCw } from '@lucide/vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import Badge from '../../shared/components/StatusPill.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import Card from '../../shared/components/PanelCard.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
+import GettingStarted from '../../shared/components/GettingStarted.vue'
+import { useSessionStore } from '../../shared/session'
+import { clientChecklist, clientTasks } from '../tasks'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import UsageBar from '../../shared/components/UsageBar.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -17,11 +20,34 @@ import { useClientApi, type ClientSchema } from '../api'
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.accounts, 'Could not load your hosting accounts.')
 const sites = useResource(api.sites, 'Could not load your sites.')
+const session = useSessionStore()
+const email = useResource(api.mail, 'Could not check email setup.')
+const backups = useResource(api.backups, 'Could not check the first backup.')
+const readySites = computed(() => sites.data.value?.filter((site) => !site.pending_action))
+const connection = useResource(async (signal) => {
+  const site = readySites.value?.[0]
+  return site ? api.domainConnection(site.id, signal) : null
+}, 'Could not check the domain.')
+watch(readySites, connection.refresh)
+const checklist = computed(() => clientChecklist({
+  site: readySites.value && readySites.value.length > 0,
+  domain: readySites.value?.length === 0 ? false : connection.data.value?.status === 'unavailable' || !connection.data.value
+    ? undefined : connection.data.value.status === 'connected',
+  https: readySites.value?.some(({ ssl_enabled }) => ssl_enabled),
+  email: email.data.value?.domains.some(({ state, mailboxes }) => state === 'applied' && mailboxes.length > 0),
+  backup: backups.data.value?.some(({ backups }) => backups.some(({ status, size_bytes }) => status === 'ok' && Boolean(size_bytes))),
+}))
+function refreshHome() {
+  void refresh()
+  void sites.refresh()
+  void email.refresh()
+  void backups.refresh()
+}
 const sitePreview = computed(() => sites.data.value?.slice(0, 5).map((site) => {
   const account = data.value?.find(({ id }) => id === site.account_id)
   if (site.pending_action) return { ...site, label: 'Change pending', tone: 'warning' as const }
   if (account && account.status !== 'active') return { ...site, label: 'Inactive account', tone: 'warning' as const }
-  return { ...site, label: site.ssl_enabled ? 'SSL enabled' : 'SSL disabled', tone: site.ssl_enabled ? 'success' as const : 'warning' as const }
+  return { ...site, label: site.ssl_enabled ? 'Secure browsing is on' : 'Set up secure browsing', tone: site.ssl_enabled ? 'success' as const : 'warning' as const }
 }))
 const statuses = { active: 'Active', suspended: 'Suspended', deleting: 'Deletion pending' }
 const { busy: checking, run } = useAction()
@@ -73,25 +99,26 @@ function removeRetained() {
 </script>
 
 <template>
-  <section aria-labelledby="overview-title">
+  <section class="easy-touch" aria-labelledby="overview-title">
     <PageHeader title="Overview" heading-id="overview-title" description="Review your hosting usage and manage your plan.">
-      <button class="primary" type="button" :disabled="pending" @click="refresh(); sites.refresh()"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
+      <button class="primary" type="button" :disabled="pending" @click="refreshHome"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
     </PageHeader>
-    <nav v-if="data?.some(({ status }) => status === 'active')" class="overview-actions" aria-label="Quick actions">
-      <RouterLink class="quick-action" :to="{ name: 'sites', hash: '#add-site' }">
-        <span class="stat-icon"><Globe :size="19" aria-hidden="true" /></span><span>Manage sites</span><ArrowUpRight :size="15" aria-hidden="true" />
-      </RouterLink>
-      <RouterLink class="quick-action" :to="{ name: 'databases' }">
-        <span class="stat-icon"><Database :size="19" aria-hidden="true" /></span><span>Manage databases</span><ArrowUpRight :size="15" aria-hidden="true" />
-      </RouterLink>
-      <RouterLink class="quick-action" :to="{ name: 'ssl' }">
-        <span class="stat-icon"><ShieldCheck :size="19" aria-hidden="true" /></span><span>SSL certificates</span><ArrowUpRight :size="15" aria-hidden="true" />
-      </RouterLink>
-    </nav>
+    <section class="easy-tasks" aria-labelledby="client-tasks">
+      <h2 id="client-tasks">What would you like to do?</h2>
+      <nav class="easy-task-grid" aria-labelledby="client-tasks">
+        <RouterLink v-for="task in clientTasks" :key="task.label" class="card easy-task" :to="task.to">
+          <span class="stat-icon"><component :is="task.icon" :size="20" aria-hidden="true" /></span>
+          <span><strong>{{ task.label }}</strong><small>{{ task.help }}</small></span>
+          <ArrowUpRight :size="16" aria-hidden="true" />
+        </RouterLink>
+      </nav>
+    </section>
+    <GettingStarted v-if="data?.length" title="Getting started" :storage-key="`lpanel:client-setup:${session.user?.id}:${data.map(({ id }) => id).join(',')}`"
+      :items="checklist" />
     <Card class="overview-sites">
       <div class="section-heading">
-        <h3>Your sites</h3>
-        <RouterLink :to="{ name: 'sites' }">View all sites</RouterLink>
+        <h3>Your websites</h3>
+        <RouterLink :to="{ name: 'sites' }">View all websites</RouterLink>
       </div>
       <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
         <ul v-if="sitePreview?.length" class="site-preview">
@@ -101,7 +128,7 @@ function removeRetained() {
           </li>
         </ul>
         <EmptyState v-else title="No sites yet" text="Add a domain to start hosting a website.">
-          <RouterLink class="button-link primary" :to="{ name: 'sites', hash: '#add-site' }">Go to sites</RouterLink>
+          <RouterLink class="button-link primary" :to="{ name: 'new-website' }">Create a website</RouterLink>
         </EmptyState>
       </ResourceState>
     </Card>
@@ -116,11 +143,15 @@ function removeRetained() {
               </button>
             </header>
             <div class="account-usage">
-              <UsageBar label="Sites" :used="account.site_count" :limit="account.plan.max_sites" />
+              <UsageBar label="Websites" :used="account.site_count" :limit="account.plan.max_sites" />
               <UsageBar label="Databases" :used="account.database_count" :limit="account.plan.max_databases" />
               <UsageBar v-if="account.disk_used_mb != null" label="Disk" :used="account.disk_used_mb" :limit="account.plan.disk_mb" unit="MiB" />
               <UsageBar v-if="account.bandwidth_used_gb != null" label="Monthly bandwidth" :used="account.bandwidth_used_gb" :limit="account.plan.bandwidth_gb" unit="GB" />
             </div>
+            <p v-if="account.database_quota?.status === 'over_quota'" class="notice" role="status">
+              <strong>This account is over its disk quota.</strong> Free some space or choose a plan with more storage.
+            </p>
+            <details class="easy-advanced"><summary>Advanced storage details</summary>
             <dl class="client-details">
               <template v-if="account.hosting_quota">
                 <dt>Filesystem quotas</dt>
@@ -143,9 +174,7 @@ function removeRetained() {
               </template>
               <template v-if="account.database_quota">
                 <dt>Disk quota status</dt>
-                <dd v-if="account.database_quota.status === 'over_quota'" role="status">
-                  <strong>This account is over its disk quota.</strong>
-                </dd>
+                <dd v-if="account.database_quota.status === 'over_quota'">Storage limit reached</dd>
                 <dd v-else-if="account.database_quota.status === 'within_quota'">Within quota</dd>
                 <dd v-else>Awaiting complete check</dd>
                 <dt>Last verified</dt><dd>{{ formatDate(account.database_quota.last_verified_at ?? null) }}</dd>
@@ -175,6 +204,7 @@ function removeRetained() {
                 </li>
               </ul>
             </section>
+            </details>
           </Card>
           <Card class="hosting-plan-card">
             <header class="account-card-header">

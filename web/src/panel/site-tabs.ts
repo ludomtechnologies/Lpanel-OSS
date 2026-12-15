@@ -2,15 +2,15 @@ import { Activity, Boxes, Clock, Folder, GitBranch, Globe, HardDrive, LayoutDash
 
 export const siteTabs = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'domains', label: 'Domains & DNS', icon: Globe, legacy: 'dns' },
-  { id: 'ssl', label: 'SSL', icon: LockKeyhole, legacy: 'ssl' },
-  { id: 'runtime', label: 'PHP & runtime', icon: Settings2 },
+  { id: 'domains', label: 'Website address', icon: Globe, legacy: 'dns' },
+  { id: 'ssl', label: 'Secure browsing', icon: LockKeyhole, legacy: 'ssl' },
+  { id: 'runtime', label: 'PHP and apps', icon: Settings2 },
   { id: 'apps', label: 'Apps & WordPress', icon: Boxes, legacy: 'apps' },
   { id: 'files', label: 'Files', icon: Folder },
   { id: 'git', label: 'Git', icon: GitBranch, legacy: 'git' },
-  { id: 'cron', label: 'Cron', icon: Clock, legacy: 'cron-jobs' },
+  { id: 'cron', label: 'Scheduled tasks', icon: Clock, legacy: 'cron-jobs' },
   { id: 'backups', label: 'Backups', icon: HardDrive },
-  { id: 'security', label: 'Security & WAF', icon: ShieldCheck, legacy: 'waf' },
+  { id: 'security', label: 'Website security', icon: ShieldCheck, legacy: 'waf' },
   { id: 'uptime', label: 'Uptime', icon: Activity, legacy: 'site-uptime' },
   { id: 'traffic', label: 'Traffic', icon: Activity, legacy: 'traffic' },
 ] as const
@@ -20,3 +20,5 @@ export type SiteTab = typeof siteTabs[number]['id']
 export function siteRoute(id: number | string, tab: SiteTab = 'overview') {
   return { name: tab === 'overview' ? 'site-detail' : 'site-tab', params: { id, ...(tab === 'overview' ? {} : { tab }) } }
 }
+
+export const advancedSiteTabs: readonly SiteTab[] = ['runtime', 'git', 'cron', 'security']

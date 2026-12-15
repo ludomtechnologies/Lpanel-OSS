@@ -35,6 +35,7 @@ from lpanel.services import (
     appinstall,
     database_quota,
     databases,
+    domain_connection,
     hosting_quota,
     php_versions,
     phpmyadmin,
@@ -337,6 +338,25 @@ def list_sites(user: Client, db: Db) -> list[SiteView]:
         SiteView.from_site(site, expires_at, job, issue_pending, install_id)
         for site, expires_at, job, issue_pending, install_id in rows
     ]
+
+
+@router.get("/sites/{id}/domain-connection")
+async def check_domain_connection(
+    id: SiteId, request: Request, user: Client, db: Db
+) -> domain_connection.DomainConnection:
+    row = db.execute(
+        select(Site.domain, Account.dedicated_ip)
+        .join(Account, Account.id == Site.account_id)
+        .where(Site.id == id, Account.owner_user_id == user.id)
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Site not found.")
+    domain, dedicated_ip = row
+    owner_id = user.id
+    db.rollback()
+    return await domain_connection.check(
+        owner_id, domain, dedicated_ip or get_settings(request).public_ip
+    )
 
 
 @router.get("/databases/postgresql")

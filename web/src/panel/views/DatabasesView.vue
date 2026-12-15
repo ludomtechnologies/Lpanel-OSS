@@ -6,7 +6,7 @@ import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { computed, ref } from 'vue'
+import { computed, ref, watchPostEffect } from 'vue'
 
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -117,6 +117,12 @@ function refreshDatabases() {
   void postgresql.refresh()
   void refresh()
 }
+watchPostEffect(() => {
+  if (globalThis.location?.hash !== '#add-database' || !available.value.length) return
+  const form = globalThis.document?.getElementById('add-database')
+  form?.focus()
+  form?.scrollIntoView?.({ block: 'start' })
+})
 </script>
 
 <template>

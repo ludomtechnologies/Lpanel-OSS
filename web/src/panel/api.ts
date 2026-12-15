@@ -107,6 +107,11 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites', { signal }))
     },
+    async domainConnection(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/domain-connection', {
+        params: { path: { id } }, cache: 'no-store', signal,
+      }))
+    },
     async sitePhpVersions(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites/php-versions', { signal }))
     },

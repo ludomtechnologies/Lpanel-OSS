@@ -180,6 +180,7 @@ test('a client can create and download a backup and queue a database restore', a
   })
 
   await vi.waitFor(() => expect(root.content).toContain('No backups yet.'))
+  expect(root.content).toContain('Available backup dates')
   root.button('Create backup').click()
   await vi.waitFor(() => expect(root.content).toContain('Uploaded'))
   expect(root.content).toContain('Restore was unavailable at backup time because XFS project quotas were unavailable.')
@@ -189,6 +190,7 @@ test('a client can create and download a backup and queue a database restore', a
 
   root.button('Restore').click()
   await nextTick()
+  expect(root.content).toContain('Choose what to restore')
   const [form] = root.findAll('form')
   expect(form.findAll('option').find(({ content }) => content === 'alice_events')?.props.disabled).toBe(true)
   selectOption(form.findAll('select')[0], 'alice_blog')
@@ -199,6 +201,7 @@ test('a client can create and download a backup and queue a database restore', a
   async function confirmRestore(label: string, writesBefore: number) {
     await vi.waitFor(() => expect(root.button(label).props.disabled).toBe(true))
     expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(writesBefore)
+    expect(root.findAll('dialog')[0]!.content).toContain('from ')
     const verification = root.findAll('dialog')[0]!.findAll('input')[0]!
     fillInput(verification, 'RESTORE')
     await vi.waitFor(() => expect(root.button(label).props.disabled).toBe(false))
@@ -435,8 +438,8 @@ test('an overview upgrade link selects the owned account and posts one order for
     }
   })
 
-  await vi.waitFor(() => expect(root.content).toContain('1 of 2 used'))
-  expect(root.content).toContain('0 of 512 MiB used')
+  await vi.waitFor(() => expect(root.content).toContain('You have used 1 of 2 websites'))
+  expect(root.content).toContain('You have used 0 of 512 MiB')
   expect(root.content).toContain('10 GB allowance')
   const link = root.findAll('a').find(({ props }) => props.href === '/upgrade?account=7')
   expect(link).toBeDefined()
@@ -515,11 +518,11 @@ test('an SSL job remains linked and prevents another request after returning fro
     if (path === `/api/client/jobs/${jobId}`) return Response.json({ status })
     throw new Error(`Unexpected request ${request.method} ${request.url}`)
   })
-  await vi.waitFor(() => expect(root.button('Issue SSL')).toBeDefined())
-  root.button('Issue SSL').click()
+  await vi.waitFor(() => expect(root.button('Get free certificate')).toBeDefined())
+  root.button('Get free certificate').click()
   const pending = () => {
-    expect(root.button('Issue SSL').props.disabled).toBe(true)
-    expect(root.findAll('a').find(({ content }) => content === 'View SSL job')?.props.href).toBe(`/jobs/${jobId}`)
+    expect(root.button('Get free certificate').props.disabled).toBe(true)
+    expect(root.findAll('a').find(({ content }) => content === 'Check request details')?.props.href).toBe(`/jobs/${jobId}`)
   }
   await vi.waitFor(pending)
   await router.push(`/jobs/${jobId}`)
@@ -528,8 +531,8 @@ test('an SSL job remains linked and prevents another request after returning fro
   await vi.waitFor(pending)
   status = 'ok'
   root.button('Refresh').click()
-  await vi.waitFor(() => expect(root.button('Reissue SSL').props.disabled).toBe(false))
-  expect(root.findAll('a').find(({ content }) => content === 'View SSL job')?.props.href).toBe(`/jobs/${jobId}`)
+  await vi.waitFor(() => expect(root.button('Renew certificate').props.disabled).toBe(false))
+  expect(root.findAll('a').find(({ content }) => content === 'Check request details')?.props.href).toBe(`/jobs/${jobId}`)
   expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
 })
 
@@ -546,17 +549,17 @@ test('admin SSL issuance disables the client action and preserves only the clien
       ssl_enabled: false, certificate_expires_at: null, ssl_issue_pending: adminPending, ssl_job: null,
     }])
   })
-  await vi.waitFor(() => expect(root.content).toContain('SSL issuance in progress.'))
-  expect(root.button('Reissue SSL').props.disabled).toBe(true)
-  expect(root.button('Issue SSL').props.disabled).toBe(true)
-  expect(root.findAll('a').filter(({ content }) => content === 'View SSL job').map(({ props }) => props.href)).toEqual(['/jobs/42'])
-  root.button('Issue SSL').click()
+  await vi.waitFor(() => expect(root.content).toContain('We’re getting your free certificate. Check back in a minute.'))
+  expect(root.button('Renew certificate').props.disabled).toBe(true)
+  expect(root.button('Get free certificate').props.disabled).toBe(true)
+  expect(root.findAll('a').filter(({ content }) => content === 'Check request details').map(({ props }) => props.href)).toEqual(['/jobs/42'])
+  root.button('Get free certificate').click()
   expect(requests.every(({ method }) => method === 'GET')).toBe(true)
 
   adminPending = false
-  await vi.waitFor(() => expect(root.button('Reissue SSL').props.disabled).toBe(false), { timeout: 4_000 })
-  expect(root.button('Issue SSL').props.disabled).toBe(false)
-  expect(root.content).not.toContain('SSL issuance in progress.')
+  await vi.waitFor(() => expect(root.button('Renew certificate').props.disabled).toBe(false), { timeout: 4_000 })
+  expect(root.button('Get free certificate').props.disabled).toBe(false)
+  expect(root.content).not.toContain('We’re getting your free certificate. Check back in a minute.')
 })
 
 test('database creation only offers accounts with quota and protects the returned password', async () => {
@@ -835,7 +838,7 @@ test('overview shows disk usage and clears the warning on recovery', async () =>
   expect(check).toBeDefined()
   const click = check?.props.onClick as () => void
   click()
-  await vi.waitFor(() => expect(root.content).toContain('501 of 512 MiB used'))
+  await vi.waitFor(() => expect(root.content).toContain('You have used 501 of 512 MiB'))
   expect(root.content).not.toContain('This account is over its disk quota.')
   expect(root.content).not.toContain('Disk usage check incomplete.')
   const post = requests.find(({ method }) => method === 'POST')
@@ -951,20 +954,21 @@ test('cron jobs save typed PHP jobs and display scheduling status', async () => 
     throw new Error(`Unexpected request ${request.url}`)
   })
   const button = (label: string) => root.findAll('button').find((node) => node.content === label)!
-  await vi.waitFor(() => expect(button('Add job')).toBeDefined())
+  await vi.waitFor(() => expect(button('Add scheduled task')).toBeDefined())
   expect(root.content).toContain('legacy job(s) are disabled')
-  button('Add job').click()
+  button('Add scheduled task').click()
   await nextTick()
-  expect(button('Add job').props.disabled).toBe(true)
+  expect(button('Add scheduled task').props.disabled).toBe(true)
   button('Add argument').click()
   await nextTick()
   const form = root.findAll('form')[0]
-  const [schedule, program, argument] = form.findAll('input')
+  const schedule = form.findAll('input').find(({ props }) => props.placeholder === '*/15 * * * *')!
+  const [, program, argument] = form.findAll('input').filter(({ props }) => props.type !== 'time')
   fillInput(schedule, '*/5 * * * *')
   fillInput(program, 'jobs/test.php')
   fillInput(argument, 'argument with spaces; literal')
   submit(form)
-  await vi.waitFor(() => expect(root.content).toContain('Cron jobs saved.'))
+  await vi.waitFor(() => expect(root.content).toContain('Scheduled tasks saved.'))
   const put = requests.find((request) => request.method === 'PUT')!
   expect(new URL(put.url).pathname).toBe(jobsPath)
   expect(put.headers.get('X-CSRF-Token')).toBe('client-token')

@@ -2,6 +2,7 @@ import { Activity, ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Glo
 
 import type { Command, NavigationGroup, NavigationItem } from '../shared/navigation'
 import { clientRoutes } from './routes'
+import { clientTasks } from './tasks'
 
 const icons = {
   home: LayoutDashboard,
@@ -43,7 +44,8 @@ export const groups = [
   group('Overview', ['home']),
   group('Hosting', ['sites', 'mail', 'databases', 'files', 'ftp', 'webdav', 'backups', 'cron-jobs']),
   group('Usage', ['resource-usage', 'disk-usage']),
-  group('Security', ['guard', 'ssh', 'terminal', 'login-logs']),
+  group('Security', ['guard', 'login-logs']),
+  group('Advanced', ['ssh', 'terminal', 'git']),
   group('Account', ['profile', 'api-keys', 'upgrade']),
 ]
 
@@ -53,8 +55,7 @@ export const extraCommands: Command[] = [
 ]
 
 export const actions: Command[] = [
-  { label: 'Add a site', to: { name: 'sites', hash: '#add-site' }, icon: Globe, action: true },
-  { label: 'Add a database', to: { name: 'databases', hash: '#add-database' }, icon: Database, action: true },
+  ...clientTasks.map(({ label, to, icon }) => ({ label, to, icon, action: true })),
   { label: 'Manage site certificates', to: { name: 'ssl' }, icon: ShieldCheck, action: true },
   { label: 'Change password', to: { name: 'profile', hash: '#change-password' }, icon: UserRound, action: true },
 ]

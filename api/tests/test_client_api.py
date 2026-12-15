@@ -44,6 +44,7 @@ from lpanel.services import (
     auth,
     client_budgets,
     databases,
+    domain_connection,
     hosted_config,
     jobs,
     phpmyadmin,
@@ -716,6 +717,7 @@ def test_every_client_resource_route_hides_other_clients(
         ("PATCH", "/sites/2/php", {"php_version": "8.4"}),
         ("DELETE", "/databases/2", None),
         ("POST", "/sites/2/ssl", None),
+        ("GET", "/sites/2/domain-connection", None),
         ("POST", "/sites/2/appinstall", {"app": "laravel", "version": "^12.0"}),
         (
             "POST",
@@ -751,6 +753,29 @@ def test_every_client_resource_route_hides_other_clients(
     assert fake_agent.calls == []
     with Session(app.state.db) as db:
         assert db.scalars(select(AuditLog)).first() is None
+
+
+def test_domain_connection_checks_the_owned_domain_and_expected_address(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Account, 1).dedicated_ip = "192.0.2.8"
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+
+    answers = ["192.0.2.8"]
+
+    async def resolve(owner: int, domain: str, port: int) -> list[str]:
+        assert (owner, domain, port) == (1, "alice.example.test", 443)
+        return answers
+
+    monkeypatch.setattr(domain_connection.resolver, "resolve", resolve)
+    client = TestClient(app, base_url=ORIGIN, headers=headers())
+    path = f"{BASE}/sites/1/domain-connection"
+    assert client.get(path).json() == {"address": "192.0.2.8", "status": "connected"}
+    answers.append("192.0.2.9")
+    assert client.get(path).json() == {"address": "192.0.2.8", "status": "waiting"}
+    assert client.get(path, headers=headers("bob")).status_code == 404
+    assert fake_agent.calls == []
 
 
 def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
