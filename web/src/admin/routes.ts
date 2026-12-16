@@ -40,6 +40,7 @@ export const adminRoutes = [
     meta: { nav: 'settings' },
     children: [
       { path: '', name: 'settings', redirect: ({ query, hash }) => ({ name: settingsName(legacySettingsAnchors[hash] ?? 'general'), query, hash: '' }) },
+      { path: 'redis', redirect: { name: 'settings-app-runtimes' } },
       ...settingsSections.map(({ id, label, component, ...options }) => ({
         path: id, name: settingsName(id), component, meta: { label }, ...options,
       })),

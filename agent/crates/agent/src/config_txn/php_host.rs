@@ -275,6 +275,7 @@ pub(super) async fn recover(
             .php_host
             .as_ref()
             .and_then(|snapshot| snapshot.package_unit()),
+        apt_options: &[],
     };
     let result = recover_snapshot(&host, path, journal).await;
     if let Err(error) = result {

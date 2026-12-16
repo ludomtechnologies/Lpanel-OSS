@@ -104,9 +104,10 @@ function installerClosed() {
           <Ssl v-else-if="tab.id === 'ssl'" :site-id="site.id" />
           <template v-else-if="tab.id === 'runtime'">
             <SiteEditing :scope="{ id: site.id, editor: 'php' }" @changed="refresh" />
-            <Runtime :site-id="site.id" :active="active" />
+            <RouterLink :to="siteRoute(site.id, 'apps')">Manage hosted apps and Redis</RouterLink>
           </template>
           <template v-else-if="tab.id === 'apps'">
+            <Runtime :key="site.id" :site-id="site.id" :active="active && ready" />
             <button v-if="active" class="primary" type="button" @click="installing = true">Install app</button>
             <Apps :site="site" :active="active" />
             <InstallAppWizard v-if="active && installing" :site="site" @close="installerClosed" />

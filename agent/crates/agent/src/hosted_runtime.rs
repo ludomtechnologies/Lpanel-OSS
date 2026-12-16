@@ -35,7 +35,16 @@ use crate::{
     site::{self, agent_owner},
     templates::vhost_path,
 };
-use protocol::{AppAction, HostedLimits, HostedTarget, RuntimeAction, RuntimeKind};
+use protocol::{
+    AppAction, HostedLimits, HostedTarget, ListeningMode, RuntimeAction, RuntimeKind, StartCommand,
+};
+
+mod build;
+mod install;
+pub(crate) mod network;
+mod port;
+pub use build::launch_project;
+pub(crate) use build::{Jobs as BuildJobs, valid_unit as valid_build_unit};
 
 const STATE: &str = "/var/lib/lpanel-agent/hosted-runtime";
 const RUNTIMES: &str = "/opt/lpanel/runtimes";
@@ -61,8 +70,18 @@ struct App {
     user: String,
     domain: String,
     enabled: bool,
+    #[serde(default = "published_by_default", skip_serializing_if = "is_published")]
+    published: bool,
     executable: PathBuf,
     spec: StoredAppSpec,
+}
+
+fn is_published(value: &bool) -> bool {
+    *value
+}
+
+fn published_by_default() -> bool {
+    true
 }
 
 // Keep the on-disk format for apps created with an existing working directory.
@@ -76,6 +95,14 @@ struct StoredAppSpec {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     limits: HostedLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(default, skip_serializing_if = "is_interpreter_start")]
+    start_command: StartCommand,
+}
+
+fn is_interpreter_start(command: &StartCommand) -> bool {
+    *command == StartCommand::Runtime
 }
 
 #[derive(Deserialize, Serialize)]
@@ -92,12 +119,16 @@ struct Runtime {
     version: String,
     #[serde(skip)]
     executable: PathBuf,
+    managed: bool,
 }
 
 #[derive(Clone, Serialize)]
 struct Inventory {
     runtimes: Vec<Runtime>,
     redis_available: bool,
+    redis_version: Option<String>,
+    port_network_available: bool,
+    node_lts: [u16; 3],
 }
 
 pub(crate) struct CachedInventory {
@@ -113,7 +144,16 @@ pub(crate) async fn dispatch(
 ) -> Result<Value, ResponseError> {
     let (action, target) = protocol::params(params, &ops.fs.system_path("/etc/passwd"), read_env)?;
     let Some(target) = target else {
-        return Ok(json!(inventory(ops, deadline).await?));
+        if matches!(action, RuntimeAction::Inventory) {
+            return Ok(json!(inventory(ops, deadline).await?));
+        }
+        if matches!(action, RuntimeAction::InstallProgress) {
+            return Ok(json!({"phase": *ops.runtime_install_progress.lock().await}));
+        }
+        let ops = ops.clone();
+        return tokio::spawn(async move { install::change(&ops, action, deadline).await })
+            .await
+            .map_err(internal)?;
     };
     let ops = ops.clone();
     tokio::spawn(async move { manage(&ops, action, target, deadline).await })
@@ -146,6 +186,8 @@ async fn manage(
         action,
         RuntimeAction::List
             | RuntimeAction::Logs { .. }
+            | RuntimeAction::BuildStatus { .. }
+            | RuntimeAction::BuildCancel { .. }
             | RuntimeAction::CacheStatus
             | RuntimeAction::CacheDisable
             | RuntimeAction::Control {
@@ -170,7 +212,46 @@ async fn manage(
             drop(guard);
             return app_statuses(ops, apps, deadline).await;
         }
+        RuntimeAction::Detect { name } => {
+            drop(guard);
+            return build::project(ops, "detect", &user, &format!("apps/{name}"), deadline).await;
+        }
+        RuntimeAction::BuildStart {
+            id,
+            job,
+            operation,
+            limits,
+            minutes,
+        } => {
+            let app = find_app(&id)?;
+            return build::start(
+                ops,
+                &app,
+                site.owner,
+                job,
+                operation,
+                (limits, minutes),
+                deadline,
+            )
+            .await;
+        }
+        RuntimeAction::BuildStatus { ref id, ref job }
+        | RuntimeAction::BuildCancel { ref id, ref job } => {
+            let app = find_app(id)?;
+            drop(guard);
+            return build::status(
+                ops,
+                &app,
+                job,
+                matches!(action, RuntimeAction::BuildCancel { .. }),
+                deadline,
+            )
+            .await;
+        }
         RuntimeAction::Create { name, app: spec } => {
+            if spec.listening_mode == ListeningMode::Port {
+                network::require(fs)?;
+            }
             let root = format!("apps/{name}");
             let executable = inventory(ops, deadline)
                 .await?
@@ -182,9 +263,6 @@ async fn manage(
                     trusted_executable(fs, &path, &path)
                 })
                 .ok_or_else(|| validation("selected runtime is not installed"))?;
-            check_root(fs, &user, site.owner, &root).map_err(|_| {
-                validation("app directory must exist inside the account home without symlinks")
-            })?;
             let account_apps = account_apps()?;
             if account_apps
                 .iter()
@@ -195,13 +273,22 @@ async fn manage(
             if account_apps.len() >= MAX_APPS {
                 return Err(conflict("hosting account app limit reached"));
             }
+            if spec.starter {
+                build::project(ops, "starter", &user, &root, deadline).await?;
+            }
+            check_root(fs, &user, site.owner, &root).map_err(|_| {
+                validation("app directory must exist inside the account home without symlinks")
+            })?;
             fs.durable_private_directory(Path::new(STATE))
                 .map_err(internal)?;
+            let id = random_hex::<16>()?;
+            let port = (spec.listening_mode == ListeningMode::Port).then(|| port::allocate(&id));
             let app = App {
-                id: random_hex::<16>()?,
+                id,
                 user,
                 domain,
-                enabled: true,
+                enabled: spec.start,
+                published: spec.start,
                 executable,
                 spec: StoredAppSpec {
                     kind: spec.kind,
@@ -211,11 +298,15 @@ async fn manage(
                     args: spec.args,
                     env: spec.env,
                     limits: spec.limits,
+                    port,
+                    start_command: spec.start_command,
                 },
             };
             app.stage(&mut txn, false, site.web_gid)?;
-            app.stage_proxy(fs, &mut txn, true)?;
-            app.view("running")
+            if app.published {
+                app.stage_proxy(fs, &mut txn, true)?;
+            }
+            app.view(if app.enabled { "running" } else { "stopped" })
         }
         RuntimeAction::Control { id, operation } => {
             let mut app = find_app(&id)?;
@@ -232,15 +323,29 @@ async fn manage(
             }
             app.enabled = matches!(operation, AppAction::Start | AppAction::Restart);
             if app.enabled {
+                if app.spec.port.is_some() {
+                    network::require(fs)?;
+                }
                 check_root(fs, &user, site.owner, &app.spec.root).map_err(|_| {
                     validation("app directory must exist inside the account home without symlinks")
                 })?;
             }
+            let publish = app.enabled && !app.published;
+            if publish {
+                app.published = true;
+                app.stage_proxy(fs, &mut txn, true)?;
+            }
             app.stage(&mut txn, remove, site.web_gid)?;
             if remove {
-                app.stage_proxy(fs, &mut txn, false)?;
+                build::stage_stop(&mut txn, &app)?;
+                if app.published {
+                    app.stage_proxy(fs, &mut txn, false)?;
+                }
             }
             app.view(if app.enabled { "running" } else { "stopped" })
+        }
+        RuntimeAction::Details { id } => {
+            return Ok(find_app(&id)?.view("stopped"));
         }
         RuntimeAction::Logs { id } => {
             let app = find_app(&id)?;
@@ -286,7 +391,16 @@ async fn manage(
             txn.stage_removal(cache_path(&user)).map_err(internal)?;
             Value::Null
         }
-        RuntimeAction::Inventory => return Err(validation("inventory takes no site parameters")),
+        RuntimeAction::Inventory
+        | RuntimeAction::InstallProgress
+        | RuntimeAction::NodeInstall { .. }
+        | RuntimeAction::NodeRemove { .. }
+        | RuntimeAction::NetworkInstall
+        | RuntimeAction::RedisInstall => {
+            return Err(validation(
+                "runtime administration takes no site parameters",
+            ));
+        }
     };
     txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
         .await
@@ -451,7 +565,9 @@ pub(crate) fn usage_units(fs: &FsRoot, user: &str) -> Result<Vec<(String, String
 pub(crate) fn valid_unit(unit: &str) -> bool {
     if let Some(stem) = unit.strip_prefix("lpanel-hosted-") {
         stem.rsplit_once('.').is_some_and(|(id, suffix)| {
-            protocol::valid_id(id) && matches!(suffix, "service" | "socket")
+            (protocol::valid_id(id) && matches!(suffix, "service" | "socket" | "slice"))
+                || (suffix == "service"
+                    && id.strip_suffix("-network").is_some_and(protocol::valid_id))
         })
     } else {
         unit.strip_prefix("lpanel-cache-")
@@ -545,7 +661,8 @@ impl App {
 
     fn view(&self, status: &str) -> Value {
         json!({"id": self.id, "kind": self.spec.kind, "version": self.spec.version, "path": self.spec.path,
-            "root": self.spec.root, "status": status})
+            "root": self.spec.root, "status": status,
+            "listening_mode": self.spec.port.map_or(ListeningMode::Socket, |_| ListeningMode::Port)})
     }
 
     fn stage(&self, txn: &mut ConfigTxn, remove: bool, web_gid: u32) -> Result<(), ResponseError> {
@@ -569,6 +686,15 @@ impl App {
             start.then(|| self.socket_unit(web_gid)),
         )
         .map_err(internal)?;
+        if self.spec.port.is_some() {
+            txn.stage_managed_unit(
+                self.unit("slice"),
+                start.then(|| format!("[Slice]\n{}", resource_limits(self.spec.limits))),
+            )
+            .map_err(internal)?;
+            txn.stage_managed_unit(self.network_service(), start.then(|| self.network_unit()))
+                .map_err(internal)?;
+        }
         txn.stage_managed_unit(self.unit("service"), start.then(|| self.service_unit()))
             .map_err(internal)
     }
@@ -584,13 +710,42 @@ impl App {
         let socket_unit = self.unit("socket");
         let user = &self.user;
         let spec = limits(self.spec.limits);
+        let isolation = self.spec.port.map(port::restrictions).unwrap_or_default();
+        let (dependencies, slice) = if self.spec.port.is_some() {
+            let network = self.network_service();
+            (
+                format!("BindsTo={network}\nAfter={network}\nJoinsNamespaceOf={network}\n"),
+                self.unit("slice"),
+            )
+        } else {
+            (String::new(), "system.slice".to_owned())
+        };
         let path = app_path(user, &self.id);
         format!(
-            "[Unit]\nRequires={socket_unit}\nAfter={socket_unit}\n\
-            [Service]\nType=exec\nSlice=system.slice\nUser={user}\nSockets={socket_unit}\n\
+            "[Unit]\nRequires={socket_unit}\nAfter={socket_unit}\n{dependencies}\
+            [Service]\nType=exec\nSlice={slice}\nUser={user}\nSockets={socket_unit}\n\
             LoadCredential=app.json:{}\nExecStartPre={LAUNCHER} check-hosted-app\nExecStart={LAUNCHER} run-hosted-app\n\
-            ReadWritePaths=/home/{user}\n{spec}",
+            ReadWritePaths=/home/{user}\n{spec}{isolation}",
             path.display()
+        )
+    }
+
+    fn network_service(&self) -> String {
+        format!("lpanel-hosted-{}-network.service", self.id)
+    }
+
+    fn network_unit(&self) -> String {
+        let service = self.unit("service");
+        let slice = self.unit("slice");
+        let user = &self.user;
+        format!(
+            "[Unit]\nPartOf={service}\nWants=network-online.target\nAfter=network-online.target\n\
+            [Service]\nType=notify\nNotifyAccess=main\nSlice={slice}\nPrivateNetwork=yes\n\
+            ExecStart={LAUNCHER} run-hosted-network {user}\n\
+            NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nUMask=0077\n\
+            TemporaryFileSystem=/run/lpanel-egress:mode=0700\nDevicePolicy=closed\nDeviceAllow=/dev/net/tun rw\n\
+            CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_CHOWN CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID\n\
+            TimeoutStartSec=8s\nTimeoutStopSec=8s\nLimitCORE=0\nLimitNOFILE=4096\n"
         )
     }
 
@@ -661,9 +816,16 @@ impl App {
 fn limits(limits: HostedLimits) -> String {
     format!(
         "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nPrivateDevices=yes\n\
-        UMask=0077\nMemoryMax={}M\nMemorySwapMax=0\nCPUQuota={}%\nIOAccounting=yes\nTasksMax={}\n\
+        UMask=0077\n{}\
         LimitCORE=0\nLimitNOFILE=4096\nTimeoutStartSec=10s\nTimeoutStopSec=8s\n\
         Restart=on-failure\nRestartSec=2s\nLogRateLimitIntervalSec=30s\nLogRateLimitBurst=100\n",
+        resource_limits(limits)
+    )
+}
+
+fn resource_limits(limits: HostedLimits) -> String {
+    format!(
+        "MemoryMax={}M\nMemorySwapMax=0\nCPUQuota={}%\nIOAccounting=yes\nTasksMax={}\n",
         limits.memory_mb, limits.cpu_percent, limits.tasks_max
     )
 }
@@ -754,12 +916,19 @@ async fn inventory(ops: &Operations, deadline: Instant) -> Result<Inventory, Res
     let snapshot = match cache.as_mut() {
         Some(snapshot) if Instant::now() < snapshot.expires => snapshot,
         _ => {
-            let result = scan_runtimes(ops, deadline.min(Instant::now() + INVENTORY_TIMEOUT))
-                .await
-                .map(|runtimes| Inventory {
-                    runtimes,
-                    redis_available: redis_available(&ops.fs),
-                });
+            let deadline = deadline.min(Instant::now() + INVENTORY_TIMEOUT);
+            let host = crate::php_versions::PhpHost::from(ops);
+            let (runtimes, redis) = tokio::join!(
+                scan_runtimes(ops, deadline),
+                crate::php_versions::redis_package::version(&host, deadline)
+            );
+            let result = runtimes.map(|runtimes| Inventory {
+                runtimes,
+                redis_available: redis_available(&ops.fs),
+                redis_version: redis.ok().flatten(),
+                port_network_available: network::available(&ops.fs),
+                node_lts: protocol::NODE_LTS,
+            });
             // Throttle failed probes as well so requests cannot cause a retry storm.
             let ttl = if result.is_ok() {
                 INVENTORY_TTL
@@ -802,6 +971,7 @@ async fn scan_runtimes(ops: &Operations, deadline: Instant) -> Result<Vec<Runtim
                     kind,
                     version: version.to_owned(),
                     executable,
+                    managed: kind == RuntimeKind::Node && install::managed(&ops.fs, version),
                 });
             }
         }
@@ -839,6 +1009,7 @@ async fn scan_runtimes(ops: &Operations, deadline: Instant) -> Result<Vec<Runtim
                     kind,
                     version: version.to_owned(),
                     executable,
+                    managed: false,
                 });
             }
         }
@@ -888,20 +1059,14 @@ fn check_root(
 
 /// The systemd unit invokes this after dropping privileges. Resolve the home and
 /// app root again on every launch, then exec into the interpreter with the same PID and socket FD.
-pub fn launch(check: bool) -> io::Result<()> {
+fn launch_home(user: &str) -> io::Result<fs::File> {
     if geteuid().is_root() {
         return Err(io::Error::other("hosted apps require an unprivileged user"));
     }
-    let credentials = env::var_os("CREDENTIALS_DIRECTORY")
-        .ok_or_else(|| io::Error::other("missing systemd credentials"))?;
-    let app: App = serde_json::from_reader(
-        fs::File::open(Path::new(&credentials).join("app.json"))?.take(MAX_RECORD),
-    )?;
-    lpanel_proto::validate::account_name(&app.user)
-        .map_err(|error| io::Error::other(error.message))?;
+    lpanel_proto::validate::account_name(user).map_err(|error| io::Error::other(error.message))?;
     let home: fs::File = openat2(
         nix::fcntl::AT_FDCWD,
-        format!("/home/{}", app.user).as_str(),
+        format!("/home/{user}").as_str(),
         OpenHow::new()
             .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
             .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS),
@@ -910,6 +1075,16 @@ pub fn launch(check: bool) -> io::Result<()> {
     if home.metadata()?.uid() != geteuid().as_raw() {
         return Err(io::Error::other("app home ownership changed"));
     }
+    Ok(home)
+}
+
+pub async fn launch(check: bool) -> io::Result<()> {
+    let credentials = env::var_os("CREDENTIALS_DIRECTORY")
+        .ok_or_else(|| io::Error::other("missing systemd credentials"))?;
+    let app: App = serde_json::from_reader(
+        fs::File::open(Path::new(&credentials).join("app.json"))?.take(MAX_RECORD),
+    )?;
+    let home = launch_home(&app.user)?;
     let cwd = open_root(&home, &app.spec.root)?;
     fchdir(&cwd)?;
     if check {
@@ -919,10 +1094,15 @@ pub fn launch(check: bool) -> io::Result<()> {
             Err(io::Error::other("invalid runtime executable"))
         };
     }
-    Err(std::process::Command::new(&app.executable)
-        .args(&app.spec.args)
-        .envs(&app.spec.env)
-        .exec())
+    let mut command = build::app_command(&app)?;
+    if let Some(port) = app.spec.port {
+        command
+            .env("HOST", "127.0.0.1")
+            .env("PORT", port.to_string());
+        port::serve(command, port).await
+    } else {
+        Err(command.exec())
+    }
 }
 
 pub(crate) fn stage_account_suspension(
@@ -932,9 +1112,10 @@ pub(crate) fn stage_account_suspension(
 ) -> Result<bool, ResponseError> {
     let mut changed = false;
     for app in apps(fs, Some(user))? {
+        build::stage_stop(txn, &app)?;
+        changed = true;
         if app.enabled {
             app.stage_units(txn, false, 0)?;
-            changed = true;
         }
     }
     if let Some(cache) = cache(fs, user)? {
@@ -997,10 +1178,13 @@ fn remove_app(
     app: &App,
     nginx: &mut Vec<PathBuf>,
 ) -> Result<(), ResponseError> {
-    let path = app.proxy_path();
-    txn.stage_removal(&path).map_err(internal)?;
-    nginx.push(path);
-    txn.require_active_nginx();
+    if app.published {
+        let path = app.proxy_path();
+        txn.stage_removal(&path).map_err(internal)?;
+        nginx.push(path);
+        txn.require_active_nginx();
+    }
+    build::stage_stop(txn, app)?;
     app.stage(txn, true, 0)
 }
 
@@ -1095,7 +1279,16 @@ async fn restore_record(
             let socket = queue::state(runner, &app.unit("socket"), deadline)
                 .await
                 .map_err(config_error)?;
-            if service == ServiceState::Active && socket == ServiceState::Active {
+            let mut network_current = true;
+            if app.spec.port.is_some() {
+                network::require(fs)?;
+                network_current = queue::state(runner, &app.network_service(), deadline)
+                    .await
+                    .map_err(config_error)?
+                    == ServiceState::Active;
+            }
+            if service == ServiceState::Active && socket == ServiceState::Active && network_current
+            {
                 return Ok(());
             }
             app.stage_units(&mut txn, true, site.web_gid)?;

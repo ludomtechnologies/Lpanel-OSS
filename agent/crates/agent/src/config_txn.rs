@@ -3773,6 +3773,36 @@ async fn recover_inner(
             }
             continue;
         }
+        if path == Path::new(crate::php_versions::hosted_network_package::JOURNAL) {
+            if let Err(error) = crate::php_versions::hosted_network_package::recover(
+                fs,
+                runner,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .await
+            {
+                record_service_error(
+                    report,
+                    "Hosted app network package transaction",
+                    error.message,
+                );
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
+        if path == Path::new(crate::php_versions::redis_package::JOURNAL) {
+            if let Err(error) = crate::php_versions::redis_package::recover(
+                fs,
+                runner,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .await
+            {
+                record_service_error(report, "Redis package transaction", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         if path == Path::new(crate::postgresql::component::JOURNAL) {
             if let Err(error) = crate::postgresql::component::recover(fs, runner).await {
                 record_service_error(report, "PostgreSQL enablement", error.message);

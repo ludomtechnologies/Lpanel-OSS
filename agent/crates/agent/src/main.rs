@@ -225,7 +225,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(action) if action == "cron-exec" => return Ok(lpanel_agent::launch_cron_job()?),
         Some(action) if matches!(action.to_str(), Some("run-hosted-app" | "check-hosted-app")) => {
-            lpanel_agent::launch_hosted_app(action == "check-hosted-app")?;
+            lpanel_agent::launch_hosted_app(action == "check-hosted-app").await?;
+            return Ok(());
+        }
+        Some(action) if action == "run-hosted-network" => {
+            let user = env::args()
+                .nth(2)
+                .ok_or_else(|| io::Error::other("missing hosted app account"))?;
+            lpanel_agent::launch_hosted_network(&user).await?;
+            return Ok(());
+        }
+        Some(action) if action == "hosted-project" => {
+            lpanel_agent::launch_hosted_project(&env::args().skip(2).collect::<Vec<_>>())?;
             return Ok(());
         }
         Some(action) if action == "remove-firewall" => {

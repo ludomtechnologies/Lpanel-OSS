@@ -13,6 +13,31 @@ pub enum RuntimeKind {
     Python,
 }
 
+pub const NODE_LTS: [u16; 3] = [22, 24, 26];
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListeningMode {
+    #[default]
+    Socket,
+    Port,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartCommand {
+    #[default]
+    Runtime,
+    PackageStart,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildAction {
+    Dependencies,
+    Build,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostedLimits {
@@ -43,6 +68,18 @@ pub struct HostedApp {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub limits: HostedLimits,
+    #[serde(default)]
+    pub listening_mode: ListeningMode,
+    #[serde(default)]
+    pub start_command: StartCommand,
+    #[serde(default)]
+    pub starter: bool,
+    #[serde(default = "start_immediately")]
+    pub start: bool,
+}
+
+fn start_immediately() -> bool {
+    true
 }
 
 impl HostedApp {
@@ -59,6 +96,15 @@ impl HostedApp {
                 .any(|arg| arg.len() > 1024 || arg.chars().any(char::is_control))
         {
             return Err(invalid("invalid runtime arguments"));
+        }
+        if self.kind != RuntimeKind::Node
+            && (self.starter || self.start_command != StartCommand::Runtime)
+            || self.starter
+                && (self.listening_mode != ListeningMode::Port
+                    || self.start_command != StartCommand::Runtime
+                    || self.args != ["server.js"])
+        {
+            return Err(invalid("invalid hosted app template"));
         }
         if self.env.len() > 32
             || self.env.iter().any(|(name, value)| {
@@ -97,7 +143,7 @@ pub fn runtime_version(version: &str) -> bool {
         })
 }
 
-fn app_name(name: &str) -> bool {
+pub fn app_name(name: &str) -> bool {
     short_token(name, 64, b"_-")
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && !name.bytes().any(|byte| byte.is_ascii_uppercase())
@@ -116,12 +162,52 @@ pub enum AppAction {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeAction {
     Inventory,
+    InstallProgress,
+    NodeInstall {
+        major: u16,
+    },
+    NodeRemove {
+        version: String,
+    },
+    RedisInstall,
+    NetworkInstall,
+    Detect {
+        name: String,
+    },
+    BuildStart {
+        id: String,
+        job: String,
+        operation: BuildAction,
+        limits: HostedLimits,
+        minutes: u32,
+    },
+    BuildStatus {
+        id: String,
+        job: String,
+    },
+    BuildCancel {
+        id: String,
+        job: String,
+    },
     List,
-    Create { name: String, app: HostedApp },
-    Control { id: String, operation: AppAction },
-    Logs { id: String },
+    Create {
+        name: String,
+        app: HostedApp,
+    },
+    Control {
+        id: String,
+        operation: AppAction,
+    },
+    Details {
+        id: String,
+    },
+    Logs {
+        id: String,
+    },
     CacheStatus,
-    CacheEnable { limits: HostedLimits },
+    CacheEnable {
+        limits: HostedLimits,
+    },
     CacheDisable,
 }
 
@@ -151,17 +237,54 @@ pub fn params(
     let action = serde_json::from_value(Value::Object(values))
         .map_err(|_| invalid("invalid hosted runtime parameters"))?;
     match &action {
-        RuntimeAction::Inventory if user.is_none() && domain.is_none() && cutoff.is_none() => {
-            return Ok((action, None));
+        RuntimeAction::Inventory
+        | RuntimeAction::InstallProgress
+        | RuntimeAction::NodeInstall { .. }
+        | RuntimeAction::NodeRemove { .. }
+        | RuntimeAction::RedisInstall
+        | RuntimeAction::NetworkInstall => {
+            if user.is_some() || domain.is_some() || cutoff.is_some() {
+                return Err(invalid("runtime administration takes no site parameters"));
+            }
+            match &action {
+                RuntimeAction::NodeInstall { major } if !NODE_LTS.contains(major) => {
+                    return Err(invalid("unsupported Node.js LTS line"));
+                }
+                RuntimeAction::NodeRemove { version } if !runtime_version(version) => {
+                    return Err(invalid("invalid Node.js version"));
+                }
+                _ => return Ok((action, None)),
+            }
         }
-        RuntimeAction::Inventory => return Err(invalid("inventory takes no site parameters")),
+        RuntimeAction::Detect { name } if !app_name(name) => {
+            return Err(invalid("invalid hosted app name"));
+        }
+        RuntimeAction::BuildStart { id, job, .. }
+        | RuntimeAction::BuildStatus { id, job }
+        | RuntimeAction::BuildCancel { id, job }
+            if !valid_id(id) || !valid_id(job) =>
+        {
+            return Err(invalid("invalid hosted app or job ID"));
+        }
+        RuntimeAction::BuildStart {
+            limits, minutes, ..
+        } => {
+            limits.validate()?;
+            if !(1..=30).contains(minutes) {
+                return Err(invalid("invalid build time limit"));
+            }
+        }
         RuntimeAction::Create { name, app } => {
             if !app_name(name) {
                 return Err(invalid("invalid hosted app name"));
             }
             app.validate()?;
         }
-        RuntimeAction::Control { id, .. } | RuntimeAction::Logs { id } if !valid_id(id) => {
+        RuntimeAction::Control { id, .. }
+        | RuntimeAction::Logs { id }
+        | RuntimeAction::Details { id }
+            if !valid_id(id) =>
+        {
             return Err(invalid("invalid hosted app ID"));
         }
         RuntimeAction::CacheEnable { limits } => limits.validate()?,

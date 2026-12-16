@@ -3240,6 +3240,7 @@ def test_hosted_runtime_ownership_controls_and_plan_limits(
         db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
         plan = db.get(Plan, 1)
         assert plan is not None
+        db.add(Setting(key="python_apps_enabled", value=True))
         plan.runtime_limits = {"memory_mb": 192, "cpu_percent": 60, "tasks_max": 50}
     data = {
         "kind": "python",
@@ -3253,7 +3254,7 @@ def test_hosted_runtime_ownership_controls_and_plan_limits(
     view = {
         key: value for key, value in data.items() if key not in {"args", "env", "name"}
     }
-    view.update(id=app_id, status="running", root="apps/demo")
+    view.update(id=app_id, status="running", root="apps/demo", listening_mode="socket")
     own = f"{BASE}/sites/1/runtime"
     other = f"{BASE}/sites/2/runtime"
 
@@ -3307,6 +3308,8 @@ def test_hosted_runtime_ownership_controls_and_plan_limits(
             result = await client.get(own, headers=headers())
             assert result.json() == {
                 "apps": [view],
+                "node_enabled": False,
+                "python_enabled": True,
                 "redis_enabled": False,
                 "redis": None,
             }
@@ -3420,7 +3423,7 @@ def test_redis_settings_admin_host_and_private_account_credentials(
                 }
             )
             status = await client.get(f"{BASE}/runtimes", headers=headers())
-            assert status.json()["runtimes"] == [{"kind": "node", "version": "22.5.1"}]
+            assert status.json()["runtimes"] == []
             fake_agent.queue_result({"runtimes": [], "redis_available": True})
             assert (
                 await client.put(
@@ -3448,6 +3451,8 @@ def test_redis_settings_admin_host_and_private_account_credentials(
             reply = await client.get(site, headers=headers())
             assert reply.json() == {
                 "apps": [],
+                "node_enabled": False,
+                "python_enabled": False,
                 "redis_enabled": False,
                 "redis": credentials,
             }
@@ -4241,3 +4246,208 @@ def test_git_transfer_admission_limits_a_client_before_reading_the_body(
             assert result.status_code == 200, result.text
 
     asyncio.run(scenario())
+
+
+def test_runtime_admin_settings_package_jobs_and_plan_gating(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+        plan = db.get_one(Plan, 1)
+        plan.allow_node = False
+        plan.allow_redis = False
+        db.add(Setting(key="redis_enabled", value=True))
+    admin = "https://admin.example.test/api/admin/runtime"
+    own = f"{BASE}/sites/1/runtime"
+    updates = {"node_enabled": True, "python_enabled": True}
+    inventory = {
+        "runtimes": [{"kind": "node", "version": "24.3.0", "managed": True}],
+        "redis_version": "7.0.15",
+        "redis_available": True,
+        "port_network_available": True,
+        "node_lts": [22, 24, 26],
+    }
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            assert (
+                await client.put(
+                    "/api/admin/runtime", headers=headers("admin"), json=updates
+                )
+            ).status_code == 403
+            assert (
+                await client.put(admin, headers=headers(), json=updates)
+            ).status_code == 401
+            assert (
+                await client.put(
+                    admin, headers={"Cookie": headers("admin")["Cookie"]}, json=updates
+                )
+            ).status_code == 403
+            fake_agent.queue_result(inventory)
+            status = await client.get(admin, headers=headers("admin"))
+            assert status.json()["node_enabled"] is False
+            assert status.json()["python_enabled"] is False
+            assert status.json()["inventory"]["port_network_available"] is True
+            changed = await client.put(admin, headers=headers("admin"), json=updates)
+            assert changed.json() == updates
+            assert (
+                await client.post(
+                    f"{admin}/packages",
+                    headers=headers("admin"),
+                    json={"action": "node_install", "major": 99},
+                )
+            ).status_code == 422
+            assert (
+                await client.post(
+                    f"{admin}/packages",
+                    headers={"Cookie": headers("admin")["Cookie"]},
+                    json={"action": "network_install"},
+                )
+            ).status_code == 403
+            queued = await client.post(
+                f"{admin}/packages",
+                headers=headers("admin"),
+                json={"action": "node_install", "major": 24},
+            )
+            assert queued.status_code == 202, queued.text
+            repeat = await client.post(
+                f"{admin}/packages",
+                headers=headers("admin"),
+                json={"action": "node_install", "major": 24},
+            )
+            assert repeat.json() == queued.json()
+            assert (
+                await client.post(
+                    f"{admin}/packages",
+                    headers=headers("admin"),
+                    json={"action": "redis_install"},
+                )
+            ).status_code == 409
+
+            body = {
+                "kind": "node",
+                "version": "24.3.0",
+                "path": "/",
+                "name": "demo",
+                "args": ["server.js"],
+                "listening_mode": "port",
+            }
+            assert (
+                await client.post(f"{own}/apps", headers=headers(), json=body)
+            ).status_code == 409
+            assert (
+                await client.post(f"{own}/redis", headers=headers())
+            ).status_code == 409
+            fake_agent.queue_result([])
+            fake_agent.queue_result(None)
+            site = await client.get(own, headers=headers())
+            assert site.json()["node_enabled"] is False
+            assert site.json()["python_enabled"] is True
+            assert site.json()["redis_enabled"] is False
+
+            with Session(app.state.db) as db, db.begin():
+                plan = db.get_one(Plan, 1)
+                plan.allow_node = True
+                plan.runtime_limits = {
+                    "memory_mb": 192,
+                    "cpu_percent": 60,
+                    "tasks_max": 50,
+                    "build_minutes": 7,
+                }
+            fake_agent.queue_result({"framework": "next"})
+            detected = await client.get(f"{own}/framework/demo", headers=headers())
+            assert detected.json() == {"framework": "next"}
+
+    asyncio.run(exercise())
+
+
+def test_hosted_build_jobs_require_app_ownership_and_allow_cancellation(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    from lpanel.db import db_path
+    from lpanel.services import runtime_jobs
+
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+        db.add(Setting(key="node_apps_enabled", value=True))
+        db.get_one(Plan, 1).runtime_limits = {
+            "memory_mb": 192,
+            "cpu_percent": 60,
+            "tasks_max": 50,
+            "build_minutes": 7,
+        }
+    app_id = "a" * 32
+    endpoint = f"{BASE}/sites/1/runtime/apps/{app_id}/jobs"
+    view = {
+        "id": app_id,
+        "kind": "node",
+        "version": "24.3.0",
+        "path": "/",
+        "root": "apps/demo",
+        "listening_mode": "port",
+        "status": "stopped",
+    }
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            assert (
+                await client.post(
+                    endpoint, headers=headers("bob"), json={"operation": "build"}
+                )
+            ).status_code == 404
+            fake_agent.queue_result(view)
+            queued = await client.post(
+                endpoint, headers=headers(), json={"operation": "build"}
+            )
+            assert queued.status_code == 202, queued.text
+            job_id = int(queued.json()["job_id"])
+            cancel = f"{BASE}/runtime/jobs/{job_id}"
+            assert (
+                await client.delete(cancel, headers=headers("bob"))
+            ).status_code == 404
+            assert (
+                await client.delete(cancel, headers={"Cookie": headers()["Cookie"]})
+            ).status_code == 403
+            assert (
+                await client.get(f"{BASE}/jobs/{job_id}", headers=headers("bob"))
+            ).status_code == 404
+            with Session(app.state.db, expire_on_commit=False) as db, db.begin():
+                job = db.get_one(Job, job_id)
+                job.status = "running"
+            fake_agent.queue_result(view)
+            fake_agent.queue_result(
+                {"status": "running", "phase": "build", "lines": ["Compiling"]}
+            )
+            path = db_path(app.state.settings.db_url)
+            agent = AgentClient(fake_agent.socket_path)
+            step = await asyncio.to_thread(
+                runtime_jobs._step, app.state.db, agent, path, job, start=True
+            )
+            assert step.lines == ["Compiling"]
+            call = fake_agent.calls[-1]["params"]
+            assert call["minutes"] == 7
+            assert call["limits"] == {
+                "memory_mb": 192,
+                "cpu_percent": 60,
+                "tasks_max": 50,
+            }
+            assert (
+                await client.get(f"{BASE}/jobs/{job_id}", headers=headers())
+            ).json()["result"]["lines"] == ["Compiling"]
+            assert (await client.delete(cancel, headers=headers())).status_code == 204
+            fake_agent.queue_result(
+                {"status": "cancelled", "phase": "build", "lines": ["Compiling"]}
+            )
+            outcome = await runtime_jobs.build(
+                app.state.db, agent, path, job, recover=True
+            )
+            assert outcome.error == "The app job was cancelled."
+            assert fake_agent.calls[-1]["params"]["action"] == "build_cancel"
+
+    asyncio.run(exercise())

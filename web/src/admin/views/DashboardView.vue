@@ -39,6 +39,16 @@ const relay = useResource(api.mailRelay, 'Could not load outbound mail settings.
 const settings = useResource(api.settings, 'Could not load server setup settings.')
 const guard = useResource(guardApi.policy, 'Could not load the scan policy.')
 const system = useResource(api.system, 'Could not load system information.')
+const runtimes = useResource(api.runtimeStatus, 'Could not load app runtime status.')
+const missingRuntimes = computed(() => {
+  const state = runtimes.data.value
+  if (!state) return []
+  return [
+    ...(state.node_enabled && !state.inventory.runtimes.some(({ kind }) => kind === 'node') ? ['Node.js'] : []),
+    ...(state.python_enabled && !state.inventory.runtimes.some(({ kind }) => kind === 'python') ? ['Python'] : []),
+    ...(state.redis_enabled && !state.inventory.redis_available ? ['Redis'] : []),
+  ]
+})
 const services = useResource(async (signal) => (await api.managedServices(signal)).services, 'Could not load service status.')
 const activity = useResource(async (signal) => (await api.auditLog(undefined, signal)).items.slice(0, 5), 'Could not load recent activity.')
 
@@ -173,6 +183,7 @@ const expiring = computed(() => sites.data.value?.filter(({ certificate }) =>
   certificate?.expires_at && panelDate(certificate.expires_at).getTime() <= Date.now() + 14 * 86_400_000,
 ))
 const checklist = computed(() => adminChecklist({
+  runtimes: runtimes.data.value ? !missingRuntimes.value.length && (runtimes.data.value.node_enabled || runtimes.data.value.python_enabled || runtimes.data.value.redis_enabled) : undefined,
   email: emailConfigured.value,
   plan: plans.data.value ? plans.data.value.plans.length > 0 : undefined,
   backup: remoteBackup.value === undefined || !backups.data.value ? undefined
@@ -189,6 +200,7 @@ const alerts = computed(() => dashboardAttention({
   failedUpdate: failedUpdate.value,
   guard: findings.data.value?.length, guardAccount: findings.data.value?.[0]?.account,
   certificates: expiring.value?.length, certificateDomain: expiring.value?.length === 1 ? expiring.value[0].domain : undefined,
+  missingRuntimes: missingRuntimes.value,
   license: license.data.value?.state, services: servicesDown.value,
   recovery: Boolean(system.data.value?.health?.recovery_errors.length),
 }))

@@ -39,7 +39,9 @@ const BASE_PACKAGES: &[&str] = &[
 
 mod diagnostics;
 pub(crate) mod ftp_package;
+pub(crate) mod hosted_network_package;
 pub(crate) mod packages;
+pub(crate) mod redis_package;
 mod repository;
 pub(crate) use packages::{DistributionDependency, DistributionInstall};
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
@@ -50,6 +52,7 @@ pub(crate) struct PhpHost<'a> {
     pub fs: &'a FsRoot,
     pub runner: &'a dyn CommandRunner,
     pub package_unit: Option<&'static str>,
+    pub apt_options: &'a [OsString],
 }
 
 impl<'a> From<&'a Operations> for PhpHost<'a> {
@@ -58,6 +61,7 @@ impl<'a> From<&'a Operations> for PhpHost<'a> {
             fs: &ops.fs,
             runner: ops.runner.as_ref(),
             package_unit: None,
+            apt_options: &[],
         }
     }
 }
@@ -1371,8 +1375,20 @@ async fn apt_output_with_failure(
     on_failure: impl FnOnce(&Output) -> ResponseError,
 ) -> Result<String, ResponseError> {
     // Capture one extra byte to distinguish a full result from truncation.
-    let mut command = apt_command(program, args.iter().copied(), Duration::from_secs(90))
-        .stdout_limit(APT_OUTPUT_LIMIT + 1);
+    let options = if matches!(program, APT_GET | APT_CACHE) {
+        ops.apt_options
+    } else {
+        &[]
+    };
+    let mut command = apt_command(
+        program,
+        options
+            .iter()
+            .cloned()
+            .chain(args.iter().map(OsString::from)),
+        Duration::from_secs(90),
+    )
+    .stdout_limit(APT_OUTPUT_LIMIT + 1);
     if args.first() == Some(&"--simulate") {
         command = command.capture_output_tail();
     }
@@ -1415,8 +1431,20 @@ fn package_mutation(
     args: &[&str],
     remaining: Duration,
 ) -> Command {
-    let mut command =
-        apt_command(program, args.iter().copied(), remaining).wait_for_exit_on_failure();
+    let options = if program == APT_GET {
+        host.apt_options
+    } else {
+        &[]
+    };
+    let mut command = apt_command(
+        program,
+        options
+            .iter()
+            .cloned()
+            .chain(args.iter().map(OsString::from)),
+        remaining,
+    )
+    .wait_for_exit_on_failure();
     if host.package_unit == Some(LIBRARY_INSTALL_UNIT) {
         // Ubuntu's APT hook can restart processes using old libraries.
         command.args.insert(4, "NEEDRESTART_MODE=l".into());

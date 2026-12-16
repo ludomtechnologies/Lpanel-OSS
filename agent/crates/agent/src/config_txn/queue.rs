@@ -31,6 +31,12 @@ pub(super) struct Worker {
     pub(super) unit: String,
     start: bool,
     was_running: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    transient_stop: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 pub(crate) fn unit_path(unit: &str) -> PathBuf {
@@ -78,6 +84,19 @@ impl ConfigTxn {
             unit,
             start,
             was_running: false,
+            transient_stop: false,
+        });
+        Ok(())
+    }
+    pub(crate) fn stage_hosted_build_stop(&mut self, unit: String) -> io::Result<()> {
+        if !hosted_runtime::valid_build_unit(&unit) {
+            return Err(io::Error::other("invalid hosted build unit"));
+        }
+        self.queue_workers.push(Worker {
+            unit,
+            start: false,
+            was_running: false,
+            transient_stop: true,
         });
         Ok(())
     }
@@ -86,16 +105,24 @@ impl ConfigTxn {
 pub(super) fn valid_workers(workers: &[Worker], backups: &[crate::fs_root::Backup]) -> bool {
     let mut seen = std::collections::HashSet::new();
     workers.iter().all(|worker| {
-        valid_unit(&worker.unit)
-            && seen.insert(&worker.unit)
-            && backups
-                .iter()
-                .any(|backup| backup.path() == unit_path(&worker.unit))
+        seen.insert(&worker.unit)
+            && if worker.transient_stop {
+                hosted_runtime::valid_build_unit(&worker.unit)
+                    && !worker.start
+                    && !worker.was_running
+            } else {
+                valid_unit(&worker.unit)
+                    && backups
+                        .iter()
+                        .any(|backup| backup.path() == unit_path(&worker.unit))
+            }
     })
 }
 
 pub(super) fn is_worker_backup(workers: &[Worker], path: &Path) -> bool {
-    workers.iter().any(|worker| path == unit_path(&worker.unit))
+    workers
+        .iter()
+        .any(|worker| !worker.transient_stop && path == unit_path(&worker.unit))
 }
 
 pub(crate) async fn state(
@@ -115,6 +142,9 @@ pub(super) async fn snapshot(
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     for worker in workers {
+        if worker.transient_stop {
+            continue;
+        }
         worker.was_running = matches!(
             state(runner, &worker.unit, deadline).await?,
             ServiceState::Active | ServiceState::Settling
@@ -181,7 +211,9 @@ pub(super) async fn restore(
         .filter(|worker| worker.was_running && hosted_runtime::valid_unit(&worker.unit))
     {
         if let Err(error) = start_worker(fs, runner, &worker.unit, deadline).await {
-            if let Err(stop_error) = stop_hosted_worker(runner, &worker.unit, deadline).await {
+            if let Err(stop_error) =
+                stop_hosted_worker(runner, workers, &worker.unit, deadline).await
+            {
                 record_service_error(
                     report,
                     &worker.unit,
@@ -249,6 +281,9 @@ pub(super) async fn validate(
 ) -> Result<(), ConfigError> {
     let mut paths = Vec::new();
     for worker in workers {
+        if worker.transient_stop {
+            continue;
+        }
         let path = unit_path(&worker.unit);
         if restored {
             match fs.open_trusted_file(&path, 0o022) {
@@ -321,16 +356,19 @@ async fn start_worker(
 
 async fn stop_hosted_worker(
     runner: &dyn CommandRunner,
+    workers: &[Worker],
     unit: &str,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     if let Some(id) = hosted_runtime::service_id(unit) {
-        stop_units(
-            runner,
-            &[&format!("lpanel-hosted-{id}.socket"), unit],
-            deadline,
-        )
-        .await
+        let socket = format!("lpanel-hosted-{id}.socket");
+        let network = format!("lpanel-hosted-{id}-network.service");
+        let slice = format!("lpanel-hosted-{id}.slice");
+        let mut units = vec![socket.as_str(), unit];
+        units.extend(workers.iter().filter_map(|worker| {
+            (worker.unit == network || worker.unit == slice).then_some(worker.unit.as_str())
+        }));
+        stop_units(runner, &units, deadline).await
     } else {
         stop_units(runner, &[unit], deadline).await
     }

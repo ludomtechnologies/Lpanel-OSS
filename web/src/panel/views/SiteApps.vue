@@ -70,7 +70,7 @@ function login(app: ClientSchema['InstalledApp']) {
     <button type="button" :disabled="pending || busy" @click="refresh">Refresh apps</button>
   </div>
   <ResourceState :pending="pending" :error="error" @retry="refresh">
-    <DataTable v-if="data?.length" label="Installed apps">
+    <DataTable v-if="data?.length" label="Installed quick apps">
       <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Path</th><th role="columnheader" scope="col">Version</th><th role="columnheader" scope="col">Actions</th></tr></thead>
       <tbody role="rowgroup">
         <tr role="row" v-for="app in data" :key="app.path">
@@ -85,7 +85,7 @@ function login(app: ClientSchema['InstalledApp']) {
         </tr>
       </tbody>
     </DataTable>
-    <EmptyState v-else title="This site has no installed apps." />
+    <EmptyState v-else title="This site has no installed quick apps." />
   </ResourceState>
   <p v-if="loginFallback" role="status">
     {{ loginFallback.note }} <a :href="loginFallback.url">Open site</a>

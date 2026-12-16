@@ -1418,7 +1418,7 @@ install_packages() {
   echo "postfix postfix/mailname string $MAIL_HOST"           | debconf-set-selections
 
   local pkgs=(
-    ca-certificates curl jq tar gzip unzip coreutils acl sqlite3 ssl-cert python3 git
+    ca-certificates curl jq tar gzip xz-utils unzip coreutils acl sqlite3 ssl-cert python3 python3-venv git
     nginx libnginx-mod-http-lua certbot gpgv nftables
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix libsasl2-modules

@@ -264,6 +264,7 @@ pub async fn prepare_audit_storage(fs: &FsRoot, runner: &dyn CommandRunner) -> i
         fs,
         runner,
         package_unit: None,
+        apt_options: &[],
     };
     LIBRARY
         .check_installed(&host, Instant::now() + Duration::from_secs(5))
@@ -479,6 +480,7 @@ pub(crate) async fn recover(fs: &FsRoot, runner: &dyn CommandRunner) -> Result<(
                     fs,
                     runner,
                     package_unit: Some(PACKAGE_UNIT),
+                    apt_options: &[],
                 },
                 deadline,
             )

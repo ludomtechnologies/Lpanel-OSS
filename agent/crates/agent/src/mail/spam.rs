@@ -883,6 +883,7 @@ pub(crate) async fn recover_spam_install(
             fs,
             runner,
             package_unit: None,
+            apt_options: &[],
         };
         let deadline = Instant::now() + PACKAGE_TIMEOUT;
         journal

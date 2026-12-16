@@ -16,6 +16,7 @@ const ONDREJ_PPA_KEY: &str = include_str!("../../templates/php-ondrej-ppa-signin
 pub(super) const LEGACY_PREFERENCES: &[u8] = b"Package: php[0-9]* php-common\nPin: release o=deb.sury.org\nPin-Priority: 100\n\nPackage: *\nPin: release o=deb.sury.org\nPin-Priority: -1\n";
 
 const PREFERENCES_DIR: &str = "/etc/apt/preferences.d";
+const SOURCES_DIR: &str = "/etc/apt/sources.list.d";
 const PIN_COMMENT: &str = "Explanation: System libraries approved by a LUDOM PANEL administrator";
 pub(super) const MAX_APPROVED_PACKAGES: usize = 128;
 
@@ -359,15 +360,8 @@ pub(super) struct SimulationPreferences {
 impl SimulationPreferences {
     pub(super) fn new(fs: &FsRoot) -> Result<Self, ResponseError> {
         let workspace = tempfile::tempdir().map_err(fs_error)?;
-        for name in fs
-            .protected_names(Path::new(PREFERENCES_DIR))
-            .map_err(fs_error)?
-        {
-            if name != "lpanel-php" {
-                let source = fs.system_path(PREFERENCES_DIR).join(&name);
-                symlink(source, workspace.path().join(name)).map_err(fs_error)?;
-            }
-        }
+        link_apt_parts(fs, PREFERENCES_DIR, PREFERENCES_PATH, workspace.path())
+            .map_err(fs_error)?;
         Ok(Self { workspace })
     }
 
@@ -388,5 +382,138 @@ impl SimulationPreferences {
             "Dir::Etc::preferencesparts={}",
             self.workspace.path().display()
         ))
+    }
+}
+
+fn link_apt_parts(
+    fs: &FsRoot,
+    directory: &'static str,
+    exclude: &str,
+    target: &Path,
+) -> io::Result<()> {
+    let names = match fs.protected_names(Path::new(directory)) {
+        Ok(names) => names,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let host_directory = fs::canonicalize(fs.system_path(directory))?;
+    for name in names {
+        if Path::new(directory).join(&name) != Path::new(exclude) {
+            symlink(host_directory.join(&name), target.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct RuntimeApt {
+    _workspace: tempfile::TempDir,
+    options: Vec<OsString>,
+}
+
+impl RuntimeApt {
+    pub(super) fn new(fs: &FsRoot) -> Result<Self, ResponseError> {
+        let workspace = tempfile::tempdir().map_err(fs_error)?;
+        let sources = workspace.path().join("sources.list.d");
+        let preferences = workspace.path().join("preferences.d");
+        fs::create_dir(&sources).map_err(fs_error)?;
+        fs::create_dir(&preferences).map_err(fs_error)?;
+        link_apt_parts(fs, SOURCES_DIR, SOURCE_PATH, &sources).map_err(fs_error)?;
+        link_apt_parts(fs, PREFERENCES_DIR, PREFERENCES_PATH, &preferences).map_err(fs_error)?;
+        let archives = fs
+            .ensure_public_directory(Path::new(packages::RUNTIME_ARCHIVES))
+            .map_err(fs_error)?;
+        let option = |key: &str, path: &Path| {
+            let mut option = OsString::from(key);
+            option.push(path);
+            option
+        };
+        // Share the distro index files without cleaning up indexes for the
+        // omitted PHP source or replacing the system's package caches. APT
+        // can reuse cached archives by filename and size, so use a separate
+        // archive directory for these distro-only transactions and recovery.
+        let options = vec![
+            "-o".into(),
+            option("Dir::Etc::sourceparts=", &sources),
+            "-o".into(),
+            option("Dir::Etc::preferencesparts=", &preferences),
+            "-o".into(),
+            "APT::Get::List-Cleanup=false".into(),
+            "-o".into(),
+            "Dir::Cache::pkgcache=".into(),
+            "-o".into(),
+            "Dir::Cache::srcpkgcache=".into(),
+            "-o".into(),
+            option("Dir::Cache::archives=", &archives),
+        ];
+        Ok(Self {
+            _workspace: workspace,
+            options,
+        })
+    }
+
+    pub(super) fn host<'a>(
+        &'a self,
+        fs: &'a FsRoot,
+        runner: &'a dyn CommandRunner,
+        unit: &'static str,
+    ) -> PhpHost<'a> {
+        PhpHost {
+            fs,
+            runner,
+            package_unit: Some(unit),
+            apt_options: &self.options,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    const DISTRO_SOURCE: &str = "/etc/apt/sources.list.d/debian.sources";
+    const ADMIN_PIN: &str = "/etc/apt/preferences.d/local.pref";
+    const LIBRARY_PIN: &str = "libpcre2-8-0";
+
+    pub(in crate::php_versions) fn configure_php_repository(fs: &FsRoot) {
+        let distro = distribution(fs).unwrap();
+        fs::create_dir_all(fs.system_path("/var/cache/apt")).unwrap();
+        for (path, contents) in [
+            (SOURCE_PATH, Repository::Sury.source(&distro)),
+            (
+                PREFERENCES_PATH,
+                Repository::Sury.preferences(&BTreeSet::from([LIBRARY_PIN.to_owned()])),
+            ),
+            (DISTRO_SOURCE, "Distro source fixture".into()),
+            (ADMIN_PIN, "Local pin fixture".into()),
+        ] {
+            fs.write_atomic(path, contents.as_bytes(), 0o644, agent_owner())
+                .unwrap();
+        }
+    }
+
+    pub(in crate::php_versions) fn assert_runtime_apt(fs: &FsRoot, args: &[&str]) {
+        if !args.iter().any(|arg| matches!(*arg, APT_GET | APT_CACHE)) {
+            return;
+        }
+        for (option, keep, skip) in [
+            ("Dir::Etc::sourceparts=", DISTRO_SOURCE, SOURCE_PATH),
+            ("Dir::Etc::preferencesparts=", ADMIN_PIN, PREFERENCES_PATH),
+        ] {
+            let directory = Path::new(
+                args.iter()
+                    .find_map(|arg| arg.strip_prefix(option))
+                    .unwrap(),
+            );
+            let name = |path| Path::new(path).file_name().unwrap().to_owned();
+            let scoped = directory.join(name(keep));
+            assert_eq!(
+                fs::read_link(&scoped).unwrap(),
+                fs::canonicalize(fs.system_path(keep)).unwrap()
+            );
+            assert!(fs::symlink_metadata(directory.join(name(skip))).is_err());
+        }
+        assert!(args.contains(&"APT::Get::List-Cleanup=false"));
+        let archives = fs::canonicalize(fs.system_path(packages::RUNTIME_ARCHIVES)).unwrap();
+        assert!(args.contains(&format!("Dir::Cache::archives={}", archives.display()).as_str()));
     }
 }

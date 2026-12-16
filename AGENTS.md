@@ -116,6 +116,14 @@ The sandbox has no root and no systemd. The agent is designed for this:
 14. `/api/public/*` is read-only except signup, and never returns internal IDs of other customers, server IPs or prices that aren't published.
 15. Don't add a dependency unless the task needs it. Name any new dependency, and why, in your summary.
 
+### Hosted app ports and builds
+
+Port-mode hosted apps use a per-app network namespace and restrict fixed binds to the allocated IPv4 TCP port. nginx and the agent probe through a root-owned Unix listener. Before launching user code, the unprivileged launcher checks that the network namespace differs from the inherited listener's namespace and that the outbound interface exists. Keep hosted app TCP ingress off the host namespace.
+
+Port-mode egress uses a privileged guest-only setup followed by an account-UID relay and `slirp4netns` in a separate service under the app's resource-limited slice. Keep namespace creation and re-entry out of app code, and require network service readiness before app startup. The guest TAP allows replies to outbound flows. The helper has no inbound forwarding or general host-loopback mapping. The loopback allowlist is TCP 25, 587 and 3306 and TCP/UDP 53 at the host's configured loopback resolvers. Panel and agent filesystem sockets retain their access checks. Routable services have the same exposure as for an ordinary tenant shell.
+
+Build jobs use the account UID and slice with network access, resource and time limits, and bounded output. Keep configured app environment values out of build processes and progress. See `docs/HOSTED-APPS.md`.
+
 ## Conventions
 
 - Rust: edition 2024, `tokio`, `serde` with `#[serde(deny_unknown_fields)]` on all protocol types, `thiserror` for errors, `tracing` for logs. No `unwrap()` outside tests.
@@ -145,3 +153,4 @@ When you finish a task, reply with:
   /etc files or Unix databases, a daemon restarted by something else, a package removed mid-run)
   are P3 follow-ups, not blocking — unless they let a tenant gain access or affect another tenant.
 - Anything a TENANT can trigger stays blocking at its normal level.
+- For hosted apps, treat cross-account ingress, a relay to an unlisted loopback service, and launching port-mode app code before the outbound helper is ready as isolation failures.

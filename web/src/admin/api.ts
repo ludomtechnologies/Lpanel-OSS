@@ -121,6 +121,15 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async setFtpEnabled(enabled: boolean, signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/tools/ftp', { body: { enabled }, signal }))
     },
+    async runtimeStatus(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/runtime', { signal }))
+    },
+    async saveRuntimeSettings(body: AdminSchema['AppRuntimeSettings'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/runtime', { body, signal }))
+    },
+    async changeRuntimePackage(body: AdminSchema['InstallNode'] | AdminSchema['RemoveNode'] | AdminSchema['InstallRedis'] | AdminSchema['InstallPortNetwork'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/runtime/packages', { body, signal }))
+    },
     async redisSettings(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/runtime/redis', { signal }))
     },

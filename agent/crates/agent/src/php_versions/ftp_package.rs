@@ -73,6 +73,7 @@ pub(crate) async fn recover(
         fs,
         runner,
         package_unit: None,
+        apt_options: &[],
     };
     let Some(bytes) = read_file(host.fs, JOURNAL, 4 * 1024 * 1024)? else {
         return Ok(());

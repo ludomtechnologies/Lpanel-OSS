@@ -634,6 +634,7 @@ pub(crate) async fn recover(fs: &FsRoot, runner: &dyn CommandRunner) -> Result<(
         fs,
         runner,
         package_unit: None,
+        apt_options: &[],
     };
     if let Some(server) = journal.server.take() {
         server.restore(&host, deadline).await?;
@@ -939,6 +940,7 @@ mod tests {
                 fs: &fs,
                 runner: &fixture,
                 package_unit: None,
+                apt_options: &[],
             };
             let mut journal = journal(&fs);
             journal.persist(&fs).unwrap();
@@ -1012,6 +1014,7 @@ mod tests {
                 fs: &fs,
                 runner: &fixture,
                 package_unit: None,
+                apt_options: &[],
             };
             assert!(matches!(
                 snapshot(
@@ -1064,6 +1067,7 @@ mod tests {
             fs: &fs,
             runner: &fixture,
             package_unit: None,
+            apt_options: &[],
         };
         let mut journal = journal(&fs);
         fs.on_transaction_write(|path, step| {

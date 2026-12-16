@@ -7,7 +7,7 @@ use super::*;
 const DPKG_QUERY: &str = "/usr/bin/dpkg-query";
 const APT_MARK: &str = "/usr/bin/apt-mark";
 const ARCHIVES: &str = "/var/cache/apt/lpanel-php";
-const ARCHIVE_OPTION: &str = "Dir::Cache::archives=/var/cache/apt/lpanel-php";
+pub(super) const RUNTIME_ARCHIVES: &str = "/var/cache/apt/lpanel-runtime";
 const INVENTORY_FORMAT: &str =
     "--showformat=${Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\n";
 const UNSAFE_PLAN: &str = "APT would change packages outside the reversible PHP package plan.";
@@ -35,6 +35,10 @@ pub(crate) enum PackageChange {
 
 impl PackageChange {
     pub(crate) fn validate(&self, before: &PackageState) -> io::Result<()> {
+        self.validate_archives(before, ARCHIVES)
+    }
+
+    fn validate_archives(&self, before: &PackageState, directory: &str) -> io::Result<()> {
         let valid_key = |key: &str| {
             key.split_once(':')
                 .is_some_and(|(name, arch)| valid_package_name(name) && valid_arch(arch))
@@ -72,10 +76,9 @@ impl PackageChange {
             })
             || archives.iter().any(|(key, path)| {
                 !valid_key(key)
-                    || before
-                        .packages
-                        .get(key)
-                        .is_none_or(|pkg| archive_path(key, &pkg.version).as_ref() != Some(path))
+                    || before.packages.get(key).is_none_or(|pkg| {
+                        archive_path(directory, key, &pkg.version).as_ref() != Some(path)
+                    })
             })
             || matches!(self, Self::Remove(_))
                 && keys.iter().any(|key| !archives.contains_key(*key))
@@ -735,6 +738,9 @@ impl DistributionInstall {
         if current.changes != plan.changes {
             return Err(conflict("The distribution package plan changed"));
         }
+        if !host.apt_options.is_empty() {
+            verify_distribution_sources(host, &current.changes, deadline).await?;
+        }
         package_run(
             host,
             &install_args(&plan.requests),
@@ -754,7 +760,7 @@ impl DistributionInstall {
             return Err(interrupted());
         }
         self.change
-            .validate(&self.before)
+            .validate_archives(&self.before, archive_directory(host))
             .map_err(|_| interrupted())?;
         if let Some(unit) = host.package_unit {
             settle_package_writer(host, unit, deadline).await?;
@@ -763,6 +769,17 @@ impl DistributionInstall {
         self.change.rollback(host, &self.before, deadline).await?;
         self.before.verify_restored(host, deadline).await
     }
+}
+
+async fn verify_distribution_sources(
+    host: &PhpHost<'_>,
+    changes: &BTreeMap<String, String>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let platform = distribution(host.fs).ok_or_else(|| conflict("Unsupported distribution"))?;
+    let policy = source_policy(host, deadline).await?;
+    let official = official_indexes(&policy, &platform);
+    verify_sources(host, changes, deadline, |_, index| official.contains(index)).await
 }
 
 pub(super) async fn settle_package_writer(
@@ -1086,12 +1103,14 @@ async fn cache_archives(
     if keys.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let directory = archive_directory(ops);
     ops.fs
-        .ensure_public_directory(Path::new(ARCHIVES))
+        .ensure_public_directory(Path::new(directory))
         .map_err(fs_error)?;
     let mut archives = BTreeMap::new();
     for key in keys {
-        let archive = archive_path(key, &before.packages[key].version).ok_or_else(interrupted)?;
+        let archive =
+            archive_path(directory, key, &before.packages[key].version).ok_or_else(interrupted)?;
         archives.insert(key.clone(), archive);
     }
     let missing: Vec<_> = keys
@@ -1100,11 +1119,22 @@ async fn cache_archives(
         .cloned()
         .collect();
     if !missing.is_empty() {
+        if !ops.apt_options.is_empty() {
+            let revisions = missing
+                .iter()
+                .map(|key| (key.clone(), before.packages[key].version.clone()))
+                .collect();
+            verify_distribution_sources(ops, &revisions, deadline).await?;
+        }
         let pinned: Vec<_> = missing
             .iter()
             .map(|key| format!("{key}={}", before.packages[key].version))
             .collect();
-        let mut args = vec!["-o", ARCHIVE_OPTION, "--reinstall", "--allow-downgrades"];
+        let archive_option = format!("Dir::Cache::archives={directory}");
+        let mut args = vec!["--reinstall", "--allow-downgrades"];
+        if ops.apt_options.is_empty() {
+            args.splice(0..0, ["-o", &archive_option]);
+        }
         args.extend(install_args(&pinned));
         let reinstall = simulate(ops, &args, deadline).await?;
         if !exact_install_plan(&reinstall, before, &missing) {
@@ -1132,16 +1162,24 @@ async fn cache_archives(
         ));
     }
     ops.fs
-        .trusted_directory(Path::new(ARCHIVES))
+        .trusted_directory(Path::new(directory))
         .and_then(|directory| directory.sync_all())
         .map_err(fs_error)?;
     Ok(archives)
 }
 
-fn archive_path(key: &str, version: &str) -> Option<PathBuf> {
+fn archive_directory(host: &PhpHost<'_>) -> &'static str {
+    if host.apt_options.is_empty() {
+        ARCHIVES
+    } else {
+        RUNTIME_ARCHIVES
+    }
+}
+
+fn archive_path(directory: &str, key: &str, version: &str) -> Option<PathBuf> {
     let (name, arch) = key.split_once(':')?;
     let version = version.replace(':', "%3a");
-    Some(Path::new(ARCHIVES).join(format!("{name}_{version}_{arch}.deb")))
+    Some(Path::new(directory).join(format!("{name}_{version}_{arch}.deb")))
 }
 
 fn cached_archive(fs: &FsRoot, archive: &Path) -> bool {
@@ -1164,7 +1202,7 @@ async fn restore_archives(
     let mut requests = Vec::new();
     let directory = ops
         .fs
-        .ensure_public_directory(Path::new(ARCHIVES))
+        .ensure_public_directory(Path::new(archive_directory(ops)))
         .map_err(fs_error)?;
     for key in install {
         let archive = archives
@@ -1384,6 +1422,7 @@ mod optional_component_tests {
             fs: &fs,
             runner: &runner,
             package_unit: None,
+            apt_options: &[],
         };
         let mut before = PackageState {
             packages: BTreeMap::new(),

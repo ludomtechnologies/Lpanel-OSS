@@ -39,8 +39,15 @@ watch(data, (catalog) => {
 
 function edit(plan?: Plan) {
   if (plan) {
+    const permissions = {
+      allow_node: plan.allow_node ?? true,
+      allow_python: plan.allow_python ?? true,
+      allow_redis: plan.allow_redis ?? true,
+    }
+    const runtimeLimits = plan.runtime_limits
+      ? { ...plan.runtime_limits, build_minutes: plan.runtime_limits.build_minutes ?? 5 } : null
     editing.value = {
-      original: plan,
+      original: { ...plan, ...permissions, runtime_limits: runtimeLimits },
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, mail_quota_mb: plan.mail_quota_mb ?? '', bandwidth_gb: plan.bandwidth_gb,
@@ -48,8 +55,9 @@ function edit(plan?: Plan) {
         max_sites: plan.max_sites, max_databases: plan.max_databases, max_domain_attachments: plan.max_domain_attachments,
         max_db_user_connections: plan.max_db_user_connections, max_cron_jobs: plan.max_cron_jobs, is_public: plan.is_public,
         ssh_enabled: plan.ssh_enabled,
+        ...permissions,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
-        runtime_limits: plan.runtime_limits ? { ...plan.runtime_limits } : null,
+        runtime_limits: runtimeLimits ? { ...runtimeLimits } : null,
         featureLines: plan.features.join('\n'),
       },
     }
@@ -61,6 +69,7 @@ function edit(plan?: Plan) {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
       disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, inode_limit: '', dedicated_ips: 0, max_sites: 1, max_databases: 1,
       max_db_user_connections: 20, max_cron_jobs: 5, max_domain_attachments: 10, ssh_enabled: false, featureLines: '', is_public: false,
+      allow_node: true, allow_python: true, allow_redis: true,
       laravel_limits: null,
       runtime_limits: null,
     },
@@ -82,7 +91,7 @@ function toggleRuntime() {
   if (!editing.value) return
   editing.value.form.runtime_limits = editing.value.form.runtime_limits
     ? null
-    : { memory_mb: 256, cpu_percent: 100, tasks_max: 64 }
+    : { memory_mb: 256, cpu_percent: 100, tasks_max: 64, build_minutes: 5 }
 }
 
 function sameLimits(left: AdminSchema['RuntimeLimits'] | null | undefined, right: AdminSchema['RuntimeLimits'] | null | undefined) {
@@ -108,7 +117,7 @@ function save() {
         patch.features = body.features
       }
       if (!sameLimits(laravel_limits, original.laravel_limits)) patch.laravel_limits = laravel_limits
-      if (!sameLimits(runtime_limits, original.runtime_limits)) patch.runtime_limits = runtime_limits
+      if (!sameLimits(runtime_limits, original.runtime_limits) || runtime_limits?.build_minutes !== original.runtime_limits?.build_minutes) patch.runtime_limits = runtime_limits
       if (Object.keys(patch).length > 1) await api.updatePlan(original.id, patch, signal)
     }
     if (signal.aborted) return
@@ -235,6 +244,11 @@ function saveOrder() {
           <label class="field">Laravel CPU (%)<input v-model.number="editing.form.laravel_limits.cpu_percent" type="number" min="1" max="4294967295" required></label>
           <label class="field">Laravel maximum tasks<input v-model.number="editing.form.laravel_limits.tasks_max" type="number" min="1" max="4294967295" required></label>
         </div>
+        <div class="form-grid">
+          <label><input v-model="editing.form.allow_node" type="checkbox"> Node.js apps</label>
+          <label><input v-model="editing.form.allow_python" type="checkbox"> Python apps</label>
+          <label><input v-model="editing.form.allow_redis" type="checkbox"> Redis</label>
+        </div>
         <label class="actions">
           <input type="checkbox" :checked="editing.form.runtime_limits !== null" @change="toggleRuntime">
           Set custom limits for new hosted apps and Redis instances
@@ -242,6 +256,7 @@ function saveOrder() {
         <div v-if="editing.form.runtime_limits" class="form-grid">
           <label class="field">Service memory (MiB)<input v-model.number="editing.form.runtime_limits.memory_mb" type="number" min="64" max="65536" required></label>
           <label class="field">Service CPU (%)<input v-model.number="editing.form.runtime_limits.cpu_percent" type="number" min="1" max="6400" required></label>
+          <label class="field">Build time (minutes)<input v-model.number="editing.form.runtime_limits.build_minutes" type="number" min="1" max="30" required></label>
           <label class="field">Maximum service tasks<input v-model.number="editing.form.runtime_limits.tasks_max" type="number" min="1" max="4096" required></label>
         </div>
         <label v-if="editing.original?.reseller_id == null" class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
