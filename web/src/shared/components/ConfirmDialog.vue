@@ -4,7 +4,7 @@ import { computed, ref } from 'vue'
 import AppDialog from './AppDialog.vue'
 import Button from './AppButton.vue'
 
-const props = defineProps<{ title: string; message: string; action: string; danger?: boolean; verification?: string }>()
+const props = defineProps<{ title: string; message: string; details?: string[]; action: string; danger?: boolean; verification?: string }>()
 const emit = defineEmits<{ close: []; confirm: [] }>()
 const typed = ref('')
 const confirmed = ref(false)
@@ -21,6 +21,9 @@ function submit() {
   <AppDialog :label="title" class="confirm-dialog" @close="$emit('close')">
     <h2>{{ title }}</h2>
     <p>{{ message }}</p>
+    <ul v-if="details?.length">
+      <li v-for="(detail, index) in details" :key="index">{{ detail }}</li>
+    </ul>
     <form @submit.prevent="submit">
       <label v-if="verification" class="field">
         <span>Type <strong>{{ verification }}</strong> to confirm</span>

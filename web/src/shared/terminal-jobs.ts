@@ -214,9 +214,11 @@ export function useTerminalJobs() {
   return terminal
 }
 
-export function useManagedTerminalJob(getPendingId: () => string | null | undefined, title: string, href: string, settled: () => void) {
+export function useManagedTerminalJob(getPendingId: () => string | null | undefined, title: string, href: string, settled: (job?: Job) => void) {
   const terminal = useTerminalJobs()
   const key = ref('')
+  const job = computed(() => terminal.entries.get(key.value)?.snapshot?.job)
+  const dismiss = () => terminal.dismiss(key.value)
   const failure = computed(() => {
     const snapshot = terminal.entries.get(key.value)?.snapshot
     return snapshot?.status === 'failed' ? snapshot.job?.error : undefined
@@ -235,7 +237,7 @@ export function useManagedTerminalJob(getPendingId: () => string | null | undefi
     key.value = terminal.track(id, title, href, !terminal.entries.has(`job:${id}`)) ?? ''
   }, { immediate: true })
   watch(tracking, (pending, wasPending) => {
-    if (!pending && wasPending) settled()
+    if (!pending && wasPending) settled(job.value)
   })
-  return { track, tracking, failure }
+  return { track, tracking, failure, dismiss }
 }

@@ -16,20 +16,54 @@ const { data, pending, error, refresh } = useResource(
 )
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
-const { track, tracking, failure } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Managing PHP versions', '/settings/php', refresh)
+const { track, tracking, failure, dismiss } = useManagedTerminalJob(
+  () => data.value?.pending_job_id, 'Managing PHP versions', '/settings/php', (completed) => {
+    if (completed?.status === 'ok' && completed.result?.status === 'needs_confirmation') {
+      askAboutLibraries(completed.result)
+    } else {
+      refresh()
+    }
+  },
+)
 const disabled = computed(() => busy.value || pending.value || tracking.value)
+const canCheckRepository = computed(() => data.value?.os?.startsWith('Ubuntu')
+  && data.value.third_party_name === 'packages.sury.org')
 const repositoryAction = computed(() => data.value?.third_party_needs_update
-  ? 'Update third-party repository' : 'Enable third-party repository')
+  ? 'Update third-party repository' : data.value?.third_party_enabled
+    ? 'Check for PPA builds' : 'Enable third-party repository')
 
 function apply(change: AdminSchema['PhpChangeRequest']['change']) {
   if (disabled.value) return
   const title = change.action === 'enable_source'
-    ? (data.value?.third_party_needs_update ? 'Updating the PHP package repository' : 'Enabling the PHP package repository')
+    ? (data.value?.third_party_enabled ? 'Checking the PHP package repository' : 'Enabling the PHP package repository')
     : `${{ install: 'Installing', remove: 'Removing', set_default: 'Setting default' }[change.action]} PHP ${change.version}`
   void run(async (signal) => {
     const result = await api.managePhpVersion({ change }, signal)
     if (!signal.aborted) track(result.job_id, title)
   }, 'Could not queue the PHP version change.')
+}
+
+function askAboutLibraries(result: NonNullable<AdminSchema['JobView']['result']>) {
+  const { version, packages, digest } = result
+  if (typeof version !== 'string' || typeof digest !== 'string' || !Array.isArray(packages)) return
+  const changes = packages.flatMap((entry) => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return []
+    const { name, current_version, new_version } = entry
+    if (typeof name !== 'string' || typeof new_version !== 'string') return []
+    if (current_version === null) return [`${name} ${new_version} (new)`]
+    return typeof current_version === 'string' ? [`${name} ${current_version} → ${new_version}`] : []
+  })
+  if (changes.length !== packages.length) return
+  dismiss()
+  confirmation.value = {
+    title: `Install PHP ${version}`,
+    message: changes.length
+      ? `Installing PHP ${version} will also upgrade or install the system libraries listed below from the PHP repository. Other programs such as nginx use them.`
+      : `The package plan changed. It now requires no system library changes. Install PHP ${version}?`,
+    details: changes,
+    action: changes.length ? 'Upgrade and install' : 'Install',
+    run: () => apply({ action: 'install', version, confirmation_digest: digest }),
+  }
 }
 
 function remove(version: string) {
@@ -50,8 +84,9 @@ function remove(version: string) {
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
         <p v-if="data.os">{{ data.os }}</p>
+        <p v-if="data.third_party_enabled && data.third_party_name">Active PHP repository · {{ data.third_party_name }}</p>
         <p v-if="data.third_party_needs_update">
-          Update the managed PHP repository to use {{ data.third_party_name }}.
+          Update the managed PHP repository before installing another version.
         </p>
         <p v-else-if="data.third_party_name && !data.third_party_enabled">
           Enable {{ data.third_party_name }} to see additional PHP versions.
@@ -60,7 +95,7 @@ function remove(version: string) {
           The local APT indexes list no PHP-FPM packages from {{ data.third_party_name }} for this distribution.
         </p>
         <div class="actions">
-          <button v-if="data.os && !data.third_party_enabled" type="button" :disabled="disabled" @click="apply({ action: 'enable_source' })">
+          <button v-if="data.os && (!data.third_party_enabled || data.third_party_needs_update || canCheckRepository)" type="button" :disabled="disabled" @click="apply({ action: 'enable_source' })">
             {{ repositoryAction }}
           </button>
           <button type="button" :disabled="disabled" @click="refresh">Refresh PHP versions</button>

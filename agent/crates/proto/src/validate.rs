@@ -317,6 +317,32 @@ pub fn php_manage_version_params(params: &Map<String, Value>) -> Result<&str, Re
     let Some(Value::String(version)) = params.get("version").filter(|_| params.len() == 1) else {
         return Err(invalid("expected only a string version parameter"));
     };
+    php_manage_version(version)
+}
+
+pub fn php_install_params(
+    params: &Map<String, Value>,
+) -> Result<(&str, Option<&str>), ResponseError> {
+    let Some(Value::String(version)) = params.get("version") else {
+        return Err(invalid("expected a string version parameter"));
+    };
+    let digest = match params.get("confirmation_digest") {
+        None if params.len() == 1 => None,
+        Some(Value::String(digest))
+            if params.len() == 2
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            Some(digest.as_str())
+        }
+        _ => return Err(invalid("expected a SHA-256 confirmation digest")),
+    };
+    Ok((php_manage_version(version)?, digest))
+}
+
+fn php_manage_version(version: &str) -> Result<&str, ResponseError> {
     php_version_name(version)?;
     if version.len() > 7 {
         return Err(invalid("php: expected a major.minor version"));

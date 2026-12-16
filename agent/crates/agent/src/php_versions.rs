@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::{
     account::config_error,
     command::{Command, CommandRunner},
-    config_txn::{ConfigError, ConfigGuard, ConfigTxn, managed_php_probe, php_host},
+    config_txn::{ConfigGuard, managed_php_probe, php_host},
     fs_root::FsRoot,
     operations::Operations,
     phpmyadmin,
@@ -28,14 +28,8 @@ use crate::{
 pub(crate) const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const SOURCE_PATH: &str = "/etc/apt/sources.list.d/lpanel-php.sources";
 pub(crate) const PREFERENCES_PATH: &str = "/etc/apt/preferences.d/lpanel-php";
+const LIBRARY_INSTALL_UNIT: &str = "lpanel-php-package-install.service";
 pub(crate) const DEFAULT_PATH: &str = "/var/lib/lpanel-agent/php-default";
-const SURY_REPOSITORY: &str = "https://packages.sury.org/php";
-// DEB.SURY.ORG Automatic Signing Key, 15058500A0235D97F5D10063B188E2B695BD4743.
-const SURY_KEY: &str = include_str!("../templates/php-sury-signing-key.asc");
-const ONDREJ_PPA: &str = "https://ppa.launchpadcontent.net/ondrej/php/ubuntu";
-// Launchpad archive signing_key_fingerprint, B8DC7E53946656EFBCE4C1DD71DAEAAB4AD4CAB6.
-const ONDREJ_PPA_KEY: &str = include_str!("../templates/php-ondrej-ppa-signing-key.asc");
-const LEGACY_PREFERENCES: &[u8] = b"Package: php[0-9]* php-common\nPin: release o=deb.sury.org\nPin-Priority: 100\n\nPackage: *\nPin: release o=deb.sury.org\nPin-Priority: -1\n";
 pub(crate) const APT_CACHE: &str = "/usr/bin/apt-cache";
 pub(crate) const APT_GET: &str = "/usr/bin/apt-get";
 const APT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -46,8 +40,11 @@ const BASE_PACKAGES: &[&str] = &[
 mod diagnostics;
 pub(crate) mod ftp_package;
 pub(crate) mod packages;
+mod repository;
 pub(crate) use packages::{DistributionDependency, DistributionInstall};
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
+pub(crate) use repository::migrate_repository;
+use repository::{ManagedRepository, Repository, enable_source};
 
 pub(crate) struct PhpHost<'a> {
     pub fs: &'a FsRoot,
@@ -141,83 +138,6 @@ pub(crate) fn distribution(fs: &FsRoot) -> Option<Distribution> {
     Some(Distribution { origin, suite })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RepositoryState {
-    Disabled,
-    Current,
-    Legacy,
-}
-
-impl Distribution {
-    fn repository(&self) -> (&'static str, &'static str, &'static str, &'static str) {
-        if self.origin == "Ubuntu" {
-            (
-                ONDREJ_PPA,
-                ONDREJ_PPA_KEY,
-                "LP-PPA-ondrej-php",
-                "Ondřej Surý’s PHP PPA",
-            )
-        } else {
-            (
-                SURY_REPOSITORY,
-                SURY_KEY,
-                "deb.sury.org",
-                "packages.sury.org",
-            )
-        }
-    }
-
-    fn source(&self) -> String {
-        let (uri, key, _, _) = self.repository();
-        self.source_with_key(uri, key)
-    }
-
-    fn source_with_key(&self, uri: &str, key: &str) -> String {
-        let mut source = format!(
-            "Types: deb\nURIs: {uri}/\nSuites: {}\nComponents: main\nSigned-By:\n",
-            self.suite
-        );
-        for line in key.lines() {
-            source.push(' ');
-            source.push_str(if line.is_empty() { "." } else { line });
-            source.push('\n');
-        }
-        source
-    }
-
-    fn preferences(&self) -> String {
-        let (_, _, origin, _) = self.repository();
-        // PHP branch companions and shared helpers may need a newer version
-        // than the distro ships. Keep all other vendor packages ineligible.
-        format!(
-            "Package: php[0-9]* php-common php-*-common\nPin: release o={origin}\nPin-Priority: 501\n\nPackage: *\nPin: release o={origin}\nPin-Priority: -1\n"
-        )
-    }
-
-    fn source_state(&self, fs: &FsRoot) -> Result<RepositoryState, ResponseError> {
-        let source = read_file(fs, SOURCE_PATH, 8192)?;
-        let preferences = read_file(fs, PREFERENCES_PATH, 8192)?;
-        match (source, preferences) {
-            (None, None) => Ok(RepositoryState::Disabled),
-            (Some(source), Some(preferences))
-                if source == self.source().as_bytes()
-                    && preferences == self.preferences().as_bytes() =>
-            {
-                Ok(RepositoryState::Current)
-            }
-            (Some(source), Some(preferences))
-                if source == self.source_with_key(SURY_REPOSITORY, SURY_KEY).as_bytes()
-                    && preferences == LEGACY_PREFERENCES =>
-            {
-                Ok(RepositoryState::Legacy)
-            }
-            _ => Err(conflict(
-                "The managed PHP repository configuration differs from this release.",
-            )),
-        }
-    }
-}
-
 #[derive(Default)]
 struct Offer {
     distribution: Option<String>,
@@ -245,27 +165,38 @@ pub(crate) async fn list(
     let installed = installed(&ops.fs)?;
     let default = default_version(&ops.fs, &installed)?;
     let platform = distribution(&ops.fs);
-    let state = platform
-        .as_ref()
-        .map(|os| os.source_state(&ops.fs))
-        .transpose()?
-        .unwrap_or(RepositoryState::Disabled);
-    let enabled = state == RepositoryState::Current;
+    let active = match &platform {
+        Some(os) => os.managed_source(&ops.fs)?,
+        None => None,
+    };
+    let current = active.as_ref().filter(|source| !source.legacy);
     let mut unavailable = BTreeMap::new();
     let mut offers = match &platform {
         Some(os) => {
             let host = PhpHost::from(ops);
             let policy = source_policy(&host, deadline).await?;
             let official = official_indexes(&policy, os);
-            let offers = catalog(&host, os, &official, enabled, deadline).await?;
+            let offers = catalog(
+                &host,
+                os,
+                &official,
+                active.as_ref().map(|source| source.repository),
+                deadline,
+            )
+            .await?;
             if offers.keys().any(|version| !installed.contains(version)) {
                 let before = PackageState::read(&host, deadline).await?;
+                let sources = InstallSources {
+                    platform: os,
+                    official: &official,
+                    active: current,
+                };
                 for (version, offer) in &offers {
-                    if !installed.contains(version)
-                        && let Err(error) = plan_php_install(
-                            &host, &before, os, &official, version, offer, deadline,
-                        )
-                        .await
+                    if (active.as_ref().is_none_or(|source| !source.legacy)
+                        || offer.distribution.is_some())
+                        && !installed.contains(version)
+                        && let Err(error) =
+                            sources.plan(&host, &before, version, offer, deadline).await
                     {
                         unavailable.insert(version.clone(), error.message);
                     }
@@ -283,9 +214,10 @@ pub(crate) async fn list(
     Ok(json!({
         "os": platform.as_ref().map(|os| format!("{} ({})", os.origin, os.suite)),
         "default_version": default,
-        "third_party_enabled": enabled,
-        "third_party_name": platform.as_ref().map(|os| os.repository().3),
-        "third_party_needs_update": state == RepositoryState::Legacy,
+        "third_party_enabled": active.is_some(),
+        "third_party_name": active.as_ref().map(|source| source.repository.name())
+            .or_else(|| platform.as_ref().filter(|os| os.origin == "Debian").map(|_| Repository::Sury.name())),
+        "third_party_needs_update": active.as_ref().is_some_and(|source| source.legacy),
         "versions": versions.into_iter().map(|(version, offer)| json!({
             "version": version,
             "installed": installed.contains(&version),
@@ -375,29 +307,39 @@ pub(crate) async fn fetch_distribution_package(
     Ok(())
 }
 
-async fn catalog(
-    ops: &PhpHost<'_>,
-    platform: &Distribution,
-    official: &HashSet<&str>,
-    enabled: bool,
+async fn php_package_names(
+    host: &PhpHost<'_>,
+    options: &[&str],
     deadline: Instant,
-) -> Result<BTreeMap<String, Offer>, ResponseError> {
-    let packages = apt_output(
-        ops,
-        APT_CACHE,
-        &["--names-only", "search", r"^php[0-9]+\.[0-9]+-fpm$"],
-        deadline,
-        "Find PHP-FPM packages",
-    )
-    .await?;
-    let packages: Vec<_> = packages
+) -> Result<String, ResponseError> {
+    let args: Vec<_> = options
+        .iter()
+        .copied()
+        .chain(["--names-only", "search", r"^php[0-9]+\.[0-9]+-fpm$"])
+        .collect();
+    apt_output(host, APT_CACHE, &args, deadline, "Find PHP-FPM packages").await
+}
+
+fn php_package_search_results(output: &str) -> Vec<&str> {
+    output
         .lines()
         .filter_map(|line| {
             let package = line.split_once(' ')?.0;
             fpm_version(package)?;
             Some(package)
         })
-        .collect();
+        .collect()
+}
+
+async fn catalog(
+    ops: &PhpHost<'_>,
+    platform: &Distribution,
+    official: &HashSet<&str>,
+    repository: Option<Repository>,
+    deadline: Instant,
+) -> Result<BTreeMap<String, Offer>, ResponseError> {
+    let names = php_package_names(ops, &[], deadline).await?;
+    let packages = php_package_search_results(&names);
     if packages.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -420,7 +362,7 @@ async fn catalog(
         }
         let offer = if official.contains(index) {
             &mut offers.entry(version.to_owned()).or_default().distribution
-        } else if enabled && is_vendor_index(index, platform) {
+        } else if repository.is_some_and(|repo| repo.index_arch(index, platform).is_some()) {
             &mut offers.entry(version.to_owned()).or_default().third_party
         } else {
             continue;
@@ -567,17 +509,6 @@ async fn distribution_install_plan(
     Ok(Some(DistributionInstall::new(before, plan)))
 }
 
-fn is_vendor_index(index: &str, platform: &Distribution) -> bool {
-    let mut fields = index.split_whitespace();
-    fields
-        .next()
-        .is_some_and(|url| url.trim_end_matches('/') == platform.repository().0)
-        && fields
-            .next()
-            .is_some_and(|suite| suite == format!("{}/main", platform.suite))
-        && index.ends_with(" Packages")
-}
-
 fn fpm_version(package: &str) -> Option<&str> {
     let version = package.strip_prefix("php")?.strip_suffix("-fpm")?;
     (version.len() <= 7 && validate::php_version_name(version).is_ok()).then_some(version)
@@ -601,12 +532,19 @@ pub(crate) async fn manage(
     params: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    let version = match action {
+    let (version, digest) = match action {
         Action::EnableSource => {
             validate::php_enable_source_params(params)?;
-            None
+            (None, None)
         }
-        _ => Some(validate::php_manage_version_params(params)?.to_owned()),
+        Action::Install => {
+            let (version, digest) = validate::php_install_params(params)?;
+            (Some(version.to_owned()), digest.map(str::to_owned))
+        }
+        _ => (
+            Some(validate::php_manage_version_params(params)?.to_owned()),
+            None,
+        ),
     };
     let ops = ops.clone();
     // Finish package/config rollback and keep both locks if the caller disconnects.
@@ -618,7 +556,15 @@ pub(crate) async fn manage(
             let host = PhpHost::from(&ops);
             match action {
                 Action::Install => {
-                    install(&host, &guard, &ops.recovery, &version, deadline).await?
+                    return install(
+                        &host,
+                        &guard,
+                        &ops.recovery,
+                        &version,
+                        digest.as_deref(),
+                        deadline,
+                    )
+                    .await;
                 }
                 Action::Remove => remove(&host, &guard, &ops.recovery, &version, deadline).await?,
                 Action::SetDefault => {
@@ -645,112 +591,109 @@ pub(crate) async fn manage(
     .map_err(|_| ResponseError::new(ErrorCode::Internal, "PHP management worker failed"))?
 }
 
-async fn enable_source(
-    ops: &Operations,
-    guard: &ConfigGuard,
-    deadline: Instant,
-) -> Result<(), ResponseError> {
-    let platform = distribution(&ops.fs)
-        .ok_or_else(|| conflict("The PHP repository is unavailable for this distribution."))?;
-    if platform.source_state(&ops.fs)? == RepositoryState::Current {
-        return Ok(());
-    }
-    let mut txn = ConfigTxn::new(ops.fs.clone());
-    txn.stage(
-        PREFERENCES_PATH,
-        platform.preferences().as_bytes(),
-        0o644,
-        agent_owner(),
-    )
-    .map_err(fs_error)?;
-    txn.stage(
-        SOURCE_PATH,
-        platform.source().as_bytes(),
-        0o644,
-        agent_owner(),
-    )
-    .map_err(fs_error)?;
-    // Check Signed-By compatibility across the complete source set, then
-    // authenticate only Lpanel's index. Retain all other repositories' indexes.
-    txn.test(apt_command(APT_CACHE, ["policy"], Duration::from_secs(15)));
-    txn.test(apt_command(
-        APT_GET,
-        [
-            "-o",
-            &format!("Dir::Etc::sourcelist={SOURCE_PATH}"),
-            "-o",
-            "Dir::Etc::sourceparts=-",
-            "-o",
-            "APT::Get::List-Cleanup=false",
-            "--error-on=any",
-            "update",
-        ],
-        Duration::from_secs(45),
-    ));
-    txn.apply_locked(guard, ops.runner.as_ref(), deadline, &ops.recovery)
-        .await
-        .map_err(config_error)
-}
-
-pub(crate) async fn migrate_repository(ops: &Operations) {
-    async fn migrate(ops: &Operations) -> Result<(), ResponseError> {
-        let Some(platform) = distribution(&ops.fs) else {
-            return Ok(());
-        };
-        if platform.source_state(&ops.fs)? != RepositoryState::Legacy {
-            return Ok(());
-        }
-        let deadline = Instant::now() + PACKAGE_TIMEOUT;
-        loop {
-            match ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery).await
-            {
-                Ok(guard) => {
-                    if platform.source_state(&ops.fs)? == RepositoryState::Legacy {
-                        return enable_source(ops, &guard, deadline).await;
-                    }
-                    return Ok(());
-                }
-                Err(ConfigError::ActivationInProgress) if Instant::now() < deadline => {
-                    // The new agent can start before release activation drops the lock.
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-                Err(error) => return Err(config_error(error)),
-            }
-        }
-    }
-    if let Err(error) = migrate(ops).await {
-        tracing::warn!(reason = %error.message, "could not migrate the managed PHP repository");
-    }
-}
-
 fn shared_php_package(name: &str) -> bool {
     name == "php-common" || (name.starts_with("php-") && name.ends_with("-common"))
 }
 
-async fn plan_php_install(
-    ops: &PhpHost<'_>,
-    before: &PackageState,
-    platform: &Distribution,
-    official: &HashSet<&str>,
-    version: &str,
-    offer: &Offer,
-    deadline: Instant,
-) -> Result<packages::InstallPlan, ResponseError> {
-    let (candidate, vendor) = offer
-        .candidate()
-        .ok_or_else(|| conflict("This PHP version is unavailable from the enabled sources."))?;
-    let branch = format!("php{version}-");
-    let plan = plan_install(ops, before, version, candidate, vendor, deadline).await?;
-    plan.verify_sources(ops, deadline, |name, index| {
-        if name.starts_with(&branch) && vendor {
-            is_vendor_index(index, platform)
-        } else {
-            official.contains(index)
-                || (vendor && shared_php_package(name) && is_vendor_index(index, platform))
+fn php_package(name: &str) -> bool {
+    name == "php"
+        || name.strip_prefix("php").is_some_and(|suffix| {
+            suffix.starts_with(|first: char| first.is_ascii_digit() || first == '-')
+        })
+}
+
+struct InstallSources<'a> {
+    platform: &'a Distribution,
+    official: &'a HashSet<&'a str>,
+    active: Option<&'a ManagedRepository>,
+}
+
+impl InstallSources<'_> {
+    async fn plan(
+        &self,
+        host: &PhpHost<'_>,
+        before: &PackageState,
+        version: &str,
+        offer: &Offer,
+        deadline: Instant,
+    ) -> Result<(packages::InstallPlan, Vec<packages::LibraryChange>), ResponseError> {
+        let (candidate, vendor) = offer
+            .candidate()
+            .ok_or_else(|| conflict("This PHP version is unavailable from the enabled sources."))?;
+        let strict = plan_install(host, before, version, candidate, vendor, None, deadline).await;
+        let mut temporary = None;
+        let mut plan = match strict {
+            Ok(plan) => plan,
+            Err(error) if vendor && matches!(error.code, ErrorCode::CommandFailed) => {
+                let active = self.active.ok_or_else(interrupted)?;
+                let preferences = repository::SimulationPreferences::new(host.fs)?;
+                let option = preferences.write(active, &active.approved, true)?;
+                let relaxed = plan_install(
+                    host,
+                    before,
+                    version,
+                    candidate,
+                    vendor,
+                    Some(&option),
+                    deadline,
+                )
+                .await?;
+                temporary = Some(preferences);
+                relaxed
+            }
+            Err(error) => return Err(error),
+        };
+        let libraries = plan
+            .php_sources(
+                host,
+                before,
+                self,
+                &format!("php{version}-"),
+                vendor,
+                deadline,
+            )
+            .await?;
+        if let Some(preferences) = temporary {
+            let active = self.active.ok_or_else(interrupted)?;
+            if libraries.is_empty() {
+                return Err(conflict(
+                    "APT could not resolve the PHP install from the allowed sources.",
+                ));
+            }
+            let approved = approved_libraries(active, &libraries)?;
+            let option = preferences.write(active, &approved, false)?;
+            let narrow = plan_install(
+                host,
+                before,
+                version,
+                candidate,
+                vendor,
+                Some(&option),
+                deadline,
+            )
+            .await?;
+            if narrow.changes != plan.changes {
+                return Err(conflict(
+                    "APT could not resolve the same PHP installation with only the listed system libraries enabled.",
+                ));
+            }
         }
-    })
-    .await?;
-    Ok(plan)
+        Ok((plan, libraries))
+    }
+}
+
+fn approved_libraries(
+    active: &ManagedRepository,
+    libraries: &[packages::LibraryChange],
+) -> Result<std::collections::BTreeSet<String>, ResponseError> {
+    let mut names = active.approved.clone();
+    names.extend(libraries.iter().map(|library| library.name.clone()));
+    if names.len() > repository::MAX_APPROVED_PACKAGES {
+        return Err(conflict(
+            "The managed PHP repository has too many approved system libraries.",
+        ));
+    }
+    Ok(names)
 }
 
 async fn install(
@@ -758,16 +701,19 @@ async fn install(
     guard: &ConfigGuard,
     health: &crate::config_txn::RecoveryHealth,
     version: &str,
+    confirmed: Option<&str>,
     deadline: Instant,
-) -> Result<(), ResponseError> {
+) -> Result<Value, ResponseError> {
     let versions = installed(ops.fs)?;
     let unit = UnitState::snapshot(ops, version, deadline).await?;
     if versions.iter().any(|present| present == version) {
         let snapshot = Snapshot::new(version, unit, true, None, true);
-        return php_host::apply(guard, ops, health, snapshot, deadline, |txn| async move {
-            prepare_fpm(ops, &txn, version, deadline).await
+        php_host::apply(guard, ops, health, snapshot, deadline, |txn| async move {
+            prepare_fpm(ops, &txn, version, deadline).await?;
+            verify_nginx(ops, deadline).await
         })
-        .await;
+        .await?;
+        return Ok(json!({"applied": true}));
     }
     if !unit.removed() {
         return Err(conflict("The PHP-FPM service exists without its package."));
@@ -775,15 +721,12 @@ async fn install(
     let platform = distribution(ops.fs).ok_or_else(|| {
         conflict("PHP-FPM package management is unavailable for this distribution.")
     })?;
-    let enabled = match platform.source_state(ops.fs)? {
-        RepositoryState::Disabled => false,
-        RepositoryState::Current => true,
-        RepositoryState::Legacy => {
-            return Err(conflict(
-                "Update the managed PHP repository before installing PHP.",
-            ));
-        }
-    };
+    let active = platform.managed_source(ops.fs)?;
+    if active.as_ref().is_some_and(|source| source.legacy) {
+        return Err(conflict(
+            "Update the managed PHP repository before installing PHP.",
+        ));
+    }
     apt_output(
         ops,
         APT_GET,
@@ -794,7 +737,8 @@ async fn install(
     .await?;
     let policy = source_policy(ops, deadline).await?;
     let official = official_indexes(&policy, &platform);
-    let catalog = catalog(ops, &platform, &official, enabled, deadline).await?;
+    let repository = active.as_ref().map(|source| source.repository);
+    let catalog = catalog(ops, &platform, &official, repository, deadline).await?;
     let offer = catalog.get(version).ok_or_else(|| {
         conflict(&format!(
             "PHP {version} is unavailable from the enabled sources for {} ({}).",
@@ -803,9 +747,41 @@ async fn install(
     })?;
 
     check_package_database(ops, deadline).await?;
+    if packages::dirty_dpkg_journal(ops.fs)? {
+        return Err(interrupted());
+    }
     let before = PackageState::read(ops, deadline).await?;
-    let mut plan =
-        plan_php_install(ops, &before, &platform, &official, version, offer, deadline).await?;
+    let sources = InstallSources {
+        platform: &platform,
+        official: &official,
+        active: active.as_ref(),
+    };
+    let (mut plan, libraries) = sources.plan(ops, &before, version, offer, deadline).await?;
+    if !libraries.is_empty() || confirmed.is_some() {
+        // BTreeMap iteration makes this stable across equivalent APT output.
+        let encoded = serde_json::to_vec(&(
+            repository.map(Repository::uri),
+            platform.suite,
+            version,
+            &libraries,
+        ))
+        .map_err(|_| interrupted())?;
+        let hash = ring::digest::digest(&ring::digest::SHA256, &encoded);
+        let digest = data_encoding::HEXLOWER.encode(hash.as_ref());
+        if confirmed != Some(digest.as_str()) {
+            return Ok(json!({
+                "status": "needs_confirmation", "version": version,
+                "packages": libraries, "digest": digest,
+            }));
+        }
+    }
+    let preferences = if libraries.is_empty() {
+        None
+    } else {
+        let active = active.as_ref().ok_or_else(interrupted)?;
+        let approved = approved_libraries(active, &libraries)?;
+        Some(active.repository.preferences(&approved))
+    };
     plan.cache_rollback(ops, &before, deadline).await?;
     let configured = configured_default(ops.fs)?;
     let preserve = if configured
@@ -828,20 +804,51 @@ async fn install(
             .snapshot()
             .and_then(Snapshot::install_plan)
             .ok_or_else(interrupted)?;
-        package_run(
-            ops,
-            &install_args(&plan.requests),
-            deadline,
-            "Install PHP-FPM",
-        )
-        .await?;
+        if let Some(preferences) = preferences {
+            txn.write_preferences(&preferences)?;
+            let (candidate, vendor) = offer.candidate().ok_or_else(interrupted)?;
+            let current =
+                plan_install(ops, before, version, candidate, vendor, None, deadline).await?;
+            if current.changes != plan.changes {
+                return Err(conflict(
+                    "The APT plan changed. Start the PHP install again to review it.",
+                ));
+            }
+        }
+        let package_host = PhpHost {
+            package_unit: txn.snapshot().and_then(Snapshot::package_unit),
+            ..*ops
+        };
+        let mut args = install_args(&plan.requests);
+        args.insert(0, "--no-allow-downgrades");
+        package_run(&package_host, &args, deadline, "Install PHP-FPM").await?;
         plan.verify(ops, before, deadline).await?;
         if let Some(current) = preserve {
             txn.write_default(&current)?;
         }
-        prepare_fpm(ops, &txn, version, deadline).await
+        prepare_fpm(ops, &txn, version, deadline).await?;
+        verify_nginx(ops, deadline).await
     })
-    .await
+    .await?;
+    Ok(json!({"applied": true}))
+}
+
+async fn verify_nginx(host: &PhpHost<'_>, deadline: Instant) -> Result<(), ResponseError> {
+    run_checked(
+        host,
+        Command::new("/usr/sbin/nginx", Duration::from_secs(10)).args(["-t"]),
+        deadline,
+        "Validate nginx (nginx -t)",
+    )
+    .await?;
+    run_checked(
+        host,
+        crate::site::nginx_command("is-active"),
+        deadline,
+        "Verify nginx is active",
+    )
+    .await?;
+    Ok(())
 }
 
 async fn remove(
@@ -935,6 +942,15 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn changes_library_pins(&self) -> bool {
+        self.install_plan()
+            .is_some_and(|(_, plan)| !plan.system_libraries.is_empty())
+    }
+
+    pub(crate) fn package_unit(&self) -> Option<&'static str> {
+        self.changes_library_pins().then_some(LIBRARY_INSTALL_UNIT)
+    }
+
     fn remove_plan(&self) -> Option<(&PackageState, &packages::RemovePlan)> {
         match &self.packages {
             Some((state, PackageChange::Remove(plan))) => Some((state, plan)),
@@ -949,6 +965,10 @@ impl Snapshot {
     ) -> Result<(), ResponseError> {
         if let Some((before, plan)) = &self.packages {
             // A killed APT/systemctl client can leave a systemd job in flight.
+            if let Some(unit) = host.package_unit {
+                packages::settle_package_writer(host, unit, deadline).await?;
+                packages::repair_package_database(host, unit, deadline).await?;
+            }
             UnitState::wait_until_settled(host, &self.version, deadline).await?;
             plan.rollback(host, before, deadline).await?;
         }
@@ -970,8 +990,14 @@ impl Snapshot {
         host: &PhpHost<'_>,
         deadline: Instant,
     ) -> Result<(), ResponseError> {
-        if let Some((before, _)) = &self.packages {
-            before.verify_restored(host, deadline).await?;
+        match &self.packages {
+            Some((before, PackageChange::Install(plan))) => {
+                plan.verify_rollback(host, before, deadline).await?
+            }
+            Some((before, PackageChange::Remove(_))) => {
+                before.verify_restored(host, deadline).await?
+            }
+            None => (),
         }
         if UnitState::read(host, &self.version, deadline).await? != self.unit
             || php_binary_exists(host.fs, &self.version)? != self.fpm_installed
@@ -1389,7 +1415,12 @@ fn package_mutation(
     args: &[&str],
     remaining: Duration,
 ) -> Command {
-    let command = apt_command(program, args.iter().copied(), remaining).wait_for_exit_on_failure();
+    let mut command =
+        apt_command(program, args.iter().copied(), remaining).wait_for_exit_on_failure();
+    if host.package_unit == Some(LIBRARY_INSTALL_UNIT) {
+        // Ubuntu's APT hook can restart processes using old libraries.
+        command.args.insert(4, "NEEDRESTART_MODE=l".into());
+    }
     match host.package_unit {
         Some(unit) => command.wrap(
             "/usr/bin/systemd-run",
@@ -1441,7 +1472,11 @@ async fn run_command(ops: &PhpHost<'_>, mut command: Command, deadline: Instant)
     ops.runner.run(&command).await.ok()
 }
 
-fn read_file(fs: &FsRoot, path: &str, limit: u64) -> Result<Option<Vec<u8>>, ResponseError> {
+pub(crate) fn read_file(
+    fs: &FsRoot,
+    path: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, ResponseError> {
     match fs.open_trusted_file(Path::new(path), 0o022) {
         Ok(file) => {
             let mut contents = Vec::new();

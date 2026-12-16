@@ -5,7 +5,7 @@ use lpanel_proto::{ErrorCode, ResponseError};
 use super::*;
 use crate::{
     account::config_error,
-    php_versions::{DEFAULT_PATH, PhpHost, Snapshot},
+    php_versions::{DEFAULT_PATH, PREFERENCES_PATH, PhpHost, Snapshot},
     site::agent_owner,
     templates::pool_directory,
 };
@@ -41,6 +41,29 @@ impl Transaction<'_> {
             return Err(ResponseError::new(
                 ErrorCode::CommandFailed,
                 "Verify the saved PHP default failed.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_preferences(&self, contents: &str) -> Result<(), ResponseError> {
+        check_deadline(self.deadline).map_err(config_error)?;
+        let path = Path::new(PREFERENCES_PATH);
+        let backup = self.backup(path)?;
+        self.fs
+            .write_backed_up(backup, contents.as_bytes(), 0o644, agent_owner())
+            .map_err(|error| {
+                config_error(file_error(
+                    path,
+                    "write approved PHP repository pins",
+                    error,
+                ))
+            })?;
+        let saved = crate::php_versions::read_file(self.fs, PREFERENCES_PATH, 32768)?;
+        if saved.as_deref() != Some(contents.as_bytes()) {
+            return Err(ResponseError::new(
+                ErrorCode::CommandFailed,
+                "Verify the approved PHP repository pins failed.",
             ));
         }
         Ok(())
@@ -110,12 +133,24 @@ where
         Err(error) => error,
     };
 
+    let library_changes = journal
+        .php_host
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.changes_library_pins());
     let mut delay = Duration::from_millis(100);
     for attempt in 0..3 {
         let mut report = RecoveryReport::default();
         match recover(host.fs, host.runner, &path, &journal, &mut report).await {
             Ok(()) => {
-                return Err(if matches!(cause.code, ErrorCode::Internal) {
+                return Err(if library_changes {
+                    ResponseError::new(
+                        ErrorCode::CommandFailed,
+                        format!(
+                            "{} The PHP installation and pin changes were rolled back. Any system libraries already upgraded or installed were kept. LUDOM PANEL did not restart nginx.",
+                            cause.message
+                        ),
+                    )
+                } else if matches!(cause.code, ErrorCode::Internal) {
                     ResponseError::new(
                         ErrorCode::CommandFailed,
                         format!(
@@ -130,7 +165,18 @@ where
             Err(error) if attempt == 2 => {
                 health.record(report).await;
                 health.0.retry.notify_one();
-                return Err(config_error(error));
+                let failure = config_error(error);
+                return Err(if library_changes {
+                    ResponseError::new(
+                        ErrorCode::CommandFailed,
+                        format!(
+                            "{} PHP rollback is pending. Applied system library changes may remain. {}",
+                            cause.message, failure.message
+                        ),
+                    )
+                } else {
+                    failure
+                });
             }
             Err(_) => {
                 sleep(delay).await;
@@ -225,7 +271,10 @@ pub(super) async fn recover(
     let host = PhpHost {
         fs,
         runner,
-        package_unit: None,
+        package_unit: journal
+            .php_host
+            .as_ref()
+            .and_then(|snapshot| snapshot.package_unit()),
     };
     let result = recover_snapshot(&host, path, journal).await;
     if let Err(error) = result {
@@ -322,6 +371,9 @@ fn verify_files(fs: &FsRoot, journal: &Journal, snapshot: &Snapshot) -> Result<(
 
 fn fixed_paths(snapshot: &Snapshot) -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::from(DEFAULT_PATH)];
+    if snapshot.changes_library_pins() {
+        paths.push(PathBuf::from(PREFERENCES_PATH));
+    }
     if snapshot.touches_fpm {
         let fpm = pool_directory(snapshot.version());
         paths.extend([

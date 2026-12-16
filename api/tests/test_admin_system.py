@@ -1485,6 +1485,104 @@ def test_php_manager_uses_audited_jobs_and_reports_available_versions(
         assert all(row.user_id == 1 for row in audit_rows)
 
 
+def test_php_library_confirmation_requires_admin_host_role_and_csrf_and_audits_plan(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    app = create_app(settings)
+    path = "tools/php-versions"
+    package = {
+        "name": "libpcre2-8-0",
+        "architecture": "amd64",
+        "current_version": "10.46",
+        "new_version": "10.49",
+    }
+    initial = {
+        "status": "needs_confirmation",
+        "version": "8.4",
+        "packages": [package],
+        "digest": "a" * 64,
+    }
+    revised = {
+        **initial,
+        "digest": "b" * 64,
+        "packages": [package | {"new_version": "10.49-2"}],
+    }
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=f"https://{settings.admin_domain}/api/admin/",
+            ) as api,
+        ):
+            confirm = {
+                "action": "install",
+                "version": "8.4",
+                "confirmation_digest": initial["digest"],
+            }
+            body = {"change": confirm}
+            assert (await api.post(path, json=body)).status_code == 401
+            api.cookies.set(SESSION_COOKIE, "client-session")
+            assert (await api.post(path, json=body)).status_code == 401
+            api.cookies.update(ADMIN_COOKIES)
+            assert (await api.post(path, json=body)).status_code == 403
+            assert (
+                await api.post(
+                    path,
+                    json=body,
+                    headers=ADMIN_HEADERS | {"Host": settings.panel_domain},
+                )
+            ).status_code == 403
+            assert (
+                await api.post(path, json=body, headers=ADMIN_HEADERS)
+            ).status_code == 409
+            assert fake_agent.calls == []
+
+            for change, response in (
+                ({"action": "install", "version": "8.4"}, initial),
+                (confirm, revised),
+                (
+                    confirm | {"confirmation_digest": revised["digest"]},
+                    {"applied": True},
+                ),
+            ):
+                accepted = await api.post(
+                    path, json={"change": change}, headers=ADMIN_HEADERS
+                )
+                assert accepted.status_code == 202
+                job = job_service.claim_next_job(app.state.db)
+                assert job is not None and str(job.id) == accepted.json()["job_id"]
+                fake_agent.queue_result(response)
+                outcome = await php_versions.run_job(
+                    app.state.agent, app.state.db, db_path(settings.db_url), job
+                )
+                assert fake_agent.calls[-1]["params"] == {
+                    key: value for key, value in change.items() if key != "action"
+                }
+                job_service.finish_job(app.state.db, job.id, outcome)
+                result = (await api.get(f"jobs/{job.id}")).json()
+                assert result["status"] == "ok"
+                assert result["result"] == response
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        confirmations = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "php.confirm_library_upgrades")
+            .order_by(AuditLog.id)
+        ).all()
+        assert [row.user_id for row in confirmations] == [1, 1]
+        assert [row.details for row in confirmations] == [
+            {
+                "version": plan["version"],
+                "digest": plan["digest"],
+                "packages": plan["packages"],
+            }
+            for plan in (initial, revised)
+        ]
+
+
 @pytest.mark.parametrize("version", ["8.3", "8.4", "8.5"])
 def test_php_removal_rejects_saved_and_pending_site_references_and_preserves_agent_error(
     settings: Settings, fake_agent: FakeAgent, version: str

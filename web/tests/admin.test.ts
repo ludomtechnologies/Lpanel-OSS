@@ -1269,3 +1269,54 @@ test('the admin site editor can clear parked domains and retain aliases', async 
   expect(root.content).toContain('alias.test')
   expect(fetchMock.mock.calls.filter(([request]) => (request as Request).method === 'PATCH')).toHaveLength(1)
 })
+
+test('PHP install asks about system libraries, supports cancel, and re-asks when the plan changes', async () => {
+  const catalog = { ...phpCatalog, third_party_name: 'packages.sury.org' }
+  const packageChange = { name: 'libpcre2-8-0', architecture: 'amd64', current_version: '10.46', new_version: '10.49' }
+  const proposals = [
+    { status: 'needs_confirmation', version: '8.3', digest: 'a'.repeat(64), packages: [packageChange] },
+    { status: 'needs_confirmation', version: '8.3', digest: 'b'.repeat(64), packages: [packageChange] },
+    {
+      status: 'needs_confirmation', version: '8.3', digest: 'c'.repeat(64),
+      packages: [{ ...packageChange, new_version: '10.49-2' }],
+    },
+    { applied: true },
+  ]
+  const submits: { body: unknown; csrf: string | null }[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'admin-token' })
+    if (path === '/api/admin/tools/php-versions') {
+      if (request.method === 'GET') return Response.json(catalog)
+      submits.push({ body: await request.json(), csrf: request.headers.get('X-CSRF-Token') })
+      return Response.json({ job_id: String(submits.length) }, { status: 202 })
+    }
+    const id = Number(path.split('/').at(-1))
+    return Response.json({ id, kind: 'php.manage', status: 'ok', result: proposals[id - 1] })
+  })
+  const root = await mountAdminTerminal(PhpVersions, '/settings/php')
+  const clickInstall = () => root.findAll('button').find(({ props }) => props['aria-label'] === 'Install PHP 8.3')!.click()
+  const confirmation = () => root.findAll('dialog').find(({ props }) => props['aria-label'] === 'Install PHP 8.3')
+  await vi.waitFor(() => expect(root.content).toContain('Active PHP repository · packages.sury.org'))
+  clickInstall()
+  await vi.waitFor(() => expect(confirmation()?.content).toContain('libpcre2-8-0 10.46 → 10.49'))
+  expect(confirmation()?.content).toContain('Other programs such as nginx use them.')
+  confirmation()!.button('Cancel').click()
+  await vi.waitFor(() => expect(confirmation()).toBeUndefined())
+  expect(submits).toHaveLength(1)
+
+  clickInstall()
+  await vi.waitFor(() => expect(confirmation()).toBeDefined())
+  confirmation()!.button('Upgrade and install').click()
+  await vi.waitFor(() => expect(confirmation()?.content).toContain('libpcre2-8-0 10.46 → 10.49-2'))
+  confirmation()!.button('Upgrade and install').click()
+  const install = { action: 'install', version: '8.3' }
+  await vi.waitFor(() => expect(submits).toEqual([
+    { body: { change: install }, csrf: 'admin-token' },
+    { body: { change: install }, csrf: 'admin-token' },
+    { body: { change: { ...install, confirmation_digest: proposals[1].digest } }, csrf: 'admin-token' },
+    { body: { change: { ...install, confirmation_digest: proposals[2].digest } }, csrf: 'admin-token' },
+  ]))
+  await vi.waitFor(() => expect(root.content).toContain('Completed successfully'))
+})

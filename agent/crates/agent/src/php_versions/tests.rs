@@ -9,12 +9,14 @@ use std::{
 
 use tempfile::TempDir;
 
+use super::repository::{LEGACY_PREFERENCES, ONDREJ_PPA, SURY_KEY};
 use super::*;
 use crate::{
     command::{CommandRunner, MAX_CAPTURE_BYTES, test_support::FakeRunner},
     config_txn::RecoveryHealth,
     fs_root::{COMMIT_GUARD_EXTENSION, JOURNAL_DIR, TransactionWrite},
 };
+use std::collections::BTreeSet;
 
 const POLICY: &str = "Package files:\n 500 http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages\n     release o=Ubuntu,a=resolute-security,n=resolute,c=main,b=amd64\n 500 https://example.net/ubuntu resolute/main amd64 Packages\n     release o=Example,a=resolute,n=resolute,c=main,b=amd64\n";
 const NAMES: &str = "php8.5-fpm - PHP FPM\nphp8.4-fpm - PHP FPM\nphp8.1-fpm - PHP FPM\n";
@@ -87,7 +89,7 @@ fn policy_with_pins(count: usize) -> String {
 
 fn expected_preferences(origin: &str) -> String {
     format!(
-        "Package: php[0-9]* php-common php-*-common\nPin: release o={origin}\nPin-Priority: 501\n\nPackage: *\nPin: release o={origin}\nPin-Priority: -1\n"
+        "Package: php[0-9]* php-common php-*-common\nPin: release o={origin}\nPin-Priority: 501\n\nPackage: *:any\nPin: release o={origin}\nPin-Priority: -1\n"
     )
 }
 
@@ -130,6 +132,7 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         output(0, "php-common\tall\t2:99ubuntu1\tii \n"),
         output(0, "php-common\n"),
         output(0, &ppa_simulation()),
+        output(1, ""), // dpkg --compare-versions: not a downgrade
         output(0, &ppa_revisions()),
     ]));
     let (dir, ops) = setup(runner.clone());
@@ -140,13 +143,17 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         before,
         json!({
             "os": "Ubuntu (resolute)", "default_version": "8.5", "third_party_enabled": false,
-            "third_party_name": "Ondřej Surý’s PHP PPA", "third_party_needs_update": false,
+            "third_party_name": null, "third_party_needs_update": false,
             "versions": [{"version": "8.5", "installed": true, "distribution": true, "third_party": false, "unavailable_reason": null}],
         })
     );
     let platform = distribution(&ops.fs).unwrap();
-    write(dir.path(), SOURCE_PATH, &platform.source());
-    write(dir.path(), PREFERENCES_PATH, &platform.preferences());
+    write(dir.path(), SOURCE_PATH, &Repository::Ppa.source(&platform));
+    write(
+        dir.path(),
+        PREFERENCES_PATH,
+        &Repository::Ppa.preferences(&BTreeSet::new()),
+    );
     let after = list(&ops, &Map::new(), deadline()).await.unwrap();
     assert!(runner.calls()[3].test_stdout_limit() >= policy.len());
     assert_eq!(after["third_party_enabled"], true);
@@ -191,8 +198,12 @@ async fn empty_resolute_ppa_does_not_offer_stale_ubuntu_sury_packages() {
     let (dir, ops) = setup(runner);
     fpm(dir.path(), "8.5");
     let platform = distribution(&ops.fs).unwrap();
-    write(dir.path(), SOURCE_PATH, &platform.source());
-    write(dir.path(), PREFERENCES_PATH, &platform.preferences());
+    write(dir.path(), SOURCE_PATH, &Repository::Ppa.source(&platform));
+    write(
+        dir.path(),
+        PREFERENCES_PATH,
+        &Repository::Ppa.preferences(&BTreeSet::new()),
+    );
 
     let catalog = list(&ops, &Map::new(), deadline()).await.unwrap();
     assert_eq!(catalog["third_party_enabled"], true);
@@ -237,14 +248,28 @@ async fn package_commands_accept_large_madison_and_update_output() {
     }
 }
 
+fn probe_offers(offers: &str) -> Vec<io::Result<Output>> {
+    vec![
+        output(0, ""),
+        output(0, "amd64\n"),
+        output(0, NAMES),
+        output(0, offers),
+    ]
+}
+
+fn empty_ppa() -> Vec<io::Result<Output>> {
+    vec![output(0, ""), output(0, "amd64\n"), output(0, "")]
+}
+
 #[tokio::test]
 async fn opt_in_rolls_back_on_index_validation_failure_and_can_be_retried() {
-    let runner = Arc::new(FakeRunner::new([
-        output(0, POLICY),
-        output(100, ""),
-        output(0, POLICY),
-        output(0, ""),
-    ]));
+    let runner = Arc::new(FakeRunner::new(
+        probe_offers(OFFERS)
+            .into_iter()
+            .chain([output(0, POLICY), output(100, "")])
+            .chain(probe_offers(OFFERS))
+            .chain([output(0, POLICY), output(0, "")]),
+    ));
     let (dir, ops) = setup(runner.clone());
     let source = dir.path().join(SOURCE_PATH.trim_start_matches('/'));
     let preferences = dir.path().join(PREFERENCES_PATH.trim_start_matches('/'));
@@ -262,24 +287,30 @@ async fn opt_in_rolls_back_on_index_validation_failure_and_can_be_retried() {
         expected_preferences("LP-PPA-ondrej-php")
     );
     let calls = runner.calls();
-    assert_eq!(calls.len(), 4);
-    assert_eq!(calls[0].args.last().unwrap(), "policy");
-    assert!(calls[1].args.iter().any(|arg| arg == "--error-on=any"));
-    assert_eq!(calls[1].args.last().unwrap(), "update");
+    assert_eq!(calls.len(), 12);
     assert!(
-        calls[1]
+        calls[0]
+            .args
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("Dir::State::lists="))
+    );
+    assert_eq!(calls[4].args.last().unwrap(), "policy");
+    assert!(calls[5].args.iter().any(|arg| arg == "--error-on=any"));
+    assert_eq!(calls[5].args.last().unwrap(), "update");
+    assert!(
+        calls[5]
             .args
             .iter()
             .any(|arg| arg == format!("Dir::Etc::sourcelist={SOURCE_PATH}").as_str())
     );
     assert!(
-        calls[1]
+        calls[5]
             .args
             .iter()
             .any(|arg| arg == "Dir::Etc::sourceparts=-")
     );
     assert!(
-        calls[1]
+        calls[5]
             .args
             .iter()
             .any(|arg| arg == "APT::Get::List-Cleanup=false")
@@ -338,16 +369,19 @@ async fn opt_in_checks_existing_sources_for_signed_by_conflicts() {
 }
 
 #[tokio::test]
-async fn startup_migrates_legacy_ubuntu_files_and_rolls_back_when_the_refresh_fails() {
-    let runner = Arc::new(FakeRunner::new([
-        output(0, POLICY),
-        output(100, ""),
-        output(0, POLICY),
-        output(0, ""),
-    ]));
-    let (dir, ops) = setup(runner.clone());
+async fn startup_keeps_sury_when_ppa_is_empty_and_switches_after_ppa_publishes() {
+    let runner = Arc::new(FakeRunner::new(
+        empty_ppa()
+            .into_iter()
+            .chain([output(0, POLICY), output(0, "")])
+            .chain(probe_offers(OFFERS))
+            .chain([output(0, POLICY), output(100, "")])
+            .chain(probe_offers(OFFERS))
+            .chain([output(0, POLICY), output(0, "")]),
+    ));
+    let (dir, ops) = setup(runner);
     let platform = distribution(&ops.fs).unwrap();
-    let legacy = platform.source_with_key(SURY_REPOSITORY, SURY_KEY);
+    let legacy = Repository::Sury.source(&platform);
     write(dir.path(), SOURCE_PATH, &legacy);
     write(
         dir.path(),
@@ -355,28 +389,63 @@ async fn startup_migrates_legacy_ubuntu_files_and_rolls_back_when_the_refresh_fa
         std::str::from_utf8(LEGACY_PREFERENCES).unwrap(),
     );
 
+    for _ in 0..2 {
+        migrate_repository(&ops).await;
+        let active = platform.managed_source(&ops.fs).unwrap().unwrap();
+        assert_eq!(active.repository, Repository::Sury);
+        assert!(!active.legacy);
+        assert_eq!(
+            read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap(),
+            legacy.as_bytes()
+        );
+        assert_eq!(
+            read_file(&ops.fs, PREFERENCES_PATH, 8192).unwrap().unwrap(),
+            expected_preferences("deb.sury.org").as_bytes()
+        );
+        assert!(ops.fs.journals().unwrap().is_empty());
+    }
+    write(
+        dir.path(),
+        PREFERENCES_PATH,
+        &expected_preferences("deb.sury.org").replace("Package: *:any\n", "Package: *\n"),
+    );
+    assert!(platform.managed_source(&ops.fs).unwrap().unwrap().legacy);
     migrate_repository(&ops).await;
     assert_eq!(
-        read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap(),
-        legacy.as_bytes()
-    );
-    assert_eq!(
-        read_file(&ops.fs, PREFERENCES_PATH, 8192).unwrap().unwrap(),
-        LEGACY_PREFERENCES
+        platform
+            .managed_source(&ops.fs)
+            .unwrap()
+            .unwrap()
+            .repository,
+        Repository::Ppa
     );
     assert!(ops.fs.journals().unwrap().is_empty());
+}
 
-    migrate_repository(&ops).await;
-    assert!(matches!(
-        platform.source_state(&ops.fs).unwrap(),
-        RepositoryState::Current
+#[tokio::test]
+async fn enabling_php_source_falls_back_when_ppa_has_no_php_for_native_architecture() {
+    let foreign = OFFERS.replace("amd64 Packages", "arm64 Packages");
+    let runner = Arc::new(FakeRunner::new(
+        probe_offers(&foreign)
+            .into_iter()
+            .chain([output(0, POLICY), output(0, "")]),
     ));
-    let source = read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap();
-    assert_eq!(source, platform.source().as_bytes());
-    assert!(!String::from_utf8_lossy(&source).contains(SURY_REPOSITORY));
-    assert!(ops.fs.journals().unwrap().is_empty());
-    migrate_repository(&ops).await;
-    assert_eq!(runner.calls().len(), 4);
+    let (_dir, ops) = setup(runner);
+    assert_eq!(
+        manage(&ops, Action::EnableSource, &EMPTY_PARAMS, deadline())
+            .await
+            .unwrap(),
+        json!({"applied": true})
+    );
+    let platform = distribution(&ops.fs).unwrap();
+    assert_eq!(
+        platform
+            .managed_source(&ops.fs)
+            .unwrap()
+            .unwrap()
+            .repository,
+        Repository::Sury
+    );
 }
 
 #[tokio::test]
@@ -393,6 +462,7 @@ async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
         output(0, "libpcre2-8-0\tamd64\t10.46-1\tii \n"),
         output(0, ""),
         output(100, FAILURE),
+        output(100, FAILURE),
         output(0, &unit_properties("inactive", "")),
         output(0, ""),
         output(0, DEBIAN_POLICY),
@@ -402,6 +472,7 @@ async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
         output(0, "libpcre2-8-0\tamd64\t10.46-1\tii \n"),
         output(0, ""),
         output(100, FAILURE),
+        output(100, FAILURE),
     ]));
     let (dir, ops) = setup(runner.clone());
     write(
@@ -410,12 +481,12 @@ async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
         "ID=debian\nVERSION_CODENAME=trixie\n",
     );
     let platform = distribution(&ops.fs).unwrap();
-    let source = platform.source();
+    let source = Repository::Sury.source(&platform);
     assert!(
         source.starts_with("Types: deb\nURIs: https://packages.sury.org/php/\nSuites: trixie\n")
     );
     assert!(source.contains(SURY_KEY.lines().nth(2).unwrap()));
-    let preferences = platform.preferences();
+    let preferences = Repository::Sury.preferences(&BTreeSet::new());
     assert_eq!(preferences, expected_preferences("deb.sury.org"));
     write(dir.path(), SOURCE_PATH, &source);
     write(dir.path(), PREFERENCES_PATH, &preferences);
@@ -448,6 +519,9 @@ async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
 const CANDIDATE: &str = "8.5.4-1ubuntu1";
 const DEPENDENCY: &str = "libheif-plugin-aomdec";
 const DEPENDENCY_VERSION: &str = "1.21.2-4ubuntu1";
+const LIBRARY: &str = "libpcre2-8-0";
+const NEW_LIBRARY: &str = "liblpanel-fixture1";
+const SURY_INDEX: &str = "https://packages.sury.org/php resolute/main amd64 Packages";
 const ARCHIVE: &str = "var/cache/apt/lpanel-php/php8.5-fpm_8.5.4-1ubuntu1_amd64.deb";
 const NEW_CANDIDATE: &str = "8.5.5-1ubuntu1";
 const DISTRO_INDEX: &str =
@@ -455,6 +529,10 @@ const DISTRO_INDEX: &str =
 
 #[derive(Default)]
 struct PackageScenario {
+    vendor_libraries: bool,
+    removes_dependency: bool,
+    downgrades_dependency: bool,
+    nginx_fails: bool,
     validation_fails: bool,
     reinstall_validation_fails: bool,
     partial_install: bool,
@@ -655,6 +733,31 @@ impl PackageRunner {
             if !matches!(host.packages.get(DEPENDENCY), Some((_, "ii "))) {
                 packages.push((DEPENDENCY, DEPENDENCY_VERSION));
             }
+            if self.scenario.vendor_libraries {
+                let preferences = args
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("Dir::Etc::preferencesparts="))
+                    .map_or_else(
+                        || self.root.join("etc/apt/preferences.d"),
+                        std::path::PathBuf::from,
+                    )
+                    .join("lpanel-php");
+                let pins = fs::read_to_string(preferences).unwrap();
+                let candidate = if self.scenario.downgrades_dependency {
+                    "10.45"
+                } else {
+                    "10.49"
+                };
+                if host.packages[LIBRARY].0 != candidate {
+                    if !pins.contains("libpcre2-8-0:any") && !pins.ends_with("501\n") {
+                        return output(
+                            100,
+                            "php8.5-fpm : Depends: libpcre2-8-0 (>= 10.47) but 10.46 is to be installed",
+                        );
+                    }
+                    packages.extend([(LIBRARY, candidate), (NEW_LIBRARY, "1.0")]);
+                }
+            }
             if simulate {
                 for (name, version) in packages {
                     let previous = match host.packages.get(name) {
@@ -671,6 +774,9 @@ impl PackageRunner {
                         ));
                     }
                     plan.push_str(&format!("Conf {name} ({version} Ubuntu [amd64])\n"));
+                }
+                if self.scenario.removes_dependency {
+                    plan.push_str("Remv libkeep [1.0]\n");
                 }
                 if self.scenario.upgrades_dependency {
                     plan.push_str("Inst libalready [1.0] (2.0 Ubuntu [amd64])\n");
@@ -750,7 +856,17 @@ impl CommandRunner for PackageRunner {
                 .map(|arg| arg.to_str().unwrap())
                 .collect();
             if command.program == "/usr/bin/systemctl" {
+                if args == ["is-active", "nginx.service"] {
+                    return output(0, "active\n");
+                }
+                if args == ["stop", "--", LIBRARY_INSTALL_UNIT] {
+                    return output(0, "");
+                }
                 return self.unit_command(&mut host, &args);
+            }
+            if command.program == "/usr/sbin/nginx" {
+                assert_eq!(args, ["-t"]);
+                return output(i32::from(self.scenario.nginx_fails), "");
             }
             if command.program == "/usr/sbin/php-fpm8.5" {
                 return output(
@@ -764,6 +880,16 @@ impl CommandRunner for PackageRunner {
                     "",
                 );
             }
+            if command.program == "/usr/bin/systemd-run" {
+                assert!(args.contains(&format!("--unit={LIBRARY_INSTALL_UNIT}").as_str()));
+                assert!(args.contains(&"NEEDRESTART_MODE=l"));
+                assert!(
+                    args.iter()
+                        .any(|arg| arg.contains("/usr/bin/true:/usr/bin/systemctl"))
+                );
+                let program = args.iter().position(|arg| *arg == APT_GET).unwrap();
+                return self.apt(&mut host, &args[program + 1..]);
+            }
             assert_eq!(command.program, "/usr/bin/env");
             match args[4] {
                 APT_GET => self.apt(&mut host, &args),
@@ -776,6 +902,32 @@ impl CommandRunner for PackageRunner {
                         CANDIDATE
                     };
                     let requests = &args[6..];
+                    if self.scenario.vendor_libraries {
+                        if !requests[0].contains(':') {
+                            return output(0, &format!("php8.5-fpm | {revision} | {SURY_INDEX}\n"));
+                        }
+                        let offers = requests
+                            .iter()
+                            .map(|request| {
+                                let (name, _) = request.split_once(':').unwrap();
+                                let (version, index) = match name {
+                                    LIBRARY => (
+                                        if self.scenario.downgrades_dependency {
+                                            "10.45"
+                                        } else {
+                                            "10.49"
+                                        },
+                                        SURY_INDEX,
+                                    ),
+                                    NEW_LIBRARY => ("1.0", SURY_INDEX),
+                                    DEPENDENCY => (DEPENDENCY_VERSION, DISTRO_INDEX),
+                                    _ => (revision, SURY_INDEX),
+                                };
+                                format!("{name} | {version} | {index}\n")
+                            })
+                            .collect::<String>();
+                        return output(0, &offers);
+                    }
                     if requests[0].contains(':') {
                         let mut offers = String::new();
                         for request in requests {
@@ -795,6 +947,12 @@ impl CommandRunner for PackageRunner {
                         output(0, &OFFERS.replace(CANDIDATE, revision))
                     }
                 }
+                "/usr/bin/dpkg" if args.contains(&"--compare-versions") => output(
+                    i32::from(
+                        !(self.scenario.downgrades_dependency && args[5..].contains(&"10.45")),
+                    ),
+                    "",
+                ),
                 "/usr/bin/dpkg" => {
                     let changed = host
                         .packages
@@ -881,8 +1039,12 @@ async fn packages_install_and_remove_with_distro_preference_and_preserve_the_act
         host.units.insert("8.6".into(), ("inactive", "enabled"));
     }
     let platform = distribution(&ops.fs).unwrap();
-    write(root.path(), SOURCE_PATH, &platform.source());
-    write(root.path(), PREFERENCES_PATH, &platform.preferences());
+    write(root.path(), SOURCE_PATH, &Repository::Ppa.source(&platform));
+    write(
+        root.path(),
+        PREFERENCES_PATH,
+        &Repository::Ppa.preferences(&BTreeSet::new()),
+    );
     manage(&ops, Action::Install, &params("8.5"), deadline())
         .await
         .unwrap();
@@ -1571,4 +1733,156 @@ async fn failed_commit_restores_remove_and_set_default() {
         assert_eq!(configured_default(&ops.fs).unwrap().as_deref(), Some("8.4"));
         assert!(ops.fs.journals().unwrap().is_empty());
     }
+}
+
+fn sury_install_fixture(scenario: PackageScenario) -> (TempDir, Operations, Arc<PackageRunner>) {
+    let (root, ops, runner) = package_setup(PackageScenario {
+        vendor_libraries: true,
+        ..scenario
+    });
+    let platform = distribution(&ops.fs).unwrap();
+    write(
+        root.path(),
+        SOURCE_PATH,
+        &Repository::Sury.source(&platform),
+    );
+    write(
+        root.path(),
+        PREFERENCES_PATH,
+        &Repository::Sury.preferences(&BTreeSet::new()),
+    );
+    runner.host.lock().unwrap().installed(LIBRARY, "10.46");
+    (root, ops, runner)
+}
+
+#[tokio::test]
+async fn proposes_exact_library_changes_reasks_and_applies_only_a_matching_digest() {
+    let (_root, ops, runner) = sury_install_fixture(PackageScenario::default());
+    let catalog = list(&ops, &Map::new(), deadline()).await.unwrap();
+    assert_eq!(catalog["third_party_name"], "packages.sury.org");
+    assert_eq!(catalog["versions"][1]["unavailable_reason"], Value::Null);
+    let mut request = params("8.5");
+    let proposal = manage(&ops, Action::Install, &request, deadline())
+        .await
+        .unwrap();
+    assert_eq!(proposal["status"], "needs_confirmation");
+    assert_eq!(
+        proposal["packages"],
+        json!([
+            {"name": NEW_LIBRARY, "architecture": "amd64", "current_version": null, "new_version": "1.0"},
+            {"name": LIBRARY, "architecture": "amd64", "current_version": "10.46", "new_version": "10.49"},
+        ])
+    );
+    assert_eq!(proposal["digest"].as_str().unwrap().len(), 64);
+    assert_eq!(runner.host.lock().unwrap().packages[LIBRARY].0, "10.46");
+    assert!(ops.fs.journals().unwrap().is_empty());
+
+    runner.host.lock().unwrap().installed(LIBRARY, "10.46-1");
+    request.insert("confirmation_digest".to_owned(), proposal["digest"].clone());
+    let revised = manage(&ops, Action::Install, &request, deadline())
+        .await
+        .unwrap();
+    assert_eq!(revised["status"], "needs_confirmation");
+    assert_ne!(proposal["digest"], revised["digest"]);
+    assert_eq!(revised["packages"][1]["current_version"], "10.46-1");
+    assert_eq!(runner.host.lock().unwrap().packages[LIBRARY].0, "10.46-1");
+    let platform = distribution(&ops.fs).unwrap();
+    assert!(
+        platform
+            .managed_source(&ops.fs)
+            .unwrap()
+            .unwrap()
+            .approved
+            .is_empty()
+    );
+
+    request.insert("confirmation_digest".to_owned(), revised["digest"].clone());
+    assert_eq!(
+        manage(&ops, Action::Install, &request, deadline())
+            .await
+            .unwrap(),
+        json!({"applied": true})
+    );
+    let active = platform.managed_source(&ops.fs).unwrap().unwrap();
+    assert_eq!(
+        active.approved,
+        BTreeSet::from([LIBRARY.to_owned(), NEW_LIBRARY.to_owned()])
+    );
+    let pins = fs::read_to_string(ops.fs.system_path(PREFERENCES_PATH)).unwrap();
+    assert!(
+        pins.contains("Explanation: System libraries approved by a LUDOM PANEL administrator\n")
+    );
+    assert!(pins.ends_with("Package: *:any\nPin: release o=deb.sury.org\nPin-Priority: -1\n"));
+    assert_eq!(runner.host.lock().unwrap().packages[LIBRARY].0, "10.49");
+    assert!(ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn php_install_refuses_removals_and_downgrades_without_pin_changes() {
+    for (scenario, reason) in [
+        (
+            PackageScenario {
+                removes_dependency: true,
+                ..Default::default()
+            },
+            "APT would remove libkeep",
+        ),
+        (
+            PackageScenario {
+                downgrades_dependency: true,
+                ..Default::default()
+            },
+            "APT would downgrade libpcre2-8-0:amd64 from 10.46 to 10.45",
+        ),
+    ] {
+        let (_root, ops, runner) = sury_install_fixture(scenario);
+        let error = manage(&ops, Action::Install, &params("8.5"), deadline())
+            .await
+            .unwrap_err();
+        assert!(error.message.starts_with(reason), "{}", error.message);
+        assert_eq!(runner.host.lock().unwrap().packages[LIBRARY].0, "10.46");
+        assert!(ops.fs.journals().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn nginx_validation_failure_rolls_back_php_and_the_pins_and_keeps_libraries() {
+    let (_root, ops, runner) = sury_install_fixture(PackageScenario {
+        nginx_fails: true,
+        ..Default::default()
+    });
+    let mut request = params("8.5");
+    let proposal = manage(&ops, Action::Install, &request, deadline())
+        .await
+        .unwrap();
+    request.insert("confirmation_digest".to_owned(), proposal["digest"].clone());
+    let error = manage(&ops, Action::Install, &request, deadline())
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("Validate nginx (nginx -t) failed"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("were kept"), "{}", error.message);
+    assert_eq!(installed(&ops.fs).unwrap(), ["8.4"]);
+    assert!(ops.fs.journals().unwrap().is_empty());
+    let host = runner.host.lock().unwrap();
+    assert_eq!(host.packages[LIBRARY].0, "10.49");
+    assert_eq!(host.packages[NEW_LIBRARY].0, "1.0");
+    assert!(
+        !host
+            .calls
+            .iter()
+            .any(|call| call.args.contains(&"nginx.service".into()))
+    );
+    let platform = distribution(&ops.fs).unwrap();
+    assert!(
+        platform
+            .managed_source(&ops.fs)
+            .unwrap()
+            .unwrap()
+            .approved
+            .is_empty()
+    );
 }

@@ -2,14 +2,22 @@ import asyncio
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+)
 from sqlalchemy import Engine, or_, select
 from sqlalchemy.orm import Session
 
-from lpanel.agent import AgentClient, AgentConflictError, AgentError
+from lpanel.agent import AgentClient, AgentConflictError, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
 from lpanel.models import Job, Site
 from lpanel.services import hosted_config, jobs, system
+from lpanel.services.audit import audit
 
 MANAGE = "php.manage"
 _PACKAGE_TIMEOUT = 610.0
@@ -48,17 +56,29 @@ class PhpRepositoryChange(BaseModel):
     action: Literal["enable_source"]
 
 
+ConfirmationDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class PhpInstallChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["install"]
+    version: PhpVersion
+    confirmation_digest: ConfirmationDigest | None = None
+
+
 class PhpVersionChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["install", "remove", "set_default"]
+    action: Literal["remove", "set_default"]
     version: PhpVersion
 
 
+PhpChange = PhpRepositoryChange | PhpInstallChange | PhpVersionChange
+
+
 class PhpChangeRequest(BaseModel):
-    change: Annotated[
-        PhpRepositoryChange | PhpVersionChange, Field(discriminator="action")
-    ]
+    change: Annotated[PhpChange, Field(discriminator="action")]
 
 
 class PhpChangeAccepted(BaseModel):
@@ -67,6 +87,23 @@ class PhpChangeAccepted(BaseModel):
 
 class Applied(BaseModel):
     applied: Literal[True]
+
+
+class LibraryChange(BaseModel):
+    name: str
+    architecture: str
+    current_version: str | None
+    new_version: str
+
+
+class NeedsConfirmation(BaseModel):
+    status: Literal["needs_confirmation"]
+    version: PhpVersion
+    packages: Annotated[list[LibraryChange], Field(max_length=128)]
+    digest: ConfirmationDigest
+
+
+_INSTALL_RESULT = TypeAdapter(Applied | NeedsConfirmation)
 
 
 async def site_versions(agent: AgentClient) -> SitePhpVersions:
@@ -87,22 +124,81 @@ def pending_job(db: Session) -> Job | None:
 
 def enqueue(
     db: Session,
-    change: PhpRepositoryChange | PhpVersionChange,
+    change: PhpChange,
     actor: int,
     ip: str,
 ) -> str:
     with write_transaction(db):
         pending = pending_job(db)
-        params = change.model_dump()
+        params = change.model_dump(exclude_none=True)
         if pending is not None:
             if pending.params == params:
                 return str(pending.id)
             raise AgentConflictError("A PHP version change is already pending.")
-        return str(
-            jobs.enqueue(
-                db, MANAGE, params, user_id=actor, ip=ip, audit_details=params
-            ).id
+        confirmation = None
+        if (
+            isinstance(change, PhpInstallChange)
+            and change.confirmation_digest is not None
+        ):
+            confirmation = _recorded_confirmation(
+                db, change.version, change.confirmation_digest
+            )
+            if confirmation is None:
+                raise AgentConflictError(
+                    "This PHP confirmation is unavailable. Start the installation again to review the current plan."
+                )
+        job = jobs.enqueue(
+            db, MANAGE, params, user_id=actor, ip=ip, audit_details=params
         )
+        if confirmation is not None and confirmation.packages:
+            audit(
+                db,
+                "php.confirm_library_upgrades",
+                f"job:{job.id}",
+                user_id=actor,
+                ip=ip,
+                details=confirmation.model_dump(exclude={"status"}),
+            )
+        return str(job.id)
+
+
+def _recorded_confirmation(
+    db: Session, version: str, digest: str
+) -> NeedsConfirmation | None:
+    result = db.scalar(
+        select(Job.result)
+        .where(
+            Job.kind == MANAGE,
+            Job.status == "ok",
+            Job.result["status"].as_string() == "needs_confirmation",
+            Job.result["version"].as_string() == version,
+            Job.result["digest"].as_string() == digest,
+        )
+        .order_by(Job.id.desc())
+        .limit(1)
+    )
+    if result is None:
+        return None
+    try:
+        return NeedsConfirmation.model_validate(result)
+    except ValidationError:
+        return None
+
+
+async def _install(
+    agent: AgentClient, change: PhpInstallChange
+) -> Applied | NeedsConfirmation:
+    params: dict[str, JsonValue] = {"version": change.version}
+    if change.confirmation_digest is not None:
+        params["confirmation_digest"] = change.confirmation_digest
+    result = await agent.call("php.install", params)
+    try:
+        parsed = _INSTALL_RESULT.validate_python(result)
+    except ValidationError:
+        raise AgentProtocolError("Invalid response from php.install.") from None
+    if isinstance(parsed, NeedsConfirmation) and parsed.version != change.version:
+        raise AgentProtocolError("Invalid PHP install confirmation version.")
+    return parsed
 
 
 async def run_job(
@@ -113,7 +209,10 @@ async def run_job(
     except ValidationError:
         return jobs.JobOutcome(error="Invalid PHP version job parameters.")
     try:
-        if isinstance(change, PhpVersionChange) and change.action == "remove":
+        result: Applied | NeedsConfirmation
+        if isinstance(change, PhpInstallChange):
+            result = await _install(agent, change)
+        elif isinstance(change, PhpVersionChange) and change.action == "remove":
             result = await jobs.run_db_operation(
                 _remove, agent, engine, database_path, change.version
             )

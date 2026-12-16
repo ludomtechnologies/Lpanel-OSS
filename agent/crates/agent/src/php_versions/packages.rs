@@ -45,6 +45,11 @@ impl PackageChange {
                     .changes
                     .values()
                     .any(|version| !valid_package_version(version))
+                    || plan.system_libraries.iter().any(|key| {
+                        !plan.changes.contains_key(key)
+                            || php_package(package_name(key))
+                            || plan.archives.contains_key(key)
+                    })
                 {
                     return Err(io::Error::other("invalid journaled APT revision"));
                 }
@@ -237,6 +242,20 @@ async fn verify_sources(
     deadline: Instant,
     allowed: impl Fn(&str, &str) -> bool,
 ) -> Result<(), ResponseError> {
+    check_sources(ops, changes, deadline, |key, _, indexes| {
+        indexes
+            .iter()
+            .all(|index| allowed(package_name(key), index))
+    })
+    .await
+}
+
+async fn check_sources(
+    ops: &PhpHost<'_>,
+    changes: &BTreeMap<String, String>,
+    deadline: Instant,
+    mut allowed: impl FnMut(&str, &str, &[&str]) -> bool,
+) -> Result<(), ResponseError> {
     let args: Vec<_> = std::iter::once("madison")
         .chain(changes.keys().map(String::as_str))
         .collect();
@@ -249,13 +268,13 @@ async fn verify_sources(
     )
     .await?;
     for (key, version) in changes {
-        let mut indexes = package_offers(&output)
+        let indexes: Vec<_> = package_offers(&output)
             .filter_map(|(name, available, index)| {
                 (name_matches(name, key) && available == version && !index.ends_with(" Sources"))
                     .then_some(index)
             })
-            .peekable();
-        if indexes.peek().is_none() || !indexes.all(|index| allowed(package_name(key), index)) {
+            .collect();
+        if indexes.is_empty() || !allowed(key, version, &indexes) {
             return Err(conflict(&format!(
                 "APT selected {key} {version}, which is missing from the allowed sources or is also offered by another repository."
             )));
@@ -264,11 +283,23 @@ async fn verify_sources(
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct LibraryChange {
+    pub(super) name: String,
+    architecture: String,
+    current_version: Option<String>,
+    new_version: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InstallPlan {
     pub(super) requests: Vec<String>,
-    changes: BTreeMap<String, String>,
+    pub(super) changes: BTreeMap<String, String>,
+    // A system library upgrade cannot depend on its previous version being
+    // safely reinstallable. Recovery accepts only the old or approved state.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) system_libraries: BTreeSet<String>,
     archives: BTreeMap<String, PathBuf>,
 }
 
@@ -285,6 +316,79 @@ impl InstallPlan {
         verify_sources(ops, &self.changes, deadline, allowed).await
     }
 
+    pub(super) async fn php_sources(
+        &mut self,
+        ops: &PhpHost<'_>,
+        before: &PackageState,
+        sources: &super::InstallSources<'_>,
+        branch: &str,
+        vendor: bool,
+        deadline: Instant,
+    ) -> Result<Vec<LibraryChange>, ResponseError> {
+        let mut libraries = Vec::new();
+        check_sources(ops, &self.changes, deadline, |key, version, indexes| {
+            let Some((name, arch)) = key.split_once(':') else {
+                return false;
+            };
+            let previous = before.packages.get(key).filter(|pkg| pkg.status == "ii ");
+            let from_vendor = vendor
+                && sources.active.is_some_and(|active| {
+                    indexes.iter().all(|index| {
+                        active
+                            .repository
+                            .index_arch(index, sources.platform)
+                            .is_some_and(|index_arch| arch == "all" || arch == index_arch)
+                    })
+                });
+            if name.starts_with(branch) || shared_php_package(name) {
+                return from_vendor
+                    || (!(name.starts_with(branch) && vendor)
+                        && indexes.iter().all(|index| sources.official.contains(index)));
+            }
+            if from_vendor && !php_package(name) && name.len() <= 200 {
+                self.system_libraries.insert(key.to_owned());
+                libraries.push(LibraryChange {
+                    name: name.to_owned(),
+                    architecture: arch.to_owned(),
+                    current_version: previous.map(|pkg| pkg.version.clone()),
+                    new_version: version.to_owned(),
+                });
+                return true;
+            }
+            previous.is_none() && indexes.iter().all(|index| sources.official.contains(index))
+        })
+        .await?;
+        if libraries.len() > repository::MAX_APPROVED_PACKAGES {
+            return Err(conflict(
+                "APT would change too many system libraries in this PHP installation.",
+            ));
+        }
+        Ok(libraries)
+    }
+
+    pub(super) async fn verify_rollback(
+        &self,
+        ops: &PhpHost<'_>,
+        before: &PackageState,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        if self.system_libraries.is_empty() {
+            return before.verify_restored(ops, deadline).await;
+        }
+        let current = PackageState::read(ops, deadline).await?;
+        if !before.changes_only(&current, |key| self.system_libraries.contains(key))
+            || self.system_libraries.iter().any(|key| {
+                before.packages.get(key) != current.packages.get(key)
+                    && !current.packages.get(key).is_some_and(|pkg| {
+                        pkg.status == "ii " && self.changes.get(key) == Some(&pkg.version)
+                    })
+            })
+        {
+            return Err(interrupted());
+        }
+        check_package_database(ops, deadline).await
+    }
+
     pub(super) async fn cache_rollback(
         &mut self,
         ops: &PhpHost<'_>,
@@ -296,7 +400,9 @@ impl InstallPlan {
         let keys: Vec<_> = self
             .changes
             .keys()
-            .filter(|key| before.packages.contains_key(*key))
+            .filter(|key| {
+                before.packages.contains_key(*key) && !self.system_libraries.contains(*key)
+            })
             .cloned()
             .collect();
         self.archives = cache_archives(ops, before, &keys, deadline).await?;
@@ -362,6 +468,7 @@ pub(super) async fn plan_install(
     version: &str,
     candidate: &str,
     vendor: bool,
+    preferences: Option<&str>,
     deadline: Instant,
 ) -> Result<InstallPlan, ResponseError> {
     let branch = format!("php{version}-");
@@ -378,19 +485,50 @@ pub(super) async fn plan_install(
             _ => requests.push(format!("{name}={candidate}")),
         }
     }
-    simulate_install(
-        ops,
-        before,
-        requests,
-        deadline,
-        |name, revision| {
-            (name.starts_with(&branch) && revision == candidate)
-                || (vendor && shared_php_package(name))
-        },
-        true,
-        Some(version),
-    )
-    .await
+    let mut args = install_args(&requests);
+    // Inspect removals explicitly in the simulation. The actual install still
+    // passes --no-remove as an independent guard.
+    args.retain(|arg| !matches!(*arg, "--no-remove" | "--yes"));
+    if let Some(preferences) = preferences {
+        args.splice(0..0, ["-o", preferences]);
+    }
+    let simulated = simulate_with_version(ops, &args, Some(version), deadline).await?;
+    let plan = parse_install(before, requests, &simulated, |_, _| true, true)?;
+    for (key, new_version) in &plan.changes {
+        if let Some(previous) = before.packages.get(key).filter(|pkg| pkg.status == "ii ") {
+            let result = run_command(
+                ops,
+                apt_command(
+                    "/usr/bin/dpkg",
+                    ["--compare-versions", new_version, "lt", &previous.version],
+                    Duration::from_secs(5),
+                ),
+                deadline,
+            )
+            .await
+            .ok_or_else(|| package_failed("Compare APT package versions"))?;
+            match result.status.code() {
+                Some(1) => (),
+                Some(0) => {
+                    return Err(conflict(&format!(
+                        "APT would downgrade {key} from {} to {new_version}. PHP installation was refused.",
+                        previous.version
+                    )));
+                }
+                _ => return Err(package_failed("Compare APT package versions")),
+            }
+        }
+        let name = package_name(key);
+        if before.packages.contains_key(key)
+            && !((name.starts_with(&branch) && new_version == candidate)
+                || (vendor && (shared_php_package(name) || !php_package(name))))
+        {
+            return Err(conflict(&format!(
+                "{UNSAFE_PLAN} APT selected {name} {new_version}."
+            )));
+        }
+    }
+    Ok(plan)
 }
 
 pub(crate) async fn plan_install_requests(
@@ -412,8 +550,24 @@ pub(super) async fn simulate_install(
     php_version: Option<&str>,
 ) -> Result<InstallPlan, ResponseError> {
     let plan = simulate_with_version(ops, &install_args(&requests), php_version, deadline).await?;
+    parse_install(before, requests, &plan, allowed_existing, allow_upgrades)
+}
+
+fn parse_install(
+    before: &PackageState,
+    requests: Vec<String>,
+    plan: &str,
+    allowed_existing: impl Fn(&str, &str) -> bool,
+    allow_upgrades: bool,
+) -> Result<InstallPlan, ResponseError> {
     let mut changes = BTreeMap::new();
-    for (action, name, details) in plan_actions(&plan) {
+    for (action, name, details) in plan_actions(plan) {
+        if matches!(action, "Remv" | "Purg") && valid_package_name(package_name(name)) {
+            return Err(conflict(&format!(
+                "APT would remove {}. The installation was refused.",
+                package_name(name)
+            )));
+        }
         let key = install_key(name, details).ok_or_else(|| conflict(UNSAFE_PLAN))?;
         match action {
             "Inst" => {
@@ -462,6 +616,7 @@ pub(super) async fn simulate_install(
     Ok(InstallPlan {
         requests,
         changes,
+        system_libraries: BTreeSet::new(),
         archives: BTreeMap::new(),
     })
 }
@@ -610,7 +765,7 @@ impl DistributionInstall {
     }
 }
 
-async fn settle_package_writer(
+pub(super) async fn settle_package_writer(
     host: &PhpHost<'_>,
     unit: &str,
     deadline: Instant,
@@ -658,7 +813,7 @@ pub(super) fn dirty_dpkg_journal(fs: &FsRoot) -> Result<bool, ResponseError> {
     }
 }
 
-async fn repair_package_database(
+pub(super) async fn repair_package_database(
     host: &PhpHost<'_>,
     unit: &str,
     deadline: Instant,
@@ -707,7 +862,11 @@ pub(super) async fn rollback_install(
         }
     }
     let (mut remove, mut purge, mut reinstall) = (Vec::new(), Vec::new(), Vec::new());
-    for key in plan.changes.keys() {
+    for key in plan
+        .changes
+        .keys()
+        .filter(|key| !plan.system_libraries.contains(*key))
+    {
         let previous = before.packages.get(key);
         let observed = current.packages.get(key);
         if previous == observed {
@@ -737,7 +896,18 @@ pub(super) async fn rollback_install(
         remove_packages(ops, "remove", &remove, deadline).await?;
     }
     remove_packages(ops, "purge", &purge, deadline).await?;
-    let keys: Vec<_> = plan.changes.keys().cloned().collect();
+    let keys: Vec<_> = plan
+        .changes
+        .keys()
+        .filter(|key| {
+            !plan.system_libraries.contains(*key)
+                || before
+                    .packages
+                    .get(*key)
+                    .is_some_and(|pkg| pkg.status == "ii ")
+        })
+        .cloned()
+        .collect();
     before.restore_selections(ops, &keys, deadline).await
 }
 
@@ -1179,6 +1349,7 @@ pub(super) async fn plan_additions(
     Ok(InstallPlan {
         requests,
         changes,
+        system_libraries: BTreeSet::new(),
         archives: BTreeMap::new(),
     })
 }

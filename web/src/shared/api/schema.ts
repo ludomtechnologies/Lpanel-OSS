@@ -6543,7 +6543,7 @@ export interface components {
         /** PhpChangeRequest */
         PhpChangeRequest: {
             /** Change */
-            change: components["schemas"]["PhpRepositoryChange"] | components["schemas"]["PhpVersionChange"];
+            change: components["schemas"]["PhpRepositoryChange"] | components["schemas"]["PhpInstallChange"] | components["schemas"]["PhpVersionChange"];
         };
         /** PhpCronJob */
         PhpCronJob: {
@@ -6556,6 +6556,18 @@ export interface components {
              * @enum {string}
              */
             type: "php";
+        };
+        /** PhpInstallChange */
+        PhpInstallChange: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "install";
+            /** Confirmation Digest */
+            confirmation_digest?: string | null;
+            /** Version */
+            version: string;
         };
         /** PhpMyAdminLaunch */
         PhpMyAdminLaunch: {
@@ -6610,7 +6622,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            action: "install" | "remove" | "set_default";
+            action: "remove" | "set_default";
             /** Version */
             version: string;
         };

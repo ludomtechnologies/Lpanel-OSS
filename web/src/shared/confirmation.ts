@@ -3,6 +3,7 @@ import { shallowRef } from 'vue'
 interface Confirmation {
   title: string
   message: string
+  details?: string[]
   action: string
   danger?: boolean
   verification?: string
