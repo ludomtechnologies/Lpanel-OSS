@@ -132,6 +132,7 @@ function removeNode(version: string) {
 .runtime-settings { display: grid; gap: 1rem; }
 .runtime-card { display: grid; gap: .8rem; padding: 1.15rem 1.25rem; }
 .runtime-card p, .runtime-heading :is(h2, h3), .runtime-versions h3 { margin: 0; }
+.runtime-card code { color: inherit; }
 .runtime-heading { display: flex; align-items: center; gap: .6rem; }
 .runtime-heading h2 { flex: 1; font-size: 1.15rem; }
 .runtime-heading > svg { color: var(--muted); }
