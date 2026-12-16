@@ -157,11 +157,18 @@ def test_remote_worker_rotates_accounts_and_bounds_a_stalled_transfer(
             await asyncio.wait_for(progressed.wait(), timeout=10)
             advance = backups.REMOTE_TIMEOUT + 1
             await asyncio.wait_for(later.wait(), timeout=10)
-            with Session(engine) as db:
-                assert db.get_one(AccountBackup, ARCHIVE).remote_status == "failed"
-                assert (
-                    db.get_one(AccountBackup, REPLACEMENT).remote_status == "uploaded"
-                )
+            expected_statuses = ("failed", "uploaded")
+            deadline = loop.time() + 10
+            while True:
+                with Session(engine) as db:
+                    statuses = (
+                        db.get_one(AccountBackup, ARCHIVE).remote_status,
+                        db.get_one(AccountBackup, REPLACEMENT).remote_status,
+                    )
+                if statuses == expected_statuses or loop.time() >= deadline:
+                    break
+                await asyncio.sleep(0.02)
+            assert statuses == expected_statuses
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -851,7 +858,16 @@ def test_remote_worker_retries_persisted_drive_id_and_prunes_in_chain_order(
         db.get_one(AccountBackup, REPLACEMENT).remote_status = "pending"
     assert backups._next_remote_prune(engine, destination) is None
     assert backups._next_remote_prune(engine, "replaced-destination") is None
-    asyncio.run(wait_for(lambda: uploaded(REPLACEMENT) and bool(deletions)))
+
+    def replacement_uploaded_and_prune_retry_scheduled() -> bool:
+        with Session(engine) as db:
+            child = db.get_one(RemoteBackupCopy, (destination, CHILD))
+            return (
+                db.get_one(AccountBackup, REPLACEMENT).remote_status == "uploaded"
+                and child.retry_at is not None
+            )
+
+    asyncio.run(wait_for(replacement_uploaded_and_prune_retry_scheduled))
     with Session(engine) as db, db.begin():
         child = db.get_one(RemoteBackupCopy, (destination, CHILD))
         assert child.retry_at is not None
