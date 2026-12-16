@@ -25,7 +25,7 @@ pub mod fs_root;
 pub mod git;
 mod guard;
 mod hosted_runtime;
-pub use hosted_runtime::launch as launch_hosted_app;
+pub use hosted_runtime::{launch as launch_hosted_app, launch_project as launch_hosted_project};
 mod license;
 mod login_events;
 mod mail;
@@ -251,13 +251,24 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "site.set_php"
         | "mail.apply"
         | "mail.reconcile"
-        | "appinstall.set_queue_worker"
-        | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "mail.relay" => Duration::from_secs(40),
         "postgresql.enable" => php_versions::PACKAGE_TIMEOUT,
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
+        "runtime.manage"
+            if matches!(
+                request
+                    .params
+                    .get("action")
+                    .and_then(serde_json::Value::as_str),
+                Some("node_install" | "node_remove" | "redis_install")
+            ) =>
+        {
+            php_versions::PACKAGE_TIMEOUT
+        }
+        "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "php.install"
         | "php.remove"
         | "php.enable_source"

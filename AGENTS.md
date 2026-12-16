@@ -116,6 +116,10 @@ The sandbox has no root and no systemd. The agent is designed for this:
 14. `/api/public/*` is read-only except signup, and never returns internal IDs of other customers, server IPs or prices that aren't published.
 15. Don't add a dependency unless the task needs it. Name any new dependency, and why, in your summary.
 
+### Hosted app ports and builds
+
+Port-mode hosted apps use a private network namespace and a restricted IPv4 TCP bind. nginx and the agent probe through a root-owned Unix listener. The unprivileged launcher checks that the app's network namespace differs from the inherited listener's namespace before launching user code. Keep TCP off the host namespace. Build jobs use the account UID and slice with network access, resource and time limits, and bounded output. Keep configured app environment values out of build processes and progress. See `docs/HOSTED-APPS.md`.
+
 ## Conventions
 
 - Rust: edition 2024, `tokio`, `serde` with `#[serde(deny_unknown_fields)]` on all protocol types, `thiserror` for errors, `tracing` for logs. No `unwrap()` outside tests.

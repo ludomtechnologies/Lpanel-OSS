@@ -147,6 +147,67 @@ impl CommandRunner for Runner {
                 status: ExitStatus::from_raw(status << 8),
             };
             let result = match (program, args.as_slice()) {
+                ("systemd-run", args) if args.contains(&"hosted-project") => {
+                    let unit = args
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--unit="))
+                        .unwrap();
+                    active.insert(unit.to_owned());
+                    output("", 0)
+                }
+                (
+                    "systemctl",
+                    [
+                        "show",
+                        "--property=ActiveState,SubState,Result,InvocationID",
+                        "--",
+                        unit,
+                    ],
+                ) => {
+                    assert!(unit.starts_with("lpanel-hosted-build-"));
+                    let state = if active.contains(*unit) {
+                        "active"
+                    } else {
+                        "inactive"
+                    };
+                    output(
+                        &format!(
+                            "ActiveState={state}\nSubState=running\nResult=success\nInvocationID={}\n",
+                            "1".repeat(32)
+                        ),
+                        0,
+                    )
+                }
+                (
+                    "journalctl",
+                    [
+                        "--no-pager",
+                        "--quiet",
+                        "--output=json",
+                        "--output-fields=MESSAGE",
+                        "--lines=80",
+                        "--",
+                        unit,
+                        invocation,
+                        "_TRANSPORT=stdout",
+                    ],
+                ) => {
+                    assert!(unit.starts_with("_SYSTEMD_UNIT=lpanel-hosted-build-"));
+                    assert!(invocation.starts_with("_SYSTEMD_INVOCATION_ID="));
+                    let lines = [
+                        json!({"MESSAGE": "running build\x1b"}),
+                        json!({"MESSAGE": "test secret"}),
+                        json!({"MESSAGE": "x".repeat(900)}),
+                    ];
+                    output(
+                        &lines
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        0,
+                    )
+                }
                 ("systemctl", ["show", .., unit]) => {
                     let state = if active.contains(*unit) {
                         "active"
@@ -219,6 +280,7 @@ impl CommandRunner for Runner {
                     assert_eq!(*command, command.clone().clear_environment());
                     output("v22.6.0\n", 0)
                 }
+                ("redis-server", ["--version"]) => output("Redis server v=7.0.15 sha=00000000", 0),
                 ("pgrep", ["--uid", _]) => output("", 1),
                 _ => panic!("unexpected command: {command:?}"),
             };
@@ -403,10 +465,10 @@ async fn inventory_probes_system_versions_without_inheriting_the_agent_environme
     assert_eq!(
         result,
         json!({"runtimes": [
-            {"kind": "node", "version": "22.5.1"},
-            {"kind": "node", "version": "22.6.0"},
-            {"kind": "python", "version": "3.12.0"}
-        ], "redis_available": true})
+            {"kind": "node", "version": "22.5.1", "managed": false},
+            {"kind": "node", "version": "22.6.0", "managed": false},
+            {"kind": "python", "version": "3.12.0", "managed": false}
+        ], "redis_available": true, "redis_version": "7.0.15", "node_lts": [22,24,26]})
     );
 }
 
@@ -1154,5 +1216,124 @@ async fn startup_waits_for_the_config_lock_and_restores_only_enabled_services() 
             format!("lpanel-hosted-{id}.service"),
             "lpanel-cache-alice.service".to_owned(),
         ])
+    );
+}
+
+#[tokio::test]
+async fn port_apps_publish_only_after_starting_and_use_a_private_loopback() {
+    let fixture = Fixture::new();
+    let mut input = app_input();
+    input["app"]["listening_mode"] = json!("port");
+    input["app"]["start"] = json!(false);
+    let view = fixture.call("alice", input).await.unwrap();
+    assert_eq!(view["listening_mode"], "port");
+    assert_eq!(view["status"], "stopped");
+    let id = view["id"].as_str().unwrap();
+    let app = read_record::<App>(&fixture.ops.fs, &app_path("alice", id))
+        .unwrap()
+        .unwrap();
+    let port = app.spec.port.unwrap();
+    assert!((20000..30000).contains(&port));
+    assert!(!fixture.path(app.proxy_path()).exists());
+    assert!(
+        !fixture
+            .path(queue::unit_path(&app.unit("service")))
+            .exists()
+    );
+
+    let view = fixture
+        .call(
+            "alice",
+            json!({"action":"control","id":id,"operation":"start"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view["status"], "running");
+    let service = fs::read_to_string(fixture.path(queue::unit_path(&app.unit("service")))).unwrap();
+    assert!(service.contains("PrivateNetwork=yes\n"));
+    assert!(service.contains("RestrictNamespaces=yes\n"));
+    assert!(service.contains("SocketBindDeny=any\n"));
+    assert!(service.contains(&format!("SocketBindAllow=ipv4:tcp:{port}\n")));
+    let proxy = fs::read_to_string(fixture.path(app.proxy_path())).unwrap();
+    assert!(proxy.contains(&format!(
+        "proxy_pass http://unix:/run/lpanel-hosted/{id}.sock;"
+    )));
+}
+
+#[tokio::test]
+async fn app_builds_are_scoped_bounded_and_cancellable() {
+    let fixture = Fixture::new();
+    let app = fixture.call("alice", app_input()).await.unwrap();
+    let id = app["id"].as_str().unwrap();
+    let token = "a".repeat(32);
+    let build = json!({"action":"build_start","id":id,"job":token,"operation":"build",
+        "limits":{"memory_mb":192,"cpu_percent":60,"tasks_max":50},"minutes":7});
+    assert!(fixture.call("bob", build.clone()).await.is_err());
+    assert_eq!(
+        fixture.call("alice", build.clone()).await.unwrap()["status"],
+        "running"
+    );
+    let mut second = build;
+    second["job"] = json!("b".repeat(32));
+    assert!(matches!(
+        fixture.call("alice", second).await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    let command = fixture
+        .runner
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|command| command.program == "/usr/bin/systemd-run")
+        .unwrap()
+        .clone();
+    for value in [
+        "--property=MemoryMax=192M",
+        "--property=CPUQuota=60%",
+        "--property=TasksMax=50",
+        "--property=RuntimeMaxSec=420s",
+        "--property=KillMode=control-group",
+        "--property=BindPaths=/home/alice",
+        "--property=NoNewPrivileges=yes",
+        "/opt/lpanel/runtimes/node/22.5.1/bin/node",
+    ] {
+        assert!(
+            command.args.iter().any(|arg| arg == value),
+            "{value} missing"
+        );
+    }
+    assert!(
+        command
+            .args
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("--slice=lpanel-"))
+    );
+    assert!(!format!("{command:?}").contains("test secret"));
+    let view = fixture
+        .call(
+            "alice",
+            json!({"action":"build_status","id":id,"job":token}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view["lines"][0], "running build");
+    assert_eq!(view["lines"][1], "[configured environment value redacted]");
+    assert_eq!(view["lines"][2].as_str().unwrap().len(), 768);
+    let cancelled = fixture
+        .call(
+            "alice",
+            json!({"action":"build_cancel","id":id,"job":token}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(
+        !fixture
+            .runner
+            .active
+            .lock()
+            .unwrap()
+            .contains(&build::unit(id))
     );
 }

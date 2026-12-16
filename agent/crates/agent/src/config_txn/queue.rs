@@ -31,6 +31,12 @@ pub(super) struct Worker {
     pub(super) unit: String,
     start: bool,
     was_running: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    transient_stop: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 pub(crate) fn unit_path(unit: &str) -> PathBuf {
@@ -78,6 +84,19 @@ impl ConfigTxn {
             unit,
             start,
             was_running: false,
+            transient_stop: false,
+        });
+        Ok(())
+    }
+    pub(crate) fn stage_hosted_build_stop(&mut self, unit: String) -> io::Result<()> {
+        if !hosted_runtime::valid_build_unit(&unit) {
+            return Err(io::Error::other("invalid hosted build unit"));
+        }
+        self.queue_workers.push(Worker {
+            unit,
+            start: false,
+            was_running: false,
+            transient_stop: true,
         });
         Ok(())
     }
@@ -86,16 +105,24 @@ impl ConfigTxn {
 pub(super) fn valid_workers(workers: &[Worker], backups: &[crate::fs_root::Backup]) -> bool {
     let mut seen = std::collections::HashSet::new();
     workers.iter().all(|worker| {
-        valid_unit(&worker.unit)
-            && seen.insert(&worker.unit)
-            && backups
-                .iter()
-                .any(|backup| backup.path() == unit_path(&worker.unit))
+        seen.insert(&worker.unit)
+            && if worker.transient_stop {
+                hosted_runtime::valid_build_unit(&worker.unit)
+                    && !worker.start
+                    && !worker.was_running
+            } else {
+                valid_unit(&worker.unit)
+                    && backups
+                        .iter()
+                        .any(|backup| backup.path() == unit_path(&worker.unit))
+            }
     })
 }
 
 pub(super) fn is_worker_backup(workers: &[Worker], path: &Path) -> bool {
-    workers.iter().any(|worker| path == unit_path(&worker.unit))
+    workers
+        .iter()
+        .any(|worker| !worker.transient_stop && path == unit_path(&worker.unit))
 }
 
 pub(crate) async fn state(
@@ -115,6 +142,9 @@ pub(super) async fn snapshot(
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     for worker in workers {
+        if worker.transient_stop {
+            continue;
+        }
         worker.was_running = matches!(
             state(runner, &worker.unit, deadline).await?,
             ServiceState::Active | ServiceState::Settling
@@ -249,6 +279,9 @@ pub(super) async fn validate(
 ) -> Result<(), ConfigError> {
     let mut paths = Vec::new();
     for worker in workers {
+        if worker.transient_stop {
+            continue;
+        }
         let path = unit_path(&worker.unit);
         if restored {
             match fs.open_trusted_file(&path, 0o022) {
