@@ -47,7 +47,7 @@ function toggleRedis() {
   }, 'Could not save Redis provisioning settings.')
 }
 
-function change(change: AdminSchema['InstallNode'] | AdminSchema['RemoveNode'] | AdminSchema['InstallRedis'], title: string) {
+function change(change: Parameters<typeof api.changeRuntimePackage>[0], title: string) {
   void run(async (signal) => {
     const job = await api.changeRuntimePackage(change, signal)
     if (!signal.aborted) track(job.job_id, title)
@@ -98,6 +98,16 @@ function removeNode(version: string) {
         <p v-if="data.python_enabled && !python.length" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> Python 3 is missing from the server.</p>
         <p v-else-if="python.length">Available versions <code>{{ python.map(({ version }) => version).join(', ') }}</code></p>
         <p v-else>Python 3 is not installed.</p>
+      </section>
+
+      <section class="card runtime-card" aria-labelledby="port-network-title">
+        <div class="runtime-heading"><h2 id="port-network-title">Port-mode networking</h2>
+          <StatusPill :tone="data.inventory.port_network_available ? 'success' : undefined">{{ data.inventory.port_network_available ? 'Installed' : 'Required' }}</StatusPill>
+        </div>
+        <template v-if="!data.inventory.port_network_available">
+          <p>Port-mode apps require the distribution slirp4netns package for outbound connections. Installing Node.js also installs it.</p>
+          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'network_install' }, 'Installing port-mode networking')">Install port-mode networking</button></div>
+        </template>
       </section>
 
       <section class="card runtime-card" aria-labelledby="redis-runtime-title">

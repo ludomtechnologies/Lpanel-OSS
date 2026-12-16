@@ -28,6 +28,7 @@ const runtimePhases = new Map([
   ['remove', 'Checking app usage and removing the runtime'],
   ['apt_plan', 'Checking the distribution package plan'],
   ['apt_install', 'Installing Redis with the default service disabled'],
+  ['network_install', 'Installing the distribution slirp4netns package'],
   ['redis_verify', 'Checking Redis ACLs and systemd readiness'],
 ])
 const appPhases = new Map([

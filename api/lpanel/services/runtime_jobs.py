@@ -66,8 +66,14 @@ class InstallRedis(BaseModel):
     action: Literal["redis_install"]
 
 
+class InstallPortNetwork(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["network_install"]
+
+
 RuntimeChange = Annotated[
-    InstallNode | RemoveNode | InstallRedis, Field(discriminator="action")
+    InstallNode | RemoveNode | InstallRedis | InstallPortNetwork,
+    Field(discriminator="action"),
 ]
 change_adapter = TypeAdapter(RuntimeChange)
 
@@ -138,6 +144,7 @@ class InstallProgress(BaseModel):
             "remove",
             "apt_plan",
             "apt_install",
+            "network_install",
             "redis_verify",
         ]
         | None

@@ -25,9 +25,17 @@ pub(super) async fn change(
         .runtime_install_lock
         .try_lock()
         .map_err(|_| conflict("An app runtime change is already in progress"))?;
+    let install_network = matches!(
+        action,
+        RuntimeAction::NodeInstall { .. } | RuntimeAction::NetworkInstall
+    ) && !network::available(&ops.fs);
     let result = apply_change(ops, action, deadline).await;
     *ops.runtime_install_progress.lock().await = None;
     *ops.runtime_inventory.lock().await = None;
+    if install_network && network::available(&ops.fs) {
+        let ops = ops.clone();
+        tokio::spawn(async move { super::restore(&ops, None).await });
+    }
     result.map(|()| json!({"applied": true}))
 }
 
@@ -37,6 +45,13 @@ async fn apply_change(
     deadline: Instant,
 ) -> Result<(), ResponseError> {
     if let RuntimeAction::NodeInstall { major } = action {
+        if !network::available(&ops.fs) {
+            let _guard =
+                ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                    .await
+                    .map_err(config_error)?;
+            crate::php_versions::hosted_network_package::install(ops, deadline).await?;
+        }
         return install_node(ops, major, deadline).await;
     }
     let _guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
@@ -49,6 +64,9 @@ async fn apply_change(
         }
         RuntimeAction::RedisInstall => {
             crate::php_versions::redis_package::install(ops, deadline).await
+        }
+        RuntimeAction::NetworkInstall => {
+            crate::php_versions::hosted_network_package::install(ops, deadline).await
         }
         _ => Err(validation("invalid runtime installation operation")),
     }
@@ -540,6 +558,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("opt")).unwrap();
         let fs = FsRoot::new(root.path()).unwrap();
+        super::super::tests::install_network_fixture(&fs);
         let runner = Installer::fixture(false, false);
         let ops = Operations::new(fs.clone(), runner, RecoveryHealth::default());
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -611,6 +630,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             fs::create_dir(root.path().join("opt")).unwrap();
             let fs = FsRoot::new(root.path()).unwrap();
+            super::super::tests::install_network_fixture(&fs);
             let runner = Installer::fixture(bad_signature, bad_archive);
             let ops = Operations::new(fs.clone(), runner.clone(), RecoveryHealth::default());
             let result = change(

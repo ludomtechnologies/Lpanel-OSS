@@ -4027,6 +4027,11 @@ export interface components {
         AdminInventory: {
             /** Node Lts */
             node_lts?: (22 | 24 | 26)[];
+            /**
+             * Port Network Available
+             * @default false
+             */
+            port_network_available?: boolean;
             /** Redis Available */
             redis_available: boolean;
             /** Redis Version */
@@ -6010,6 +6015,14 @@ export interface components {
              * @enum {integer}
              */
             major: 22 | 24 | 26;
+        };
+        /** InstallPortNetwork */
+        InstallPortNetwork: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "network_install";
         };
         /** InstallRedis */
         InstallRedis: {
@@ -11437,7 +11450,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["InstallNode"] | components["schemas"]["RemoveNode"] | components["schemas"]["InstallRedis"];
+                "application/json": components["schemas"]["InstallNode"] | components["schemas"]["RemoveNode"] | components["schemas"]["InstallRedis"] | components["schemas"]["InstallPortNetwork"];
             };
         };
         responses: {

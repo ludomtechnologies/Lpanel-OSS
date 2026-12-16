@@ -27,9 +27,10 @@ pub(super) fn allocate(id: &str) -> u16 {
 }
 
 pub(super) fn restrictions(port: u16) -> String {
+    // UDP clients can explicitly bind port zero to request an ephemeral port.
     format!(
         "PrivateNetwork=yes\nRestrictNamespaces=yes\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n\
-         SocketBindDeny=any\nSocketBindAllow=ipv4:tcp:{port}\n"
+         SocketBindDeny=1-65535\nSocketBindAllow=ipv4:tcp:{port}\n"
     )
 }
 
@@ -86,11 +87,11 @@ pub(super) async fn serve(mut process: Process, port: u16) -> io::Result<()> {
     // An inherited Unix listener retains its original namespace. Fail closed
     // before launching user code if systemd did not isolate this service.
     let local = socket_for_cookie()?;
-    if cookie(&inherited)? == cookie(&local)? {
-        return Err(io::Error::other(
-            "hosted TCP ports require a private network namespace",
-        ));
-    }
+    require_namespace(
+        cookie(&inherited)?,
+        cookie(&local)?,
+        super::network::require_link,
+    )?;
     drop(local);
     let listener = UnixListener::from_std(inherited)?;
     process
@@ -119,6 +120,19 @@ pub(super) async fn serve(mut process: Process, port: u16) -> io::Result<()> {
     }
 }
 
+fn require_namespace(
+    host: u64,
+    guest: u64,
+    require_link: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if host == guest {
+        return Err(io::Error::other(
+            "hosted TCP ports require a private network namespace",
+        ));
+    }
+    require_link()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +144,12 @@ mod tests {
             cookie(&socket).unwrap(),
             cookie(&socket_for_cookie().unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn isolated_launcher_requires_the_outbound_helper_before_exec() {
+        assert!(require_namespace(1, 1, || panic!("host namespace accepted")).is_err());
+        assert!(require_namespace(1, 2, super::super::network::require_link).is_err());
+        assert!(require_namespace(1, 2, || Ok(())).is_ok());
     }
 }

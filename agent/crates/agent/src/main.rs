@@ -228,6 +228,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::launch_hosted_app(action == "check-hosted-app").await?;
             return Ok(());
         }
+        Some(action) if action == "run-hosted-network" => {
+            let user = env::args()
+                .nth(2)
+                .ok_or_else(|| io::Error::other("missing hosted app account"))?;
+            lpanel_agent::launch_hosted_network(&user).await?;
+            return Ok(());
+        }
         Some(action) if action == "hosted-project" => {
             lpanel_agent::launch_hosted_project(&env::args().skip(2).collect::<Vec<_>>())?;
             return Ok(());

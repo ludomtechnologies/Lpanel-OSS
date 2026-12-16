@@ -468,7 +468,7 @@ async fn inventory_probes_system_versions_without_inheriting_the_agent_environme
             {"kind": "node", "version": "22.5.1", "managed": false},
             {"kind": "node", "version": "22.6.0", "managed": false},
             {"kind": "python", "version": "3.12.0", "managed": false}
-        ], "redis_available": true, "redis_version": "7.0.15", "node_lts": [22,24,26]})
+        ], "redis_available": true, "redis_version": "7.0.15", "port_network_available": false, "node_lts": [22,24,26]})
     );
 }
 
@@ -1225,6 +1225,11 @@ async fn port_apps_publish_only_after_starting_and_use_a_private_loopback() {
     let mut input = app_input();
     input["app"]["listening_mode"] = json!("port");
     input["app"]["start"] = json!(false);
+    assert!(matches!(
+        fixture.call("alice", input.clone()).await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    install_network_fixture(&fixture.ops.fs);
     let view = fixture.call("alice", input).await.unwrap();
     assert_eq!(view["listening_mode"], "port");
     assert_eq!(view["status"], "stopped");
@@ -1252,12 +1257,90 @@ async fn port_apps_publish_only_after_starting_and_use_a_private_loopback() {
     let service = fs::read_to_string(fixture.path(queue::unit_path(&app.unit("service")))).unwrap();
     assert!(service.contains("PrivateNetwork=yes\n"));
     assert!(service.contains("RestrictNamespaces=yes\n"));
-    assert!(service.contains("SocketBindDeny=any\n"));
+    assert!(service.contains("SocketBindDeny=1-65535\n"));
     assert!(service.contains(&format!("SocketBindAllow=ipv4:tcp:{port}\n")));
+    let network = app.network_service();
+    let slice = app.unit("slice");
+    assert!(service.contains(&format!(
+        "BindsTo={network}\nAfter={network}\nJoinsNamespaceOf={network}\n"
+    )));
+    assert!(service.contains(&format!("Slice={slice}\n")));
+    let helper = fs::read_to_string(fixture.path(queue::unit_path(&network))).unwrap();
+    assert!(helper.contains("Type=notify\nNotifyAccess=main\n"));
+    assert!(helper.contains("PrivateNetwork=yes\n"));
+    assert!(
+        helper
+            .contains("ExecStart=/opt/lpanel/current/bin/lpanel-agent run-hosted-network alice\n")
+    );
+    assert!(helper.contains(&format!("Slice={slice}\n")));
+    assert!(helper.contains(&format!("PartOf={}\n", app.unit("service"))));
+    let calls = fixture.runner.calls.lock().unwrap();
+    let started = |unit: &str| {
+        calls
+            .iter()
+            .position(|command| command.args == ["start", "--", unit])
+            .unwrap()
+    };
+    assert!(started(&slice) < started(&network));
+    assert!(started(&network) < started(&app.unit("service")));
     let proxy = fs::read_to_string(fixture.path(app.proxy_path())).unwrap();
     assert!(proxy.contains(&format!(
         "proxy_pass http://unix:/run/lpanel-hosted/{id}.sock;"
     )));
+}
+
+#[tokio::test]
+async fn port_app_start_rolls_back_when_network_helper_fails() {
+    let fixture = Fixture::new();
+    install_network_fixture(&fixture.ops.fs);
+    let mut input = app_input();
+    input["app"]["listening_mode"] = json!("port");
+    input["app"]["start"] = json!(false);
+    let view = fixture.call("alice", input).await.unwrap();
+    let id = view["id"].as_str().unwrap();
+    let app = read_record::<App>(&fixture.ops.fs, &app_path("alice", id))
+        .unwrap()
+        .unwrap();
+    fixture
+        .runner
+        .reject_app_start
+        .store(true, Ordering::SeqCst);
+    assert!(
+        fixture
+            .call(
+                "alice",
+                json!({"action":"control","id":id,"operation":"start"})
+            )
+            .await
+            .is_err()
+    );
+    assert!(!fixture.path(app.proxy_path()).exists());
+    assert!(
+        !fixture
+            .path(queue::unit_path(&app.network_service()))
+            .exists()
+    );
+    assert!(!fixture.path(queue::unit_path(&app.unit("slice"))).exists());
+    let calls = fixture.runner.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|command| command.args == ["start", "--", &app.network_service()])
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|command| command.args == ["start", "--", &app.unit("service")])
+    );
+}
+
+pub(super) fn install_network_fixture(fs: &FsRoot) {
+    std::fs::create_dir_all(fs.system_path("/usr/bin")).unwrap();
+    std::fs::create_dir_all(fs.system_path("/usr/sbin")).unwrap();
+    for program in [network::SLIRP, network::IP, network::NFT] {
+        fs.write_atomic(program, b"fake", 0o755, agent_owner())
+            .unwrap();
+    }
 }
 
 #[tokio::test]

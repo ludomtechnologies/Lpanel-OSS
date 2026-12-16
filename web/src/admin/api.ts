@@ -127,7 +127,7 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async saveRuntimeSettings(body: AdminSchema['AppRuntimeSettings'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/runtime', { body, signal }))
     },
-    async changeRuntimePackage(body: AdminSchema['InstallNode'] | AdminSchema['RemoveNode'] | AdminSchema['InstallRedis'], signal: AbortSignal) {
+    async changeRuntimePackage(body: AdminSchema['InstallNode'] | AdminSchema['RemoveNode'] | AdminSchema['InstallRedis'] | AdminSchema['InstallPortNetwork'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/runtime/packages', { body, signal }))
     },
     async redisSettings(signal: AbortSignal) {

@@ -4264,6 +4264,7 @@ def test_runtime_admin_settings_package_jobs_and_plan_gating(
         "runtimes": [{"kind": "node", "version": "24.3.0", "managed": True}],
         "redis_version": "7.0.15",
         "redis_available": True,
+        "port_network_available": True,
         "node_lts": [22, 24, 26],
     }
 
@@ -4289,6 +4290,7 @@ def test_runtime_admin_settings_package_jobs_and_plan_gating(
             status = await client.get(admin, headers=headers("admin"))
             assert status.json()["node_enabled"] is False
             assert status.json()["python_enabled"] is False
+            assert status.json()["inventory"]["port_network_available"] is True
             changed = await client.put(admin, headers=headers("admin"), json=updates)
             assert changed.json() == updates
             assert (
@@ -4302,7 +4304,7 @@ def test_runtime_admin_settings_package_jobs_and_plan_gating(
                 await client.post(
                     f"{admin}/packages",
                     headers={"Cookie": headers("admin")["Cookie"]},
-                    json={"action": "redis_install"},
+                    json={"action": "network_install"},
                 )
             ).status_code == 403
             queued = await client.post(

@@ -45,6 +45,7 @@ const BASE_PACKAGES: &[&str] = &[
 ];
 
 pub(crate) mod ftp_package;
+pub(crate) mod hosted_network_package;
 pub(crate) mod packages;
 pub(crate) mod redis_package;
 pub(crate) use packages::{DistributionDependency, DistributionInstall};

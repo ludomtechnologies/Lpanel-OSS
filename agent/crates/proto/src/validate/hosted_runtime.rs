@@ -170,6 +170,7 @@ pub enum RuntimeAction {
         version: String,
     },
     RedisInstall,
+    NetworkInstall,
     Detect {
         name: String,
     },
@@ -240,7 +241,8 @@ pub fn params(
         | RuntimeAction::InstallProgress
         | RuntimeAction::NodeInstall { .. }
         | RuntimeAction::NodeRemove { .. }
-        | RuntimeAction::RedisInstall => {
+        | RuntimeAction::RedisInstall
+        | RuntimeAction::NetworkInstall => {
             if user.is_some() || domain.is_some() || cutoff.is_some() {
                 return Err(invalid("runtime administration takes no site parameters"));
             }

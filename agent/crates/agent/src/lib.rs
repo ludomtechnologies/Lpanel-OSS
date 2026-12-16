@@ -25,6 +25,7 @@ pub mod fs_root;
 pub mod git;
 mod guard;
 mod hosted_runtime;
+pub use hosted_runtime::network::serve as launch_hosted_network;
 pub use hosted_runtime::{launch as launch_hosted_app, launch_project as launch_hosted_project};
 mod license;
 mod login_events;
@@ -263,7 +264,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
                     .params
                     .get("action")
                     .and_then(serde_json::Value::as_str),
-                Some("node_install" | "node_remove" | "redis_install")
+                Some("node_install" | "node_remove" | "redis_install" | "network_install")
             ) =>
         {
             php_versions::PACKAGE_TIMEOUT

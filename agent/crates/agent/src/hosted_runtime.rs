@@ -41,6 +41,7 @@ use protocol::{
 
 mod build;
 mod install;
+pub(crate) mod network;
 mod port;
 pub use build::launch_project;
 pub(crate) use build::{Jobs as BuildJobs, valid_unit as valid_build_unit};
@@ -126,6 +127,7 @@ struct Inventory {
     runtimes: Vec<Runtime>,
     redis_available: bool,
     redis_version: Option<String>,
+    port_network_available: bool,
     node_lts: [u16; 3],
 }
 
@@ -247,6 +249,9 @@ async fn manage(
             .await;
         }
         RuntimeAction::Create { name, app: spec } => {
+            if spec.listening_mode == ListeningMode::Port {
+                network::require(fs)?;
+            }
             let root = format!("apps/{name}");
             let executable = inventory(ops, deadline)
                 .await?
@@ -318,6 +323,9 @@ async fn manage(
             }
             app.enabled = matches!(operation, AppAction::Start | AppAction::Restart);
             if app.enabled {
+                if app.spec.port.is_some() {
+                    network::require(fs)?;
+                }
                 check_root(fs, &user, site.owner, &app.spec.root).map_err(|_| {
                     validation("app directory must exist inside the account home without symlinks")
                 })?;
@@ -387,6 +395,7 @@ async fn manage(
         | RuntimeAction::InstallProgress
         | RuntimeAction::NodeInstall { .. }
         | RuntimeAction::NodeRemove { .. }
+        | RuntimeAction::NetworkInstall
         | RuntimeAction::RedisInstall => {
             return Err(validation(
                 "runtime administration takes no site parameters",
@@ -556,7 +565,9 @@ pub(crate) fn usage_units(fs: &FsRoot, user: &str) -> Result<Vec<(String, String
 pub(crate) fn valid_unit(unit: &str) -> bool {
     if let Some(stem) = unit.strip_prefix("lpanel-hosted-") {
         stem.rsplit_once('.').is_some_and(|(id, suffix)| {
-            protocol::valid_id(id) && matches!(suffix, "service" | "socket")
+            (protocol::valid_id(id) && matches!(suffix, "service" | "socket" | "slice"))
+                || (suffix == "service"
+                    && id.strip_suffix("-network").is_some_and(protocol::valid_id))
         })
     } else {
         unit.strip_prefix("lpanel-cache-")
@@ -675,6 +686,15 @@ impl App {
             start.then(|| self.socket_unit(web_gid)),
         )
         .map_err(internal)?;
+        if self.spec.port.is_some() {
+            txn.stage_managed_unit(
+                self.unit("slice"),
+                start.then(|| format!("[Slice]\n{}", resource_limits(self.spec.limits))),
+            )
+            .map_err(internal)?;
+            txn.stage_managed_unit(self.network_service(), start.then(|| self.network_unit()))
+                .map_err(internal)?;
+        }
         txn.stage_managed_unit(self.unit("service"), start.then(|| self.service_unit()))
             .map_err(internal)
     }
@@ -691,13 +711,41 @@ impl App {
         let user = &self.user;
         let spec = limits(self.spec.limits);
         let isolation = self.spec.port.map(port::restrictions).unwrap_or_default();
+        let (dependencies, slice) = if self.spec.port.is_some() {
+            let network = self.network_service();
+            (
+                format!("BindsTo={network}\nAfter={network}\nJoinsNamespaceOf={network}\n"),
+                self.unit("slice"),
+            )
+        } else {
+            (String::new(), "system.slice".to_owned())
+        };
         let path = app_path(user, &self.id);
         format!(
-            "[Unit]\nRequires={socket_unit}\nAfter={socket_unit}\n\
-            [Service]\nType=exec\nSlice=system.slice\nUser={user}\nSockets={socket_unit}\n\
+            "[Unit]\nRequires={socket_unit}\nAfter={socket_unit}\n{dependencies}\
+            [Service]\nType=exec\nSlice={slice}\nUser={user}\nSockets={socket_unit}\n\
             LoadCredential=app.json:{}\nExecStartPre={LAUNCHER} check-hosted-app\nExecStart={LAUNCHER} run-hosted-app\n\
             ReadWritePaths=/home/{user}\n{spec}{isolation}",
             path.display()
+        )
+    }
+
+    fn network_service(&self) -> String {
+        format!("lpanel-hosted-{}-network.service", self.id)
+    }
+
+    fn network_unit(&self) -> String {
+        let service = self.unit("service");
+        let slice = self.unit("slice");
+        let user = &self.user;
+        format!(
+            "[Unit]\nPartOf={service}\nWants=network-online.target\nAfter=network-online.target\n\
+            [Service]\nType=notify\nNotifyAccess=main\nSlice={slice}\nPrivateNetwork=yes\n\
+            ExecStart={LAUNCHER} run-hosted-network {user}\n\
+            NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nUMask=0077\n\
+            TemporaryFileSystem=/run/lpanel-egress:mode=0700\nDevicePolicy=closed\nDeviceAllow=/dev/net/tun rw\n\
+            CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_CHOWN CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID\n\
+            TimeoutStartSec=8s\nTimeoutStopSec=8s\nLimitCORE=0\nLimitNOFILE=4096\n"
         )
     }
 
@@ -768,9 +816,16 @@ impl App {
 fn limits(limits: HostedLimits) -> String {
     format!(
         "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nPrivateDevices=yes\n\
-        UMask=0077\nMemoryMax={}M\nMemorySwapMax=0\nCPUQuota={}%\nIOAccounting=yes\nTasksMax={}\n\
+        UMask=0077\n{}\
         LimitCORE=0\nLimitNOFILE=4096\nTimeoutStartSec=10s\nTimeoutStopSec=8s\n\
         Restart=on-failure\nRestartSec=2s\nLogRateLimitIntervalSec=30s\nLogRateLimitBurst=100\n",
+        resource_limits(limits)
+    )
+}
+
+fn resource_limits(limits: HostedLimits) -> String {
+    format!(
+        "MemoryMax={}M\nMemorySwapMax=0\nCPUQuota={}%\nIOAccounting=yes\nTasksMax={}\n",
         limits.memory_mb, limits.cpu_percent, limits.tasks_max
     )
 }
@@ -871,6 +926,7 @@ async fn inventory(ops: &Operations, deadline: Instant) -> Result<Inventory, Res
                 runtimes,
                 redis_available: redis_available(&ops.fs),
                 redis_version: redis.ok().flatten(),
+                port_network_available: network::available(&ops.fs),
                 node_lts: protocol::NODE_LTS,
             });
             // Throttle failed probes as well so requests cannot cause a retry storm.
@@ -1223,7 +1279,16 @@ async fn restore_record(
             let socket = queue::state(runner, &app.unit("socket"), deadline)
                 .await
                 .map_err(config_error)?;
-            if service == ServiceState::Active && socket == ServiceState::Active {
+            let mut network_current = true;
+            if app.spec.port.is_some() {
+                network::require(fs)?;
+                network_current = queue::state(runner, &app.network_service(), deadline)
+                    .await
+                    .map_err(config_error)?
+                    == ServiceState::Active;
+            }
+            if service == ServiceState::Active && socket == ServiceState::Active && network_current
+            {
                 return Ok(());
             }
             app.stage_units(&mut txn, true, site.web_gid)?;

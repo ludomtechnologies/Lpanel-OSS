@@ -211,7 +211,9 @@ pub(super) async fn restore(
         .filter(|worker| worker.was_running && hosted_runtime::valid_unit(&worker.unit))
     {
         if let Err(error) = start_worker(fs, runner, &worker.unit, deadline).await {
-            if let Err(stop_error) = stop_hosted_worker(runner, &worker.unit, deadline).await {
+            if let Err(stop_error) =
+                stop_hosted_worker(runner, workers, &worker.unit, deadline).await
+            {
                 record_service_error(
                     report,
                     &worker.unit,
@@ -354,16 +356,19 @@ async fn start_worker(
 
 async fn stop_hosted_worker(
     runner: &dyn CommandRunner,
+    workers: &[Worker],
     unit: &str,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     if let Some(id) = hosted_runtime::service_id(unit) {
-        stop_units(
-            runner,
-            &[&format!("lpanel-hosted-{id}.socket"), unit],
-            deadline,
-        )
-        .await
+        let socket = format!("lpanel-hosted-{id}.socket");
+        let network = format!("lpanel-hosted-{id}-network.service");
+        let slice = format!("lpanel-hosted-{id}.slice");
+        let mut units = vec![socket.as_str(), unit];
+        units.extend(workers.iter().filter_map(|worker| {
+            (worker.unit == network || worker.unit == slice).then_some(worker.unit.as_str())
+        }));
+        stop_units(runner, &units, deadline).await
     } else {
         stop_units(runner, &[unit], deadline).await
     }

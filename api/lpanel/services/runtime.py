@@ -51,6 +51,7 @@ class AdminInventory(BaseModel):
     runtimes: list[AdminRuntimeVersion]
     redis_available: bool
     redis_version: str | None = None
+    port_network_available: bool = False
     node_lts: list[NodeLine] = Field(default_factory=list)
 
 

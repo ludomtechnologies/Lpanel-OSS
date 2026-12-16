@@ -65,7 +65,7 @@ test('admin enables Node.js and follows Redis package progress', async () => {
       return Response.json({ job_id: '42' }, { status: 202 })
     }
     if (path === '/api/admin/jobs/42') {
-      return Response.json({ ...job, kind: 'runtime.install', result: { phases: ['apt_install', 'arbitrary text'] } })
+      return Response.json({ ...job, kind: 'runtime.install', result: { phases: ['network_install', 'arbitrary text'] } })
     }
     return Response.json({
       node_enabled: enabled, python_enabled: false, redis_enabled: false,
@@ -79,10 +79,10 @@ test('admin enables Node.js and follows Redis package progress', async () => {
   const change = toggle?.props.onChange as () => void
   change()
   await vi.waitFor(() => expect(root.content).toContain('Install a version to let clients create Node.js apps'))
-  root.button('Install Redis').click()
-  await vi.waitFor(() => expect(root.content).toContain('Installing Redis with the default service disabled'))
+  root.button('Install port-mode networking').click()
+  await vi.waitFor(() => expect(root.content).toContain('Installing the distribution slirp4netns package'))
   expect(root.content).not.toContain('arbitrary text')
-  expect(writes).toEqual([{ node_enabled: true, python_enabled: false }, { action: 'redis_install' }])
+  expect(writes).toEqual([{ node_enabled: true, python_enabled: false }, { action: 'network_install' }])
 })
 
 test('client wizard offers Node templates and tracks app build output', async () => {
