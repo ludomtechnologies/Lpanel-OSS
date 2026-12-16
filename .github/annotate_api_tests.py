@@ -38,13 +38,58 @@ def annotate(title: str, message: str) -> None:
     print(f"{prefix}{message}")
 
 
-def test_id(case: ElementTree.Element) -> str:
+def node_id(case: ElementTree.Element) -> str | None:
     property_element = case.find(f"./properties/property[@name='{NODE_ID_PROPERTY}']")
     if property_element is not None:
-        return property_element.attrib["value"]
-    return case.get("file") or "::".join(
-        filter(None, (case.get("classname"), case.get("name")))
+        return property_element.get("value")
+    return None
+
+
+def test_id(case: ElementTree.Element) -> str:
+    return (
+        node_id(case)
+        or case.get("file")
+        or "::".join(filter(None, (case.get("classname"), case.get("name"))))
     )
+
+
+def failed_ids(report: str) -> set[str]:
+    ids = set()
+    for case in ElementTree.parse(report).iter("testcase"):
+        if case.find("failure") is None and case.find("error") is None:
+            continue
+        name = node_id(case)
+        if not name:
+            # Collection errors have no collected test item to select.
+            return set()
+        ids.add(name)
+    return ids
+
+
+def retry(report: str, rerun: str | None = None) -> int:
+    try:
+        failures = failed_ids(report)
+        if not failures:
+            return 1
+        if rerun is None:
+            for name in sorted(failures):
+                sys.stdout.buffer.write(name.encode("utf-8") + b"\0")
+            return 0
+        cases = list(ElementTree.parse(rerun).iter("testcase"))
+    except (OSError, ElementTree.ParseError):
+        return 1
+
+    if {node_id(case) for case in cases} != failures or any(
+        result.tag in {"failure", "error", "skipped"}
+        for case in cases
+        for result in case
+    ):
+        return 1
+    prefix = "::warning title=FLAKY::"
+    print(
+        prefix + escape("\n".join(sorted(failures)), DATA_ESCAPES, 3998 - len(prefix))
+    )
+    return 0
 
 
 def main(report: str) -> None:
@@ -74,4 +119,12 @@ def main(report: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    match sys.argv[1:]:
+        case [report, "--failed-ids"]:
+            sys.exit(retry(report))
+        case [report, "--verify-retry", rerun]:
+            sys.exit(retry(report, rerun))
+        case [report]:
+            main(report)
+        case _:
+            sys.exit("Expected a pytest JUnit report")

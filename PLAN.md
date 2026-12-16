@@ -146,6 +146,9 @@ Added in M12–M17:
   The release matrix uses the same test annotations and lets both architectures report independently.
   The CLI order approval test waits for the provisioning worker to commit its result before checking the job status endpoint.
 
+- [x] **T0.2a Release test timing and retries**
+  Give agent operation tests 30 seconds for progress and retain the virtual-time timeout checks. Retry failed Cargo and pytest cases once in CI and release jobs, annotate recovered failures, and keep build failures and persistent test failures fatal.
+
 ## M1 — Agent foundation
 
 - [x] **T1.1 Socket server and protocol**

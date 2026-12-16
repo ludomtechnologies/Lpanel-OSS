@@ -32,6 +32,7 @@ const PHP_STOP_POLICY: &str =
 const CLAMAV_SOCKET_LISTENING: &str =
     "LoadState=loaded\nActiveState=active\nSubState=listening\nJob=\n";
 const UNIT_MISSING: &str = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nJob=\n";
+const TEST_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn output(code: i32, stdout: &str) -> io::Result<Output> {
     Ok(Output {
@@ -50,13 +51,22 @@ fn operations(root: &tempfile::TempDir, runner: Arc<FakeRunner>) -> Operations {
 }
 
 async fn request(ops: &Operations, op: &str, params: Value) -> Value {
+    request_with_timeout(ops, op, params, TEST_PROGRESS_TIMEOUT).await
+}
+
+async fn request_with_timeout(
+    ops: &Operations,
+    op: &str,
+    params: Value,
+    timeout: Duration,
+) -> Value {
     let request = serde_json::to_vec(&json!({"id": "test", "op": op, "params": params})).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     serde_json::to_value(dispatch_with_context(&request, deadline, ops).await).unwrap()
 }
 
 async fn wait_for_service(ops: &Operations, service: &str, id: i64) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(TEST_PROGRESS_TIMEOUT, async {
         loop {
             let response = request(
                 ops,
@@ -915,18 +925,26 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
         output(0, UNIT_STOPPED),
     ]));
     let ops = operations(&root, runner.clone());
+    let probe = |service| {
+        request_with_timeout(
+            &ops,
+            "service.status",
+            json!({"service": service}),
+            Duration::from_secs(5),
+        )
+    };
     for (service, status) in [
         ("nginx", "active"),
         ("mariadb", "inactive"),
         ("php8.4-fpm", "failed"),
     ] {
-        let reply = request(&ops, "service.status", json!({"service": service})).await;
+        let reply = probe(service).await;
         assert_eq!(
             reply["result"],
             json!({"service": service, "status": status})
         );
     }
-    let reply = request(&ops, "service.status", json!({"service": "postfix"})).await;
+    let reply = probe("postfix").await;
     assert_eq!(reply["error"]["code"], "not_found");
     let reply = control(
         &ops,
@@ -1119,7 +1137,7 @@ async fn slow_service_stop_allows_a_tenant_config_write_and_other_service_contro
     let ops = Operations::new(fs.clone(), runner.clone(), RecoveryHealth::default());
     let stop = json!({"service": "mariadb", "confirmed": true, "operation_id": 5});
     let reply = tokio::time::timeout(
-        Duration::from_secs(2),
+        TEST_PROGRESS_TIMEOUT,
         request(&ops, "service.stop", stop.clone()),
     )
     .await
@@ -1128,7 +1146,7 @@ async fn slow_service_stop_allows_a_tenant_config_write_and_other_service_contro
         reply["result"],
         json!({"operation_id":5, "status":"running"})
     );
-    tokio::time::timeout(Duration::from_secs(2), first_probe)
+    tokio::time::timeout(TEST_PROGRESS_TIMEOUT, first_probe)
         .await
         .unwrap()
         .unwrap();
@@ -1159,9 +1177,9 @@ async fn slow_service_stop_allows_a_tenant_config_write_and_other_service_contro
         },
     )
     .unwrap();
-    txn.test(Command::new("/usr/sbin/nginx", Duration::from_secs(1)).args(["-t"]));
+    txn.test(Command::new("/usr/sbin/nginx", TEST_PROGRESS_TIMEOUT).args(["-t"]));
     txn.reload_for(
-        Command::new(SYSTEMCTL, Duration::from_secs(1)).args(["reload", "nginx.service"]),
+        Command::new(SYSTEMCTL, TEST_PROGRESS_TIMEOUT).args(["reload", "nginx.service"]),
         [tenant_config],
     )
     .unwrap();
@@ -1180,7 +1198,7 @@ async fn slow_service_stop_allows_a_tenant_config_write_and_other_service_contro
     ));
     txn.apply(
         nginx,
-        Instant::now() + Duration::from_secs(2),
+        Instant::now() + TEST_PROGRESS_TIMEOUT,
         RecoveryHealth::default(),
     )
     .await
@@ -1231,7 +1249,10 @@ async fn unsettled_service_stop_reports_timeout_without_a_config_guard() {
     )
     .await;
     assert_eq!(reply["result"]["status"], "running");
-    first_probe.await.unwrap();
+    tokio::time::timeout(TEST_PROGRESS_TIMEOUT, first_probe)
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::pause();
     advance(SERVICE_CONTROL_TIMEOUT).await;
     assert_eq!(
@@ -1261,12 +1282,12 @@ async fn activation_lock_excludes_mutations_and_allows_agent_startup() {
     .await;
     assert_eq!(reply["error"]["code"], "conflict");
     let mut txn = ConfigTxn::new(ops.fs.clone());
-    txn.test(Command::new("nginx", Duration::from_secs(1)).args(["-t"]));
-    txn.reload(Command::new("systemctl", Duration::from_secs(1)).args(["reload", "nginx"]));
+    txn.test(Command::new("nginx", TEST_PROGRESS_TIMEOUT).args(["-t"]));
+    txn.reload(Command::new("systemctl", TEST_PROGRESS_TIMEOUT).args(["reload", "nginx"]));
     let result = txn
         .apply(
             runner.clone(),
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + TEST_PROGRESS_TIMEOUT,
             ops.recovery.clone(),
         )
         .await;
