@@ -297,7 +297,7 @@ function saveOrder() {
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${plan.name}`">
                 <button type="button" :disabled="locked || dirty" @click="edit(plan)">Edit</button>
-                <button type="button" :disabled="locked || dirty" @click="requestRemove(plan)">Delete</button>
+                <button class="danger" type="button" :disabled="locked || dirty" @click="requestRemove(plan)">Delete</button>
               </RowActions>
             </td>
           </tr>

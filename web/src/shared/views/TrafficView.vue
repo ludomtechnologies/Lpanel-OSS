@@ -182,6 +182,6 @@ const rankings = computed(() => report.value && [
 .traffic-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-2); }
 .traffic-scale { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); }
 .traffic-bars { display: block; width: 100%; height: 9rem; border-bottom: 1px solid var(--border); }
-.traffic-bar { fill: var(--accent-text); }
+.traffic-bar { fill: var(--chart-primary); }
 .traffic-figure figcaption { display: flex; justify-content: space-between; color: var(--muted); }
 </style>

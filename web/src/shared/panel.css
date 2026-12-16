@@ -103,15 +103,15 @@ button:not(:disabled), summary { cursor: pointer; }
 button:hover:not(:disabled), .button-link:hover { background: var(--hover); }
 button:disabled { cursor: not-allowed; color: var(--muted); background: var(--subtle); }
 .primary:not(:disabled), .button-link.primary {
-  border-color: var(--primary-active);
-  background: var(--primary-active);
+  border-color: var(--primary);
+  background: var(--primary);
   color: var(--on-primary);
 }
-button.primary:hover:not(:disabled), .button-link.primary:hover { background: var(--primary-hover); }
+.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.primary:active:not(:disabled) { background: var(--primary-active); border-color: var(--primary-active); }
 button.ghost, .button-link.ghost { border-color: transparent; background: transparent; }
-button.danger, button.danger:hover:not(:disabled) { color: var(--danger-text); background: var(--danger-bg); }
-button.danger-solid:not(:disabled) { background: var(--danger-solid); border-color: var(--danger-solid); color: var(--on-primary); }
-button.danger-solid:hover:not(:disabled) { background: var(--danger-active); }
+button.danger:not(:disabled) { border-color: var(--danger-action); color: var(--danger-action); }
+button.danger:is(:hover, :active):not(:disabled) { background: var(--danger-bg); }
 .icon-button { width: 2.375rem; padding-inline: 0; flex: none; }
 button svg, .button-link svg { flex: none; }
 
@@ -177,7 +177,7 @@ input[role='switch']::before {
   border-radius: var(--radius-circle);
   background: var(--muted);
 }
-input[role='switch']:checked { background: var(--primary-active); border-color: var(--primary-active); }
+input[role='switch']:checked { background: var(--primary); border-color: var(--primary); }
 input[role='switch']:checked::before { transform: translateX(.95rem); background: var(--on-primary); }
 input[role='switch']:disabled { cursor: not-allowed; }
 .error { color: var(--danger-text); margin: 0 0 var(--space-3); }
@@ -352,8 +352,8 @@ input[role='switch']:disabled { cursor: not-allowed; }
 
 progress { width: 100%; height: .6rem; border: 0; border-radius: var(--radius-control); }
 progress, progress::-webkit-progress-bar { background-color: var(--hover); border-radius: var(--radius-control); }
-progress::-webkit-progress-value { background: var(--primary-active); border-radius: var(--radius-control); }
-progress::-moz-progress-bar { background: var(--primary-active); border-radius: var(--radius-control); }
+progress::-webkit-progress-value { background: var(--primary); border-radius: var(--radius-control); }
+progress::-moz-progress-bar { background: var(--primary); border-radius: var(--radius-control); }
 
 .toast {
   position: fixed;

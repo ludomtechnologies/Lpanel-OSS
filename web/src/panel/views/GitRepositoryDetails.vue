@@ -90,7 +90,7 @@ async function retire() {
       <ul v-if="repository.keys.length">
         <li v-for="key in repository.keys" :key="key.id">
           {{ key.label }} ({{ key.can_deploy ? 'Read, push, and deploy' : key.can_push ? 'Read and push' : 'Read only' }})
-          <button type="button" :disabled="busy" @click="revokeKey(key.id)">Revoke</button>
+          <button class="danger" type="button" :disabled="busy" @click="revokeKey(key.id)">Revoke</button>
         </li>
       </ul>
       <form v-if="active" class="client-form" @submit.prevent="createKey">

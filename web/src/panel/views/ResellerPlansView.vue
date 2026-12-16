@@ -129,7 +129,7 @@ function remove(plan: Plan) {
             <td v-if="data.privileges.can_manage_plans" data-label="Actions">
               <div class="actions">
                 <Button :disabled="busy || Boolean(form)" @click="edit(plan)">Edit</Button>
-                <Button :disabled="busy || Boolean(form)" @click="remove(plan)">Delete</Button>
+                <Button variant="danger" :disabled="busy || Boolean(form)" @click="remove(plan)">Delete</Button>
               </div>
             </td>
           </tr>

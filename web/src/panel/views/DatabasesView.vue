@@ -180,7 +180,7 @@ watchPostEffect(() => {
                   :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
                 <button type="button" :disabled="locked || !canResetPassword(database)"
                   :aria-label="`Reset password for ${database.name}`" @click="requestResetPassword(database)">Reset password</button>
-                <button type="button" :disabled="locked || database.pending_action === 'appinstall'" :aria-label="`Delete ${database.name}`" @click="requestRemove(database)">Delete</button>
+                <button class="danger" type="button" :disabled="locked || database.pending_action === 'appinstall'" :aria-label="`Delete ${database.name}`" @click="requestRemove(database)">Delete</button>
               </RowActions>
             </td>
           </tr>

@@ -44,7 +44,7 @@ const runs = computed(() => {
 .status-reading small { color: var(--muted); font-size: var(--text-xs); }
 .status-reading svg { width: 100%; height: 100%; }
 .status-reading line { stroke: var(--border); }
-.status-reading polyline, .status-reading .spark-point { fill: none; stroke: var(--link); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.status-reading polyline, .status-reading .spark-point { fill: none; stroke: var(--chart-primary); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .status-reading .spark-point { stroke-width: 4; }
 .spark-empty { align-self: center; }
 </style>

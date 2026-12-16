@@ -115,7 +115,7 @@ function confirmDelete(message: Message) {
                 <button v-if="message.queue === 'hold'" type="button" :disabled="action.busy.value"
                   @click="change(message, 'release')">Release</button>
                 <button v-else type="button" :disabled="action.busy.value" @click="change(message, 'hold')">Hold</button>
-                <button type="button" :disabled="action.busy.value" @click="confirmDelete(message)">Delete</button>
+                <button class="danger" type="button" :disabled="action.busy.value" @click="confirmDelete(message)">Delete</button>
               </div>
             </td>
           </tr>

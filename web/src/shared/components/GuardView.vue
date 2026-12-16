@@ -222,7 +222,7 @@ function tone(severity: GuardFinding['severity']) {
                 <button v-if="finding.status === 'detected'" type="button" :disabled="busy" @click="requestAction('quarantine', finding.id, finding.path)">Quarantine</button>
                 <template v-if="finding.status === 'quarantined'">
                   <button type="button" :disabled="busy" @click="requestAction('restore', finding.id, finding.path)">Re-scan and restore</button>
-                  <button type="button" :disabled="busy" @click="requestAction('delete', finding.id, finding.path)">Permanently delete</button>
+                  <button class="danger" type="button" :disabled="busy" @click="requestAction('delete', finding.id, finding.path)">Permanently delete</button>
                 </template>
                 <button type="button" :disabled="busy" @click="requestAction('allow_hash', finding.id, finding.sha256)">Allow SHA-256</button>
                 <button type="button" :disabled="busy" @click="requestAction('allow_path', finding.id, finding.path)">Allow path</button>

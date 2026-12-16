@@ -12,7 +12,7 @@ withDefaults(defineProps<{
 <template>
   <button
     :type="type"
-    :class="variant === 'danger' ? 'danger-solid' : variant"
+    :class="variant"
     :disabled="disabled || loading"
     :aria-busy="loading || undefined"
   >

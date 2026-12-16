@@ -162,8 +162,8 @@ function keydown(event: globalThis.KeyboardEvent) {
 <style scoped>
 .dashboard-trend { display: flex; flex: 1; flex-direction: column; margin: 0; min-width: 0; }
 .trend-legend { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); margin-block: var(--space-1) var(--space-2); }
-.trend-legend span::before { content: ''; display: inline-block; width: 1rem; margin-inline-end: var(--space-1); border-top: 2px solid var(--link); vertical-align: middle; }
-.trend-legend span.secondary::before { border-color: var(--success-text); }
+.trend-legend span::before { content: ''; display: inline-block; width: 1rem; margin-inline-end: var(--space-1); border-top: 2px solid var(--chart-primary); vertical-align: middle; }
+.trend-legend span.secondary::before { border-color: var(--chart-secondary); }
 .trend-legend strong { color: var(--text); }
 .trend-frame { display: grid; flex: 1; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: minmax(6rem, 1fr) auto; gap: var(--space-1) var(--space-2); }
 .trend-axis { display: flex; flex-direction: column; justify-content: space-between; text-align: right; margin-block: -.35rem; }
@@ -173,11 +173,11 @@ function keydown(event: globalThis.KeyboardEvent) {
 .trend-times span:nth-child(2) { text-align: center; }
 .trend-times span:last-child { text-align: right; }
 .trend-plot { position: relative; min-width: 0; touch-action: pan-y; cursor: crosshair; }
-.trend-plot:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.trend-plot:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .trend-plot svg { width: 100%; height: 100%; display: block; overflow: visible; }
 .trend-grid { stroke: var(--border); opacity: .75; }
-.trend-line, .trend-marker { stroke: var(--link); stroke-width: 2; stroke-linecap: round; }
-.trend-line.secondary, .trend-marker.secondary { stroke: var(--success-text); }
+.trend-line, .trend-marker { stroke: var(--chart-primary); stroke-width: 2; stroke-linecap: round; }
+.trend-line.secondary, .trend-marker.secondary { stroke: var(--chart-secondary); }
 .trend-cursor { stroke: var(--muted); stroke-dasharray: 3 3; }
 .trend-cursor .trend-marker { stroke-width: 8; stroke-dasharray: none; }
 .trend-tooltip { display: grid; position: absolute; inset: var(--space-2) auto auto var(--space-2); z-index: 1; gap: var(--space-1);

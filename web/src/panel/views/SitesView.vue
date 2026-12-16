@@ -263,7 +263,7 @@ function remove(site: ClientSchema['SiteView']) {
               <RouterLink v-if="site.app_install_job_id"
                 :to="{ name: 'job', params: { id: site.app_install_job_id } }"
                 :aria-label="`Installation job for ${site.domain}`">Installation job</RouterLink>
-              <button type="button" :disabled="busy || !!editing || !!domainEditor" :aria-label="`Delete ${site.domain}`" @click="requestRemove(site)">Delete</button>
+              <button class="danger" type="button" :disabled="busy || !!editing || !!domainEditor" :aria-label="`Delete ${site.domain}`" @click="requestRemove(site)">Delete</button>
             </RowActions></td>
           </tr>
         </tbody>

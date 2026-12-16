@@ -360,6 +360,7 @@ Added in M12–M17:
 
 - [x] **T8.6c Flatten the panels and introduce LUDOM PANEL branding**
   Share flat surface and control tokens, keep elevation for overlays, and use the LUDOM PANEL wordmark and icons across the panel and storefront. Rename product copy without changing technical identifiers or the shared licensing contract.
+  - [x] Refine the wordmark placement and use an accessible brand-red accent in both themes, with distinct destructive controls.
 
 - [x] **T8.7 Redesign the public hosting storefront**
   Build a branded landing page with public plan pricing and comparison, signup links, hosting features, FAQ, and revisioned content settings.

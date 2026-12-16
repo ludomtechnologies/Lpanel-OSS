@@ -190,7 +190,7 @@ function goTo(next: string | null) {
               <template v-else>{{ cell ?? '—' }}</template>
             </td>
             <td v-if="section === 'clients'" role="cell" data-label="Actions">
-              <button type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(Number(row.id), String(row.cells[0]))">Delete</button>
+              <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(Number(row.id), String(row.cells[0]))">Delete</button>
             </td>
           </tr>
         </tbody>

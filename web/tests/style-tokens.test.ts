@@ -50,32 +50,76 @@ test('authored styles use shared radii and reserve the shadow token for floating
   expect(violations).toEqual([])
 })
 
-function luminance(color: string) {
+function channels(color: string) {
   if (color.length === 4) color = color.replace(/[0-9a-f]/g, (digit) => digit.repeat(2))
-  const channels = [1, 3, 5].map((offset) => {
-    const channel = Number.parseInt(color.slice(offset, offset + 2), 16) / 255
+  return [1, 3, 5].map((offset) => Number.parseInt(color.slice(offset, offset + 2), 16) / 255)
+}
+
+function luminance(color: string) {
+  const [red, green, blue] = channels(color).map((channel) => {
     return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
   })
-  return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722
+  return red * 0.2126 + green * 0.7152 + blue * 0.0722
+}
+
+function contrast(foreground: string, background: string) {
+  const a = luminance(foreground)
+  const b = luminance(background)
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+}
+
+const theme = readFileSync(new URL('shared/theme.css', src), 'utf8')
+const [light, dark] = theme.split(":root[data-theme='dark']")
+
+function themeToken(block: string, name: string): string {
+  const definition = new RegExp(`--${name}: ([^;]+);`)
+  const value = block.match(definition)?.[1] ?? light.match(definition)?.[1] ?? ''
+  const alias = value.match(/^var\(--([\w-]+)\)$/)?.[1]
+  return alias ? themeToken(block, alias) : value
 }
 
 test('input boundaries and visible focus have at least 3:1 contrast in both themes', () => {
-  const theme = readFileSync(new URL('shared/theme.css', src), 'utf8')
-  const [light, dark] = theme.split(":root[data-theme='dark']")
   for (const block of [light, dark]) {
-    const token = (name: string) => {
-      const value = block.match(new RegExp(`--${name}: ([^;]+);`))?.[1] ?? ''
-      const alias = value.match(/^var\(--([\w-]+)\)$/)?.[1]
-      return alias ? light.match(new RegExp(`--${alias}: (#[0-9a-f]{6});`))?.[1] ?? '' : value
-    }
     for (const [foreground, backgrounds] of [
       ['control-border', ['surface', 'subtle', 'surface-raised']],
       ['focus', ['canvas', 'surface', 'surface-raised']],
     ] as const) {
       for (const background of backgrounds) {
-        const a = luminance(token(foreground))
-        const b = luminance(token(background))
-        expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), `${foreground} against ${background}`).toBeGreaterThanOrEqual(3)
+        expect(contrast(themeToken(block, foreground), themeToken(block, background)),
+          `${foreground} against ${background}`).toBeGreaterThanOrEqual(3)
+      }
+    }
+  }
+})
+
+test('panel and storefront tokens contain no indigo or violet hex colors', () => {
+  const landing = readFileSync(new URL('landing/landing.css', src), 'utf8')
+  const violetTokens = [...`${theme}\n${landing}`.matchAll(/(--[\w-]+):\s*([^;]+);/g)].flatMap(([, name, value]) => {
+    return [...value.matchAll(/#([0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})\b/gi)].flatMap(([, hex]) => {
+      const [red, green, blue] = channels(`#${hex.slice(0, hex.length <= 4 ? 3 : 6).toLowerCase()}`)
+      // Saturated colors with blue >= red >= green have hues from 240° to 300°.
+      return blue >= red && red >= green && (blue - green) / blue >= .18 ? [`${name}: #${hex}`] : []
+    })
+  })
+  expect(violetTokens).toEqual([])
+})
+
+test('primary and destructive actions are distinct and interactive text meets AA in both themes', () => {
+  for (const [label, block] of [['light', light], ['dark', dark]]) {
+    const token = (name: string) => themeToken(block, name)
+    const primaryStates = ['primary', 'primary-hover', 'primary-active']
+    for (const state of primaryStates) {
+      expect(token(state), `${state} in ${label}`).not.toBe(token('danger-action'))
+    }
+    for (const [foreground, backgrounds] of [
+      ['on-primary', primaryStates],
+      ['link', ['canvas', 'surface', 'surface-raised', 'subtle', 'hover', 'accent-bg']],
+      ['accent-text', ['accent-bg']],
+      ['danger-action', ['surface', 'danger-bg']],
+    ] as const) {
+      for (const background of backgrounds) {
+        expect(contrast(token(foreground), token(background)),
+          `${foreground} against ${background} in ${label}`).toBeGreaterThanOrEqual(4.5)
       }
     }
   }

@@ -258,7 +258,7 @@ function removeTarget() {
             <p v-if="kind === 'ftp' || kind === 'ftps' || kind === 'drive'">Remote cleanup follows local retention and keeps the last verified recovery point for active accounts. Cleanup pauses when this destination is disabled or replaced.</p>
             <div class="actions">
               <button class="primary" type="submit">Save target</button>
-              <button v-if="target.data.value || target.error.value" type="button" @click="removeTarget">Disable uploads</button>
+              <button class="danger" v-if="target.data.value || target.error.value" type="button" @click="removeTarget">Disable uploads</button>
             </div>
           </fieldset>
       </form>

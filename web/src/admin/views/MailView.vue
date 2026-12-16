@@ -143,7 +143,7 @@ function checkUsage(site: number, local: string, address: string) {
               <button v-if="data.enabled && !domain.authorized" type="button"
                 :disabled="action.busy.value || domain.state === 'pending'"
                 @click="authorize(domain)">Authorize mail</button>
-              <button v-if="domain.authorized || domain.can_clear" type="button"
+              <button v-if="domain.authorized || domain.can_clear" class="danger" type="button"
                 :disabled="action.busy.value || domain.state === 'pending'"
                 @click="clear(domain)">Clear mail</button>
             </td>
@@ -155,7 +155,7 @@ function checkUsage(site: number, local: string, address: string) {
         <tbody>
           <tr v-for="[id, account] in mailAccounts" :key="id">
             <th scope="row">{{ account.name }}</th>
-            <td><button type="button" :disabled="action.busy.value || account.pending"
+            <td><button class="danger" type="button" :disabled="action.busy.value || account.pending"
               @click="clearAccount(id, account.name)">Clear account mail</button></td>
           </tr>
         </tbody>

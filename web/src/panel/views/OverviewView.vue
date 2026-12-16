@@ -200,7 +200,7 @@ function removeRetained() {
                 <li v-for="tree in retained.trees" :key="tree.id">
                   <span class="mono">{{ tree.id }}</span>
                   <span> · {{ retainedSize(tree.size_bytes) }}</span>
-                  <button type="button" :disabled="checking" @click="removing = { accountId: account.id, treeId: tree.id }">Remove</button>
+                  <button class="danger" type="button" :disabled="checking" @click="removing = { accountId: account.id, treeId: tree.id }">Remove</button>
                 </li>
               </ul>
             </section>

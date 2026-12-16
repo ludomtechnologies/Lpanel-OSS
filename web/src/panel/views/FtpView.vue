@@ -117,7 +117,7 @@ function remove() {
                   <p>{{ login.quota_mb }} MiB · {{ login.quota_files }} files · {{ login.sessions }} concurrent sessions</p>
                   <div class="actions">
                     <button v-if="active" type="button" :disabled="busy" @click="openEditor(login)">Edit {{ login.name }}</button>
-                    <button type="button" :disabled="busy" @click="removing = login">Remove {{ login.name }}</button>
+                    <button class="danger" type="button" :disabled="busy" @click="removing = login">Remove {{ login.name }}</button>
                   </div>
                 </li>
               </ul>

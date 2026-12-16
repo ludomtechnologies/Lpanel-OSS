@@ -84,7 +84,7 @@ function revoke(key: ClientSchema['SshKeyView']) {
               <tr v-for="key in rows" :key="key.id">
                 <td data-label="Label">{{ key.label }}</td>
                 <td data-label="Fingerprint"><code>{{ key.fingerprint }}</code></td>
-                <td data-label="Actions"><button type="button" :disabled="busy" @click="revoke(key)">Revoke</button></td>
+                <td data-label="Actions"><button class="danger" type="button" :disabled="busy" @click="revoke(key)">Revoke</button></td>
               </tr>
             </tbody>
           </DataTable>

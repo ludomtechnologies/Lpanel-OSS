@@ -103,7 +103,7 @@ function downloadUrl(id: string) {
           <ul v-if="data.members.length">
             <li v-for="member in data.members" :key="member.address">
               {{ member.address }} · {{ member.confirmed ? 'Confirmed' : 'Awaiting confirmation' }}
-              <button type="button" :disabled="action.busy.value" @click="remove(member.address)">Remove member</button>
+              <button class="danger" type="button" :disabled="action.busy.value" @click="remove(member.address)">Remove member</button>
             </li>
           </ul>
           <p v-else>No members yet.</p>

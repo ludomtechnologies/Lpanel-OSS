@@ -39,6 +39,7 @@ const area = computed(() => api.role === 'admin' ? 'Administration' : session.us
 const branding = inject(panelBrandingKey, null)
 const brandName = computed(() => branding?.data.value?.brand_name?.trim() || DEFAULT_BRAND_NAME)
 const brandLogo = computed(() => sameOriginLogo(branding?.data.value?.logo_url, globalThis.location?.origin ?? ''))
+const customBrandName = computed(() => brandName.value.toUpperCase() !== DEFAULT_BRAND_NAME ? brandName.value : undefined)
 const shellTitle = computed(() => props.title.replace(DEFAULT_BRAND_NAME, () => brandName.value))
 const title = computed(() => String(props.pageLabel ?? route.meta.label ?? (route.name === 'job' ? 'Job progress' : route.name === 'login' ? 'Sign in' : shellTitle.value)))
 const roleLabel = computed(() => api.role === 'admin' ? 'Administrator' : session.user?.role === 'reseller' ? 'Reseller' : 'Client')
@@ -148,9 +149,9 @@ async function signOut() {
   <div :class="{ 'app-shell': loggedIn, 'sidebar-collapsed': loggedIn && collapsed }">
     <a v-if="loggedIn" class="skip-link" href="#main-content" @click.prevent="main?.focus()">Skip to content</a>
     <aside v-if="loggedIn" class="sidebar" aria-label="Sidebar">
-      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="brandName">
+      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="customBrandName">
         <BrandMark :logo="brandLogo" :name="brandName" :compact="collapsed" />
-        <span v-if="!collapsed" class="brand-copy"><strong>{{ brandName }}</strong><small>{{ area }}</small></span>
+        <span v-if="!collapsed" class="brand-copy"><strong v-if="customBrandName">{{ customBrandName }}</strong><small>{{ area }}</small></span>
       </RouterLink>
       <SidebarNav :groups="groups" :collapsed="collapsed" :active-name="activeName" :active-group="activeGroup"
         :expanded="expanded" @toggle="setExpanded($event, !expanded($event))" @expand="expandFromRail" />
@@ -189,8 +190,8 @@ async function signOut() {
       <ThemeControl v-if="!loggedIn" v-model="theme" class="auth-theme" />
       <div :class="{ 'auth-stack': authPage }">
         <div v-if="authPage" class="brand auth-brand">
-          <BrandMark :logo="brandLogo" :name="brandName" />
-          <span class="brand-copy"><strong>{{ brandName }}</strong><small>{{ area }}</small></span>
+          <BrandMark :logo="brandLogo" :name="brandName" large />
+          <span class="brand-copy"><strong v-if="customBrandName">{{ customBrandName }}</strong><small>{{ area }}</small></span>
         </div>
         <h1 class="sr-only">{{ shellTitle }}</h1>
         <slot name="banner" />
@@ -199,9 +200,9 @@ async function signOut() {
     </main>
 
     <AppDialog v-if="drawerOpen" class="mobile-drawer" label="Panel navigation" close-button @close="drawerOpen = false">
-      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="brandName" @click="drawerOpen = false">
+      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="customBrandName" @click="drawerOpen = false">
         <BrandMark :logo="brandLogo" :name="brandName" />
-        <span class="brand-copy"><strong>{{ brandName }}</strong><small>{{ area }}</small></span>
+        <span class="brand-copy"><strong v-if="customBrandName">{{ customBrandName }}</strong><small>{{ area }}</small></span>
       </RouterLink>
       <SidebarNav :groups="groups" :active-name="activeName" :active-group="activeGroup" :expanded="expanded"
         @toggle="setExpanded($event, !expanded($event))" @navigate="drawerOpen = false" />

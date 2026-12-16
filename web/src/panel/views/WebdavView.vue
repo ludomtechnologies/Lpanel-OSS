@@ -113,7 +113,7 @@ function remove() {
                   </details>
                   <div class="actions">
                     <button type="button" :disabled="busy" @click="openEditor(login)">Edit {{ login.name }}</button>
-                    <button type="button" :disabled="busy" @click="removing = login">Remove {{ login.name }}</button>
+                    <button class="danger" type="button" :disabled="busy" @click="removing = login">Remove {{ login.name }}</button>
                   </div>
                 </li>
               </ul>

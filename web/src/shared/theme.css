@@ -8,9 +8,10 @@
 
 :root {
   color-scheme: light;
-  --primary: #6366f1;
-  --primary-active: #4f46e5;
-  --primary-hover: #4338ca;
+  --brand-red: #ff4848;
+  --primary: #c63131;
+  --primary-hover: #b82b2b;
+  --primary-active: #a52222;
   --on-primary: #fff;
   --canvas: #f7f8fc;
   --surface: #fff;
@@ -23,24 +24,25 @@
   --border: #dbe1ec;
   --control-border: #77849c;
   --control-border-dark: #74819e;
-  --link: #4338ca;
-  --focus: #4f46e5;
-  --focus-dark: #a7a4ff;
-  --accent-bg: #eeedff;
-  --accent-text: #3d32ad;
+  --link: #bc2d2d;
+  --focus: var(--link);
+  --focus-dark: #ff8580;
+  --accent-bg: #fbe7e5;
+  --accent-text: var(--primary-active);
   --success-bg: #e6f7ef;
   --success-text: #146342;
   --warning-bg: #fff4d9;
   --warning-text: #774607;
   --danger-bg: #fcecef;
   --danger-text: #9e263d;
-  --danger-solid: #ae233d;
-  --danger-active: #891c31;
+  --danger-action: #8a2140;
   --info-bg: #e8f3ff;
   --info-text: #174d82;
   --meter-good: #15835c;
   --meter-warning: #ac650d;
   --meter-danger: #cd3656;
+  --chart-primary: var(--link);
+  --chart-secondary: var(--info-text);
   --mono: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
   --shadow-overlay: 0 4px 14px #17203326;
   --overlay: #141a3180;
@@ -68,11 +70,15 @@
   font: 400 var(--text-md) / 1.55 Inter, system-ui, sans-serif;
   color: var(--text);
   background: var(--canvas);
-  accent-color: var(--primary-active);
+  accent-color: var(--primary);
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
+  --primary: var(--brand-red);
+  --primary-hover: #ff7069;
+  --primary-active: #ed4141;
+  --on-primary: #231012;
   --canvas: #111522;
   --surface: #191e2d;
   --surface-raised: #202638;
@@ -83,18 +89,17 @@
   --faint: #a2aec7;
   --border: #343e55;
   --control-border: var(--control-border-dark);
-  --link: #c0bcff;
+  --link: #ff8580;
   --focus: var(--focus-dark);
-  --accent-bg: #302952;
-  --accent-text: #d5d1ff;
+  --accent-bg: #422426;
+  --accent-text: #ff9b95;
   --success-bg: #193c34;
   --success-text: #9aebc6;
   --warning-bg: #443619;
   --warning-text: #ffdc94;
   --danger-bg: #482736;
   --danger-text: #ffb4c1;
-  --danger-solid: #ae233d;
-  --danger-active: #891c31;
+  --danger-action: #ffb2cc;
   --info-bg: #223858;
   --info-text: #b6daff;
   --meter-good: #52d499;
@@ -102,4 +107,18 @@
   --meter-danger: #ff758c;
   --shadow-overlay: 0 4px 14px #080b1266;
   --overlay: #080b12ad;
+}
+
+:is(.error, .form-error)[role='alert']:not(.error-state *)::before {
+  content: '!' / '';
+  display: inline-grid;
+  place-items: center;
+  width: 1em;
+  height: 1em;
+  margin-inline-end: var(--space-2);
+  border: 1px solid currentColor;
+  border-radius: var(--radius-circle);
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: .02em;
 }

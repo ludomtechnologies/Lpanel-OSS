@@ -285,7 +285,7 @@ function submit() {
                       <AppButton :disabled="busy" @click="openEditor({ action: 'write_text', entry })">Edit text</AppButton>
                       <AppButton :disabled="busy" @click="openEditor({ action: 'extract', entry })">Extract</AppButton>
                     </template>
-                    <AppButton :disabled="busy" @click="openEditor({ action: 'delete', entry })">Delete</AppButton>
+                    <AppButton variant="danger" :disabled="busy" @click="openEditor({ action: 'delete', entry })">Delete</AppButton>
                   </div>
                 </details>
               </td>
@@ -306,6 +306,6 @@ function submit() {
 .file-location { display: flex; gap: .75rem; align-items: baseline; overflow-wrap: anywhere; }
 .file-editor form { display: grid; gap: .75rem; }
 .file-editor textarea { width: 100%; font-family: monospace; resize: vertical; }
-.file-folder { color: var(--accent); padding: 0; text-align: start; background: none; border: 0; }
+.file-folder { color: var(--link); padding: 0; text-align: start; background: none; border: 0; }
 .file-actions { margin-block: .5rem; }
 </style>

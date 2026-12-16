@@ -116,7 +116,7 @@ function removeServer(server: AdminSchema['NodeView']) {
               <td data-label="Last seen" role="cell">{{ server.last_seen_at ? formatDate(server.last_seen_at) : 'Never' }}</td>
               <td data-label="Actions" role="cell">
                 <button type="button" :disabled="busy" :aria-label="`Copy server ID for ${server.name}`" @click="copy(server.id, 'Server ID')">Copy ID</button>
-                <button type="button" :disabled="busy" :aria-label="`Remove ${server.name}`" @click="removeServer(server)">Remove</button>
+                <button class="danger" type="button" :disabled="busy" :aria-label="`Remove ${server.name}`" @click="removeServer(server)">Remove</button>
               </td>
             </tr>
           </tbody>

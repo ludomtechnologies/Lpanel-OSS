@@ -190,7 +190,7 @@ function remove(database: AdminSchema['DatabaseView']) {
                 <button v-if="database.engine !== 'postgresql'" type="button" :disabled="locked || creating || !database.phpmyadmin_available"
                   :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
                 <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="requestReset(database)">Reset password</button>
-                <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="requestRemove(database)">Delete</button>
+                <button class="danger" type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="requestRemove(database)">Delete</button>
               </RowActions>
             </td>
           </tr>

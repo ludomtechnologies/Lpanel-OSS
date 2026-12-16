@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watchEffect } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, watchEffect } from 'vue'
 
 import type { components } from '../api/schema'
 import { contiguousPoints, describeMetric, formatMetric } from '../monitoring'
@@ -18,7 +18,7 @@ function label(at: number) {
   return clock.format(at * 1000)
 }
 
-watchEffect(() => {
+function draw() {
   const canvas = chart.value
   const history = props.history
   const scale = maximum.value
@@ -28,12 +28,12 @@ watchEffect(() => {
   const width = canvas.width
   const height = canvas.height
   const inset = 6
-  const top = globalThis.getComputedStyle(canvas)
+  const palette = globalThis.getComputedStyle(canvas.ownerDocument.documentElement)
   const y = (value: number) => height - inset - (height - 2 * inset) * value / scale
   const x = (at: number) => inset + (width - 2 * inset) * (at - history.start) / Math.max(1, history.end - history.start)
 
   context.clearRect(0, 0, width, height)
-  context.strokeStyle = top.getPropertyValue('--chart-grid').trim()
+  context.strokeStyle = palette.getPropertyValue('--border').trim()
   for (const value of [0, scale / 2, scale]) {
     context.beginPath()
     context.moveTo(0, y(value))
@@ -41,7 +41,7 @@ watchEffect(() => {
     context.stroke()
   }
 
-  context.strokeStyle = context.fillStyle = top.color
+  context.strokeStyle = context.fillStyle = palette.getPropertyValue('--chart-primary').trim()
   context.lineWidth = 2
   for (const run of contiguousPoints(history.points, history.step)) {
     context.beginPath()
@@ -56,7 +56,16 @@ watchEffect(() => {
       context.stroke()
     }
   }
-}, { flush: 'post' })
+}
+
+watchEffect(draw, { flush: 'post' })
+let observer: globalThis.MutationObserver | undefined
+onMounted(() => {
+  if (!globalThis.MutationObserver) return
+  observer = new globalThis.MutationObserver(draw)
+  observer.observe(globalThis.document.documentElement, { attributeFilter: ['data-theme'] })
+})
+onScopeDispose(() => observer?.disconnect())
 </script>
 
 <template>
@@ -86,7 +95,7 @@ watchEffect(() => {
 figcaption, .metric-time { display: flex; gap: 0.5rem; justify-content: space-between; }
 .metric-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.5rem; margin-top: 1rem; }
 .metric-scale { display: flex; flex-direction: column; justify-content: space-between; text-align: right; }
-canvas { width: 100%; height: clamp(10rem, 25vw, 16rem); color: var(--accent, #5271ca); --chart-grid: #929baf55; }
+canvas { width: 100%; height: clamp(10rem, 25vw, 16rem); }
 .metric-time { grid-column: 2; }
 .metric-scale, .metric-time, figcaption span { font-size: 0.875rem; }
 </style>
