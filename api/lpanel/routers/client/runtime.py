@@ -15,16 +15,17 @@ from lpanel.routers.dependencies import (
     client_ip,
     require_license_active,
 )
-from lpanel.services import runtime
+from lpanel.routers.jobs import JobId
+from lpanel.services import runtime, runtime_jobs
 
 router = APIRouter()
 AppId = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
 
 
 @router.get("/runtimes")
-def installed_runtimes(_user: Client, agent: Agent) -> runtime.RuntimeInventory:
+def installed_runtimes(_user: Client, db: Db, agent: Agent) -> runtime.RuntimeInventory:
     with site_errors():
-        return runtime.inventory(agent)
+        return runtime.client_inventory(db, agent)
 
 
 @router.get("/sites/{id}/runtime", responses={429: RATE_LIMITED})
@@ -67,7 +68,12 @@ def create_runtime_app(
             id,
             user.id,
             "create",
-            {"name": data.name, "app": data.model_dump(mode="json", exclude={"name"})},
+            {
+                "name": data.name,
+                "app": data.model_dump(
+                    mode="json", exclude_unset=True, exclude={"name"}
+                ),
+            },
             client_ip(request),
         )
         return runtime.mutate(
@@ -149,4 +155,54 @@ def disable_site_redis(
             id, user.id, "cache_disable", {}, client_ip(request)
         )
         runtime.mutate(db, agent, database_path, operation, TypeAdapter(type(None)))
+    return Response(status_code=204)
+
+
+@router.get("/sites/{id}/runtime/framework/{name}", responses={429: RATE_LIMITED})
+def detect_runtime_framework(
+    id: SiteId,
+    name: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")],
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> runtime_jobs.DetectedFramework:
+    with site_errors(), client_budget_errors():
+        return runtime_jobs.detect(db, agent, database_path, id, user.id, name)
+
+
+@router.post(
+    "/sites/{id}/runtime/apps/{app_id}/jobs",
+    status_code=202,
+    responses={429: RATE_LIMITED},
+)
+def enqueue_runtime_build(
+    id: SiteId,
+    app_id: AppId,
+    data: runtime_jobs.BuildRequest,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> runtime_jobs.Accepted:
+    with site_errors(), client_budget_errors():
+        return runtime_jobs.enqueue_build(
+            db,
+            agent,
+            database_path,
+            id,
+            user.id,
+            app_id,
+            data.operation,
+            client_ip(request),
+        )
+
+
+@router.delete("/runtime/jobs/{job_id}", status_code=204)
+def cancel_runtime_build(
+    job_id: JobId, request: Request, user: Client, db: Db
+) -> Response:
+    with site_errors():
+        runtime_jobs.cancel_build(db, job_id, user.id, client_ip(request))
     return Response(status_code=204)

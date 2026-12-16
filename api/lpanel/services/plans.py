@@ -84,6 +84,7 @@ class RuntimeLimits(BaseModel):
     memory_mb: int = Field(ge=64, le=65536)
     cpu_percent: int = Field(ge=1, le=6400)
     tasks_max: int = Field(ge=1, le=4096)
+    build_minutes: int = Field(default=5, ge=1, le=30)
 
 
 class PlanTerms(BaseModel):
@@ -135,6 +136,9 @@ class PlanCreate(BaseModel):
     max_db_user_connections: DatabaseUserConnections = 20
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
+    allow_node: bool = True
+    allow_python: bool = True
+    allow_redis: bool = True
     ssh_enabled: bool = False
     features: list[PlanText] = Field(default_factory=list)
     is_public: bool = False
@@ -162,6 +166,9 @@ class PlanUpdate(BaseModel):
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
+    allow_node: bool | SkipJsonSchema[None] = None
+    allow_python: bool | SkipJsonSchema[None] = None
+    allow_redis: bool | SkipJsonSchema[None] = None
     ssh_enabled: bool | SkipJsonSchema[None] = None
     revision: Amount
     features: list[PlanText] | SkipJsonSchema[None] = None

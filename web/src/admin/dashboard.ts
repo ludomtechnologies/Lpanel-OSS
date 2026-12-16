@@ -46,6 +46,7 @@ export type AttentionState = {
   license?: 'active' | 'grace' | 'restricted'
   services?: number
   recovery?: boolean
+  missingRuntimes?: string[]
 }
 
 export function dashboardAttention(state: AttentionState) {
@@ -69,17 +70,19 @@ export function dashboardAttention(state: AttentionState) {
       'A current license keeps new hosting and updates available.', 'Review license', 'license')
   }
   if (state.services) add(`${state.services} ${state.services === 1 ? 'service is' : 'services are'} down`, 'Some websites or hosting tools may be unavailable.', 'Review services', 'services')
+  if (state.missingRuntimes?.length) add('App runtimes need attention', `Install ${state.missingRuntimes.join(', ')} to make enabled features available to hosting accounts.`, 'Manage app runtimes', 'settings-app-runtimes')
   if (state.recovery) add('Server changes need review', 'A configuration change could not be fully recovered. Check the server details below and review its services.', 'Review services', 'services')
   return items
 }
 
-export function adminChecklist(state: { email?: boolean; plan?: boolean; backup?: boolean; firewall?: boolean; scan?: boolean; updates?: boolean; twoFactor?: boolean }) {
+export function adminChecklist(state: { email?: boolean; plan?: boolean; backup?: boolean; firewall?: boolean; scan?: boolean; updates?: boolean; twoFactor?: boolean; runtimes?: boolean }) {
   return [
     { label: 'Set up email sending', done: state.email, to: { name: 'settings-email' } },
     { label: 'Create the first hosting plan', done: state.plan, to: { name: 'plans', query: { create: '1' } } },
     { label: 'Choose a remote backup destination and schedule', done: state.backup, to: { name: 'backups' } },
     { label: 'Turn on the firewall', done: state.firewall, to: { name: 'firewall' } },
     { label: 'Schedule a daily security scan', done: state.scan, to: { name: 'guard' } },
+    { label: 'Set up app runtimes', done: state.runtimes, to: { name: 'settings-app-runtimes' } },
     { label: 'Enable automatic updates', done: state.updates, to: { name: 'updates' } },
     { label: 'Admin two-step sign-in', done: state.twoFactor, unavailable: 'Unavailable in this release' },
   ]

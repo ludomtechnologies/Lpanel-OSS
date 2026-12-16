@@ -205,6 +205,9 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "mail_quota_mb": None,
             "laravel_limits": None,
             "runtime_limits": None,
+            "allow_node": True,
+            "allow_python": True,
+            "allow_redis": True,
             "ssh_enabled": False,
             "revision": 0,
         }
@@ -942,6 +945,8 @@ def test_admin_can_configure_and_clear_service_limits(
 ) -> None:
     app, browser = panel
     limits = {"memory_mb": 512, "cpu_percent": 75, "tasks_max": 20}
+    if field == "runtime_limits":
+        limits["build_minutes"] = 9
     response = browser.post(
         ADMIN_PLANS,
         headers=ADMIN,
@@ -1196,3 +1201,35 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
     }
     assert landing.get(PUBLIC_PLANS).json() == [repaired_plan]
     assert landing.get(f"{PUBLIC_PLANS}/starter").json() == repaired_plan
+
+
+def test_admin_can_set_hosted_runtime_permissions(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    _app, browser = panel
+    response = browser.post(
+        ADMIN_PLANS,
+        headers=ADMIN,
+        json={
+            **PLAN_FIELDS,
+            "allow_node": False,
+            "allow_python": True,
+            "allow_redis": False,
+        },
+    )
+    assert response.status_code == 201, response.text
+    plan = response.json()
+    assert [plan[key] for key in ("allow_node", "allow_python", "allow_redis")] == [
+        False,
+        True,
+        False,
+    ]
+    edited = browser.patch(
+        f"{ADMIN_PLANS}/{plan['id']}",
+        headers=ADMIN,
+        json={"revision": plan["revision"], "allow_node": True, "allow_python": False},
+    )
+    assert edited.status_code == 200, edited.text
+    assert [
+        edited.json()[key] for key in ("allow_node", "allow_python", "allow_redis")
+    ] == [True, False, False]

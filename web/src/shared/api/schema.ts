@@ -1294,6 +1294,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/runtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** App Runtime Status */
+        get: operations["app_runtime_status_api_admin_runtime_get"];
+        /** Update App Runtime Settings */
+        put: operations["update_app_runtime_settings_api_admin_runtime_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/runtime/packages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Change Runtime Packages */
+        post: operations["change_runtime_packages_api_admin_runtime_packages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/runtime/redis": {
         parameters: {
             query?: never;
@@ -2979,6 +3014,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/runtime/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Cancel Runtime Build */
+        delete: operations["cancel_runtime_build_api_client_runtime_jobs__job_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/runtimes": {
         parameters: {
             query?: never;
@@ -3201,6 +3253,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{id}/runtime/apps/{app_id}/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enqueue Runtime Build */
+        post: operations["enqueue_runtime_build_api_client_sites__id__runtime_apps__app_id__jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{id}/runtime/apps/{app_id}/logs": {
         parameters: {
             query?: never;
@@ -3210,6 +3279,23 @@ export interface paths {
         };
         /** Runtime App Logs */
         get: operations["runtime_app_logs_api_client_sites__id__runtime_apps__app_id__logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/runtime/framework/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Detect Runtime Framework */
+        get: operations["detect_runtime_framework_api_client_sites__id__runtime_framework__name__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3878,6 +3964,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Accepted */
+        Accepted: {
+            /** Job Id */
+            job_id: string;
+        };
         /** AccountAllocation */
         AccountAllocation: {
             /** Accounts */
@@ -3932,6 +4023,17 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** AdminInventory */
+        AdminInventory: {
+            /** Node Lts */
+            node_lts?: (22 | 24 | 26)[];
+            /** Redis Available */
+            redis_available: boolean;
+            /** Redis Version */
+            redis_version?: string | null;
+            /** Runtimes */
+            runtimes: components["schemas"]["AdminRuntimeVersion"][];
+        };
         /** AdminMailOverview */
         AdminMailOverview: {
             /** Domains */
@@ -3944,6 +4046,21 @@ export interface components {
         };
         /** AdminPlanView */
         AdminPlanView: {
+            /**
+             * Allow Node
+             * @default true
+             */
+            allow_node?: boolean;
+            /**
+             * Allow Python
+             * @default true
+             */
+            allow_python?: boolean;
+            /**
+             * Allow Redis
+             * @default true
+             */
+            allow_redis?: boolean;
             /** Bandwidth Gb */
             bandwidth_gb: number;
             /**
@@ -4000,6 +4117,21 @@ export interface components {
             sort_order: number;
             /** Ssh Enabled */
             ssh_enabled: boolean;
+        };
+        /** AdminRuntimeVersion */
+        AdminRuntimeVersion: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "node" | "python";
+            /**
+             * Managed
+             * @default false
+             */
+            managed?: boolean;
+            /** Version */
+            version: string;
         };
         /** AdminSiteSettingsView */
         AdminSiteSettingsView: {
@@ -4149,10 +4281,32 @@ export interface components {
              * @enum {string}
              */
             kind: "node" | "python";
+            /**
+             * Listening Mode
+             * @default socket
+             * @enum {string}
+             */
+            listening_mode?: "socket" | "port";
             /** Name */
             name: string;
             /** Path */
             path: string;
+            /**
+             * Start
+             * @default true
+             */
+            start?: boolean;
+            /**
+             * Start Command
+             * @default runtime
+             * @enum {string}
+             */
+            start_command?: "runtime" | "package_start";
+            /**
+             * Starter
+             * @default false
+             */
+            starter?: boolean;
             /** Version */
             version: string;
         };
@@ -4201,6 +4355,25 @@ export interface components {
             /** Text */
             text: string;
         };
+        /** AppRuntimeSettings */
+        AppRuntimeSettings: {
+            /** Node Enabled */
+            node_enabled: boolean;
+            /** Python Enabled */
+            python_enabled: boolean;
+        };
+        /** AppRuntimeStatus */
+        AppRuntimeStatus: {
+            inventory: components["schemas"]["AdminInventory"];
+            /** Node Enabled */
+            node_enabled: boolean;
+            /** Pending Job Id */
+            pending_job_id?: string | null;
+            /** Python Enabled */
+            python_enabled: boolean;
+            /** Redis Enabled */
+            redis_enabled: boolean;
+        };
         /** AppSettings */
         AppSettings: {
             /**
@@ -4243,6 +4416,12 @@ export interface components {
              * @enum {string}
              */
             kind: "node" | "python";
+            /**
+             * Listening Mode
+             * @default socket
+             * @enum {string}
+             */
+            listening_mode?: "socket" | "port";
             /** Path */
             path: string;
             /** Root */
@@ -4323,6 +4502,14 @@ export interface components {
             id: string;
             /** Username */
             username: string;
+        };
+        /** BuildRequest */
+        BuildRequest: {
+            /**
+             * Operation
+             * @enum {string}
+             */
+            operation: "dependencies" | "build";
         };
         /** Capacity */
         Capacity: {
@@ -4922,6 +5109,14 @@ export interface components {
             events: components["schemas"]["DeliveryEvent"][];
             /** Truncated */
             truncated: boolean;
+        };
+        /** DetectedFramework */
+        DetectedFramework: {
+            /**
+             * Framework
+             * @enum {string}
+             */
+            framework: "express" | "next" | "nuxt" | "unknown";
         };
         /** DirectoryChange */
         DirectoryChange: {
@@ -5803,6 +5998,27 @@ export interface components {
             /** Version */
             version: string | null;
         };
+        /** InstallNode */
+        InstallNode: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "node_install";
+            /**
+             * Major
+             * @enum {integer}
+             */
+            major: 22 | 24 | 26;
+        };
+        /** InstallRedis */
+        InstallRedis: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "redis_install";
+        };
         /** InstallStepEvent */
         InstallStepEvent: {
             /**
@@ -6640,6 +6856,21 @@ export interface components {
         };
         /** PlanCreate */
         PlanCreate: {
+            /**
+             * Allow Node
+             * @default true
+             */
+            allow_node?: boolean;
+            /**
+             * Allow Python
+             * @default true
+             */
+            allow_python?: boolean;
+            /**
+             * Allow Redis
+             * @default true
+             */
+            allow_redis?: boolean;
             /** Bandwidth Gb */
             bandwidth_gb: number;
             /** Currency */
@@ -6759,6 +6990,12 @@ export interface components {
         };
         /** PlanUpdate */
         PlanUpdate: {
+            /** Allow Node */
+            allow_node?: boolean;
+            /** Allow Python */
+            allow_python?: boolean;
+            /** Allow Redis */
+            allow_redis?: boolean;
             /** Bandwidth Gb */
             bandwidth_gb?: number;
             /** Currency */
@@ -7176,6 +7413,16 @@ export interface components {
             /** Username */
             username: string | null;
         };
+        /** RemoveNode */
+        RemoveNode: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "node_remove";
+            /** Version */
+            version: string;
+        };
         /** ReplicaView */
         ReplicaView: {
             /** Error */
@@ -7401,6 +7648,11 @@ export interface components {
         };
         /** RuntimeLimits */
         RuntimeLimits: {
+            /**
+             * Build Minutes
+             * @default 5
+             */
+            build_minutes?: number;
             /** Cpu Percent */
             cpu_percent: number;
             /** Memory Mb */
@@ -7731,6 +7983,10 @@ export interface components {
         SiteRuntime: {
             /** Apps */
             apps: components["schemas"]["AppView"][];
+            /** Node Enabled */
+            node_enabled: boolean;
+            /** Python Enabled */
+            python_enabled: boolean;
             /** Redis */
             redis: components["schemas"]["RedisConnection"] | components["schemas"]["RedisStatus"] | null;
             /** Redis Enabled */
@@ -11106,6 +11362,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResellerView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    app_runtime_status_api_admin_runtime_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppRuntimeStatus"];
+                };
+            };
+        };
+    };
+    update_app_runtime_settings_api_admin_runtime_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppRuntimeSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppRuntimeSettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_runtime_packages_api_admin_runtime_packages_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InstallNode"] | components["schemas"]["RemoveNode"] | components["schemas"]["InstallRedis"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
                 };
             };
             /** @description Validation Error */
@@ -14539,6 +14881,35 @@ export interface operations {
             };
         };
     };
+    cancel_runtime_build_api_client_runtime_jobs__job_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     installed_runtimes_api_client_runtimes_get: {
         parameters: {
             query?: never;
@@ -15065,6 +15436,49 @@ export interface operations {
             };
         };
     };
+    enqueue_runtime_build_api_client_sites__id__runtime_apps__app_id__jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                app_id: string;
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BuildRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     runtime_app_logs_api_client_sites__id__runtime_apps__app_id__logs_get: {
         parameters: {
             query?: never;
@@ -15094,6 +15508,45 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    detect_runtime_framework_api_client_sites__id__runtime_framework__name__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DetectedFramework"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

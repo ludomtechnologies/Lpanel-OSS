@@ -26,7 +26,7 @@ const icons = {
   mail: Mail,
   backups: Database,
   'settings-php': Wrench,
-  'settings-redis': Database,
+  'settings-app-runtimes': Database,
   'settings-modsecurity': Shield,
   'settings-ssh': KeyRound,
   firewall: Shield,
@@ -58,7 +58,7 @@ export const groups = [
   group('Customers', ['clients', 'resellers', 'accounts', 'orders', 'plans']),
   group('Hosting', ['sites', 'files', 'dns', 'databases', 'mail', 'backups']),
   group('Security', ['guard', 'firewall', 'settings-modsecurity', 'settings-ssh', 'login-logs', 'api-keys']),
-  group('Server', ['servers', 'monitoring', 'services', 'traffic', 'settings-php', 'settings-redis', 'disk-usage', 'jobs']),
+  group('Server', ['servers', 'monitoring', 'services', 'traffic', 'settings-php', 'settings-app-runtimes', 'disk-usage', 'jobs']),
   group('System', ['settings', 'updates', 'license', 'audit-log']),
 ]
 

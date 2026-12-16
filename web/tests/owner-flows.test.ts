@@ -233,7 +233,12 @@ test('domain help shows the assigned record and refreshes the actual connection 
 })
 
 test('admin dashboard shows attention from live data and the actions go to the right page', async () => {
-  const { root, router } = await mount('admin', '/')
+  const { root, router } = await mount('admin', '/', (_request, path) => {
+    if (path === '/api/admin/runtime') return Response.json({
+      node_enabled: true, python_enabled: false, redis_enabled: false,
+      inventory: { runtimes: [], redis_available: false, node_lts: [22, 24, 26] },
+    })
+  })
   await vi.waitFor(() => expect(root.content).toContain('Disk 91% full'))
   await vi.waitFor(() => expect(root.content).toContain('Guard found 1 threat to review'))
   expect(root.content).toContain('Normal · 50.0%')
@@ -270,11 +275,12 @@ test('admin dashboard shows attention from live data and the actions go to the r
   for (const [action, destination] of [
     ['Set up backups', '/backups#remote-backup-destination'], ['Turn on firewall', '/firewall'], ['Review orders', '/orders'],
     ['Install update', '/updates#install-update'], ['View findings', '/guard?account=7'], ['See disk usage', '/disk-usage'],
-    ['Set up email', '/settings/email'], ['Review tasks', '/jobs'],
+    ['Set up email', '/settings/email'], ['Review tasks', '/jobs'], ['Manage app runtimes', '/settings/app-runtimes'],
   ]) {
     await vi.waitFor(() => expect(root.findAll('a').find(({ content }) => content === action)?.props.href).toBe(destination))
   }
-  expect(root.content).toContain('2 of 7 complete')
+  expect(root.content).toContain('2 of 8 complete')
+  expect(root.findAll('a').find(({ content }) => content === 'Set up app runtimes')?.props.href).toBe('/settings/app-runtimes')
   for (const task of adminTasks) {
     const card = root.findAll('a').find(({ content }) => content.startsWith(task.label) && content.includes(task.help))
     expect(card?.props.href).toBe(router.resolve(task.to).fullPath)

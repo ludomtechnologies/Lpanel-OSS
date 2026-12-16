@@ -1,0 +1,137 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { Boxes, Braces, Database, TriangleAlert } from '@lucide/vue'
+
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
+import StatusPill from '../../shared/components/StatusPill.vue'
+import { useConfirmation } from '../../shared/confirmation'
+import { useAction, useResource } from '../../shared/resource'
+import { useManagedTerminalJob } from '../../shared/terminal-jobs'
+import { useToasts } from '../../shared/toasts'
+import { useAdminApi, type AdminSchema } from '../api'
+
+const api = useAdminApi()
+const toast = useToasts()
+const { data, pending, error, refresh } = useResource(api.runtimeStatus, 'Could not load app runtimes.')
+const { busy, run } = useAction()
+const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
+const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'App runtime change', '/settings/app-runtimes', () => { void refresh() })
+const node = computed(() => data.value?.inventory.runtimes.filter(({ kind }) => kind === 'node') ?? [])
+const python = computed(() => data.value?.inventory.runtimes.filter(({ kind }) => kind === 'python') ?? [])
+const redis = computed(() => data.value?.inventory.redis_available ?? false)
+const major = ref<AdminSchema['InstallNode']['major']>()
+watch(data, (next) => {
+  const releases = next?.inventory.node_lts ?? []
+  if (major.value === undefined || !releases.includes(major.value)) major.value = releases.at(-1)
+})
+
+function toggle(key: keyof AdminSchema['AppRuntimeSettings']) {
+  if (!data.value) return
+  const settings = { node_enabled: data.value.node_enabled, python_enabled: data.value.python_enabled }
+  settings[key] = !settings[key]
+  void run(async (signal) => {
+    const updated = await api.saveRuntimeSettings(settings, signal)
+    if (data.value && !signal.aborted) data.value = { ...data.value, ...updated }
+    toast.show('App runtime settings saved.')
+  }, 'Could not save app runtime settings.')
+}
+
+function toggleRedis() {
+  if (!data.value) return
+  const enabled = !data.value.redis_enabled
+  void run(async (signal) => {
+    const updated = await api.saveRedisSettings(enabled, signal)
+    if (data.value && !signal.aborted) data.value = { ...data.value, redis_enabled: updated.enabled }
+    toast.show('Redis provisioning settings saved.')
+  }, 'Could not save Redis provisioning settings.')
+}
+
+function change(change: AdminSchema['InstallNode'] | AdminSchema['RemoveNode'] | AdminSchema['InstallRedis'], title: string) {
+  void run(async (signal) => {
+    const job = await api.changeRuntimePackage(change, signal)
+    if (!signal.aborted) track(job.job_id, title)
+  }, 'Could not queue the runtime change.')
+}
+
+function removeNode(version: string) {
+  confirmation.value = {
+    title: `Remove Node.js ${version}?`, message: 'A version can be removed after all apps using it have been removed.',
+    action: 'Remove version', danger: true,
+    run: () => change({ action: 'node_remove', version }, `Removing Node.js ${version}`),
+  }
+}
+</script>
+
+<template>
+  <ResourceState :pending="pending" :error="error" @retry="refresh">
+    <div v-if="data" class="runtime-settings">
+      <section class="card runtime-card" aria-labelledby="node-runtime-title">
+        <div class="runtime-heading"><Braces :size="21" aria-hidden="true" /><h2 id="node-runtime-title">Node.js</h2>
+          <StatusPill :tone="data.node_enabled ? 'success' : undefined">{{ data.node_enabled ? 'Enabled' : 'Off' }}</StatusPill>
+        </div>
+        <label class="runtime-toggle"><input type="checkbox" role="switch" :checked="data.node_enabled" :disabled="busy" @change="toggle('node_enabled')"> Allow Node.js apps</label>
+        <p v-if="data.node_enabled && !node.length" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> Install a version to let clients create Node.js apps.</p>
+        <div class="runtime-versions">
+          <h3>Installed versions</h3>
+          <p v-if="!node.length">Node.js is not installed.</p>
+          <ul v-else>
+            <li v-for="version in node" :key="version.version">
+              <code>{{ version.version }}</code>
+              <button v-if="version.managed" :disabled="busy || tracking" type="button" @click="removeNode(version.version)" :aria-label="`Remove Node.js ${version.version}`">Remove</button>
+            </li>
+          </ul>
+        </div>
+        <form class="runtime-install" @submit.prevent="major && change({ action: 'node_install', major }, `Installing Node.js ${major} LTS`)">
+          <label class="field">Release line<select v-model="major" required :disabled="tracking">
+            <option v-for="line in data.inventory.node_lts" :key="line" :value="line">Node.js {{ line }} LTS</option>
+          </select></label>
+          <button type="submit" class="primary" :disabled="busy || tracking || !major">Install Node.js</button>
+        </form>
+      </section>
+
+      <section class="card runtime-card" aria-labelledby="python-runtime-title">
+        <div class="runtime-heading"><Boxes :size="21" aria-hidden="true" /><h2 id="python-runtime-title">Python</h2>
+          <StatusPill :tone="data.python_enabled ? 'success' : undefined">{{ data.python_enabled ? 'Enabled' : 'Off' }}</StatusPill>
+        </div>
+        <label class="runtime-toggle"><input type="checkbox" role="switch" :checked="data.python_enabled" :disabled="busy" @change="toggle('python_enabled')"> Allow Python apps</label>
+        <p v-if="data.python_enabled && !python.length" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> Python 3 is missing from the server.</p>
+        <p v-else-if="python.length">Available versions <code>{{ python.map(({ version }) => version).join(', ') }}</code></p>
+        <p v-else>Python 3 is not installed.</p>
+      </section>
+
+      <section class="card runtime-card" aria-labelledby="redis-runtime-title">
+        <div class="runtime-heading"><Database :size="21" aria-hidden="true" /><h2 id="redis-runtime-title">Redis</h2>
+          <StatusPill :tone="data.redis_enabled && redis ? 'success' : undefined">{{ data.redis_enabled && redis ? 'Enabled' : redis ? 'Installed' : 'Not installed' }}</StatusPill>
+        </div>
+        <p v-if="redis && data.inventory.redis_version">Installed version <code>{{ data.inventory.redis_version }}</code></p>
+        <p v-if="data.redis_enabled && !redis" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> Install Redis to restore provisioning.</p>
+        <label v-if="redis || data.redis_enabled" class="runtime-toggle"><input type="checkbox" role="switch" :checked="data.redis_enabled" :disabled="busy || tracking" @change="toggleRedis"> Enable Redis provisioning</label>
+        <template v-if="!redis">
+          <p>Install the distribution package so clients can create private caches.</p>
+          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'redis_install' }, 'Installing Redis')">Install Redis</button></div>
+        </template>
+      </section>
+    </div>
+  </ResourceState>
+  <ConfirmDialog v-if="confirmation" :title="confirmation.title" :message="confirmation.message"
+    :action="confirmation.action" :danger="confirmation.danger" @close="closeConfirmation" @confirm="confirmAction" />
+</template>
+
+<style scoped>
+.runtime-settings { display: grid; gap: 1rem; }
+.runtime-card { display: grid; gap: .8rem; padding: 1.15rem 1.25rem; }
+.runtime-card p, .runtime-heading :is(h2, h3), .runtime-versions h3 { margin: 0; }
+.runtime-heading { display: flex; align-items: center; gap: .6rem; }
+.runtime-heading h2 { flex: 1; font-size: 1.15rem; }
+.runtime-heading > svg { color: var(--muted); }
+.runtime-toggle, .runtime-attention { display: flex; align-items: center; gap: .5rem; }
+.runtime-attention { color: var(--text); }
+.runtime-attention svg { flex: none; color: var(--accent); }
+.runtime-versions { display: grid; gap: .35rem; }
+.runtime-versions h3 { font-size: .9rem; }
+.runtime-versions ul { display: grid; gap: .35rem; list-style: none; padding: 0; margin: 0; }
+.runtime-versions li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .35rem .5rem; border-bottom: 1px solid var(--border); }
+.runtime-install { display: flex; flex-wrap: wrap; gap: .6rem; align-items: end; }
+.runtime-install .field { min-width: min(100%, 13rem); margin: 0; }
+</style>

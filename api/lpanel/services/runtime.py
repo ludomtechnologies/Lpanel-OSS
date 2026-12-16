@@ -23,19 +23,48 @@ from lpanel.services.audit import audit
 from lpanel.services.plans import RuntimeLimits
 
 REDIS_KEY = "redis_enabled"
+NODE_KEY = "node_apps_enabled"
+PYTHON_KEY = "python_apps_enabled"
+RuntimeKind = Literal["node", "python"]
+ListeningMode = Literal["socket", "port"]
+NodeLine = Literal[22, 24, 26]
 DEFAULT_LIMITS = RuntimeLimits(memory_mb=256, cpu_percent=100, tasks_max=64)
 STATUS_RESPONSE_TIMEOUT = 4.0
 _ID_PATTERN = r"^[0-9a-f]{32}$"
 
 
 class RuntimeVersion(BaseModel):
-    kind: Literal["node", "python"]
+    kind: RuntimeKind
     version: str
 
 
 class RuntimeInventory(BaseModel):
     runtimes: list[RuntimeVersion]
     redis_available: bool
+
+
+class AdminRuntimeVersion(RuntimeVersion):
+    managed: bool = False
+
+
+class AdminInventory(BaseModel):
+    runtimes: list[AdminRuntimeVersion]
+    redis_available: bool
+    redis_version: str | None = None
+    node_lts: list[NodeLine] = Field(default_factory=list)
+
+
+class AppRuntimeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    node_enabled: bool
+    python_enabled: bool
+
+
+class AppRuntimeStatus(AppRuntimeSettings):
+    inventory: AdminInventory
+    redis_enabled: bool
+    pending_job_id: str | None = None
 
 
 class RedisSetting(BaseModel):
@@ -57,6 +86,10 @@ class AppInput(RuntimeVersion):
     args: list[Annotated[str, StringConstraints(max_length=1024)]] = Field(
         min_length=1, max_length=32
     )
+    listening_mode: ListeningMode = "socket"
+    start_command: Literal["runtime", "package_start"] = "runtime"
+    starter: bool = False
+    start: bool = True
     env: dict[
         Annotated[str, StringConstraints(max_length=64)],
         Annotated[str, StringConstraints(max_length=4096)],
@@ -67,6 +100,7 @@ class AppView(RuntimeVersion):
     id: str = Field(pattern=_ID_PATTERN)
     path: str
     root: str
+    listening_mode: ListeningMode = "socket"
     status: Literal["running", "starting", "stopped", "failed"]
 
 
@@ -92,6 +126,8 @@ class RedisConnection(RedisStatus):
 
 class SiteRuntime(BaseModel):
     apps: list[AppView]
+    node_enabled: bool
+    python_enabled: bool
     redis_enabled: bool
     redis: RedisConnection | RedisStatus | None
 
@@ -105,7 +141,7 @@ class SiteOperation:
     ip: str | None = None
 
 
-def _call[Result](
+def call[Result](
     agent: AgentClient,
     params: dict[str, JsonValue],
     result_type: TypeAdapter[Result],
@@ -122,12 +158,57 @@ def _call[Result](
 
 
 def inventory(agent: AgentClient) -> RuntimeInventory:
-    return _call(agent, {"action": "inventory"}, TypeAdapter(RuntimeInventory))
+    return call(agent, {"action": "inventory"}, TypeAdapter(RuntimeInventory))
+
+
+def enabled(db: Session, key: str) -> bool:
+    setting = db.get(Setting, key)
+    return setting is not None and setting.value is True
 
 
 def redis_enabled(db: Session) -> bool:
-    setting = db.get(Setting, REDIS_KEY)
-    return setting is not None and setting.value is True
+    return enabled(db, REDIS_KEY)
+
+
+def allowed(db: Session, plan: Plan | None) -> AppRuntimeSettings:
+    return AppRuntimeSettings(
+        node_enabled=(plan is None or plan.allow_node) and enabled(db, NODE_KEY),
+        python_enabled=(plan is None or plan.allow_python) and enabled(db, PYTHON_KEY),
+    )
+
+
+def client_inventory(db: Session, agent: AgentClient) -> RuntimeInventory:
+    with db.begin():
+        settings = allowed(db, None)
+        redis = redis_enabled(db)
+    result = inventory(agent)
+    result.runtimes = [
+        item
+        for item in result.runtimes
+        if (settings.node_enabled if item.kind == "node" else settings.python_enabled)
+    ]
+    result.redis_available = result.redis_available and redis
+    return result
+
+
+def set_app_settings(
+    db: Session, data: AppRuntimeSettings, user_id: int, ip: str
+) -> AppRuntimeSettings:
+    with write_transaction(db):
+        for key, value in (
+            (NODE_KEY, data.node_enabled),
+            (PYTHON_KEY, data.python_enabled),
+        ):
+            db.merge(Setting(key=key, value=value))
+        audit(
+            db,
+            "runtime.app_settings",
+            "app-runtimes",
+            user_id=user_id,
+            ip=ip,
+            details=data.model_dump(),
+        )
+    return data
 
 
 def redis_settings(db: Session, agent: AgentClient) -> RedisSettings:
@@ -161,7 +242,7 @@ def set_redis_settings(
     return RedisSettings(enabled=data.enabled, available=available)
 
 
-def _site_params(
+def site_params(
     db: Session, site_id: int, user_id: int, *, active: bool
 ) -> tuple[dict[str, JsonValue], int, int]:
     target = quick_apps.owned_site(db, site_id, user_id)
@@ -192,19 +273,21 @@ def site_runtime(
     include_redis_password: bool,
 ) -> SiteRuntime:
     with db.begin():
-        _, account_id, _ = _site_params(db, site_id, user_id, active=False)
+        _, account_id, _ = site_params(db, site_id, user_id, active=False)
     # Keep the username assigned to this account across both RPCs. The agent
     # coordinates its snapshot with config writes, including rebuilds.
     with accounts.lock_existing(db, database_path, account_id, owner_user_id=user_id):
         with write_transaction(db):
-            params, current_account_id, _ = _site_params(
+            params, current_account_id, plan_id = site_params(
                 db, site_id, user_id, active=False
             )
             if current_account_id != account_id:
                 raise sites.SiteNotFound("Site not found.")
             client_budgets.reserve(db, account_id, "runtime_status")
-            enabled = redis_enabled(db)
-        apps = _call(
+            plan = db.get_one(Plan, plan_id)
+            settings = allowed(db, plan)
+            cache_allowed = plan.allow_redis and redis_enabled(db)
+        apps = call(
             agent,
             {**params, "action": "list"},
             TypeAdapter(list[AppView]),
@@ -215,13 +298,19 @@ def site_runtime(
             if include_redis_password
             else TypeAdapter(RedisStatus | None)
         )
-        redis = _call(
+        redis = call(
             agent,
             {**params, "action": "cache_status"},
             redis_type,
             response_timeout=STATUS_RESPONSE_TIMEOUT,
         )
-        return SiteRuntime(apps=apps, redis_enabled=enabled, redis=redis)
+        return SiteRuntime(
+            apps=apps,
+            node_enabled=settings.node_enabled,
+            python_enabled=settings.python_enabled,
+            redis_enabled=cache_allowed,
+            redis=redis,
+        )
 
 
 def app_logs(
@@ -234,8 +323,8 @@ def app_logs(
 ) -> AppLogs:
     with sites.lock_site(db, database_path, site_id, owner_user_id=user_id):
         with db.begin():
-            params, _, _ = _site_params(db, site_id, user_id, active=False)
-        return _call(
+            params, _, _ = site_params(db, site_id, user_id, active=False)
+        return call(
             agent, {**params, "action": "logs", "id": app_id}, TypeAdapter(AppLogs)
         )
 
@@ -255,7 +344,7 @@ def mutate[Result](
             active = action != "cache_disable" and operation.params.get(
                 "operation"
             ) not in ("stop", "delete")
-            params, account_id, plan_id = _site_params(
+            params, account_id, plan_id = site_params(
                 db, operation.site_id, operation.user_id, active=active
             )
             params.update(operation.params)
@@ -271,11 +360,26 @@ def mutate[Result](
                 if action == "create":
                     app = params["app"]
                     assert isinstance(app, dict)
-                    app["limits"] = limits.model_dump(mode="json")
+                    settings = allowed(db, plan)
+                    kind = app.get("kind")
+                    if (
+                        kind == "node"
+                        and not settings.node_enabled
+                        or kind == "python"
+                        and not settings.python_enabled
+                    ):
+                        raise sites.SiteConflict(
+                            "This app runtime is disabled for this hosting account."
+                        )
+                    app["limits"] = limits.model_dump(
+                        mode="json", exclude={"build_minutes"}
+                    )
                 else:
-                    if not redis_enabled(db):
+                    if not plan.allow_redis or not redis_enabled(db):
                         raise sites.SiteConflict("New Redis instances are disabled.")
-                    params["limits"] = limits.model_dump(mode="json")
+                    params["limits"] = limits.model_dump(
+                        mode="json", exclude={"build_minutes"}
+                    )
             client_budgets.reserve(db, account_id, "runtime")
             # Record the request before dispatch so a lost response still leaves an audit entry.
             details: dict[str, object] = {
@@ -291,7 +395,7 @@ def mutate[Result](
                 dispatch=True,
             )
         cutoff = monotonic_ns() + 120_000_000_000
-        result = _call(
+        result = call(
             agent,
             {**params, "action": action, "dispatch_deadline_ns": cutoff},
             result_type,

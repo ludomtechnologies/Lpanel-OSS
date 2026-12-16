@@ -151,6 +151,15 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async saveSiteTools(id: number, body: ClientSchema['SiteToolsUpdate'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/client/sites/{id}/tools', { params: { path: { id } }, body, cache: 'no-store', signal }))
     },
+    async detectRuntimeFramework(id: number, name: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/runtime/framework/{name}', { params: { path: { id, name } }, signal }))
+    },
+    async startRuntimeJob(id: number, app_id: string, operation: ClientSchema['BuildRequest']['operation'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/runtime/apps/{app_id}/jobs', { params: { path: { id, app_id } }, body: { operation }, signal }))
+    },
+    async cancelRuntimeJob(job_id: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/runtime/jobs/{job_id}', { params: { path: { job_id } }, signal }))
+    },
     async runtimeInventory(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/runtimes', { signal }))
     },

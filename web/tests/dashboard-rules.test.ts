@@ -63,8 +63,8 @@ test('attention and checklists reflect false, complete, and unknown independentl
     [{ name: 'services' }, 'Review services'], [{ name: 'services' }, 'Review services'],
   ])
   expect(clientChecklist({ site: true, domain: false, https: true, email: false }).map(({ done }) => done)).toEqual([true, false, true, false, undefined])
-  expect(adminChecklist({ email: true, plan: true, firewall: false, scan: true, updates: true }).map(({ done }) => done))
-    .toEqual([true, true, undefined, false, true, true, undefined])
+  expect(adminChecklist({ email: true, plan: true, firewall: false, scan: true, updates: true, runtimes: false }).map(({ done }) => done))
+    .toEqual([true, true, undefined, false, true, false, true, undefined])
 })
 
 test('advanced schedules round-trip while simple schedules supply complete expressions', () => {

@@ -46,6 +46,9 @@ class AdminPlanView(PublicPlanView):
     created_at: datetime
     laravel_limits: plans.LaravelLimits | None
     runtime_limits: plans.RuntimeLimits | None = None
+    allow_node: bool = True
+    allow_python: bool = True
+    allow_redis: bool = True
     ssh_enabled: bool
     revision: int
 

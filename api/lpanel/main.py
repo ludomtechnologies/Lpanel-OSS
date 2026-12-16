@@ -48,6 +48,7 @@ from lpanel.services import (
     php_versions,
     phpmyadmin,
     postgresql,
+    runtime_jobs,
     ssh,
     ssl,
     system,
@@ -118,6 +119,8 @@ def create_app(
         system.NGINX_STOP: partial(system.run_service_control, agent, engine),
         system.SERVICE_CONTROL: partial(system.run_service_control, agent, engine),
         ftp.CONFIGURE: partial(ftp.run_job, agent),
+        runtime_jobs.INSTALL: partial(runtime_jobs.install, engine, agent),
+        runtime_jobs.BUILD: partial(runtime_jobs.build, engine, agent, database_path),
         appinstall.INSTALL: partial(
             appinstall.run_job,
             engine,
@@ -147,6 +150,8 @@ def create_app(
                     wordpress.MANAGE: 2,
                     appinstall.INSTALL: 1,
                     php_versions.MANAGE: 1,
+                    runtime_jobs.INSTALL: 1,
+                    runtime_jobs.BUILD: 4,
                     ftp.CONFIGURE: 1,
                     postgresql.ENABLE: 1,
                     waf.ENABLE: 1,
@@ -160,6 +165,9 @@ def create_app(
                     system.SERVICE_CONTROL: 1,
                 },
                 recovery_handlers={
+                    runtime_jobs.BUILD: partial(
+                        runtime_jobs.build, engine, agent, database_path, recover=True
+                    ),
                     system.NGINX_STOP: partial(
                         system.reconcile_service_control, recovery_agent
                     ),
