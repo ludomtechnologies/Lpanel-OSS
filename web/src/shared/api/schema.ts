@@ -6622,6 +6622,8 @@ export interface components {
             installed: boolean;
             /** Third Party */
             third_party: boolean;
+            /** Unavailable Reason */
+            unavailable_reason?: string | null;
             /** Version */
             version: string;
         };
@@ -6635,6 +6637,13 @@ export interface components {
             pending_job_id: string | null;
             /** Third Party Enabled */
             third_party_enabled: boolean;
+            /** Third Party Name */
+            third_party_name?: string | null;
+            /**
+             * Third Party Needs Update
+             * @default false
+             */
+            third_party_needs_update?: boolean;
             /** Versions */
             versions: components["schemas"]["PhpVersionOffer"][];
         };

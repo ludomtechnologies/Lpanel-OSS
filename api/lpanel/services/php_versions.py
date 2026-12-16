@@ -26,12 +26,15 @@ class PhpVersionOffer(BaseModel):
     installed: bool
     distribution: bool
     third_party: bool
+    unavailable_reason: str | None = None
 
 
 class PhpVersionCatalog(BaseModel):
     os: str | None
     default_version: PhpVersion | None
     third_party_enabled: bool
+    third_party_name: str | None = None
+    third_party_needs_update: bool = False
     versions: list[PhpVersionOffer]
 
 

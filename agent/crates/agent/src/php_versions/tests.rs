@@ -18,7 +18,7 @@ use crate::{
 
 const POLICY: &str = "Package files:\n 500 http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages\n     release o=Ubuntu,a=resolute-security,n=resolute,c=main,b=amd64\n 500 https://example.net/ubuntu resolute/main amd64 Packages\n     release o=Example,a=resolute,n=resolute,c=main,b=amd64\n";
 const NAMES: &str = "php8.5-fpm - PHP FPM\nphp8.4-fpm - PHP FPM\nphp8.1-fpm - PHP FPM\n";
-const OFFERS: &str = " php8.5-fpm | 8.5.9-1+ubuntu3 | https://packages.sury.org/php resolute/main amd64 Packages\n php8.5-fpm | 8.5.4-1ubuntu1 | http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages\n php8.4-fpm | 8.4.1-1 | https://packages.sury.org/php resolute/main amd64 Packages\n php8.1-fpm | 8.1.1-1 | https://example.net/ubuntu resolute/main amd64 Packages\n";
+const OFFERS: &str = " php8.5-fpm | 8.5.9-1+ubuntu3 | https://ppa.launchpadcontent.net/ondrej/php/ubuntu resolute/main amd64 Packages\n php8.5-fpm | 8.5.4-1ubuntu1 | http://security.ubuntu.com/ubuntu resolute-security/main amd64 Packages\n php8.4-fpm | 8.4.1-1 | https://ppa.launchpadcontent.net/ondrej/php/ubuntu resolute/main amd64 Packages\n php8.1-fpm | 8.1.1-1 | https://example.net/ubuntu resolute/main amd64 Packages\n";
 
 fn output(code: i32, stdout: &str) -> io::Result<Output> {
     Ok(Output {
@@ -73,16 +73,47 @@ fn params(version: &str) -> Map<String, Value> {
 
 fn policy_with_pins(count: usize) -> String {
     let mut policy = format!(
-        "{POLICY}  -1 https://packages.sury.org/php resolute/main amd64 Packages\n     release o=deb.sury.org,a=resolute,n=resolute,c=main,b=amd64\n     origin packages.sury.org\nPinned packages:\n"
+        "{POLICY}  -1 https://ppa.launchpadcontent.net/ondrej/php/ubuntu resolute/main amd64 Packages\n     release o=LP-PPA-ondrej-php,a=resolute,n=resolute,c=main,b=amd64\n     origin ppa.launchpadcontent.net\nPinned packages:\n"
     );
     for i in 0..count {
         writeln!(
             policy,
-            "     php7.4-extension-{i:04}-dbgsym -> 7.4.33-1+ubuntu26.04.1 with priority 100"
+            "     php7.4-extension-{i:04}-dbgsym -> 7.4.33-1+ubuntu26.04.1 with priority 501"
         )
         .unwrap();
     }
     policy
+}
+
+fn expected_preferences(origin: &str) -> String {
+    format!(
+        "Package: php[0-9]* php-common php-*-common\nPin: release o={origin}\nPin-Priority: 501\n\nPackage: *\nPin: release o={origin}\nPin-Priority: -1\n"
+    )
+}
+
+fn ppa_simulation() -> String {
+    let mut plan =
+        String::from("Inst php-common [2:99ubuntu1] (2:103 LP-PPA-ondrej-php:resolute [all])\n");
+    for suffix in BASE_PACKAGES {
+        writeln!(
+            plan,
+            "Inst php8.4-{suffix} (8.4.1-1 LP-PPA-ondrej-php:resolute [amd64])"
+        )
+        .unwrap();
+    }
+    plan
+}
+
+fn ppa_revisions() -> String {
+    let mut revisions = format!("php-common | 2:103 | {ONDREJ_PPA} resolute/main amd64 Packages\n");
+    for suffix in BASE_PACKAGES {
+        writeln!(
+            revisions,
+            "php8.4-{suffix} | 8.4.1-1 | {ONDREJ_PPA} resolute/main amd64 Packages"
+        )
+        .unwrap();
+    }
+    revisions
 }
 
 #[tokio::test]
@@ -96,6 +127,10 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         output(0, &policy),
         output(0, NAMES),
         output(0, OFFERS),
+        output(0, "php-common\tall\t2:99ubuntu1\tii \n"),
+        output(0, "php-common\n"),
+        output(0, &ppa_simulation()),
+        output(0, &ppa_revisions()),
     ]));
     let (dir, ops) = setup(runner.clone());
     fpm(dir.path(), "8.5");
@@ -105,24 +140,21 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         before,
         json!({
             "os": "Ubuntu (resolute)", "default_version": "8.5", "third_party_enabled": false,
-            "versions": [{"version": "8.5", "installed": true, "distribution": true, "third_party": false}],
+            "third_party_name": "Ondřej Surý’s PHP PPA", "third_party_needs_update": false,
+            "versions": [{"version": "8.5", "installed": true, "distribution": true, "third_party": false, "unavailable_reason": null}],
         })
     );
     let platform = distribution(&ops.fs).unwrap();
     write(dir.path(), SOURCE_PATH, &platform.source());
-    write(
-        dir.path(),
-        PREFERENCES_PATH,
-        std::str::from_utf8(PREFERENCES).unwrap(),
-    );
+    write(dir.path(), PREFERENCES_PATH, &platform.preferences());
     let after = list(&ops, &Map::new(), deadline()).await.unwrap();
     assert!(runner.calls()[3].test_stdout_limit() >= policy.len());
     assert_eq!(after["third_party_enabled"], true);
     assert_eq!(
         after["versions"],
         json!([
-            {"version": "8.4", "installed": false, "distribution": false, "third_party": true},
-            {"version": "8.5", "installed": true, "distribution": true, "third_party": true}
+            {"version": "8.4", "installed": false, "distribution": false, "third_party": true, "unavailable_reason": null},
+            {"version": "8.5", "installed": true, "distribution": true, "third_party": true, "unavailable_reason": null}
         ])
     );
 }
@@ -144,6 +176,32 @@ async fn catalog_rejects_source_policy_above_the_capture_limit() {
     let calls = runner.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].test_stdout_limit(), policy.len());
+}
+
+#[tokio::test]
+async fn empty_resolute_ppa_does_not_offer_stale_ubuntu_sury_packages() {
+    let runner = Arc::new(FakeRunner::new([
+        output(0, POLICY),
+        output(0, NAMES),
+        output(
+            0,
+            "php8.4-fpm | 8.4.28-5 | https://packages.sury.org/php resolute/main amd64 Packages\n",
+        ),
+    ]));
+    let (dir, ops) = setup(runner);
+    fpm(dir.path(), "8.5");
+    let platform = distribution(&ops.fs).unwrap();
+    write(dir.path(), SOURCE_PATH, &platform.source());
+    write(dir.path(), PREFERENCES_PATH, &platform.preferences());
+
+    let catalog = list(&ops, &Map::new(), deadline()).await.unwrap();
+    assert_eq!(catalog["third_party_enabled"], true);
+    assert_eq!(
+        catalog["versions"],
+        json!([
+            {"version": "8.5", "installed": true, "distribution": false, "third_party": false, "unavailable_reason": null}
+        ])
+    );
 }
 
 #[tokio::test]
@@ -181,7 +239,12 @@ async fn package_commands_accept_large_madison_and_update_output() {
 
 #[tokio::test]
 async fn opt_in_rolls_back_on_index_validation_failure_and_can_be_retried() {
-    let runner = Arc::new(FakeRunner::new([output(100, ""), output(0, "")]));
+    let runner = Arc::new(FakeRunner::new([
+        output(0, POLICY),
+        output(100, ""),
+        output(0, POLICY),
+        output(0, ""),
+    ]));
     let (dir, ops) = setup(runner.clone());
     let source = dir.path().join(SOURCE_PATH.trim_start_matches('/'));
     let preferences = dir.path().join(PREFERENCES_PATH.trim_start_matches('/'));
@@ -193,16 +256,33 @@ async fn opt_in_rolls_back_on_index_validation_failure_and_can_be_retried() {
     let source = fs::read_to_string(source).unwrap();
     assert!(source.contains("Suites: resolute\n"));
     assert!(source.contains("Signed-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----"));
-    assert_eq!(fs::read(preferences).unwrap(), PREFERENCES);
+    assert!(source.contains(ONDREJ_PPA));
+    assert_eq!(
+        fs::read_to_string(preferences).unwrap(),
+        expected_preferences("LP-PPA-ondrej-php")
+    );
     let calls = runner.calls();
-    assert_eq!(calls.len(), 2);
-    assert!(calls[0].args.iter().any(|arg| arg == "--error-on=any"));
-    assert_eq!(calls[0].args.last().unwrap(), "update");
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].args.last().unwrap(), "policy");
+    assert!(calls[1].args.iter().any(|arg| arg == "--error-on=any"));
+    assert_eq!(calls[1].args.last().unwrap(), "update");
     assert!(
-        !calls[0]
+        calls[1]
             .args
             .iter()
-            .any(|arg| arg.to_string_lossy().starts_with("Dir::Etc::source"))
+            .any(|arg| arg == format!("Dir::Etc::sourcelist={SOURCE_PATH}").as_str())
+    );
+    assert!(
+        calls[1]
+            .args
+            .iter()
+            .any(|arg| arg == "Dir::Etc::sourceparts=-")
+    );
+    assert!(
+        calls[1]
+            .args
+            .iter()
+            .any(|arg| arg == "APT::Get::List-Cleanup=false")
     );
 }
 
@@ -218,7 +298,7 @@ async fn opt_in_checks_existing_sources_for_signed_by_conflicts() {
         ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
             Box::pin(async move {
                 let staged = self.0.join(SOURCE_PATH.trim_start_matches('/')).exists();
-                let conflicts = self.0.join("etc/apt/sources.list.d/sury.list").exists();
+                let conflicts = self.0.join("etc/apt/sources.list.d/ondrej.list").exists();
                 let reads_all_sources = !command
                     .args
                     .iter()
@@ -235,8 +315,8 @@ async fn opt_in_checks_existing_sources_for_signed_by_conflicts() {
         }
     }
     let (dir, mut ops) = setup(Arc::new(FakeRunner::default()));
-    let existing_path = "etc/apt/sources.list.d/sury.list";
-    let existing = "deb [signed-by=/usr/share/keyrings/sury.gpg] https://packages.sury.org/php/ resolute main\n";
+    let existing_path = "etc/apt/sources.list.d/ondrej.list";
+    let existing = "deb [signed-by=/usr/share/keyrings/ondrej.gpg] https://ppa.launchpadcontent.net/ondrej/php/ubuntu/ resolute main\n";
     write(dir.path(), existing_path, existing);
     ops.runner = Arc::new(SourceRunner(dir.path().to_owned()));
     assert!(
@@ -255,6 +335,114 @@ async fn opt_in_checks_existing_sources_for_signed_by_conflicts() {
         existing
     );
     assert!(ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn startup_migrates_legacy_ubuntu_files_and_rolls_back_when_the_refresh_fails() {
+    let runner = Arc::new(FakeRunner::new([
+        output(0, POLICY),
+        output(100, ""),
+        output(0, POLICY),
+        output(0, ""),
+    ]));
+    let (dir, ops) = setup(runner.clone());
+    let platform = distribution(&ops.fs).unwrap();
+    let legacy = platform.source_with_key(SURY_REPOSITORY, SURY_KEY);
+    write(dir.path(), SOURCE_PATH, &legacy);
+    write(
+        dir.path(),
+        PREFERENCES_PATH,
+        std::str::from_utf8(LEGACY_PREFERENCES).unwrap(),
+    );
+
+    migrate_repository(&ops).await;
+    assert_eq!(
+        read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap(),
+        legacy.as_bytes()
+    );
+    assert_eq!(
+        read_file(&ops.fs, PREFERENCES_PATH, 8192).unwrap().unwrap(),
+        LEGACY_PREFERENCES
+    );
+    assert!(ops.fs.journals().unwrap().is_empty());
+
+    migrate_repository(&ops).await;
+    assert!(matches!(
+        platform.source_state(&ops.fs).unwrap(),
+        RepositoryState::Current
+    ));
+    let source = read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap();
+    assert_eq!(source, platform.source().as_bytes());
+    assert!(!String::from_utf8_lossy(&source).contains(SURY_REPOSITORY));
+    assert!(ops.fs.journals().unwrap().is_empty());
+    migrate_repository(&ops).await;
+    assert_eq!(runner.calls().len(), 4);
+}
+
+#[tokio::test]
+async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
+    const DEBIAN_OFFER: &str = "php8.4-fpm | 8.4.28-5+debsuryorg | https://packages.sury.org/php trixie/main amd64 Packages\n";
+    const DEBIAN_POLICY: &str = "Package files:\n -1 https://packages.sury.org/php trixie/main amd64 Packages\n     release o=deb.sury.org,a=trixie,n=trixie,c=main,b=amd64\n";
+    const FAILURE: &str =
+        " php8.4-fpm : Depends: libpcre2-8-0 (>= 10.47) but 10.46-1 is to be installed\n";
+    const REASON: &str = "PHP 8.4 needs libpcre2-8-0 >= 10.47, which APT could not install from the allowed sources.";
+    let runner = Arc::new(FakeRunner::new([
+        output(0, DEBIAN_POLICY),
+        output(0, NAMES),
+        output(0, DEBIAN_OFFER),
+        output(0, "libpcre2-8-0\tamd64\t10.46-1\tii \n"),
+        output(0, ""),
+        output(100, FAILURE),
+        output(0, &unit_properties("inactive", "")),
+        output(0, ""),
+        output(0, DEBIAN_POLICY),
+        output(0, NAMES),
+        output(0, DEBIAN_OFFER),
+        output(0, ""),
+        output(0, "libpcre2-8-0\tamd64\t10.46-1\tii \n"),
+        output(0, ""),
+        output(100, FAILURE),
+    ]));
+    let (dir, ops) = setup(runner.clone());
+    write(
+        dir.path(),
+        "etc/os-release",
+        "ID=debian\nVERSION_CODENAME=trixie\n",
+    );
+    let platform = distribution(&ops.fs).unwrap();
+    let source = platform.source();
+    assert!(
+        source.starts_with("Types: deb\nURIs: https://packages.sury.org/php/\nSuites: trixie\n")
+    );
+    assert!(source.contains(SURY_KEY.lines().nth(2).unwrap()));
+    let preferences = platform.preferences();
+    assert_eq!(preferences, expected_preferences("deb.sury.org"));
+    write(dir.path(), SOURCE_PATH, &source);
+    write(dir.path(), PREFERENCES_PATH, &preferences);
+
+    let catalog = list(&ops, &Map::new(), deadline()).await.unwrap();
+    assert_eq!(
+        catalog["versions"],
+        json!([
+            {"version": "8.4", "installed": false, "distribution": false, "third_party": true, "unavailable_reason": REASON}
+        ])
+    );
+    let error = manage(&ops, Action::Install, &params("8.4"), deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, REASON);
+    assert!(ops.fs.journals().unwrap().is_empty());
+    assert_eq!(
+        read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap(),
+        source.as_bytes()
+    );
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .filter(|call| call.args.iter().any(|arg| arg == "install"))
+            .all(|call| call.args.iter().any(|arg| arg == "--simulate"))
+    );
 }
 
 const CANDIDATE: &str = "8.5.4-1ubuntu1";
@@ -694,11 +882,7 @@ async fn packages_install_and_remove_with_distro_preference_and_preserve_the_act
     }
     let platform = distribution(&ops.fs).unwrap();
     write(root.path(), SOURCE_PATH, &platform.source());
-    write(
-        root.path(),
-        PREFERENCES_PATH,
-        std::str::from_utf8(PREFERENCES).unwrap(),
-    );
+    write(root.path(), PREFERENCES_PATH, &platform.preferences());
     manage(&ops, Action::Install, &params("8.5"), deadline())
         .await
         .unwrap();

@@ -1733,7 +1733,7 @@ impl ConfigTxn {
         {
             return Ok(());
         }
-        if self.tests.len() == 1
+        if !self.tests.is_empty()
             && self.reloads.is_empty()
             && matches!(self.files.as_slice(), [preferences, source]
                 if preferences.content.is_some() && source.content.is_some()

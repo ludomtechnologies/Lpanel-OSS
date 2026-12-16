@@ -1373,22 +1373,27 @@ def test_php_manager_uses_audited_jobs_and_reports_available_versions(
     settings: Settings, fake_agent: FakeAgent
 ) -> None:
     app = create_app(settings)
+    dependency_failure = "PHP 8.4 needs libpcre2-8-0 >= 10.47, which APT could not install from the allowed sources."
     catalog = {
         "os": "Debian (bookworm)",
         "default_version": "8.2",
         "third_party_enabled": True,
+        "third_party_name": "packages.sury.org",
+        "third_party_needs_update": False,
         "versions": [
             {
                 "version": "8.2",
                 "installed": True,
                 "distribution": True,
                 "third_party": True,
+                "unavailable_reason": None,
             },
             {
                 "version": "8.4",
                 "installed": False,
                 "distribution": False,
                 "third_party": True,
+                "unavailable_reason": dependency_failure,
             },
         ],
     }
@@ -1448,6 +1453,20 @@ def test_php_manager_uses_audited_jobs_and_reports_available_versions(
                 job_service.finish_job(app.state.db, job.id, outcome)
                 result = await api.get(f"jobs/{job_id}")
                 assert result.json()["status"] == "ok"
+            accepted = await api.post(
+                path, json={"change": {"action": "install", "version": "8.4"}}
+            )
+            job_id = accepted.json()["job_id"]
+            job = job_service.claim_next_job(app.state.db)
+            assert job is not None and str(job.id) == job_id
+            fake_agent.queue_error("command_failed", dependency_failure)
+            outcome = await php_versions.run_job(
+                app.state.agent, app.state.db, db_path(settings.db_url), job
+            )
+            job_service.finish_job(app.state.db, job.id, outcome)
+            result = (await api.get(f"jobs/{job_id}")).json()
+            assert result["status"] == "failed"
+            assert result["error"] == dependency_failure
 
     asyncio.run(exercise())
     with Session(app.state.db) as db:
@@ -1461,6 +1480,7 @@ def test_php_manager_uses_audited_jobs_and_reports_available_versions(
             "install",
             "set_default",
             "remove",
+            "install",
         ]
         assert all(row.user_id == 1 for row in audit_rows)
 

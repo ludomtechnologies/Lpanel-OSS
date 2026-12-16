@@ -213,14 +213,14 @@ fn package_name(key: &str) -> &str {
     key.split_once(':').map_or(key, |(name, _)| name)
 }
 
-fn valid_package_name(name: &str) -> bool {
+pub(super) fn valid_package_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
 }
 
-fn valid_arch(arch: &str) -> bool {
+pub(super) fn valid_arch(arch: &str) -> bool {
     !arch.is_empty()
         && arch
             .bytes()
@@ -256,9 +256,9 @@ async fn verify_sources(
             })
             .peekable();
         if indexes.peek().is_none() || !indexes.all(|index| allowed(package_name(key), index)) {
-            return Err(conflict(
-                "An exact PHP package revision is missing from the selected sources or is also offered by another repository.",
-            ));
+            return Err(conflict(&format!(
+                "APT selected {key} {version}, which is missing from the allowed sources or is also offered by another repository."
+            )));
         }
     }
     Ok(())
@@ -359,10 +359,12 @@ pub(crate) fn install_args(requests: &[String]) -> Vec<&str> {
 pub(super) async fn plan_install(
     ops: &PhpHost<'_>,
     before: &PackageState,
-    branch: &str,
+    version: &str,
     candidate: &str,
+    vendor: bool,
     deadline: Instant,
 ) -> Result<InstallPlan, ResponseError> {
+    let branch = format!("php{version}-");
     let mut requests = Vec::new();
     for suffix in BASE_PACKAGES {
         let name = format!("{branch}{suffix}");
@@ -381,8 +383,12 @@ pub(super) async fn plan_install(
         before,
         requests,
         deadline,
-        |name, version| name.starts_with(branch) && version == candidate,
+        |name, revision| {
+            (name.starts_with(&branch) && revision == candidate)
+                || (vendor && shared_php_package(name))
+        },
         true,
+        Some(version),
     )
     .await
 }
@@ -393,7 +399,7 @@ pub(crate) async fn plan_install_requests(
     requests: Vec<String>,
     deadline: Instant,
 ) -> Result<InstallPlan, ResponseError> {
-    simulate_install(ops, before, requests, deadline, |_, _| false, false).await
+    simulate_install(ops, before, requests, deadline, |_, _| false, false, None).await
 }
 
 pub(super) async fn simulate_install(
@@ -403,8 +409,9 @@ pub(super) async fn simulate_install(
     deadline: Instant,
     allowed_existing: impl Fn(&str, &str) -> bool,
     allow_upgrades: bool,
+    php_version: Option<&str>,
 ) -> Result<InstallPlan, ResponseError> {
-    let plan = simulate(ops, &install_args(&requests), deadline).await?;
+    let plan = simulate_with_version(ops, &install_args(&requests), php_version, deadline).await?;
     let mut changes = BTreeMap::new();
     for (action, name, details) in plan_actions(&plan) {
         let key = install_key(name, details).ok_or_else(|| conflict(UNSAFE_PLAN))?;
@@ -431,7 +438,10 @@ pub(super) async fn simulate_install(
                     _ => false,
                 };
                 if !allowed || changes.insert(key, version.to_owned()).is_some() {
-                    return Err(conflict(UNSAFE_PLAN));
+                    let name = package_name(name);
+                    return Err(conflict(&format!(
+                        "{UNSAFE_PLAN} APT selected {name} {version}."
+                    )));
                 }
             }
             "Conf"
@@ -564,6 +574,7 @@ impl DistributionInstall {
                     .any(|(key, expected)| package_name(key) == name && expected == version)
             },
             false,
+            None,
         )
         .await?;
         if current.changes != plan.changes {
@@ -1069,10 +1080,27 @@ async fn simulate(
     args: &[&str],
     deadline: Instant,
 ) -> Result<String, ResponseError> {
+    simulate_with_version(ops, args, None, deadline).await
+}
+
+async fn simulate_with_version(
+    ops: &PhpHost<'_>,
+    args: &[&str],
+    version: Option<&str>,
+    deadline: Instant,
+) -> Result<String, ResponseError> {
     let args: Vec<_> = std::iter::once("--simulate")
         .chain(args.iter().copied())
         .collect();
-    apt_output(ops, APT_GET, &args, deadline, "Check the APT package plan").await
+    apt_output_with_failure(
+        ops,
+        APT_GET,
+        &args,
+        deadline,
+        diagnostics::SIMULATE_STEP,
+        |output| diagnostics::simulation_error(output, version),
+    )
+    .await
 }
 
 fn plan_actions(plan: &str) -> impl Iterator<Item = (&str, &str, &str)> {

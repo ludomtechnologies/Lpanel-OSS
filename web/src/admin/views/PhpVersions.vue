@@ -16,12 +16,15 @@ const { data, pending, error, refresh } = useResource(
 )
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
-const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Managing PHP versions', '/settings/php', refresh)
+const { track, tracking, failure } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Managing PHP versions', '/settings/php', refresh)
 const disabled = computed(() => busy.value || pending.value || tracking.value)
+const repositoryAction = computed(() => data.value?.third_party_needs_update
+  ? 'Update third-party repository' : 'Enable third-party repository')
 
 function apply(change: AdminSchema['PhpChangeRequest']['change']) {
   if (disabled.value) return
-  const title = change.action === 'enable_source' ? 'Enabling the PHP package repository'
+  const title = change.action === 'enable_source'
+    ? (data.value?.third_party_needs_update ? 'Updating the PHP package repository' : 'Enabling the PHP package repository')
     : `${{ install: 'Installing', remove: 'Removing', set_default: 'Setting default' }[change.action]} PHP ${change.version}`
   void run(async (signal) => {
     const result = await api.managePhpVersion({ change }, signal)
@@ -43,15 +46,22 @@ function remove(version: string) {
 <template>
   <section class="admin-surface" aria-labelledby="php-versions-heading">
     <h3 id="php-versions-heading">PHP versions</h3>
+    <p v-if="failure" class="error" role="alert">{{ failure }}</p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
         <p v-if="data.os">{{ data.os }}</p>
-        <p v-if="data.os && !data.third_party_enabled">
-          Enable the signed packages.sury.org repository to see and install additional PHP versions.
+        <p v-if="data.third_party_needs_update">
+          Update the managed PHP repository to use {{ data.third_party_name }}.
+        </p>
+        <p v-else-if="data.third_party_name && !data.third_party_enabled">
+          Enable {{ data.third_party_name }} to see additional PHP versions.
+        </p>
+        <p v-else-if="data.third_party_name && !data.versions.some(version => version.third_party)">
+          The local APT indexes list no PHP-FPM packages from {{ data.third_party_name }} for this distribution.
         </p>
         <div class="actions">
           <button v-if="data.os && !data.third_party_enabled" type="button" :disabled="disabled" @click="apply({ action: 'enable_source' })">
-            Enable third-party repository
+            {{ repositoryAction }}
           </button>
           <button type="button" :disabled="disabled" @click="refresh">Refresh PHP versions</button>
         </div>
@@ -69,16 +79,17 @@ function remove(version: string) {
             <tr v-for="entry in data.versions" :key="entry.version" role="row">
               <th scope="row" role="rowheader">{{ entry.version }}</th>
               <td role="cell" data-label="Status">
-                {{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : 'Available' }}
+                {{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : entry.unavailable_reason ? 'Unavailable' : 'Available' }}
+                <p v-if="entry.unavailable_reason">{{ entry.unavailable_reason }}</p>
               </td>
-              <td role="cell" data-label="Distribution">{{ entry.distribution ? 'Available' : '—' }}</td>
-              <td role="cell" data-label="Third-party repository">{{ entry.third_party ? 'Available' : '—' }}</td>
+              <td role="cell" data-label="Distribution">{{ entry.distribution ? 'Offered' : '—' }}</td>
+              <td role="cell" data-label="Third-party repository">{{ entry.third_party ? 'Offered' : '—' }}</td>
               <td role="cell" data-label="Actions">
                 <div class="actions">
-                  <button v-if="!entry.installed" type="button" :disabled="disabled" :aria-label="`Install PHP ${entry.version}`" @click="apply({ action: 'install', version: entry.version })">
+                  <button v-if="!entry.installed && !entry.unavailable_reason && !data.third_party_needs_update" type="button" :disabled="disabled" :aria-label="`Install PHP ${entry.version}`" @click="apply({ action: 'install', version: entry.version })">
                     Install
                   </button>
-                  <template v-else-if="entry.version !== data.default_version">
+                  <template v-else-if="entry.installed && entry.version !== data.default_version">
                     <button type="button" :disabled="disabled" :aria-label="`Set PHP ${entry.version} as default`" @click="apply({ action: 'set_default', version: entry.version })">
                       Set default
                     </button>

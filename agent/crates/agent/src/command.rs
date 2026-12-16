@@ -36,6 +36,7 @@ pub struct Command {
     output_file: Option<CommandFile>,
     clear_environment: bool,
     stdout_limit: usize,
+    capture_output_tail: bool,
     working_directory: Option<PathBuf>,
     stop_after_stdout_limit: bool,
     #[cfg(test)]
@@ -75,6 +76,7 @@ impl Command {
             output_file: None,
             clear_environment: false,
             stdout_limit: MAX_CAPTURE_BYTES,
+            capture_output_tail: false,
             working_directory: None,
             stop_after_stdout_limit: false,
             #[cfg(test)]
@@ -148,6 +150,11 @@ impl Command {
 
     pub(crate) fn stdout_limit(mut self, limit: usize) -> Self {
         self.stdout_limit = limit;
+        self
+    }
+
+    pub(crate) fn capture_output_tail(mut self) -> Self {
+        self.capture_output_tail = true;
         self
     }
 
@@ -257,6 +264,7 @@ impl CommandRunner for RealRunner {
                                 (&mut stdout).take(command.stdout_limit as u64),
                                 &mut captured_stdout,
                                 command.stdout_limit,
+                                false,
                             )
                             .await?;
                             if captured_stdout.len() == command.stdout_limit
@@ -266,7 +274,13 @@ impl CommandRunner for RealRunner {
                             }
                         }
                         Some(stdout) => {
-                            capture(stdout, &mut captured_stdout, command.stdout_limit).await?
+                            capture(
+                                stdout,
+                                &mut captured_stdout,
+                                command.stdout_limit,
+                                command.capture_output_tail,
+                            )
+                            .await?
                         }
                         None => (),
                     }
@@ -274,7 +288,12 @@ impl CommandRunner for RealRunner {
                 };
                 tokio::try_join!(
                     read_output,
-                    capture(stderr, &mut captured_stderr, MAX_CAPTURE_BYTES),
+                    capture(
+                        stderr,
+                        &mut captured_stderr,
+                        MAX_CAPTURE_BYTES,
+                        command.capture_output_tail,
+                    ),
                     write_input
                 )?;
                 // Reap only after the pipes close. A descendant may still
@@ -325,7 +344,23 @@ async fn capture(
     mut stream: impl AsyncRead + Unpin,
     captured: &mut Vec<u8>,
     limit: usize,
+    tail: bool,
 ) -> io::Result<()> {
+    if tail {
+        let mut recent = std::collections::VecDeque::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let read = stream.read(&mut buffer).await?;
+            if read == 0 {
+                *captured = recent.into();
+                return Ok(());
+            }
+            let keep = read.min(limit);
+            let excess = (recent.len() + keep).saturating_sub(limit);
+            recent.drain(..excess);
+            recent.extend(&buffer[read - keep..read]);
+        }
+    }
     let mut buffer = [0; 8192];
     loop {
         let read = stream.read(&mut buffer).await?;
@@ -335,6 +370,19 @@ async fn capture(
         let keep = read.min(limit - captured.len());
         captured.extend_from_slice(&buffer[..keep]);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn captures_the_end_of_an_overlong_output_stream() {
+    let mut input = vec![b'x'; MAX_CAPTURE_BYTES * 2];
+    input.extend_from_slice(b"APT diagnostic");
+    let mut captured = Vec::new();
+    capture(input.as_slice(), &mut captured, MAX_CAPTURE_BYTES, true)
+        .await
+        .unwrap();
+    assert_eq!(captured.len(), MAX_CAPTURE_BYTES);
+    assert!(captured.ends_with(b"APT diagnostic"));
 }
 
 fn reap_in_background(wait: impl Future<Output = io::Result<ExitStatus>> + Send + 'static) {

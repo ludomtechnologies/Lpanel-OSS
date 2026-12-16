@@ -109,6 +109,8 @@ pub async fn serve_with_recovery(
     let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
     let ftp = ops.clone();
     let ftp = tokio::spawn(async move { ftp::restore(&ftp).await });
+    let php = ops.clone();
+    let php = tokio::spawn(async move { php_versions::migrate_repository(&php).await });
     let uploads = tokio::spawn(guard::watch_uploads(ops.clone()));
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let traffic = tokio::spawn(traffic::run(ops.clone()));
@@ -125,6 +127,7 @@ pub async fn serve_with_recovery(
     hosted.abort();
     firewall.abort();
     ftp.abort();
+    php.abort();
     metrics.abort();
     traffic.abort();
     uploads.abort();

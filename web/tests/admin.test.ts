@@ -1068,6 +1068,7 @@ test('admin can disable a quick app and set its default version', async () => {
 
 const phpCatalog: AdminSchema['PhpVersionsView'] = {
   os: 'Ubuntu (resolute)', default_version: '8.5', third_party_enabled: true, pending_job_id: null,
+  third_party_name: 'Ondřej Surý’s PHP PPA',
   versions: [
     { version: '8.3', installed: false, distribution: false, third_party: true },
     { version: '8.4', installed: true, distribution: false, third_party: true },
@@ -1076,6 +1077,31 @@ const phpCatalog: AdminSchema['PhpVersionsView'] = {
 }
 
 const phpListFailure = 'Read APT source policy failed because command output exceeded 4 MiB.'
+const phpDependencyFailure = 'PHP 8.3 needs libpcre2-8-0 >= 10.47, which APT could not install from the allowed sources.'
+
+test('PHP versions shows the blocking dependency and omits the install action', async () => {
+  const catalog = { ...phpCatalog, versions: phpCatalog.versions.map(entry =>
+    entry.version === '8.3' ? { ...entry, unavailable_reason: phpDependencyFailure } : entry,
+  ) }
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(catalog))
+  const root = await mountAdminTerminal(PhpVersions, '/settings/php')
+
+  await vi.waitFor(() => expect(root.content).toContain(phpDependencyFailure))
+  expect(root.content).toContain('Unavailable')
+  expect(root.findAll('button').some(({ props }) => props['aria-label'] === 'Install PHP 8.3')).toBe(false)
+})
+
+test('PHP versions reports an empty PPA while keeping the installed version visible', async () => {
+  const catalog = { ...phpCatalog, versions: [
+    { version: '8.5', installed: true, distribution: true, third_party: false },
+  ] }
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(catalog))
+  const root = await mountAdminTerminal(PhpVersions, '/settings/php')
+
+  await vi.waitFor(() => expect(root.content).toContain('The local APT indexes list no PHP-FPM packages'))
+  expect(root.content).toContain('8.5')
+  expect(root.content).toContain('Default')
+})
 
 test.each([
   { detail: phpListFailure, message: phpListFailure },
@@ -1101,7 +1127,8 @@ test.each([
   { button: 'Remove', title: 'Removing PHP 8.4', change: { action: 'remove', version: '8.4' } },
 ] as const)('PHP versions submits the $button action and shows its outcome in the terminal', async ({ button, title, change }) => {
   const catalog = { ...phpCatalog, third_party_enabled: button !== 'Enable third-party repository' }
-  const failure = change.action === 'remove' ? 'PHP-FPM is in use by phpMyAdmin.' : null
+  const failure = change.action === 'remove' ? 'PHP-FPM is in use by phpMyAdmin.'
+    : change.action === 'install' ? phpDependencyFailure : null
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const request = input as Request
     switch (new URL(request.url).pathname) {
@@ -1132,6 +1159,9 @@ test.each([
     const terminal = root.findAll('dialog').find(({ props }) => props['aria-label'] === title)
     expect(terminal?.content).toContain(failure ?? 'Completed successfully')
   })
+  if (change.action === 'install') {
+    expect(root.findAll('p').find(({ props }) => props.role === 'alert')?.content).toContain(phpDependencyFailure)
+  }
   const submitted = fetchMock.mock.calls.map(([input]) => input as Request).find(({ method }) => method === 'POST')
   expect(submitted?.headers.get('X-CSRF-Token')).toBe('admin-token')
   expect(await submitted?.json()).toEqual({ change })
