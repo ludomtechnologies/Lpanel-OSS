@@ -660,6 +660,9 @@ production server; test with stubs/fakes and renderer tests. No Co-Authored-By o
 - [x] **T16.6 Admin activity, settings, and monitoring layouts**
   Improve Audit log, Login logs, all Settings sections, Monitoring, and Guard within the existing admin design system. Guard uses recorded activity and scan checkpoints and asks for confirmation before remediation. Verified with the full check and local before-and-after screenshots in both themes at desktop and narrow widths.
 
+- [x] **T16.6a Bound client SSL job lookups after the admin activity migration.**
+  Revision 0071 indexes pending SSL jobs separately and indexes client SSL job history by account, site, and domain in display order. The site-list regression checks the SQLite query plan and instruction budget with completed administrator and client jobs, before and after collecting planner statistics.
+
 ## MR — Feature roadmap, first slices (owner requests 2026-12-03; full list: ~/LPanel/roadmap-2026-12-03.md)
 
 Rules for every MR task: built-in only (no third-party commercial products); do not install or run PHP, nginx, MariaDB,

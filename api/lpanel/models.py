@@ -5,6 +5,7 @@ from pydantic import JsonValue
 from sqlalchemy import (
     JSON,
     CheckConstraint,
+    Computed,
     Connection,
     Enum,
     ForeignKey,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     func,
     insert,
     inspect,
+    literal_column,
     select,
     text,
 )
@@ -900,14 +902,46 @@ class Job(Base):
     __table_args__ = (
         Index("ix_jobs_kind_finished_at", "kind", "finished_at"),
         Index("ix_jobs_kind_status", "kind", "status"),
+        Index("ix_jobs_account_kind", "account_id", "kind"),
+        Index(
+            "ix_jobs_ssl_pending",
+            "kind",
+            "status",
+            sqlite_where=text("kind = 'ssl.issue' AND status IN ('queued', 'running')"),
+        ),
+        Index(
+            "ix_jobs_ssl_site_latest",
+            "account_id",
+            "ssl_site_id",
+            "ssl_domain",
+            literal_column("(status IN ('queued', 'running')) DESC"),
+            literal_column("id DESC"),
+            sqlite_where=text("account_id IS NOT NULL AND ssl_site_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     account_id: Mapped[int | None] = mapped_column(
-        ForeignKey("accounts.id", ondelete="SET NULL"), index=True
+        ForeignKey("accounts.id", ondelete="SET NULL")
     )
     kind: Mapped[str]
     params: Mapped[dict[str, object]] = mapped_column(JSON)
+    ssl_site_id: Mapped[int | None] = mapped_column(
+        Computed(
+            "CASE WHEN kind = 'ssl.issue' AND json_valid(params) "
+            "THEN json_extract(params, '$.site_id') END",
+            persisted=False,
+        ),
+        deferred=True,
+    )
+    ssl_domain: Mapped[str | None] = mapped_column(
+        Computed(
+            "CASE WHEN kind = 'ssl.issue' AND json_valid(params) "
+            "THEN json_extract(params, '$.domain') END",
+            persisted=False,
+        ),
+        deferred=True,
+    )
     app_install_credential: Mapped[str | None]
     app_install_handoff: Mapped[str | None]
     app_install_handoff_expires_at: Mapped[datetime | None]

@@ -14,6 +14,7 @@ from sqlalchemy import (
     case,
     cast,
     func,
+    literal,
     or_,
     select,
     tuple_,
@@ -38,6 +39,10 @@ CLIENT_ISSUE_COOLDOWN = timedelta(minutes=15)
 DOMAIN_ORDER_RESERVED = "ssl.domain_order_reserved"
 DOMAIN_ORDER_FINISHED = "ssl.domain_order_finished"
 PENDING_STATUSES = ("queued", "running")
+# SQLite matches these fixed literals against the SSL index expressions.
+PENDING_STATUS_LITERALS = tuple(
+    literal(status, literal_execute=True) for status in PENDING_STATUSES
+)
 ISSUE_ERRORS = {
     "conflict": "The site changed or a certificate order is already in progress.",
     "not_found": "The agent could not find the site or account.",
@@ -60,29 +65,33 @@ class IssueTarget(BaseModel):
 
 
 def latest_client_job() -> ScalarSelect[int]:
+    # The generated target columns are populated only for SSL issuance jobs.
+    pending = Job.status.in_(PENDING_STATUS_LITERALS)
     return (
         select(Job.id)
         .where(
             Job.account_id == Site.account_id,
-            Job.kind == ISSUE,
-            Job.params["site_id"].as_integer() == Site.id,
-            Job.params["domain"].as_string() == Site.domain,
+            Job.ssl_site_id == Site.id,
+            Job.ssl_domain == Site.domain,
         )
         .correlate(Site)
-        .order_by(Job.status.in_(PENDING_STATUSES).desc(), Job.id.desc())
+        .order_by(pending.desc(), Job.id.desc())
         .limit(1)
         .scalar_subquery()
     )
 
 
 def pending_issue() -> ColumnElement[bool]:
-    # Build the target set once using the job status index. Admin jobs record
+    # Build the target set once using the pending SSL index. Admin jobs record
     # their target account only in params until a client adopts the job.
     pending_targets = select(
         Job.params["site_id"].as_integer(),
         func.coalesce(Job.account_id, Job.params["account_id"].as_integer()),
         Job.params["domain"].as_string(),
-    ).where(Job.kind == ISSUE, Job.status.in_(PENDING_STATUSES))
+    ).where(
+        Job.kind == literal(ISSUE, literal_execute=True),
+        Job.status.in_(PENDING_STATUS_LITERALS),
+    )
     matches = tuple_(Site.id, Site.account_id, Site.domain).in_(pending_targets)
     return case((matches, True), else_=False)
 

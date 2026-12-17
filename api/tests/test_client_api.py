@@ -1195,8 +1195,9 @@ def test_profile_and_password_require_csrf_and_change_only_the_caller(
         }
 
 
+@pytest.mark.parametrize("analyze", [False, True], ids=["fresh", "analyzed"])
 def test_client_site_list_bounds_pending_ssl_lookup_with_completed_history(
-    app: FastAPI,
+    app: FastAPI, analyze: bool
 ) -> None:
     domains = {site_id: f"site-{site_id}.example.test" for site_id in range(10, 30)}
     target = {"site_id": 10, "account_id": 1, "domain": domains[10]}
@@ -1236,8 +1237,24 @@ def test_client_site_list_bounds_pending_ssl_lookup_with_completed_history(
             insert(Job),
             [{"kind": ssl.ISSUE, "params": completed_target, "status": "ok"}] * 10_000,
         )
+        owned_target = target | {"site_id": 11, "domain": domains[11]}
+        db.execute(
+            insert(Job),
+            [
+                {
+                    "kind": ssl.ISSUE,
+                    "account_id": 1,
+                    "params": owned_target,
+                    "status": "ok",
+                }
+            ]
+            * 10_000,
+        )
+        if analyze:
+            db.connection().exec_driver_sql("ANALYZE")
 
     progress_calls = 0
+    site_queries: list[tuple[str, tuple[object, ...]]] = []
 
     def count_progress() -> int:
         nonlocal progress_calls
@@ -1247,11 +1264,23 @@ def test_client_site_list_bounds_pending_ssl_lookup_with_completed_history(
     def count_sqlite_steps(connection: sqlite3.Connection, _: object) -> None:
         connection.set_progress_handler(count_progress, 1_000)
 
+    def capture_site_query(
+        _connection: Connection,
+        _cursor: object,
+        statement: str,
+        parameters: tuple[object, ...],
+        *_: object,
+    ) -> None:
+        if statement.startswith("SELECT sites."):
+            site_queries.append((statement, parameters))
+
     browser = TestClient(app, base_url=ORIGIN, headers=headers())
     event.listen(app.state.db, "connect", count_sqlite_steps)
+    event.listen(app.state.db, "before_cursor_execute", capture_site_query)
     try:
         response = browser.get(f"{BASE}/sites")
     finally:
+        event.remove(app.state.db, "before_cursor_execute", capture_site_query)
         event.remove(app.state.db, "connect", count_sqlite_steps)
 
     assert response.status_code == 200, response.text
@@ -1260,6 +1289,24 @@ def test_client_site_list_bounds_pending_ssl_lookup_with_completed_history(
     assert [site["id"] for site in listed if site["ssl_issue_pending"]] == [10, 11]
     assert listed[0]["ssl_job"] is None
     assert listed[1]["ssl_job"]["pending"] is True
+    [(statement, parameters)] = site_queries
+    with app.state.db.connect() as connection:
+        plan = [
+            detail
+            for _, _, _, detail in connection.exec_driver_sql(
+                "EXPLAIN QUERY PLAN " + statement, parameters
+            )
+        ]
+    job_searches = [step for step in plan if step.startswith("SEARCH jobs ")]
+    assert any(
+        "INDEX ix_jobs_ssl_site_latest (account_id=? AND ssl_site_id=? AND ssl_domain=?)"
+        in step
+        for step in job_searches
+    ), plan
+    assert any(
+        "INDEX ix_jobs_ssl_pending (kind=? AND status=?)" in step
+        for step in job_searches
+    ), plan
     # Even one scan of the completed jobs would exceed this instruction budget.
     assert progress_calls < 10
 
