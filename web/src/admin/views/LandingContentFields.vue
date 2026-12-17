@@ -2,11 +2,12 @@
 import { computed } from 'vue'
 
 import { useAdminApi, type AdminSchema } from '../api'
-import { useResource } from '../resource'
+import { useSettingsResource } from '../resource'
+import SettingsField from '../components/SettingsField.vue'
 import type { LandingDraft } from './landing-settings'
 
 const draft = defineModel<LandingDraft>({ required: true })
-const { data: plans, pending, error, refresh } = useResource(useAdminApi().plans, 'Could not load plans.')
+const { data: plans, pending, error, refresh } = useSettingsResource(useAdminApi().plans, 'Could not load plans.')
 const published = computed(() => plans.value?.plans.filter((plan) => plan.is_public) ?? [])
 const icons: Record<AdminSchema['LandingFeature']['icon'], string> = {
   shield: 'Shield',
@@ -25,14 +26,14 @@ function openInvalidDetails(event: globalThis.Event) {
 <template>
   <section id="landing-page" class="admin-surface" aria-labelledby="landing-page-heading">
     <h3 id="landing-page-heading">Landing page</h3>
-    <div class="form-grid">
-      <label class="field form-wide">Promo bar
+    <div>
+      <SettingsField label="Promo bar">
         <input v-model.trim="draft.promo_text" maxlength="160">
-      </label>
-      <label class="field">Hero headline
+      </SettingsField>
+      <SettingsField label="Hero headline">
         <input v-model.trim="draft.hero_headline" maxlength="100">
-      </label>
-      <label class="field">Featured plan
+      </SettingsField>
+      <SettingsField label="Featured plan">
         <select v-model="draft.featured_plan_slug" :disabled="pending || !!error">
           <option :value="null">No featured plan</option>
           <option
@@ -41,23 +42,22 @@ function openInvalidDetails(event: globalThis.Event) {
           >{{ draft.featured_plan_slug }} (unpublished)</option>
           <option v-for="plan in published" :key="plan.slug" :value="plan.slug">{{ plan.name }}</option>
         </select>
-      </label>
+      </SettingsField>
       <p v-if="error" class="form-wide error" role="alert">
         {{ error }} <button type="button" @click="refresh">Retry plans</button>
       </p>
-      <label class="field form-wide">Hero description
+      <SettingsField label="Hero description" help="Leave hero fields blank to use the default copy.">
         <textarea v-model.trim="draft.hero_subheadline" maxlength="320" rows="3" />
-        <small>Leave hero fields blank to use the default copy.</small>
-      </label>
-      <label class="field">Public contact email
+      </SettingsField>
+      <SettingsField label="Public contact email">
         <input v-model.trim="draft.contact_email" type="email" maxlength="254">
-      </label>
-      <label class="field">Terms URL
+      </SettingsField>
+      <SettingsField label="Terms URL">
         <input v-model.trim="draft.terms_url" type="url" maxlength="2083">
-      </label>
-      <label class="field">Privacy URL
+      </SettingsField>
+      <SettingsField label="Privacy URL">
         <input v-model.trim="draft.privacy_url" type="url" maxlength="2083">
-      </label>
+      </SettingsField>
     </div>
 
     <details class="content-editor" @invalid.capture="openInvalidDetails">

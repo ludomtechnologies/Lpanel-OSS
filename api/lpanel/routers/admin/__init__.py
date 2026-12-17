@@ -5,11 +5,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from lpanel.models import AuditLog, Job, User
+from lpanel.models import Job, User
 from lpanel.routers import activity, dns, files, guard, resellers, traffic
 from lpanel.routers.admin import (
     accounts,
     apps,
+    audit_log,
     backups,
     databases,
     firewall,
@@ -55,6 +56,7 @@ versioned_router.include_router(license.versioned_router)
 router.include_router(accounts.router)
 router.include_router(dns.admin_router)
 router.include_router(apps.router)
+router.include_router(audit_log.router)
 router.include_router(backups.router)
 router.include_router(ftp.router)
 router.include_router(databases.router)
@@ -84,17 +86,6 @@ class ClientView(UserView):
     status: Literal["active", "disabled"]
     created_at: datetime
     reseller_id: int | None
-
-
-class AuditEntry(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    user_id: int | None
-    action: str
-    target: str
-    ip: str | None
-    created_at: datetime
 
 
 class JobSummary(BaseModel):
@@ -144,11 +135,6 @@ def delete_user(
         raise HTTPException(404, str(exc)) from exc
     except admin.UserDeletionConflict as exc:
         raise HTTPException(409, str(exc)) from exc
-
-
-@router.get("/audit-log")
-def audit_log(db: Db, before_id: BeforeId | None = None) -> Page[AuditEntry]:
-    return page(db, select(AuditLog), AuditLog.id, before_id, AuditEntry.model_validate)
 
 
 @router.get("/jobs")

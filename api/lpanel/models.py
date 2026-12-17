@@ -318,6 +318,7 @@ class LoginEvent(Base):
         ForeignKey("users.id", ondelete="SET NULL")
     )
     principal: Mapped[str | None]
+    user_agent: Mapped[str | None] = mapped_column(String(512))
     source: Mapped[Literal["panel", "ssh", "ftp", "mail"]] = mapped_column(String)
     external: Mapped[bool]
     occurred_at: Mapped[datetime]
@@ -896,6 +897,10 @@ class Certificate(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_jobs_kind_finished_at", "kind", "finished_at"),
+        Index("ix_jobs_kind_status", "kind", "status"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     account_id: Mapped[int | None] = mapped_column(
@@ -975,6 +980,7 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (
         Index("ix_audit_log_action_target", "action", "target"),
+        Index("ix_audit_log_created_at", "created_at"),
         Index(
             "ix_audit_log_api_key_reads",
             "user_id",

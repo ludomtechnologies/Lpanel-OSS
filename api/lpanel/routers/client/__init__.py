@@ -38,6 +38,7 @@ from lpanel.routers.jobs import JobId, JobView
 from lpanel.routers.mail import client_router as mail_router
 from lpanel.services import appinstall as appinstall_service
 from lpanel.services import auth
+from lpanel.services import guard as guard_service
 from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
@@ -156,6 +157,8 @@ def get_job(
         raise HTTPException(404, "Job not found.")
     response.headers["Cache-Control"] = "no-store"
     view = JobView.model_validate(job)
+    if job.kind == guard_service.SCAN and job.status == "running":
+        view.result = None
     if job.kind != appinstall_service.INSTALL:
         return view
     return ClientJobView(

@@ -5,7 +5,7 @@ import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 
 import { useAdminApi } from '../api'
 import { useConfirmation } from '../../shared/confirmation'
@@ -19,8 +19,11 @@ type DirectoryRow = {
   dedicatedIpPending?: boolean
 }
 
-const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
+const props = defineProps<{ section: 'clients' | 'accounts' | 'jobs' }>()
 const api = useAdminApi()
+const route = useRoute()
+const selectedAccount = computed(() => props.section === 'accounts' && typeof route?.query.account === 'string' ? route.query.account : '')
+
 const { busy: savingIp, run } = useAction()
 const { busy: deletingUser, run: runDelete } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
@@ -31,11 +34,10 @@ const beforeId = computed(() => pages.value.at(-1))
 const directories = {
   clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined', 'Actions'] },
   accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP'] },
-  'audit-log': { title: 'Audit log', description: 'Review changes recorded across the panel.', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
   jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
 }
 const directory = computed(() => directories[props.section])
-const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'Reseller ID', 'User ID', 'Job', 'IP address', 'Target'])
+const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'Reseller ID', 'Job'])
 const counts = new Intl.NumberFormat()
 const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const databaseStatus = {
@@ -91,16 +93,6 @@ const { data, pending, error, refresh } = useResource<{ next: string | null; row
         })),
       }
     }
-    case 'audit-log': {
-      const page = await api.auditLog(beforeId.value, signal)
-      return {
-        next: page.next_before_id,
-        rows: page.items.map((item) => ({
-          id: item.id,
-          cells: [item.action, item.target, item.user_id, item.ip, formatDate(item.created_at)],
-        })),
-      }
-    }
     case 'jobs': {
       const page = await api.jobs(beforeId.value, signal)
       return {
@@ -113,6 +105,8 @@ const { data, pending, error, refresh } = useResource<{ next: string | null; row
     }
   }
 }, 'Could not load this list.')
+const visibleRows = computed(() => data.value?.rows.filter(({ id }) => !selectedAccount.value || selectedAccount.value === String(id)) ?? [])
+
 
 watch(() => props.section, () => {
   closeConfirmation()
@@ -165,8 +159,9 @@ function goTo(next: string | null) {
       <button class="primary" type="submit" :disabled="savingIp">Save IP</button>
       <button type="button" :disabled="savingIp" @click="ipEdit = undefined">Cancel</button>
     </form>
+    <p v-if="selectedAccount" class="actions">Account #{{ selectedAccount }} <RouterLink :to="{ name: 'accounts' }">Show all accounts</RouterLink></p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.rows.length" :label="directory.title" :rows="data.rows" :search-text="row => row.cells.join(' ')" :sort-text="row => String(row.cells[0])" :server-page="section !== 'accounts'" v-slot="{ rows: displayed }">
+      <DataTable v-if="visibleRows.length" :label="directory.title" :rows="visibleRows" :search-text="row => row.cells.join(' ')" :sort-text="row => String(row.cells[0])" :server-page="section !== 'accounts'" v-slot="{ rows: displayed }">
         <thead role="rowgroup">
           <tr role="row"><th role="columnheader" v-for="column in directory.columns" :key="column" scope="col">{{ column }}</th></tr>
         </thead>

@@ -12,7 +12,7 @@ from pydantic import (
     StringConstraints,
     ValidationError,
 )
-from sqlalchemy import Engine, and_, func, select
+from sqlalchemy import Engine, and_, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -99,12 +99,12 @@ class GuardScanJob(BaseModel):
     finished_at: datetime | None
 
     @classmethod
-    def from_job(cls, job: Job) -> "GuardScanJob":
+    def from_job(cls, job: Job, *, checkpoint: bool = False) -> "GuardScanJob":
         return cls.model_validate(
             {
                 "id": str(job.id),
                 "status": job.status,
-                "result": job.result,
+                "result": job.result if checkpoint or job.status != "running" else None,
                 "error": job.error,
                 "created_at": job.created_at.replace(tzinfo=UTC),
                 "finished_at": job.finished_at.replace(tzinfo=UTC)
@@ -122,6 +122,7 @@ class ScanBatch(BaseModel):
     errors: int = Field(ge=0)
     clamav: Literal["unknown", "unavailable", "active", "failed"]
     first_unrecorded_path: str | None = None
+    last_path: str | None = Field(default=None, max_length=16384)
 
 
 class UploadPending(BaseModel):
@@ -257,6 +258,7 @@ async def findings(
     before: str | None,
     *,
     incarnation: str | None = None,
+    quarantined: bool = False,
 ) -> GuardPage:
     params: dict[str, JsonValue] = {
         "user": username,
@@ -265,6 +267,8 @@ async def findings(
     }
     if incarnation is not None:
         params["incarnation"] = incarnation
+    if quarantined:
+        params["quarantined"] = True
     result = await agent.call("guard.list", params)
     try:
         page = GuardPage.model_validate(result)
@@ -310,9 +314,13 @@ def _record_alerts(
                 f"guard:{item.id}",
                 details={
                     "account_id": account_id,
+                    "account": username,
                     "path": item.path,
                     "severity": item.severity,
                     "status": item.status,
+                    "rules": list(dict.fromkeys(d.rule[:160] for d in item.detections))[
+                        :16
+                    ],
                 },
             )
         if new:
@@ -386,6 +394,7 @@ def _record_quarantine(engine: Engine, event: QuarantineAudit) -> None:
                 target,
                 details={
                     "account_id": event.account_id,
+                    "account": event.user,
                     "path": event.path,
                     "severity": event.severity,
                     "status": "quarantined",
@@ -543,6 +552,19 @@ def _scan_target(engine: Engine, account_id: int) -> tuple[str, GuardPolicy] | N
         return (target.username, policy(db)) if target is not None else None
 
 
+def _store_progress(engine: Engine, job: Job, progress: dict[str, object]) -> None:
+    with Session(engine) as db, write_transaction(db):
+        db.execute(
+            update(Job)
+            .where(
+                Job.id == job.id,
+                Job.account_id == job.account_id,
+                Job.status == "running",
+            )
+            .values(result=progress)
+        )
+
+
 async def run_scan(
     engine: Engine,
     agent: AgentClient,
@@ -564,6 +586,9 @@ async def run_scan(
         ).hex
     clock = asyncio.get_running_loop().time
     deadline = clock() + SCAN_SLICE_SECONDS
+    next_progress = 0.0
+    observed = clock()
+    previous_scanned = 0
     batch = ScanBatch(complete=False, scanned=0, skipped=0, errors=0, clamav="unknown")
     failure = None
     try:
@@ -584,11 +609,41 @@ async def run_scan(
                 )
             )
             start = False
+            if clock() >= next_progress or batch.complete:
+                now = clock()
+                progress = batch.model_dump(
+                    exclude={"complete", "first_unrecorded_path"}
+                )
+                # A resumed scan's first checkpoint may include files from an earlier slice.
+                progress["files_per_second"] = (
+                    round(
+                        max(0, batch.scanned - previous_scanned) / (now - observed), 1
+                    )
+                    if next_progress and now > observed
+                    else None
+                )
+                progress["observed_at"] = datetime.now(UTC).isoformat()
+                try:
+                    await run_db_operation(_store_progress, engine, job, progress)
+                except SQLAlchemyError:
+                    logger.debug("Could not publish Guard scan progress", exc_info=True)
+                previous_scanned, observed = batch.scanned, now
+                next_progress = now + 2.0
             if batch.complete or clock() >= deadline:
                 break
     except (AgentError, ValidationError):
         failure = "The agent did not complete the Guard scan."
-    totals = batch.model_dump(exclude={"complete", "first_unrecorded_path"})
+    totals = batch.model_dump(
+        exclude={"complete", "first_unrecorded_path", "last_path"}
+    )
+    if (
+        failure
+        and job.result
+        and isinstance(previous := job.result.get("scanned"), int)
+        and previous > batch.scanned
+    ):
+        totals = {key: job.result[key] for key in totals if key in job.result}
+
     if failure is None and batch.complete:
         issues = []
         if batch.first_unrecorded_path is not None:

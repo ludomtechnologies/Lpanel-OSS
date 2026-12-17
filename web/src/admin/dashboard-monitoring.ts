@@ -18,9 +18,10 @@ function mergeSamples(previous: Samples | undefined, next: Samples): Samples {
   ] }
 }
 
-export function useDashboardMonitoring() {
+export function useDashboardMonitoring({ breakdown = false } = {}) {
   const api = useAdminApi()
   const server = ref('panel')
+  const autoRefresh = ref(true)
   const period = ref<Window>('live')
   const trafficDevice = ref('')
   const diskDevice = ref('')
@@ -110,7 +111,7 @@ export function useDashboardMonitoring() {
       const disk = diskDevice.value || known?.disk || undefined
       const baseline = previous && previous.network === (network ?? null) && previous.disk === (disk ?? null) ? previous : undefined
       const after = baseline?.buckets.at(-1)?.at
-      const samples = await api.dashboardSamples(source, { window: range, network, disk, after },
+      const samples = await api.dashboardSamples(source, { window: range, network, disk, after, breakdown: breakdown && range === 'live' ? true : undefined },
         globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(10_000)]))
       return mergeSamples(baseline, samples)
     }
@@ -148,7 +149,7 @@ export function useDashboardMonitoring() {
 
   function poll() {
     now.value = Date.now()
-    if (now.value >= nextPoll && !request) {
+    if (autoRefresh.value && now.value >= nextPoll && !request) {
       if (!servers.pending.value) void servers.refresh()
       void refresh()
     }
@@ -169,6 +170,8 @@ export function useDashboardMonitoring() {
     poll()
   }
 
+  watch(autoRefresh, (enabled) => { if (enabled) { nextPoll = 0; poll() } })
+
   onMounted(() => {
     globalThis.document?.addEventListener('visibilitychange', visibilityChanged)
     globalThis.addEventListener?.('focus', visibilityChanged)
@@ -182,5 +185,5 @@ export function useDashboardMonitoring() {
   })
 
   return { server, period, serverOptions, values, load, trends, live, liveError, graphs, trafficDevice, diskDevice,
-    age, stale, pending, chartError, refresh }
+    age, stale, pending, chartError, refresh, autoRefresh, servers, receivedAt }
 }

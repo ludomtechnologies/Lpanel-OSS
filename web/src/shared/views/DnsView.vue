@@ -2,6 +2,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 
 import { createAdminApi } from '../../admin/api'
+import { useSettingsResource } from '../../admin/resource'
 import { createClientApi } from '../../panel/api'
 import { usePanelApi } from '../api/panel'
 import type { components } from '../api/schema'
@@ -21,6 +22,7 @@ type DnsStatus = Schemas['DnsZoneSummary']['status']
 const props = defineProps<{ domain?: string }>()
 const panel = usePanelApi()
 const admin = panel.role === 'admin' ? createAdminApi(panel) : null
+const useDnsResource = admin ? useSettingsResource : useResource
 const client = panel.role === 'client' ? createClientApi(panel) : null
 const clientApi = () => {
   if (!client) throw new Error('Client DNS API unavailable.')
@@ -37,9 +39,9 @@ const zoneStatuses: Record<DnsStatus, ZoneStatus> = {
   withdrawn: { label: 'Withdrawn', tone: 'info' },
 }
 
-const setup = useResource(async (signal) => admin?.dnsStatus(signal) ?? null, 'Could not load authoritative DNS settings.')
+const setup = useDnsResource(async (signal) => admin?.dnsStatus(signal) ?? null, 'Could not load authoritative DNS settings.')
 const showZones = computed(() => !admin || Boolean(setup.data.value?.enabled))
-const zones = useResource(async (signal) => {
+const zones = useDnsResource(async (signal) => {
   if (props.domain || !showZones.value) return null
   if (admin) return admin.dnsZones(start.value, signal)
   return { items: await clientApi().dnsZones(signal), next_after: null }
@@ -59,7 +61,7 @@ async function loadDetails(selected: NonNullable<typeof selection.value>, signal
 }
 
 const detailsView = shallowRef<typeof import('./DnsDetails.vue')['default']>()
-const details = useResource(async (signal) => {
+const details = useDnsResource(async (signal) => {
   const selected = selection.value
   if (!selected) return null
   const [view, data] = await Promise.all([import('./DnsDetails.vue'), loadDetails(selected, signal)])

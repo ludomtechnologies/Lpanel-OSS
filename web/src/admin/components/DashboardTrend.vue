@@ -3,7 +3,7 @@ import { computed, ref, useId, watch } from 'vue'
 
 import { chartValue, type ChartUnit, type graphData } from '../dashboard'
 
-const props = defineProps<{ title: string; unit: ChartUnit; data?: ReturnType<typeof graphData> }>()
+const props = defineProps<{ title: string; unit: ChartUnit; timeZone?: string; data?: ReturnType<typeof graphData> }>()
 const plot = ref<globalThis.HTMLDivElement>()
 const active = ref<number>()
 const keyboard = ref(false)
@@ -14,14 +14,15 @@ const origin = ref<number>()
 watch(() => props.data?.start, (start) => { if (origin.value === undefined) origin.value = start }, { immediate: true })
 const x = (at: number) => at - (origin.value ?? 0)
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
-const formatted = (value: number) => number.format(value) + (props.unit === '%' ? '%' : ' ' + props.unit)
-const exactTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
-const shortTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
-const fullDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+const formatted = (value: number) => number.format(value) + (props.unit === '%' ? '%' : props.unit === 'load' || props.unit === 'findings' ? '' : ' ' + props.unit)
+const exactTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
+const shortTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
+const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: props.timeZone })
+const fullDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
 
 const scale = computed(() => {
   if (props.unit === '%') return 100
+  if (props.unit === 'findings') return 4 * Math.ceil(Math.max(1, ...props.data?.series.flatMap(({ points }) => points.map(({ value }) => value)) ?? []) / 4)
   const peak = Math.max(.004, ...props.data?.series.flatMap(({ points }) => points.map(({ value }) => chartValue(value, props.unit))) ?? [])
   const magnitude = 10 ** Math.floor(Math.log10(peak / 4))
   const interval = [1, 2, 2.5, 5, 10].find((value) => value * magnitude * 4 >= peak) ?? 10
@@ -153,7 +154,7 @@ function keydown(event: globalThis.KeyboardEvent) {
       </div>
       <div class="trend-times" aria-hidden="true"><span v-for="(time, index) in times" :key="index">{{ time }}</span></div>
     </div>
-    <span :id="instructions" class="sr-only">From {{ times[0] }} to {{ times[2] }}, local time. Use left and right arrow keys to read each sample.</span>
+    <span :id="instructions" class="sr-only">From {{ times[0] }} to {{ times[2] }}, {{ timeZone ?? 'local time' }}. Use left and right arrow keys to read each sample.</span>
     <span class="sr-only" aria-live="polite">{{ keyboard && cursor ? [cursor.time, ...cursor.series.map((line) => line.label + ' ' + line.value)].join(', ') : '' }}</span>
   </figure>
   <p v-else class="trend-empty">No samples yet for this period.</p>

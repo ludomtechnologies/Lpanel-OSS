@@ -1,9 +1,11 @@
-from fastapi import APIRouter
+from typing import Annotated
+
+from fastapi import APIRouter, Query, Response
 
 from lpanel.routers.account_errors import account_errors
 from lpanel.routers.admin.accounts import AccountId
 from lpanel.routers.admin.pagination import BeforeId
-from lpanel.routers.dependencies import Agent, Client, DatabasePath, Db
+from lpanel.routers.dependencies import Agent, Authenticated, Client, DatabasePath, Db
 from lpanel.services import disk_usage, login_events
 
 admin_router = APIRouter()
@@ -38,11 +40,28 @@ def client_disk_usage(
         return disk_usage.measure(db, agent, database_path, id, user.id)
 
 
+class AdminLoginFilters(login_events.LoginFilters):
+    before_id: BeforeId | None = None
+
+
 @admin_router.get("/login-logs")
 def admin_login_logs(
-    db: Db, before_id: BeforeId | None = None
+    db: Db,
+    response: Response,
+    filters: Annotated[AdminLoginFilters, Query()],
 ) -> login_events.LoginPage:
-    return login_events.list_events(db, None, before_id)
+    response.headers["Cache-Control"] = "no-store"
+    return login_events.list_events(db, None, filters.before_id, filters)
+
+
+@admin_router.get("/login-logs/summary")
+def admin_login_summary(
+    db: Db,
+    response: Response,
+    _current: Authenticated,
+) -> login_events.LoginSummary:
+    response.headers["Cache-Control"] = "no-store"
+    return login_events.login_summary(db)
 
 
 @client_router.get("/login-logs")

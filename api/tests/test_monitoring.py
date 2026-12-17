@@ -759,7 +759,11 @@ def test_monitoring_api_enforces_admin_host_and_client_ownership(panel, monkeypa
         == 401
     )
     assert admin.get(f"{servers_url}/unknown/samples").status_code == 404
-    assert admin.get(samples_url, params={"window": "30d"}).status_code == 422
+    monthly = admin.get(samples_url, params={"window": "30d", "breakdown": "true"})
+    assert monthly.status_code == 200
+    assert monthly.json()["step"] == 3600
+    assert monthly.json()["latest"]["network.eth0.rx_bytes_per_s"] == 2.0
+    assert "network.lo.rx_bytes_per_s" not in monthly.json()["latest"]
     assert admin.get(samples_url, params={"after": -1}).status_code == 422
     response = admin.get(samples_url)
     assert response.headers["Cache-Control"] == "no-store"

@@ -19,14 +19,14 @@ export const adminSections = [
   { path: '/databases', name: 'databases', meta: { label: 'Databases' }, component: () => import('./views/DatabasesView.vue') },
   { path: '/servers', name: 'servers', meta: { label: 'Servers' }, component: () => import('./views/ServersView.vue') },
   { path: '/mail', name: 'mail', meta: { label: 'Mailboxes' }, component: () => import('./views/MailView.vue') },
-  { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
+  { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('./views/GuardDashboardView.vue') },
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
   { path: '/firewall', name: 'firewall', meta: { label: 'Firewall' }, component: () => import('./views/FirewallView.vue') },
   { path: '/updates', name: 'updates', meta: { label: 'Updates' }, component: () => import('./views/UpdatesView.vue') },
   { path: '/license', name: 'license', meta: { label: 'License' }, component: () => import('./views/LicenseView.vue') },
   { path: '/api-keys', name: 'api-keys', meta: { label: 'API keys' }, component: () => import('../shared/views/ApiKeysView.vue') },
-  { path: '/audit-log', name: 'audit-log', meta: { label: 'Audit log' }, props: { section: 'audit-log' }, component: () => import('./views/DirectoryView.vue') },
-  { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
+  { path: '/audit-log', name: 'audit-log', meta: { label: 'Audit log' }, component: () => import('./views/AuditLogView.vue') },
+  { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('./views/AdminLoginLogsView.vue') },
   { path: '/jobs', name: 'jobs', meta: { label: 'Jobs' }, props: { section: 'jobs' }, component: () => import('./views/DirectoryView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]
 

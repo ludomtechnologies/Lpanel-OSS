@@ -90,7 +90,7 @@ export function adminChecklist(state: { email?: boolean; plan?: boolean; backup?
 
 export type Samples = AdminSchema['DashboardSamples']
 export const rootDiskMetric = 'disk.space.root /.percent'
-export type ChartUnit = '%' | 'Mbit/s' | 'MB/s'
+export type ChartUnit = '%' | 'Mbit/s' | 'MB/s' | 'load' | 'findings'
 
 export function chartValue(value: number, unit: ChartUnit) {
   if (unit === 'Mbit/s') return value * 8 / 1_000_000

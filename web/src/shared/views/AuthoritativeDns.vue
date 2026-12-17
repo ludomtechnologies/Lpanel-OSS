@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 
 import { useAdminApi, type AdminSchema } from '../../admin/api'
+import SettingsField from '../../admin/components/SettingsField.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import StatusPill from '../components/StatusPill.vue'
 import { useConfirmation } from '../confirmation'
@@ -56,9 +57,9 @@ function disable() {
 </script>
 
 <template>
-  <section class="card dns-service" aria-labelledby="authoritative-dns">
+  <section class="admin-surface dns-service" aria-labelledby="authoritative-dns">
     <header class="service-heading">
-      <h2 id="authoritative-dns">Authoritative DNS</h2>
+      <h3 id="authoritative-dns">Authoritative DNS</h3>
       <StatusPill v-if="status.enabled" :tone="health.tone">{{ health.label }}</StatusPill>
       <StatusPill v-else>Disabled</StatusPill>
     </header>
@@ -76,15 +77,14 @@ function disable() {
       <p><template v-if="!forwarded">Allow inbound UDP and TCP port 53. </template>After a zone is published, check delegation with <code>dig +trace your-zone.example NS</code>.</p>
       <div><button type="button" :disabled="busy || tracking" @click="disable">Disable DNS</button></div>
     </template>
-    <form v-else class="dns-enable" @submit.prevent="enable">
+    <form v-else class="admin-form" @submit.prevent="enable">
       <p>Install PowerDNS to publish zones for hosted domains. Use nameserver hostnames in a domain you manage externally.</p>
       <p v-if="!status.public_ip" role="alert">Configure the server’s public IP before enabling DNS.</p>
-      <div class="nameserver-fields">
-        <label v-for="(_, index) in nameservers" :key="index" class="field">
-          Nameserver {{ index + 1 }}
+      <div>
+        <SettingsField v-for="(_, index) in nameservers" :key="index" :label="'Nameserver ' + (index + 1)">
           <input v-model="nameservers[index]" :aria-label="'Nameserver ' + (index + 1)" type="text"
             placeholder="ns1.example.com" maxlength="254" autocomplete="off" spellcheck="false" :disabled="busy || tracking">
-        </label>
+        </SettingsField>
       </div>
       <div class="actions">
         <button type="submit" class="primary" :disabled="busy || tracking || !names.length || !status.public_ip">Enable authoritative DNS</button>
@@ -97,13 +97,10 @@ function disable() {
 </template>
 
 <style scoped>
-.dns-service { display: grid; gap: .85rem; margin-bottom: 1rem; padding: 1.2rem 1.25rem; }
-.service-heading { align-items: center; display: flex; flex-wrap: wrap; gap: .6rem; justify-content: space-between; }
-.service-heading h2 { font-size: 1.15rem; margin: 0; }
+.dns-service { display: grid; gap: var(--space-4); margin-bottom: var(--space-4); }
+.service-heading { align-items: center; display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: space-between; }
+.service-heading h3 { margin: 0; }
 .dns-service p { margin: 0; }
-.dns-enable { display: grid; gap: .85rem; }
-.nameserver-fields { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
-.nameserver-fields .field { margin: 0; }
 .nameserver-records { display: grid; gap: .4rem; margin: 0; }
 .nameserver-records div { display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
 .nameserver-records dt { min-width: min(100%, 14rem); }

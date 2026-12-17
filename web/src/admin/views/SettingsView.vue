@@ -7,6 +7,9 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { useAction, useSettingsResource } from '../resource'
+import { trackSettingsDraft } from '../settings-form'
+import SettingsField from '../components/SettingsField.vue'
+import SettingsSave from '../components/SettingsSave.vue'
 import LandingContentFields from './LandingContentFields.vue'
 import { landingDraft, type LandingDraft } from './landing-settings'
 
@@ -41,13 +44,15 @@ const update = computed<AdminSchema['SiteSettingsInput'] | null>(() => {
   return Object.keys(changes).length > 1 ? changes : null
 })
 
-watch(settings, (current) => {
+function restoreDraft(current = settings.value) {
   if (!current) return
   brandName.value = current.brand_name
   logoUrl.value = current.logo_url ?? ''
   signupsOpen.value = current.signups_open
   landing.value = landingDraft(current)
-})
+}
+watch(settings, restoreDraft)
+const dirty = trackSettingsDraft(() => !!update.value)
 
 function saveSettings() {
   const changes = update.value
@@ -79,29 +84,23 @@ async function reloadSettings() {
         <fieldset class="settings-fields" :disabled="save.busy.value || stale">
           <section v-if="section === 'general'" id="branding" class="admin-surface">
             <h3>Branding and signups</h3>
-            <div class="form-grid">
-              <label class="field">Brand name
-                <input v-model.trim="brandName" required maxlength="100">
-              </label>
-              <label class="field">Logo URL
-                <input v-model.trim="logoUrl" type="url" maxlength="2083">
-                <small>Each panel and storefront displays a logo hosted on its own domain.</small>
-              </label>
-            </div>
-            <label class="actions">
-              <input v-model="signupsOpen" type="checkbox" role="switch">
-              Open signups to clients
-            </label>
+            <SettingsField label="Brand name" help="Shown in the panel and public storefront.">
+              <input v-model.trim="brandName" required maxlength="100">
+            </SettingsField>
+            <SettingsField label="Logo URL" help="Use a logo hosted on the same domain as the panel or storefront.">
+              <input v-model.trim="logoUrl" type="url" maxlength="2083">
+            </SettingsField>
+            <SettingsField label="Client signups" help="Let new clients register from the public landing page.">
+              <input v-model="signupsOpen" type="checkbox" role="switch" aria-label="Open signups to clients">
+            </SettingsField>
           </section>
           <LandingContentFields v-else v-model="landing" />
         </fieldset>
-        <div class="settings-save actions">
-          <p v-if="stale" role="alert">Settings changed in another session. Reload before saving.</p>
-          <button v-if="stale" type="button" :disabled="pending" @click="reloadSettings">Reload settings</button>
-          <button class="primary" type="submit" :disabled="save.busy.value || stale || !update">
-            {{ save.busy.value ? 'Saving…' : 'Save settings' }}
-          </button>
+        <div v-if="stale" class="actions">
+          <p role="alert">Settings changed in another session. Reload before saving.</p>
+          <button type="button" :disabled="pending" @click="reloadSettings">Reload settings</button>
         </div>
+        <SettingsSave v-if="dirty" :busy="save.busy.value" :disabled="stale" label="Save settings" submit @discard="restoreDraft()" />
       </form>
     </ResourceState>
   </section>

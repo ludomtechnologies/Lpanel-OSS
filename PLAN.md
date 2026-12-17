@@ -657,6 +657,9 @@ production server; test with stubs/fakes and renderer tests. No Co-Authored-By o
 - [x] **T16.3 Servers (nodes) page in the admin panel**: Admin -> Servers: list joined nodes (role/server types, address, version, health, last seen), "Add server" creates a one-time join token and shows the exact install command for a new server (per docs/NODES.md), revoke/remove a node, and docs link. Uses the existing nodes API; add missing API endpoints only where needed. Done when: web + API tests cover listing, token creation (token shown once), removal, and fullcheck passes.
 - [x] **T16.3a Preserve live-release node migrations**. Keep the node revisions from `2bad82a` at `0031` and `0032`, then apply the roadmap revisions in order from `0033` through `0041`. The migration regression test checks that a node record survives the upgrade from `0032` to the single head `0041`.
 
+- [x] **T16.6 Admin activity, settings, and monitoring layouts**
+  Improve Audit log, Login logs, all Settings sections, Monitoring, and Guard within the existing admin design system. Guard uses recorded activity and scan checkpoints and asks for confirmation before remediation. Verified with the full check and local before-and-after screenshots in both themes at desktop and narrow widths.
+
 ## MR — Feature roadmap, first slices (owner requests 2026-12-03; full list: ~/LPanel/roadmap-2026-12-03.md)
 
 Rules for every MR task: built-in only (no third-party commercial products); do not install or run PHP, nginx, MariaDB,

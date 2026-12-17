@@ -4,8 +4,15 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, ValidationError
-from sqlalchemy import Engine, delete, select, tuple_
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    IPvAnyAddress,
+    ValidationError,
+)
+from sqlalchemy import Engine, case, delete, distinct, func, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -44,6 +51,8 @@ class LoginEventView(BaseModel):
     first_seen_at: datetime | None
     attempt_count: int
     throttle_scope: Literal["ip", "pair"] | None
+    user_agent: str | None = None
+    recent_ip_failures: int | None = None
 
 
 class LoginPage(BaseModel):
@@ -72,7 +81,61 @@ class JournalBatch(BaseModel):
     until_us: Timestamp
 
 
-def list_events(db: Session, owner: int | None, before_id: str | None) -> LoginPage:
+class LoginFilters(BaseModel):
+    principal: Annotated[str, Field(min_length=1, max_length=320)] | None = None
+    ip: Annotated[str, Field(min_length=1, max_length=64)] | None = None
+    result: Literal["success", "failed", "locked"] | None = None
+    since: AwareDatetime | None = None
+    until: AwareDatetime | None = None
+
+
+class LoginSummary(BaseModel):
+    failed: int
+    unique_ips: int
+    throttled: int
+    approximate: bool
+
+
+def login_summary(db: Session) -> LoginSummary:
+    since = utcnow() - timedelta(days=1)
+    failed, unique_ips, throttled, approximate = (
+        db.execute(
+            select(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (LoginEvent.success.is_(False), LoginEvent.attempt_count),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+                func.count(distinct(LoginEvent.ip)),
+                func.count(
+                    distinct(
+                        case((LoginEvent.throttle_scope.is_not(None), LoginEvent.ip))
+                    )
+                ),
+                func.max(case((LoginEvent.first_seen_at < since, 1), else_=0)),
+            ).where(LoginEvent.occurred_at >= since)
+        )
+        .one()
+        ._t
+    )
+    return LoginSummary(
+        failed=failed,
+        unique_ips=unique_ips,
+        throttled=throttled,
+        approximate=bool(approximate),
+    )
+
+
+def list_events(
+    db: Session,
+    owner: int | None,
+    before_id: str | None,
+    filters: LoginFilters | None = None,
+) -> LoginPage:
     query = select(LoginEvent).where(LoginEvent.occurred_at >= utcnow() - RETENTION)
     if owner is not None:
         query = query.where(LoginEvent.user_id == owner)
@@ -87,6 +150,31 @@ def list_events(db: Session, owner: int | None, before_id: str | None) -> LoginP
         query = query.where(
             tuple_(LoginEvent.occurred_at, LoginEvent.id) < tuple_(*cursor)
         )
+    if filters:
+        if filters.principal:
+            query = query.where(
+                LoginEvent.principal.icontains(filters.principal, autoescape=True)
+            )
+        if filters.ip:
+            query = query.where(LoginEvent.ip.icontains(filters.ip, autoescape=True))
+        if filters.result == "success":
+            query = query.where(LoginEvent.success.is_(True))
+        elif filters.result == "failed":
+            query = query.where(
+                LoginEvent.success.is_(False), LoginEvent.throttle_scope.is_(None)
+            )
+        elif filters.result == "locked":
+            query = query.where(LoginEvent.throttle_scope.is_not(None))
+        if filters.since:
+            query = query.where(
+                LoginEvent.occurred_at
+                >= filters.since.astimezone(UTC).replace(tzinfo=None)
+            )
+        if filters.until:
+            query = query.where(
+                LoginEvent.occurred_at
+                < filters.until.astimezone(UTC).replace(tzinfo=None)
+            )
     rows = list(
         db.scalars(
             query.order_by(LoginEvent.occurred_at.desc(), LoginEvent.id.desc()).limit(
@@ -94,6 +182,22 @@ def list_events(db: Session, owner: int | None, before_id: str | None) -> LoginP
             )
         )
     )
+    failures: dict[str | None, int] = {}
+    addresses = {row.ip for row in rows[:PAGE_SIZE] if row.ip and not row.success}
+    if filters is not None and addresses:
+        failures = dict(
+            db.execute(
+                select(LoginEvent.ip, func.sum(LoginEvent.attempt_count))
+                .where(
+                    LoginEvent.occurred_at >= utcnow() - timedelta(days=1),
+                    LoginEvent.success.is_(False),
+                    LoginEvent.ip.in_(addresses),
+                )
+                .group_by(LoginEvent.ip)
+            )
+            .tuples()
+            .all()
+        )
     return LoginPage(
         items=[
             LoginEventView(
@@ -109,6 +213,10 @@ def list_events(db: Session, owner: int | None, before_id: str | None) -> LoginP
                 ),
                 attempt_count=row.attempt_count,
                 throttle_scope=row.throttle_scope,
+                user_agent=row.user_agent if filters is not None else None,
+                recent_ip_failures=failures.get(row.ip)
+                if row.ip is not None and not row.success
+                else None,
             )
             for row in rows[:PAGE_SIZE]
         ],

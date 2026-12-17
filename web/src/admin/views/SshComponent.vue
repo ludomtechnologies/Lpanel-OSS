@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import StatusPill from '../../shared/components/StatusPill.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import { useAdminApi } from '../api'
@@ -27,6 +28,7 @@ async function settled() {
     <h3 id="jailed-ssh-heading">Jailed SSH</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
+        <p><StatusPill :tone="data.enabled ? 'success' : undefined">{{ data.enabled ? 'Enabled' : data.recovery_pending ? 'Recovery pending' : data.available ? 'Disabled' : 'Unavailable' }}</StatusPill></p>
         <p v-if="data.enabled">Listening on TCP port 2222. Enable SSH on the hosting plans that should allow it.</p>
         <p v-else-if="!data.available">The panel host needs OpenSSH and an Ed25519 host key.</p>
         <template v-else>

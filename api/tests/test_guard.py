@@ -145,7 +145,12 @@ def test_guard_lists_own_findings_and_audits_restore(
         assert [row.details for row in entries] == [
             {"account_id": 1},
             {"account_id": 1},
-            {"account_id": 1, "path": FINDING_PATH, "status": "restored"},
+            {
+                "account_id": 1,
+                "account": "alice",
+                "path": FINDING_PATH,
+                "status": "restored",
+            },
         ]
 
 
@@ -703,6 +708,7 @@ def test_quarantine_audit_survives_removed_account_and_retries_until_committed(
             assert rows[0].target == f"guard:{FINDING_ID}"
             assert rows[0].details == {
                 "account_id": 999,
+                "account": "alice",
                 "path": FINDING_PATH,
                 "severity": "high",
                 "status": "quarantined",

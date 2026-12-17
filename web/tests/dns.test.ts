@@ -23,7 +23,10 @@ const setup = {
 }
 const detail = { ...summary, revision: 4, nameservers: servers, record_limit: 3, records: [record] }
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
 
 function mount(role: PanelRole, respond: (request: Request) => Response | Promise<Response>, respondSetup = true) {
   const requests: Request[] = []
@@ -205,6 +208,24 @@ test('clients can read the verified registrar DS for their zone', async () => {
   expect(root.content).not.toContain('Disable DNSSEC')
 })
 
+
+test('a stalled DNS settings request times out and can be retried', async () => {
+  vi.useFakeTimers()
+  const { root, requests } = mount('admin', () => requests.length === 1
+    ? new Promise<Response>(() => {})
+    : Response.json({ ...setup, enabled: false, powerdns: null }), false)
+
+  await vi.advanceTimersByTimeAsync(35_000)
+  expect(requests[0].signal.aborted).toBe(true)
+  expect(root.content).toContain('The request timed out.')
+  expect(root.content).not.toContain('Loading…')
+
+  root.button('Retry').click()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(root.content).toContain('Enable authoritative DNS')
+  expect(root.content).not.toContain('The request timed out.')
+  expect(requests).toHaveLength(2)
+})
 
 test('DNS setup renders prefilled names, tracks installation, and shows delegation after success', async () => {
   let enabled = false

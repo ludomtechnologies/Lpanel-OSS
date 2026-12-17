@@ -1336,6 +1336,8 @@ pub enum GuardParams {
         account_id: std::num::NonZeroU64,
         before: Option<String>,
         incarnation: Option<String>,
+        #[serde(default)]
+        quarantined: bool,
     },
     Quarantine {
         user: String,

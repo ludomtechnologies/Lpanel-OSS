@@ -17,9 +17,9 @@ export function createGuardApi({ role, client }: PanelApi) {
       const path = admin ? '/api/admin/guard/accounts' : '/api/client/guard/accounts'
       return responseData(await client.GET(path, { params: { query: { after } }, signal }))
     },
-    async findings(id: string, before: string | undefined, signal: AbortSignal) {
+    async findings(id: string, before: string | undefined, signal: AbortSignal, quarantined = false) {
       const path = admin ? '/api/admin/guard/accounts/{id}/findings' : '/api/client/guard/accounts/{id}/findings'
-      return responseData(await client.GET(path, { params: { path: { id }, query: { before } }, signal }))
+      return responseData(await client.GET(path, { params: { path: { id }, query: { before, quarantined: admin && quarantined ? true : undefined } }, signal }))
     },
     async scan(id: string, signal: AbortSignal) {
       const path = admin ? '/api/admin/guard/accounts/{id}/scan' : '/api/client/guard/accounts/{id}/scan'

@@ -4,6 +4,7 @@ import { computed } from 'vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
+import StatusPill from '../../shared/components/StatusPill.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import { useAdminApi, type AdminSchema } from '../api'
@@ -114,7 +115,7 @@ function remove(version: string) {
             <tr v-for="entry in data.versions" :key="entry.version" role="row">
               <th scope="row" role="rowheader">{{ entry.version }}</th>
               <td role="cell" data-label="Status">
-                {{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : 'Available' }}
+                <StatusPill :tone="entry.installed ? 'success' : undefined">{{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : 'Available' }}</StatusPill>
               </td>
               <td role="cell" data-label="Distribution">{{ entry.distribution ? 'Offered' : '—' }}</td>
               <td role="cell" data-label="Third-party repository">{{ entry.third_party ? 'Offered' : '—' }}</td>

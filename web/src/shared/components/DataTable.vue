@@ -11,6 +11,7 @@ const props = defineProps<{
   sortText?: (row: T) => string
   pageSize?: number
   serverPage?: boolean
+  compact?: boolean
 }>()
 const density = useTableDensity()
 const search = ref('')
@@ -36,7 +37,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
 
 <template>
   <div class="table-layout">
-    <div class="table-toolbar">
+    <div v-if="!compact || searchText || sortText || $slots.filters" class="table-toolbar">
       <label v-if="searchText" class="table-search">
         <Search :size="16" aria-hidden="true" />
         <input v-model="search" type="search" :aria-label="`Search ${label.toLowerCase()}${serverPage ? ' on this page' : ''}`" :placeholder="serverPage ? 'Search this page' : `Search ${label.toLowerCase()}`">
@@ -50,7 +51,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
           <option value="descending">Name Z–A</option>
         </select>
       </label>
-      <div class="segmented table-density" role="group" :aria-label="`${label} table density`">
+      <div v-if="!compact" class="segmented table-density" role="group" :aria-label="`${label} table density`">
         <button type="button" :aria-pressed="density === 'comfortable'" @click="density = 'comfortable'">
           <Rows3 :size="14" aria-hidden="true" /> Comfortable
         </button>
@@ -59,7 +60,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
         </button>
       </div>
     </div>
-    <div v-if="!rows || visible.length" class="data-table" :data-density="density" role="region" :aria-label="label" tabindex="0">
+    <div v-if="!rows || visible.length" class="data-table" :data-density="compact ? 'compact' : density" role="region" :aria-label="label" tabindex="0">
       <table :aria-label="label" role="table">
         <slot :rows="visible" />
       </table>
