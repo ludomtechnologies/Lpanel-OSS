@@ -192,6 +192,7 @@ class Reseller(Base):
     dedicated_ips: Mapped[int] = mapped_column(server_default="0")
     max_sites: Mapped[int]
     max_databases: Mapped[int]
+    php_allowed_versions: Mapped[list[str] | None] = mapped_column(JSON)
     revision: Mapped[int] = mapped_column(server_default="1")
 
 
@@ -397,6 +398,8 @@ class Plan(Base):
     allow_python: Mapped[bool] = mapped_column(server_default="1")
     allow_redis: Mapped[bool] = mapped_column(server_default="1")
     ssh_enabled: Mapped[bool] = mapped_column(server_default="0")
+    php_allowed_versions: Mapped[list[str] | None] = mapped_column(JSON)
+    php_default_version: Mapped[str | None]
     revision: Mapped[int] = mapped_column(server_default="0")
     features: Mapped[list[str]] = mapped_column(JSON, default=list)
     is_public: Mapped[bool] = mapped_column(server_default="0")
@@ -451,6 +454,7 @@ class Account(Base):
     owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
     provisioned_disk_mb: Mapped[int | None]
+    php_cli_version: Mapped[str | None]
     username: Mapped[str] = mapped_column(unique=True)
     status: Mapped[str] = mapped_column(
         Enum("active", "suspended", name="account_status", create_constraint=True),

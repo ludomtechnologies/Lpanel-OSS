@@ -30,6 +30,7 @@ use crate::{
 
 const JAILS: &str = "/run/lpanel-ssh";
 pub(crate) mod component;
+pub(crate) mod php;
 mod sessions;
 mod terminal;
 mod tool;
@@ -40,10 +41,11 @@ pub use terminal::serve_terminal;
 const BUSYBOX: &str = "/var/lib/lpanel-agent/ssh/busybox";
 const CLI: &str = "/opt/lpanel/current/venv/bin/lpanel";
 const KEY_HEADER: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
-const SHELL: &[u8] = b"#!/bin/sh\nexec /bin/sh -l \"$@\"\n";
+const SHELL: &[u8] = b"#!/bin/sh\nexport PATH=/usr/bin:/bin\nexec /bin/sh -l \"$@\"\n";
 const TOOLS: &[&str] = &[
-    "sh", "cat", "chmod", "cp", "du", "find", "grep", "head", "id", "ls", "mkdir", "mv", "pwd",
-    "rm", "rmdir", "sed", "sort", "tail", "tar", "touch", "wc",
+    "sh", "awk", "basename", "dirname", "cut", "egrep", "tr", "cat", "chmod", "cp", "du", "find",
+    "grep", "head", "id", "ls", "mkdir", "mv", "pwd", "rm", "rmdir", "sed", "sort", "tail", "tar",
+    "touch", "wc",
 ];
 const DEVICES: &[&str] = &["null", "zero", "urandom", "tty"];
 
@@ -109,7 +111,7 @@ pub async fn authorize(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         fs.ensure_public_directory(&home)?;
         let home = fs.trusted_directory(&home)?;
         let proof = component::read(&fs, Path::new(verification::PROOF), 0o077)?;
-        populate_jail(&fs, user, &home, Some(&proof), bind)?;
+        populate_jail(&fs, user, &home, Some(&proof), None, bind).await?;
         return writeln!(io::stdout().lock(), "restrict {key}");
     }
     if connection != sessions::Connection::Public || validate::account_name(user).is_err() {
@@ -142,7 +144,13 @@ pub async fn authorize(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     // The helper shares the OpenSSH monitor's mount namespace. Its jail is
     // ready before an authorized key is visible on stdout.
     require_jail_storage(&fs)?;
-    populate_jail(&fs, user, &home, None, bind)?;
+    let php = php::policy(&fs, &RealRunner, user)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read SSH PHP policy");
+            php::PhpCli::default()
+        });
+    populate_jail(&fs, user, &home, None, Some((&php, owner)), bind).await?;
     writeln!(io::stdout().lock(), "restrict,pty {key}")
 }
 
@@ -255,11 +263,12 @@ fn require_jail_storage(fs: &FsRoot) -> io::Result<()> {
     Ok(())
 }
 
-fn populate_jail(
+async fn populate_jail(
     fs: &FsRoot,
     user: &str,
     home: &File,
     proof: Option<&[u8]>,
+    cli: Option<(&php::PhpCli, Owner)>,
     bind_mount: impl Fn(&Path, &Path, MountFlags) -> io::Result<()>,
 ) -> io::Result<()> {
     let root = Path::new(JAILS).join(user);
@@ -311,6 +320,9 @@ fn populate_jail(
     )?;
     if let Some(proof) = proof {
         fs.write_atomic(root.join(verification::JAILED_PROOF), proof, 0o444, agent)?;
+    }
+    if let Some((cli, owner)) = cli {
+        php::jail(fs, &RealRunner, &root, owner, cli, &bind_mount).await?;
     }
     fs.write_atomic(ready, b"", 0o644, agent)
 }
@@ -376,8 +388,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn jail_renders_only_its_own_home_tools_and_selected_devices() {
+    #[tokio::test]
+    async fn jail_renders_only_its_own_home_tools_and_selected_devices() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
         for path in [
@@ -397,12 +409,13 @@ mod tests {
         let home = File::open(base.join("home/alice")).unwrap();
         let root = base.join("run/lpanel-ssh/alice");
         let mounts = RefCell::new(Vec::new());
-        populate_jail(&fs, "alice", &home, None, |source, target, flags| {
+        populate_jail(&fs, "alice", &home, None, None, |source, target, flags| {
             mounts
                 .borrow_mut()
                 .push((source.to_owned(), target.to_owned(), flags));
             Ok(())
         })
+        .await
         .unwrap();
         assert_eq!(fs::read(root.join("usr/sbin/nologin")).unwrap(), SHELL);
         assert_eq!(
@@ -423,19 +436,25 @@ mod tests {
                 MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
             )
         );
-        populate_jail(&fs, "alice", &home, None, |_, _, _| panic!("mounted twice")).unwrap();
+        populate_jail(&fs, "alice", &home, None, None, |_, _, _| {
+            panic!("mounted twice")
+        })
+        .await
+        .unwrap();
 
         assert!(
-            populate_jail(&fs, "bob", &home, None, |_, _, _| Err(io::Error::other(
-                "stub failure"
-            )))
+            populate_jail(&fs, "bob", &home, None, None, |_, _, _| Err(
+                io::Error::other("stub failure")
+            ))
+            .await
             .is_err()
         );
         assert!(!base.join("run/lpanel-ssh/bob/.ready").exists());
         assert!(
-            populate_jail(&fs, "bob", &home, None, |_, _, _| panic!(
+            populate_jail(&fs, "bob", &home, None, None, |_, _, _| panic!(
                 "reused incomplete jail"
             ))
+            .await
             .is_err()
         );
     }

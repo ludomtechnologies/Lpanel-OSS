@@ -1,3 +1,4 @@
+from asyncio import run
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient
 from lpanel.models import Account, Order, Plan, User
-from lpanel.services import accounts, hosted_config, resellers
+from lpanel.services import accounts, hosted_config, php_policy, resellers
 from lpanel.services.audit import audit
 
 PlanPeriod = Literal["monthly", "yearly"]
@@ -140,6 +141,8 @@ class PlanCreate(BaseModel):
     allow_python: bool = True
     allow_redis: bool = True
     ssh_enabled: bool = False
+    php_allowed_versions: php_policy.PhpAllowlist = Field(default_factory=list)
+    php_default_version: php_policy.PhpVersion | None = None
     features: list[PlanText] = Field(default_factory=list)
     is_public: bool = False
     sort_order: SortOrder = 0
@@ -170,6 +173,8 @@ class PlanUpdate(BaseModel):
     allow_python: bool | SkipJsonSchema[None] = None
     allow_redis: bool | SkipJsonSchema[None] = None
     ssh_enabled: bool | SkipJsonSchema[None] = None
+    php_allowed_versions: php_policy.PhpAllowlist | SkipJsonSchema[None] = None
+    php_default_version: php_policy.PhpVersion | None = None
     revision: Amount
     features: list[PlanText] | SkipJsonSchema[None] = None
     is_public: bool | SkipJsonSchema[None] = None
@@ -183,12 +188,15 @@ class PlanUpdate(BaseModel):
             "runtime_limits",
             "mail_quota_mb",
             "inode_limit",
+            "php_default_version",
         }:
             raise ValueError("Omit the field to keep its current value.")
         return value
 
 
 class ResellerPlanFields(resellers.PlanCapacity):
+    php_allowed_versions: php_policy.PhpAllowlist = Field(default_factory=list)
+    php_default_version: php_policy.PhpVersion | None = None
     name: resellers.Name
     description: Annotated[PlanText, Field(max_length=4096)] = ""
     price_cents: Amount
@@ -265,7 +273,13 @@ def create_plan(
     data: PlanCreate | ResellerPlanFields,
     user_id: int | None,
     ip: str | None,
+    *,
+    agent: AgentClient | None = None,
 ) -> Plan:
+    requested = set(data.php_allowed_versions)
+    if data.php_default_version is not None:
+        requested.add(data.php_default_version)
+    installed = _installed_for_policy(agent, requested)
     with _write_plan(db):
         if isinstance(data, PlanCreate):
             plan = Plan(**data.model_dump())
@@ -279,10 +293,29 @@ def create_plan(
             fields = PlanCreate(slug=f"reseller-{token_hex(16)}", **data.model_dump())
             plan = Plan(reseller_id=user_id, **fields.model_dump())
             resellers.require_plan_capacity(plan, allocation)
+        _validate_php_policy(db, plan, installed, requested)
         db.add(plan)
         db.flush()
         audit(db, "plan.create", f"plan:{plan.id}", user_id=user_id, ip=ip)
     return plan
+
+
+def _installed_for_policy(agent: AgentClient | None, requested: set[str]) -> list[str]:
+    if not requested:
+        return []
+    if agent is None:
+        raise PlanConflict("Installed PHP versions are unavailable.")
+    installed, _ = run(php_policy.installed(agent))
+    return installed
+
+
+def _validate_php_policy(
+    db: Session, plan: Plan, installed: list[str], requested: set[str]
+) -> None:
+    try:
+        php_policy.validate_policy(db, plan, installed, check_installed=requested)
+    except php_policy.PhpPolicyError as exc:
+        raise PlanConflict(str(exc)) from exc
 
 
 def update_plan(
@@ -297,12 +330,14 @@ def update_plan(
 ) -> Plan | None:
     changes = data.model_dump(exclude_unset=True, exclude={"revision"})
     delegated = isinstance(data, ResellerPlanUpdate)
+    policy_change = bool(changes.keys() & php_policy.POLICY_FIELDS)
     update_limits = (
         isinstance(data, PlanUpdate) and data.max_db_user_connections is not None
     )
     with (
         hosted_config.lock(db, database_path, rebuild=True)
         if update_limits
+        or policy_change
         or (isinstance(data, PlanUpdate) and data.max_cron_jobs is not None)
         or changes.keys() & {"disk_mb", "bandwidth_gb", "inode_limit", "dedicated_ips"}
         else nullcontext()
@@ -316,9 +351,18 @@ def update_plan(
             _require_revision(plan, data.revision)
             if not changes:
                 return plan
+            requested = set(data.php_allowed_versions or ()) - set(
+                plan.php_allowed_versions or ()
+            )
+            if (
+                data.php_default_version is not None
+                and data.php_default_version != plan.php_default_version
+            ):
+                requested.add(data.php_default_version)
             limit = (
                 data.max_db_user_connections if isinstance(data, PlanUpdate) else None
             )
+        installed = _installed_for_policy(agent, requested)
         with (
             accounts.change_database_connection_limits(
                 db, agent, limit, Account.plan_id == plan_id
@@ -341,6 +385,8 @@ def update_plan(
             plan.revision += 1
             for field, value in changes.items():
                 setattr(plan, field, value)
+            if policy_change:
+                _validate_php_policy(db, plan, installed, requested)
             desired_capacity = resellers.AllocatedCapacity.model_validate(plan)
             increases = desired_capacity.increases_from(previous_capacity)
             if plan.reseller_id is not None:

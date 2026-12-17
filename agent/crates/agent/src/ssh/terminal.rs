@@ -24,11 +24,12 @@ use tokio::{
 };
 
 use super::{
-    BUSYBOX, JAILS, bind, component, populate_jail, require_isolation, require_jail_storage,
+    BUSYBOX, JAILS, bind, component, php, populate_jail, require_isolation, require_jail_storage,
     sessions,
 };
 use crate::{
     account,
+    command::RealRunner,
     fs_root::{FsRoot, Owner},
 };
 
@@ -73,7 +74,13 @@ pub async fn serve_terminal(allowed_uid: u32) -> io::Result<()> {
     let home = fs
         .open_account_home(&user, owner, false)?
         .ok_or_else(|| io::Error::other("hosting account home is missing"))?;
-    populate_jail(&fs, &user, &home, None, bind)?;
+    let php = php::policy(&fs, &RealRunner, &user)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read terminal PHP policy");
+            php::PhpCli::default()
+        });
+    populate_jail(&fs, &user, &home, None, Some((&php, owner)), bind).await?;
     socket.write_u8(READY).await?;
     // The API commits the audit entry before authorizing the shell to start.
     match timeout(Duration::from_secs(5), socket.read_u8()).await? {
@@ -192,7 +199,7 @@ fn launch(user: &str, owner: Owner) -> io::Result<(Child, AsyncFd<OwnedFd>)> {
         .env("HOME", home)
         .env("USER", user)
         .env("LOGNAME", user)
-        .env("PATH", "/bin")
+        .env("PATH", "/usr/bin:/bin")
         .env("TERM", "xterm-256color")
         .env("LANG", "C.UTF-8")
         .stdin(Stdio::from(pty.slave.try_clone()?))

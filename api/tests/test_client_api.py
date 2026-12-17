@@ -4498,3 +4498,180 @@ def test_hosted_build_jobs_require_app_ownership_and_allow_cancellation(
             assert fake_agent.calls[-1]["params"]["action"] == "build_cancel"
 
     asyncio.run(exercise())
+
+
+def test_plan_php_policy_controls_site_creation_switching_and_app_install(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    domain = "alice.example.test"
+    assign_domain(app, domain)
+    with Session(app.state.db) as db, db.begin():
+        plan = db.get_one(Plan, 1)
+        plan.php_allowed_versions = ["8.5", "8.6"]
+        plan.php_default_version = "8.6"
+
+    async def exercise() -> None:
+        inventory = {
+            "distro": "Ubuntu",
+            "kernel": None,
+            "uptime_seconds": None,
+            "load": None,
+            "memory": None,
+            "disk": None,
+            "php_versions": ["8.3", "8.5", "8.6"],
+            "php_default": "8.3",
+            "version": "dev",
+            "health": {"status": "ok", "recovery_errors": []},
+        }
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+        ):
+            path = BASE + "/sites"
+            body = {"account_id": 1, "domain": domain}
+            refused = await browser.post(path, json={**body, "php_version": "8.3"})
+            assert refused.status_code == 422, refused.text
+            assert not fake_agent.calls
+            fake_agent.queue_result(inventory)
+            catalog = await browser.get(
+                path + "/php-versions", params={"account_id": 1}
+            )
+            assert catalog.json() == {
+                "versions": ["8.5", "8.6"],
+                "default_version": "8.6",
+            }
+            fake_agent.queue_result(inventory)
+            fake_agent.queue_result({"docroot": "/fixture"})
+            created = await browser.post(path, json=body)
+            assert created.status_code == 201, created.text
+            assert created.json()["php_version"] == "8.6"
+            assert fake_agent.calls[-1]["params"]["php"] == "8.6"
+            site = f"{path}/{created.json()['id']}"
+            with Session(app.state.db) as db, db.begin():
+                plan = db.get_one(Plan, 1)
+                plan.php_allowed_versions = ["8.5"]
+                plan.php_default_version = "8.5"
+            before = len(fake_agent.calls)
+            denied = await browser.patch(site + "/php", json={"php_version": "8.3"})
+            assert denied.status_code == 422, denied.text
+            install = await browser.post(site + "/appinstall", json=APP_INSTALL)
+            assert install.status_code == 409, install.text
+            assert "PHP 8.6" in install.json()["detail"]
+            assert len(fake_agent.calls) == before
+            assert (await browser.get(path)).json()[0]["php_version"] == "8.6"
+
+            fake_agent.queue_result({"php": "8.5"})
+            changed = await browser.patch(site + "/php", json={"php_version": "8.5"})
+            assert changed.status_code == 200, changed.text
+            assert changed.json()["php_version"] == "8.5"
+
+    asyncio.run(exercise())
+
+
+def test_cli_php_and_cron_respect_plan_ownership_and_csrf(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Plan, 1).php_allowed_versions = ["8.5", "8.6"]
+
+    async def exercise() -> None:
+        installed = {
+            "php_versions": ["8.3", "8.5", "8.6"],
+            "php_cli_versions": ["8.3", "8.5", "8.6"],
+            "php_default": "8.3",
+        }
+        cron = {
+            "revision": 0,
+            "jobs": [],
+            "stats": {},
+            "legacy_jobs": 0,
+            "php_versions": ["8.3", "8.5", "8.6"],
+        }
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="https://admin.example.test",
+                headers=headers("admin"),
+            ) as admin,
+        ):
+            path = BASE + "/ssh/1/php"
+            admin_path = "/api/admin/tools/ssh/1/php"
+            assert (await browser.get(BASE + "/ssh/2/php")).status_code == 404
+            assert (
+                await browser.patch(
+                    path, json={"version": "8.5"}, headers={CSRF_HEADER: "wrong"}
+                )
+            ).status_code == 403
+            assert (
+                await browser.patch(admin_path, json={"version": "8.5"})
+            ).status_code == 403
+            assert (
+                await admin.patch(
+                    admin_path, json={"version": "8.5"}, headers={CSRF_HEADER: "wrong"}
+                )
+            ).status_code == 403
+            assert not fake_agent.calls
+
+            fake_agent.queue_result(installed)
+            denied = await browser.patch(path, json={"version": "8.3"})
+            assert denied.status_code == 422, denied.text
+            fake_agent.queue_result(installed)
+            saved = await browser.patch(path, json={"version": "8.5"})
+            assert saved.json() == {
+                "versions": ["8.5", "8.6"],
+                "selected_version": "8.5",
+                "effective_version": "8.5",
+            }
+            fake_agent.queue_result(installed)
+            changed = await admin.patch(admin_path, json={"version": "8.6"})
+            assert changed.json()["selected_version"] == "8.6"
+
+            fake_agent.queue_result(cron)
+            endpoint = BASE + "/accounts/1/cron-jobs"
+            assert (await browser.get(endpoint)).json()["php_versions"] == [
+                "8.5",
+                "8.6",
+            ]
+            fake_agent.queue_result(cron)
+            resp = await browser.put(
+                endpoint,
+                json={
+                    "revision": 0,
+                    "jobs": [
+                        {
+                            "id": "a" * 32,
+                            "schedule": "* * * * *",
+                            "kind": {
+                                "type": "php",
+                                "php_version": "8.3",
+                                "script": "tasks.php",
+                            },
+                            "args": [],
+                            "mail_output": False,
+                        }
+                    ],
+                },
+            )
+            assert resp.status_code == 422, resp.text
+            assert [call["op"] for call in fake_agent.calls][-2:] == [
+                "account.cron_jobs"
+            ] * 2
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        assert db.get_one(Account, 1).php_cli_version == "8.6"
+        rows = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "account.php_cli.update")
+            .order_by(AuditLog.id)
+        ).all()
+        assert [(row.user_id, row.details) for row in rows] == [
+            (1, {"version": "8.5"}),
+            (3, {"version": "8.6"}),
+        ]

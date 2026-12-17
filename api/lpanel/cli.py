@@ -175,6 +175,14 @@ def ssh_authorized_key(username: str, fingerprint: str) -> None:
             typer.echo(key)
 
 
+@app.command("php-cli-policy", hidden=True)
+def php_cli_policy(username: str) -> None:
+    from lpanel.services import php_policy
+
+    with _panel_session(read_only=True) as panel:
+        typer.echo(php_policy.cli_policy(panel.session, username).model_dump_json())
+
+
 @contextmanager
 def _panel_session(
     *, creating: bool = False, read_only: bool = False

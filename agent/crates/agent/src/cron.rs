@@ -39,6 +39,7 @@ use crate::{
     fs_root::FsRoot,
     operations::Operations,
     site::{agent_owner, check_dispatch_deadline},
+    ssh::php,
 };
 
 const STATE: &str = "/var/lib/lpanel-agent/cron";
@@ -524,16 +525,27 @@ async fn execute(ops: &Operations, due: &Due) -> Result<bool, ResponseError> {
         (lifecycle, owner, saved.job.clone(), recipient)
     };
     let home = Path::new("/home").join(&due.user);
-    if let CronKind::Php { php_version, .. } = &job.kind
-        && let Err(error) = php_program(&ops.fs, php_version)
-    {
-        ops.cron_status.missed(due);
-        return Err(error);
+    let cli = php::policy(&ops.fs, ops.runner.as_ref(), &due.user)
+        .await
+        .map_err(state_error)?;
+    if let CronKind::Php { php_version, .. } = &job.kind {
+        if let Err(error) = php_program(&ops.fs, php_version) {
+            ops.cron_status.missed(due);
+            return Err(error);
+        }
+        if !cli.versions.contains(php_version) {
+            ops.cron_status.missed(due);
+            return Err(conflict(
+                "the selected PHP CLI version is no longer allowed by the plan",
+            ));
+        }
     }
+    let php_bin = php::cron_bin(&ops.fs, &cli).map_err(state_error)?;
     let unit = scope_name(&due.user, &job.id);
     let input = serde_json::to_vec(&Launch {
         user: due.user.clone(),
         job,
+        php_bin: php_bin.path().to_owned(),
     })
     .map_err(|error| state_error(error.into()))?;
     let command = ScopedCommand {
@@ -630,12 +642,13 @@ fn php_program(fs: &FsRoot, version: &str) -> Result<PathBuf, ResponseError> {
 struct Launch {
     user: String,
     job: CronJob,
+    php_bin: PathBuf,
 }
 
 pub(crate) fn launch() -> io::Result<()> {
     let input = io::stdin();
     let launch: Launch = serde_json::from_reader(input.lock().take(8192))?;
-    let Launch { user, job } = launch;
+    let Launch { user, job, php_bin } = launch;
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid cron job");
     validate::account_name(&user).map_err(|_| invalid())?;
     job.kind.validate().map_err(|_| invalid())?;
@@ -669,10 +682,19 @@ pub(crate) fn launch() -> io::Result<()> {
         .into_iter()
         .map(CString::new)
         .collect::<Result<Vec<_>, _>>()?;
+    let php_bin_name = php_bin
+        .strip_prefix("/run/lpanel/php-cli")
+        .map_err(|_| invalid())?;
+    let name = php_bin_name.to_str().ok_or_else(invalid)?;
+    if !name.strip_prefix("cron-").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) {
+        return Err(invalid());
+    }
     let env = [
         CString::new(format!("HOME={}", home.display()))?,
         CString::new(format!("TMPDIR={}", home.display()))?,
-        CString::new("PATH=/usr/bin:/bin:/opt/lpanel/tools/bin")?,
+        CString::new(format!("PATH={}", php_bin.display()))?,
     ];
     let error = match job.kind {
         CronKind::Script { path } => {
@@ -857,6 +879,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let fs = FsRoot::new(root.path()).unwrap();
         fs::create_dir(root.path().join("etc")).unwrap();
+        fs::create_dir_all(root.path().join("run/lpanel")).unwrap();
         fs::write(
             root.path().join("etc/passwd"),
             "alice:x:23001:23002:Lpanel hosting account:/home/alice:/usr/sbin/nologin\n",
@@ -928,6 +951,7 @@ mod tests {
             })
         };
         let runner = Arc::new(FakeRunner::new([
+            output(br#"{"allowed":null,"preferred":null,"plan_default":null}"#),
             Ok(Output {
                 status: std::process::ExitStatus::from_raw(nix::libc::SIGKILL),
                 stdout: b"job output\n".to_vec(),
@@ -964,8 +988,13 @@ mod tests {
             ErrorCode::CommandFailed
         ));
         let calls = runner.calls();
-        assert_eq!(calls.len(), 4);
-        let command = &calls[0];
+        assert_eq!(calls.len(), 5);
+        assert!(
+            calls[0]
+                .args
+                .ends_with(&["php-cli-policy", "alice"].map(Into::into))
+        );
+        let command = &calls[1];
         assert_eq!(command.program, "/usr/bin/systemd-run");
         for arg in [
             "--slice=system.slice",
@@ -984,9 +1013,9 @@ mod tests {
         );
         let launch: Launch = serde_json::from_slice(command.stdin_bytes().unwrap()).unwrap();
         assert_eq!(launch.job.args, ["literal %s; $HOME", ""]);
-        assert_eq!(calls[3].program, "/usr/sbin/sendmail");
+        assert_eq!(calls[4].program, "/usr/sbin/sendmail");
         assert!(
-            calls[3]
+            calls[4]
                 .stdin_bytes()
                 .unwrap()
                 .ends_with(b"\n\njob output\n")

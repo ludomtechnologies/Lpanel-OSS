@@ -344,11 +344,7 @@ async fn arm_gate(
 ) -> Result<(String, String), ResponseError> {
     check_deadline(install.deadline)?;
     let php = site::active_app_php_version(&install.ops.fs, &install.site.user)?;
-    if install
-        .php
-        .as_ref()
-        .is_none_or(|expected| expected.version != php)
-    {
+    if install.php.version != php {
         return Err(update_conflict(
             "The PHP-FPM version changed during the WordPress copy.",
         ));
@@ -873,11 +869,8 @@ impl Prepared<'_> {
         argv: Vec<OsString>,
         input: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<Output, ResponseError> {
-        let php = install
+        let argv = install
             .php
-            .as_ref()
-            .ok_or_else(|| update_conflict("WordPress copies require a local PHP-FPM site."))?;
-        let argv = php
             .scope_command()
             .chain(argv)
             .chain([format!("--url=https://{}/", install.site.domain).into()])

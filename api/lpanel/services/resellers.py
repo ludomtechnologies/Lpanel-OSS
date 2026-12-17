@@ -2,7 +2,14 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
@@ -18,7 +25,7 @@ from lpanel.models import (
     ResellerBandwidthUsage,
     User,
 )
-from lpanel.services import auth, mailer
+from lpanel.services import auth, mailer, php_policy
 from lpanel.services.audit import audit
 
 Status = Literal["active", "disabled"]
@@ -46,10 +53,16 @@ class PlanCapacity(BaseModel):
 
 class ResellerPrivileges(PlanCapacity):
     dedicated_ips: Capacity = 0
+    php_allowed_versions: php_policy.PhpAllowlist = Field(default_factory=list)
     can_manage_clients: bool
     can_manage_plans: bool
     max_clients: Annotated[int, Field(ge=0, le=1000)]
     max_plans: Annotated[int, Field(ge=0, le=100)]
+
+    @field_validator("php_allowed_versions", mode="before")
+    @classmethod
+    def legacy_php_policy(cls, value: object) -> object:
+        return [] if value is None else value
 
 
 def _printable_name(name: str) -> str:

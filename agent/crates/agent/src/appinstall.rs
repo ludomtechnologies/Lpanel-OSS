@@ -346,9 +346,7 @@ async fn install_with_env(
         .as_ref()
         .map(|input| wordpress::copy::prepare(&ops.fs, input, &site, environment, deadline))
         .transpose()?;
-    let php = (input.app == "laravel" || copy.is_some())
-        .then(|| laravel::Php::for_site(&ops.fs, user))
-        .transpose()?;
+    let php = laravel::Php::for_site(&ops.fs, user)?;
     let identity = site.app_site_identity(&ops.fs).map_err(fs_error)?;
     let narrow_root = recipe
         .steps
@@ -664,7 +662,7 @@ struct Install<'a> {
     db_name: &'a str,
     db_password: Zeroizing<String>,
     max_user_connections: u16,
-    php: Option<laravel::Php>,
+    php: laravel::Php,
     resolved_version: Option<String>,
     pending: Pending,
     archive: Option<&'static str>,
@@ -694,7 +692,7 @@ impl Install<'_> {
     async fn step(&mut self, step: Step, public: &TemplateValue) -> Result<(), ResponseError> {
         match step {
             Step::ComposerProject => {
-                let php = self.php.as_ref().ok_or_else(invalid_recipe)?;
+                let php = &self.php;
                 let launcher = self
                     .workspace
                     .write_launcher(
@@ -800,13 +798,7 @@ impl Install<'_> {
                 ..
             } => {
                 let argv = render_argv(&argv, public)?;
-                let argv = match &self.php {
-                    Some(php) if argv[0] == "/usr/bin/php" => php
-                        .scope_command()
-                        .chain(argv.into_iter().skip(1).map(Into::into))
-                        .collect(),
-                    _ => argv.into_iter().map(Into::into).collect(),
-                };
+                let argv = argv.into_iter().map(Into::into).collect();
                 let input = stdin
                     .map(|input| self.secret(public, &input))
                     .transpose()?
@@ -877,7 +869,7 @@ impl Install<'_> {
             workdir: &workdir,
             home: &home,
             owner: self.site.owner,
-            argv,
+            argv: self.php.recipe_command(argv),
             input,
             input_file: None,
             output: None,
@@ -901,9 +893,7 @@ impl Install<'_> {
     ) -> Result<(), ResponseError> {
         let fs = &self.ops.fs;
         let (site, names) = site::active_app_site(fs, &self.site.user, &self.site.domain)?;
-        if let Some(php) = &self.php
-            && laravel::Php::for_site(fs, &site.user)? != *php
-        {
+        if laravel::Php::for_site(fs, &site.user)? != self.php {
             return Err(ResponseError::new(
                 ErrorCode::Conflict,
                 "site PHP-FPM version changed during application setup",
@@ -953,13 +943,7 @@ impl Install<'_> {
         }
         self.state.stage(fs, &mut txn)?;
         if self.state.worker_enabled() {
-            queue::stage_worker(
-                fs,
-                &mut txn,
-                &site,
-                &self.state,
-                self.php.as_ref().ok_or_else(invalid_recipe)?,
-            )?;
+            queue::stage_worker(fs, &mut txn, &site, &self.state, &self.php)?;
         }
         if self.app == "joomla" {
             self.state.stage_joomla_receipt(&mut txn)?;

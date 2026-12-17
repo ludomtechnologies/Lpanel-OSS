@@ -17,7 +17,14 @@ from lpanel.agent import (
 )
 from lpanel.db import write_transaction
 from lpanel.models import Account, Plan, Site, User
-from lpanel.services import accounts, client_budgets, hosted_config, orders, sites
+from lpanel.services import (
+    accounts,
+    client_budgets,
+    hosted_config,
+    orders,
+    php_policy,
+    sites,
+)
 from lpanel.services.audit import actor_key_id, audit
 
 Revision = Annotated[int, Field(ge=0, le=2**53 - 1)]
@@ -190,6 +197,9 @@ def _read_cron_settings(
         AgentCronSettings,
         run(agent.call("account.cron_jobs", {"user": account.username})),
     )
+    with db.begin():
+        plan = db.get_one(Plan, account.plan_id)
+        data.php_versions = php_policy.for_plan(db, plan, data.php_versions)
     return CronSettingsView(**data.model_dump(), limit=limit)
 
 
@@ -209,7 +219,16 @@ def save_cron_settings(
     ):
         current = _read_cron_settings(db, agent, account_id, user)
         _check_revision(current.revision, data.revision)
+        existing = {job.id: job for job in current.jobs}
         for job in data.jobs:
+            if (
+                isinstance(job.kind, PhpCronJob)
+                and job.kind.php_version not in current.php_versions
+                and job != existing.get(job.id)
+            ):
+                raise AgentValidationError(
+                    "Choose an installed PHP version allowed on this plan."
+                )
             path = (
                 job.kind.path
                 if isinstance(job.kind, ScriptCronJob)
@@ -266,6 +285,9 @@ def save_cron_settings(
         if actor_key_id(user.id) is not None and result.revision != current.revision:
             with write_transaction(db):
                 audit(db, action, target, user_id=user.id, ip=ip, details=details)
+        with db.begin():
+            plan = db.get_one(Plan, account.plan_id)
+            result.php_versions = php_policy.for_plan(db, plan, result.php_versions)
         return CronSettingsView(**result.model_dump(), limit=limit)
 
 

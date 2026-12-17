@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Literal, cast
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 from sqlalchemy import select
 
@@ -37,6 +37,7 @@ from lpanel.services import (
     databases,
     domain_connection,
     hosting_quota,
+    php_policy,
     php_versions,
     phpmyadmin,
     postgresql,
@@ -63,8 +64,36 @@ async def account_resource_usage(
 
 
 @router.get("/sites/php-versions")
-async def site_php_versions(agent: Agent, user: Client) -> php_versions.SitePhpVersions:
-    return await php_versions.site_versions(agent)
+async def site_php_versions(
+    agent: Agent,
+    db: Db,
+    user: Client,
+    account_id: Annotated[int, Query(ge=1, le=2**63 - 1)] | None = None,
+) -> php_versions.SitePhpVersions:
+    catalog = await php_versions.site_versions(agent)
+    with db.begin(), account_errors():
+        if account_id is not None:
+            account = accounts.get(db, account_id, owner_user_id=user.id)
+            plan = db.get_one(Plan, account.plan_id)
+            versions = php_policy.for_plan(db, plan, catalog.versions)
+            return php_versions.SitePhpVersions(
+                versions=versions,
+                default_version=php_policy.default_for(
+                    plan, versions, catalog.default_version
+                ),
+            )
+        plans = php_policy.account_plans(db, user.id)
+        eligible = catalog.versions
+        for _, plan in plans:
+            eligible = php_policy.for_plan(db, plan, eligible)
+        default = (
+            php_policy.default_for(plans[0][1], eligible, catalog.default_version)
+            if len(plans) == 1
+            else catalog.default_version
+            if catalog.default_version in eligible
+            else None
+        )
+        return php_versions.SitePhpVersions(versions=eligible, default_version=default)
 
 
 @contextmanager
@@ -190,6 +219,7 @@ class ClientSiteCreate(BaseModel):
     account_id: ReferenceId
     domain: str
     parent_site_id: ReferenceId | None = None
+    php_version: php_policy.PhpVersion | None = None
 
 
 AttachmentDomain = Annotated[str, Field(min_length=1, max_length=253)]
@@ -432,7 +462,7 @@ def create_site(
             account_id=data.account_id,
             domain=data.domain,
             aliases=[],
-            php_version=None,
+            php_version=data.php_version,
             user_id=user.id,
             ip=client_ip(request),
             owner_user_id=user.id,

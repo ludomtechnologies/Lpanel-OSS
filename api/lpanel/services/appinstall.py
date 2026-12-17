@@ -35,6 +35,7 @@ from lpanel.services import (
     backups,
     client_budgets,
     jobs,
+    php_policy,
     plans,
     quick_apps,
 )
@@ -236,6 +237,14 @@ def _require_app_enabled(db: Session, app: quick_apps.QuickApp) -> None:
         raise accounts.AccountConflict("New installations of this app are disabled.")
 
 
+def _require_site_php(db: Session, account: Account, *targets: Site) -> None:
+    for site in targets:
+        try:
+            php_policy.require_allowed(db, account, site.php_version)
+        except php_policy.PhpPolicyError as exc:
+            raise accounts.AccountConflict(str(exc)) from exc
+
+
 def _ensure_install_capacity(db: Session, account: Account, owner_id: int) -> None:
     outstanding = (
         select(Job.id)
@@ -315,6 +324,7 @@ def queue_wordpress_copy(
             raise accounts.AccountConflict("Push staging to its original live site.")
         authorize()
         _require_app_enabled(db, "wordpress")
+        _require_site_php(db, account, source, destination)
         _ensure_install_capacity(db, account, owner_id)
         client_budgets.reserve(db, account.id, "databases")
         backup_id = None
@@ -400,6 +410,7 @@ def queue(
                 raise accounts.AccountConflict(
                     "The WordPress extension set is unavailable."
                 )
+        _require_site_php(db, account, site)
         _ensure_install_capacity(db, account, owner_id)
         if body.app == "laravel":
             _require_laravel_limits(db, account.plan_id)
@@ -658,6 +669,7 @@ def _authorized_params(
         or params["site_id"] != {"user": account.username, "domain": site.domain}
     ):
         raise accounts.AccountConflict("The site is unavailable for installation.")
+    _require_site_php(db, account, site)
     app = cast(quick_apps.QuickApp, params["app"])
     _require_app_enabled(db, app)
     copy = params.get("wordpress_copy")
@@ -671,6 +683,7 @@ def _authorized_params(
             or not site.ssl_enabled
         ):
             raise accounts.AccountConflict("The WordPress copy sites are unavailable.")
+        _require_site_php(db, account, source)
         if copy["mode"] == "push":
             backup = db.get(Job, job.params["wordpress_backup_job_id"])
             archive = db.scalar(

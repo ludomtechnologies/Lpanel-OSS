@@ -35,6 +35,7 @@ from lpanel.services import (
     hosted_config,
     jobs,
     mailer,
+    php_policy,
     plans,
     resellers,
     site_settings,
@@ -1126,12 +1127,13 @@ def _provision(
                 info = asyncio.run(
                     system.call_agent(agent, "system.info", system.SystemInfo)
                 )
-                if not info.php_versions:
-                    raise OrderConflict("No PHP-FPM version is installed.")
-                php = info.php_default or max(
-                    info.php_versions,
-                    key=lambda version: tuple(map(int, version.split("."))),
-                )
+                with db.begin():
+                    allowed = php_policy.for_plan(db, plan, info.php_versions or [])
+                php = php_policy.default_for(plan, allowed, info.php_default)
+                if php is None:
+                    raise OrderConflict(
+                        "No PHP version is available on the order's plan."
+                    )
 
             stage = "Account creation"
             _require_provisioning_license(licensing)

@@ -952,7 +952,7 @@ impl Update<'_> {
         let argv = if self.record.manager_cli {
             manager::site_argv(&self.ops.fs, self.app, argv)?
         } else {
-            argv
+            super::laravel::Php::for_site(&self.ops.fs, &self.app.user)?.recipe_command(argv)
         };
         let command = wp_command(&self.workdir, &self.home, self.site.owner, argv);
         run_scope(

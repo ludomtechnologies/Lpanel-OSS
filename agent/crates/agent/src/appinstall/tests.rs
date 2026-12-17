@@ -1547,9 +1547,9 @@ impl CommandRunner for Runner {
                                 fs::read(cwd.join("configuration.php"))?,
                                 b"updated fixture"
                             );
-                        } else if let Some([_, _, script]) = argv
-                            .windows(3)
-                            .find(|args| args[..2] == ["/usr/bin/php", "-r"])
+                        } else if let Some([_, script]) = argv
+                            .windows(2)
+                            .find(|args| args[0] == "-r" && args[1].contains("$private = "))
                         {
                             // Model the relocation without running PHP in the test suite.
                             assert!(script.contains(r#"$private = ".lpanel-joomla""#));
@@ -1868,6 +1868,7 @@ impl Fixture {
         )
         .unwrap();
         add_hosted_site(&fs, "alice", "example.com", 23001);
+        add_php_pool(&fs, "alice", "8.3");
         std::fs::create_dir_all(root.path().join("usr/bin")).unwrap();
         fs.write_atomic("/usr/bin/git", b"fake git", 0o755, site::agent_owner())
             .unwrap();

@@ -1334,3 +1334,50 @@ def test_allocation_sums_shared_plans_and_pending_accounts(app: FastAPI) -> None
         assert decrease.status_code == 409
         assert "inodes allocation" in decrease.json()["detail"]
         assert reseller.get("/api/reseller/allocation").json() == allocated.json()
+
+
+def test_reseller_cannot_grant_php_outside_admin_allocation(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lpanel.services import php_policy
+
+    async def installed(*_args: object, **_kwargs: object) -> tuple[list[str], str]:
+        return ["8.3", "8.5", "8.6"], "8.3"
+
+    monkeypatch.setattr(php_policy, "installed", installed)
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Reseller, 2).php_allowed_versions = ["8.5"]
+    api = browser(app, 2)
+    assert (
+        api.post(PLANS, json={**PLAN, "php_allowed_versions": ["8.6"]}).status_code
+        == 409
+    )
+    assert (
+        api.post(PLANS, json={**PLAN, "php_default_version": "8.3"}).status_code == 409
+    )
+    created = api.post(
+        PLANS,
+        json={**PLAN, "php_allowed_versions": ["8.5"], "php_default_version": "8.5"},
+    )
+    assert created.status_code == 201, created.text
+    row = created.json()
+    assert row["php_allowed_versions"] == ["8.5"]
+    path = f"{PLANS}/{row['id']}"
+    forbidden = api.put(
+        path,
+        json={
+            **PLAN,
+            "revision": row["revision"],
+            "php_allowed_versions": ["8.5", "8.6"],
+        },
+    )
+    assert forbidden.status_code == 409, forbidden.text
+    assert (
+        browser(app, 3)
+        .put(path, json={**PLAN, "revision": row["revision"]})
+        .status_code
+        == 404
+    )
+    with Session(app.state.db) as db:
+        stored = db.get_one(Plan, int(row["id"]))
+        assert stored.php_allowed_versions == ["8.5"]

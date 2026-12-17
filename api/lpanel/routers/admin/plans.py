@@ -21,7 +21,7 @@ from lpanel.routers.dependencies import (
     require_license_active,
 )
 from lpanel.routers.plans import PublicPlanView
-from lpanel.services import accounts, hosted_config, plans, resellers
+from lpanel.services import accounts, hosted_config, php_policy, plans, resellers
 
 router = APIRouter(prefix="/plans")
 PlanId = Annotated[int, Path(ge=1, le=2**63 - 1)]
@@ -50,6 +50,8 @@ class AdminPlanView(PublicPlanView):
     allow_python: bool = True
     allow_redis: bool = True
     ssh_enabled: bool
+    php_allowed_versions: list[str] | None = None
+    php_default_version: php_policy.PhpVersion | None = None
     revision: int
 
     @field_serializer("id", when_used="json")
@@ -108,12 +110,14 @@ def get_plan(id: PlanId, db: Db) -> AdminPlanView:
     responses={402: {"model": LicenseRestrictionResponse}},
 )
 def create_plan(
-    data: plans.PlanCreate, request: Request, db: Db, user: AdminUser
+    data: plans.PlanCreate, request: Request, db: Db, user: AdminUser, agent: Agent
 ) -> AdminPlanView:
     try:
-        plan = plans.create_plan(db, data, user.id, client_ip(request))
+        plan = plans.create_plan(db, data, user.id, client_ip(request), agent=agent)
     except plans.PlanConflict as exc:
         raise HTTPException(409, str(exc)) from exc
+    except AgentError as exc:
+        raise HTTPException(502, str(exc)) from exc
     return AdminPlanView.model_validate(plan)
 
 

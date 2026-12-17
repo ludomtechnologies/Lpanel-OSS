@@ -45,6 +45,7 @@ from lpanel.services import (
     dns,
     hosted_config,
     mail,
+    php_policy,
 )
 from lpanel.services.audit import audit
 from lpanel.services.ssl import (
@@ -396,6 +397,21 @@ def _php_for_account(
             # PHP discovery itself uses the agent configuration lock.
             client_budgets.reserve(db, account_id, "sites")
         username = account.username
+        plan = db.get_one(Plan, account.plan_id)
+        restricted = (
+            php_policy.restrictions(db, plan) is not None
+            or plan.php_default_version is not None
+        )
+    if restricted:
+        installed, default = asyncio.run(php_policy.installed(agent))
+        with db.begin():
+            versions = php_policy.for_plan(db, plan, installed)
+        version = php_policy.default_for(plan, versions, default)
+        if version is None:
+            raise SiteValidationError(
+                "No PHP version is available on this hosting plan."
+            )
+        return version, owner_user_id is not None
     result = asyncio.run(agent.call("site.php_pool", {"user": username}))
     pool_php = result.get("php") if isinstance(result, dict) else None
     if not isinstance(pool_php, str) or not _PHP_VERSION.fullmatch(pool_php):
@@ -663,6 +679,8 @@ def create(
                 if db.scalars(site_count).one() >= plan.max_sites:
                     raise SiteConflict("The plan's site limit has been reached.")
             username = account.username
+            if owner_user_id is not None or provision_plan_id is not None:
+                _require_plan_php(db, account, php_version)
             if retrying:
                 assert site is not None and pending is not None
                 request_id = pending["request_id"]
@@ -818,6 +836,13 @@ def _require_dns_settled(db: Session, names: Sequence[str]) -> None:
     # already applying before the site operation.
     if dns.publication_in_flight(db, names):
         raise SiteConflict("A DNS change may still be applying. Retry shortly.")
+
+
+def _require_plan_php(db: Session, account: Account, version: str) -> None:
+    try:
+        php_policy.require_allowed(db, account, version)
+    except php_policy.PhpPolicyError as exc:
+        raise SiteValidationError(str(exc)) from exc
 
 
 def set_php(
@@ -1015,6 +1040,7 @@ def _edit(
                         "dns_preflight": list(staged),
                     }
             if owner_user_id is not None and isinstance(value, str):
+                _require_plan_php(db, account, value)
                 if account.status == "suspended":
                     raise SiteConflict("Reactivate the account before changing PHP.")
                 client_budgets.reserve(db, account_id, "php")

@@ -19,6 +19,18 @@ pub(crate) fn collect(fs: &FsRoot) -> Value {
     let php_default = php_versions
         .as_ref()
         .and_then(|versions| php_versions::default_version(fs, versions).ok().flatten());
+    let php_cli_versions = php_versions.as_ref().map(|versions| {
+        versions
+            .iter()
+            .filter(|version| {
+                crate::ssh::php::executable(
+                    fs,
+                    std::path::Path::new(&format!("/usr/bin/php{version}")),
+                )
+                .is_some()
+            })
+            .collect::<Vec<_>>()
+    });
     let version = match read(fs, "/opt/lpanel/current/VERSION") {
         Ok(version) => Some(version.trim_end_matches('\n').to_owned()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some("dev".to_owned()),
@@ -34,6 +46,7 @@ pub(crate) fn collect(fs: &FsRoot) -> Value {
         "disk": disk.map(|(total, available)| capacity(total, available)),
         "php_versions": php_versions,
         "php_default": php_default,
+        "php_cli_versions": php_cli_versions,
         "version": version,
     })
 }

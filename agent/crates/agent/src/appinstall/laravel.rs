@@ -694,6 +694,28 @@ impl Php {
             .chain(self.command())
     }
 
+    pub(super) fn recipe_command(&self, argv: Vec<OsString>) -> Vec<OsString> {
+        let Some(program) = argv.first().and_then(|arg| arg.to_str()) else {
+            return argv;
+        };
+        if matches!(
+            program,
+            "/opt/lpanel/tools/bin/wp" | "/opt/lpanel/tools/bin/composer"
+        ) {
+            return self.scope_command().chain(argv).collect();
+        }
+        if program
+            .strip_prefix("/usr/bin/php")
+            .is_some_and(|suffix| suffix.is_empty() || validate::php_version_name(suffix).is_ok())
+        {
+            return self
+                .scope_command()
+                .chain(argv.into_iter().skip(1))
+                .collect();
+        }
+        argv
+    }
+
     pub fn systemd_env(&self) -> OsString {
         let mut arg = OsString::from("--setenv=");
         arg.push(&self.scan);

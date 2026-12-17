@@ -19,7 +19,7 @@ from lpanel.routers.dependencies import (
     require_license_active,
     require_reseller,
 )
-from lpanel.services import orders, plans, resellers
+from lpanel.services import orders, php_versions, plans, resellers
 
 admin_router = APIRouter(prefix="/resellers")
 router = APIRouter(
@@ -73,6 +73,9 @@ class ResellerView(ManagedUserView):
 
 
 class ResellerPlanView(BaseModel):
+    php_allowed_versions: list[str] | None = None
+    php_default_version: str | None = None
+
     model_config = ConfigDict(from_attributes=True)
 
     id: str = Field(coerce_numbers_to_str=True)
@@ -212,12 +215,35 @@ def list_plans(user: ResellerUser, db: Db) -> list[ResellerPlanView]:
     ]
 
 
+@router.get("/plans/php-versions")
+async def plan_php_versions(
+    db: Db, user: ResellerUser, agent: Agent
+) -> php_versions.SitePhpVersions:
+    with reseller_errors(), db.begin():
+        allocation = resellers.require_management(db, user.id, "plans")
+        allowed = set(allocation.php_allowed_versions or ())
+    catalog = await php_versions.site_versions(agent)
+    eligible = [
+        version for version in catalog.versions if not allowed or version in allowed
+    ]
+    return php_versions.SitePhpVersions(
+        versions=eligible,
+        default_version=catalog.default_version
+        if catalog.default_version in eligible
+        else None,
+    )
+
+
 @router.post("/plans", status_code=201, dependencies=[LicenseCheck])
 def create_plan(
-    data: plans.ResellerPlanFields, request: Request, db: Db, user: ResellerUser
+    data: plans.ResellerPlanFields,
+    request: Request,
+    db: Db,
+    user: ResellerUser,
+    agent: Agent,
 ) -> ResellerPlanView:
     with reseller_errors():
-        plan = plans.create_plan(db, data, user.id, client_ip(request))
+        plan = plans.create_plan(db, data, user.id, client_ip(request), agent=agent)
     return ResellerPlanView.model_validate(plan)
 
 

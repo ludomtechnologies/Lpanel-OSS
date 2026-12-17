@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
 
 from lpanel.config import Settings
-from lpanel.db import create_db_engine, migrate, migration_config
+from lpanel.db import create_db_engine, migrate, migration_config, migration_transaction
 from lpanel.main import create_app
 from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Account, AuditLog, Order, Plan, User
@@ -1233,3 +1233,102 @@ def test_admin_can_set_hosted_runtime_permissions(
     assert [
         edited.json()[key] for key in ("allow_node", "allow_python", "allow_redis")
     ] == [True, False, False]
+
+
+def test_admin_plan_php_changes_validate_installed_default_and_revision(
+    panel: tuple[FastAPI, TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lpanel.services import php_policy
+
+    async def installed(*_args: object, **_kwargs: object) -> tuple[list[str], str]:
+        return ["8.5", "8.6"], "8.5"
+
+    monkeypatch.setattr(php_policy, "installed", installed)
+    _, browser = panel
+    assert (
+        browser.post(
+            ADMIN_PLANS,
+            headers=ADMIN,
+            json={
+                **PLAN_FIELDS,
+                "php_allowed_versions": ["8.5"],
+                "php_default_version": "8.6",
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        browser.post(
+            ADMIN_PLANS,
+            headers=ADMIN,
+            json={
+                **PLAN_FIELDS,
+                "php_allowed_versions": ["8.3"],
+            },
+        ).status_code
+        == 409
+    )
+    accepted = browser.post(
+        ADMIN_PLANS,
+        headers=ADMIN,
+        json={
+            **PLAN_FIELDS,
+            "php_allowed_versions": ["8.5", "8.6"],
+            "php_default_version": "8.6",
+        },
+    )
+    assert accepted.status_code == 201, accepted.text
+    row = accepted.json()
+    path = f"{ADMIN_PLANS}/{row['id']}"
+    patch = {
+        "revision": row["revision"],
+        "php_allowed_versions": ["8.5"],
+        "php_default_version": "8.5",
+    }
+    assert (
+        browser.patch(
+            path, headers={**ADMIN, CSRF_HEADER: "wrong"}, json=patch
+        ).status_code
+        == 403
+    )
+    updated = browser.patch(path, headers=ADMIN, json=patch)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["php_allowed_versions"] == ["8.5"]
+    assert updated.json()["php_default_version"] == "8.5"
+    assert browser.patch(path, headers=ADMIN, json=patch).status_code == 409
+
+
+def test_php_policy_migration_preserves_legacy_plans_and_accounts(
+    tmp_path: Path,
+) -> None:
+    url = f"sqlite:///{tmp_path / 'php-policy.db'}"
+    engine = create_db_engine(url, mode="rwc")
+    with migration_transaction(engine) as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0071")
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO plans (id, slug, name, description, price_cents, currency, period, "
+                "disk_mb, bandwidth_gb, max_sites, max_databases, features) "
+                "VALUES (1, 'legacy', 'Legacy', '', 0, 'USD', 'monthly', 512, 10, 2, 1, '[]')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO users (id, email, role, name, password_hash) "
+                "VALUES (1, 'legacy@example.test', 'client', 'Legacy', '')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO accounts (id, owner_user_id, plan_id, username) VALUES (1, 1, 1, 'legacy')"
+            )
+        )
+    migrate(url)
+    with Session(engine) as db:
+        plan = db.get_one(Plan, 1)
+        assert plan.php_allowed_versions is None
+        assert plan.php_default_version is None
+        assert db.get_one(Account, 1).php_cli_version is None

@@ -115,6 +115,7 @@ async fn update_install(
         .await
         .map_err(config_error)?;
     let (site, _) = site::active_app_site(fs, user, domain)?;
+    let php = super::laravel::Php::for_site(fs, user)?;
     let identity = site.app_site_identity(fs).map_err(fs_error)?;
     let not_found = || ResponseError::new(ErrorCode::NotFound, "Joomla install was not found");
     let mut installed = state::read(fs, &state::install_file(user, domain, &input.path))?
@@ -156,6 +157,7 @@ async fn update_install(
             ops,
             pending: &mut pending,
             workspace: &workspace,
+            php,
             deadline,
         };
         let Some(version) = staged.prepare(&target).await? else {
@@ -218,6 +220,7 @@ fn check_docroot(ops: &Operations, installed: &state::Installed) -> Result<(), R
 }
 
 struct Update<'a> {
+    php: super::laravel::Php,
     ops: &'a Operations,
     pending: &'a mut Pending,
     workspace: &'a Arc<Workspace>,
@@ -418,7 +421,7 @@ impl Update<'_> {
                     workdir: &workdir,
                     home: &home,
                     owner: self.pending.site.owner,
-                    argv,
+                    argv: self.php.recipe_command(argv),
                     input: None,
                     input_file: None,
                     output,
@@ -439,7 +442,8 @@ impl Update<'_> {
     ) -> Result<(), ResponseError> {
         let fs = &self.ops.fs;
         let (site, names) = site::active_app_site(fs, &installed.user, &installed.domain)?;
-        if site.owner != self.pending.site.owner
+        if super::laravel::Php::for_site(fs, &site.user)? != self.php
+            || site.owner != self.pending.site.owner
             || site.web_gid != self.pending.site.web_gid
             || site.app_site_identity(fs).map_err(fs_error)? != installed.site
             || state::read(fs, &installed.file())?.as_ref() != Some(installed)

@@ -2251,3 +2251,40 @@ def test_invalid_provisioning_job_leaves_order_retryable(
         retry = db.get_one(Job, int(retried.json()["job_id"]))
         assert retry.params["username"] == username
         assert retry.params["account_id"] == (42 if reserved else None)
+
+
+def test_order_provisioning_uses_plan_php_default(
+    panel: TYPE_PANEL, fake_agent: FakeAgent
+) -> None:
+    app, _, _ = panel
+    _, job_id, username = approve(panel)
+    with Session(app.state.db) as db, db.begin():
+        plan = db.scalars(select(Plan)).one()
+        plan.php_allowed_versions = ["8.6"]
+        plan.php_default_version = "8.6"
+
+    async def exercise() -> None:
+        job = jobs.claim_next_job(app.state.db, include_kind=orders.PROVISION)
+        assert job is not None and job.id == job_id
+        settings = app.state.settings
+        async with fake_agent.serve():
+            fake_agent.queue_result(
+                {**SYSTEM_INFO, "php_versions": ["8.5", "8.6"], "php_default": "8.5"}
+            )
+            fake_agent.queue_result({"user": username})
+            fake_agent.queue_result(
+                {"docroot": f"/home/{username}/web/{DOMAIN}/public_html"}
+            )
+            outcome = await orders.provision(
+                app.state.agent,
+                app.state.db,
+                db_path(settings.db_url),
+                settings,
+                app.state.license,
+                job,
+            )
+        assert outcome.error is None
+
+    asyncio.run(exercise())
+    assert fake_agent.calls[-1]["op"] == "site.create"
+    assert fake_agent.calls[-1]["params"]["php"] == "8.6"

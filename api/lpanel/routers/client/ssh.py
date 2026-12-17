@@ -5,8 +5,8 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from lpanel.routers.account_errors import account_errors
 from lpanel.routers.admin.accounts import AccountId
-from lpanel.routers.dependencies import Client, Db, client_ip, get_settings
-from lpanel.services import ssh
+from lpanel.routers.dependencies import Agent, Client, Db, client_ip, get_settings
+from lpanel.services import php_policy, ssh
 
 router = APIRouter(prefix="/ssh")
 KeyId = Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]
@@ -81,3 +81,26 @@ def revoke_key(
 ) -> None:
     with account_errors():
         ssh.revoke_key(db, account_id, user.id, key_id, client_ip(request))
+
+
+@router.get("/{account_id}/php")
+def get_cli_php(
+    account_id: AccountId, db: Db, user: Client, agent: Agent
+) -> php_policy.CliView:
+    with account_errors():
+        return php_policy.cli_view(db, agent, account_id, user.id)
+
+
+@router.patch("/{account_id}/php")
+def set_cli_php(
+    account_id: AccountId,
+    data: php_policy.CliChoice,
+    request: Request,
+    db: Db,
+    user: Client,
+    agent: Agent,
+) -> php_policy.CliView:
+    with account_errors():
+        return php_policy.set_cli(
+            db, agent, account_id, data, user.id, client_ip(request), owner_id=user.id
+        )
