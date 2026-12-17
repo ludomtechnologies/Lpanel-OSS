@@ -5,6 +5,7 @@ use std::{
 };
 
 use ring::digest::Context;
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tempfile::TempDir;
 
 use super::*;
@@ -407,13 +408,7 @@ fn publish(staged: &Path, destination: &Path) -> Result<(), ResponseError> {
 }
 
 fn rename(source: &Path, destination: &Path) -> io::Result<()> {
-    nix::fcntl::renameat2(
-        nix::fcntl::AT_FDCWD,
-        source,
-        nix::fcntl::AT_FDCWD,
-        destination,
-        nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-    )?;
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)?;
     Ok(())
 }
 

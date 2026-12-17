@@ -1154,32 +1154,47 @@ def test_dns_setup_applies_live_config_and_audits_both_actions(
             async def enabled() -> dict[str, JsonValue]:
                 path.write_text(
                     'LPANEL_DNS_ENABLED="true"\n'
+                    'LPANEL_DNS_SERVING="true"\n'
                     'LPANEL_DNS_NAMESERVERS="ns1.example.net ns2.example.net"\n'
                 )
-                return {"ok": True, "result": {"applied": True}}
+                return {
+                    "ok": True,
+                    "result": {"applied": True, "listen_ip": "100.0.0.9"},
+                }
 
             fake_agent.queue_response(enabled())
             agent = AgentClient(fake_agent.socket_path)
             outcome = await dns_setup.run_job(engine, agent, job)
             assert outcome.error is None
+            assert outcome.result == {"phases": [], "listen_ip": "100.0.0.9"}
             jobs.finish_job(engine, job.id, outcome)
             assert (await client.get(ADMIN_ZONES)).json() == {
                 "items": [],
                 "next_after": None,
             }
             fake_agent.queue_result(
-                {"active": True, "ping": True, "paths_secure": True}
+                {
+                    "active": True,
+                    "ping": True,
+                    "paths_secure": True,
+                    "listen_ip": "100.0.0.9",
+                }
             )
             status = (await client.get(f"{base}/status")).json()
             assert status["enabled"] is True and status["powerdns"]["active"] is True
             assert status["public_ip"] == "192.0.2.53"
+            assert status["powerdns"]["listen_ip"] == "100.0.0.9"
 
             response = await client.post(f"{base}/disable")
             job = jobs.claim_next_job(engine, include_kind=dns_setup.KIND)
             assert response.status_code == 202 and job is not None
 
             async def disabled_again() -> dict[str, JsonValue]:
-                path.write_text(path.read_text().replace('"true"', '"false"'))
+                path.write_text(
+                    path.read_text().replace(
+                        'LPANEL_DNS_ENABLED="true"', 'LPANEL_DNS_ENABLED="false"'
+                    )
+                )
                 return {"ok": True, "result": {"applied": True}}
 
             fake_agent.queue_response(disabled_again())
@@ -1187,13 +1202,24 @@ def test_dns_setup_applies_live_config_and_audits_both_actions(
             assert outcome.error is None
             jobs.finish_job(engine, job.id, outcome)
             assert (await client.get(ADMIN_ZONES)).status_code == 503
-            assert (await client.get(f"{base}/status")).json()["enabled"] is False
+            fake_agent.queue_result(
+                {
+                    "active": True,
+                    "ping": True,
+                    "paths_secure": True,
+                    "listen_ip": "100.0.0.9",
+                }
+            )
+            status = (await client.get(f"{base}/status")).json()
+            assert status["enabled"] is False
+            assert status["powerdns"]["listen_ip"] == "100.0.0.9"
 
     asyncio.run(exercise())
     assert [call["op"] for call in fake_agent.calls] == [
         "dns.enable",
         "dns.status",
         "dns.disable",
+        "dns.status",
     ]
     assert fake_agent.calls[0]["params"] == {
         "nameservers": ["ns1.example.net", "ns2.example.net"]

@@ -138,7 +138,7 @@ NODE_BIND_ADDRESS=""
 PANEL_IP=""; INSECURE_TLS=0
 LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_TYPES=""
 MYSQL_PROVIDER=""
-NO_DNS=0; DNS_NAMESERVERS=""; DNS_INSTALL_SUMMARY=""; FRESH_PANEL=0
+NO_DNS=0; DNS_NAMESERVERS=""; DNS_LISTEN=""; DNS_INSTALL_SUMMARY=""; FRESH_PANEL=0
 SMTP_RELAY=""; SMTP_RELAY_USER=""; SMTP_RELAY_PASSWORD_FILE=""
 SMTP_RELAY_HOST=""; SMTP_RELAY_PORT=587
 ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
@@ -812,6 +812,25 @@ prepare_authoritative_dns() {
     DNS_INSTALL_SUMMARY="Authoritative DNS disabled by --no-dns."
     return 0
   fi
+  if [[ -n ${LPANEL_DNS_LISTEN+x} ]]; then
+    # Validate before writing the override into the panel's environment file.
+    # The agent checks local assignment and handles default-route selection.
+    DNS_LISTEN="$(python3 -I - "$LPANEL_DNS_LISTEN" <<'PY'
+import ipaddress
+import sys
+
+try:
+    ip = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if ip.is_unspecified or ip.is_loopback or ip.is_multicast or (
+    ip.version == 6 and (ip.scope_id or ip.is_link_local or ip.ipv4_mapped)
+) or str(ip) == '255.255.255.255':
+    sys.exit(1)
+print(ip)
+PY
+    )" || die "LPANEL_DNS_LISTEN must be a usable unicast IP address"
+  fi
   if [[ "$PUBLIC_IP" == "(unknown)" || -z "$PUBLIC_IP" ]]; then
     DNS_INSTALL_SUMMARY="Authoritative DNS disabled because the server public IP could not be detected."
   elif [[ -z "$DNS_NAMESERVERS" ]]; then
@@ -825,10 +844,19 @@ prepare_authoritative_dns() {
   if [[ -n "$DNS_INSTALL_SUMMARY" ]]; then warn "$DNS_INSTALL_SUMMARY"; fi
 }
 
+panel_dns_settings() {
+  if [[ $FRESH_PANEL -eq 0 && -f "$ETC/lpanel.conf" ]]; then
+    awk '/^[[:blank:]]*LPANEL_DNS[A-Z0-9_]*[[:blank:]]*=/' "$ETC/lpanel.conf"
+  else
+    printf '%s\n' 'LPANEL_DNS_ENABLED=false'
+    if [[ -n "$DNS_LISTEN" ]]; then printf 'LPANEL_DNS_LISTEN="%s"\n' "$DNS_LISTEN"; fi
+  fi
+}
+
 install_authoritative_dns() {
   [[ $FRESH_PANEL -eq 1 && $NO_DNS -eq 0 && -z "$DNS_INSTALL_SUMMARY" ]] || return 0
   info "Installing and testing authoritative PowerDNS"
-  # Use the same journaled setup and package provenance checks as Admin → Domain settings.
+  # Use the agent's journaled setup and listener selection, including on NAT hosts.
   # Activation is complete, so the job can run with the shared config lock.
   if ! DNS_INSTALL_SUMMARY="$("$PREFIX/current/venv/bin/lpanel" dns enable --nameservers "$DNS_NAMESERVERS" 2>>"$LOG/install.log")"; then
     DNS_INSTALL_SUMMARY="Authoritative DNS setup failed. See $LOG/install.log and Admin → Domain settings for the job result."
@@ -1708,10 +1736,8 @@ setup_base() {
   install -d -m 0755 /var/cache/lpanel
   store_cloudflare_token
 
-  local dns_settings="LPANEL_DNS_ENABLED=false"
-  if [[ $FRESH_PANEL -eq 0 && -f "$ETC/lpanel.conf" ]]; then
-    dns_settings="$(awk '/^[[:blank:]]*LPANEL_DNS[A-Z0-9_]*[[:blank:]]*=/' "$ETC/lpanel.conf")"
-  fi
+  local dns_settings
+  dns_settings="$(panel_dns_settings)"
   umask 027
   cat >"$ETC/lpanel.conf" <<EOF
 # LUDOM PANEL configuration — read by the installer, updater and systemd units.

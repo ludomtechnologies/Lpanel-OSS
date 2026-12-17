@@ -14,6 +14,8 @@ use crate::{
     fs_root::Owner,
 };
 
+mod listen;
+
 pub(crate) const JOURNAL: &str = "/var/lib/lpanel-agent/transactions/dns-package.json";
 const RECOVERY: &str = "PowerDNS package transaction";
 const UNIT: &str = "pdns.service";
@@ -28,6 +30,8 @@ const LIMIT: u64 = 256 * 1024;
 const ENABLED: &str = "LPANEL_DNS_ENABLED";
 const SERVING: &str = "LPANEL_DNS_SERVING";
 const SERVERS: &str = "LPANEL_DNS_NAMESERVERS";
+const LISTEN: &str = "LPANEL_DNS_LISTEN";
+const BOUND_ADDRESS: &str = "LPANEL_DNS_BOUND_ADDRESS";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,22 +39,28 @@ struct Install {
     plan: Option<DistributionInstall>,
     was_active: bool,
     config_hash: String,
+    #[serde(default)]
+    previous_powerdns: Option<ConfigFile>,
 }
 
-struct PanelConfig {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
     text: String,
     owner: Owner,
     mode: u32,
 }
 
-impl PanelConfig {
-    fn read(fs: &FsRoot) -> io::Result<Self> {
-        let file = fs.open_trusted_file(Path::new(SETTINGS), 0o022)?;
+impl ConfigFile {
+    fn read(fs: &FsRoot, path: &str) -> io::Result<Self> {
+        let file = fs.open_trusted_file(Path::new(path), 0o022)?;
         let meta = file.metadata()?;
         let mut text = String::new();
         file.take(LIMIT + 1).read_to_string(&mut text)?;
         if text.len() as u64 > LIMIT {
-            return Err(io::Error::other("Panel config exceeds the size limit"));
+            return Err(io::Error::other(
+                "DNS or panel config exceeds the size limit",
+            ));
         }
         Ok(Self {
             text,
@@ -61,7 +71,6 @@ impl PanelConfig {
             mode: meta.mode() & 0o777,
         })
     }
-
     // Lpanel writes plain, single-line assignments. Keep track of quote and
     // continuation boundaries so embedded lines in other variables stay intact.
     fn assignments(&self) -> impl Iterator<Item = (usize, &str, &str, &str)> {
@@ -123,19 +132,36 @@ impl PanelConfig {
         })
     }
 
-    fn address(&self) -> Option<IpAddr> {
+    fn public_address(&self) -> Option<IpAddr> {
         self.setting("LPANEL_PUBLIC_IP")
             .and_then(|value| value.parse::<IpAddr>().ok())
             .filter(|ip| !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast())
     }
 
-    fn firewall_address(&self) -> Option<IpAddr> {
-        (self.flag(ENABLED) || self.flag(SERVING))
-            .then(|| self.address())
-            .flatten()
+    fn firewall_address(
+        &self,
+        fs: &FsRoot,
+        previous: Option<&ConfigFile>,
+    ) -> io::Result<Option<IpAddr>> {
+        if !self.flag(ENABLED) && !self.flag(SERVING) {
+            return Ok(None);
+        }
+        if let Some(ip) = self.setting(BOUND_ADDRESS) {
+            return Ok(ip.parse().ok().filter(|ip| listen::usable(*ip)));
+        }
+        if let Some(config) = previous {
+            return Ok(configured_address(&config.text));
+        }
+        // Panels provisioned before the bound address was recorded already
+        // have a PowerDNS configuration to consult at boot.
+        match ConfigFile::read(fs, CONFIG) {
+            Ok(config) => Ok(configured_address(&config.text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
-    fn edit(&self, enabled: bool, servers: Option<&[String]>) -> String {
+    fn edit(&self, enabled: bool, setup: Option<(&[String], IpAddr)>) -> String {
         use std::fmt::Write as _;
 
         // Disabling publication leaves the listener and its firewall access.
@@ -145,7 +171,7 @@ impl PanelConfig {
         for (offset, line, key, _) in self.assignments() {
             if key == ENABLED
                 || (save_serving && key == SERVING)
-                || (servers.is_some() && key == SERVERS)
+                || (setup.is_some() && matches!(key, SERVERS | BOUND_ADDRESS))
             {
                 next.push_str(&self.text[start..offset]);
                 start = offset + line.len();
@@ -158,8 +184,9 @@ impl PanelConfig {
         if save_serving {
             let _ = writeln!(next, "{SERVING}=\"true\"");
         }
-        if let Some(names) = servers {
+        if let Some((names, address)) = setup {
             let _ = writeln!(next, "{SERVERS}=\"{}\"", names.join(" "));
+            let _ = writeln!(next, "{BOUND_ADDRESS}=\"{address}\"");
         }
         let _ = writeln!(next, "{ENABLED}=\"{enabled}\"");
         next
@@ -174,7 +201,7 @@ impl PanelConfig {
 }
 
 pub(crate) fn enabled(fs: &FsRoot) -> io::Result<Option<bool>> {
-    match PanelConfig::read(fs) {
+    match ConfigFile::read(fs, SETTINGS) {
         Ok(config) => Ok(Some(config.flag(ENABLED))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -182,8 +209,8 @@ pub(crate) fn enabled(fs: &FsRoot) -> io::Result<Option<bool>> {
 }
 
 pub(crate) fn firewall_address(fs: &FsRoot) -> io::Result<Option<IpAddr>> {
-    match PanelConfig::read(fs) {
-        Ok(config) => Ok(config.firewall_address()),
+    match ConfigFile::read(fs, SETTINGS) {
+        Ok(config) => config.firewall_address(fs, None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -289,7 +316,31 @@ pub(crate) async fn status(
         "active": active,
         "ping": active && ping(&host, deadline).await,
         "paths_secure": verify_paths(host.fs, dns::powerdns_group).is_ok(),
+        "listen_ip": if active { firewall_address(host.fs).map_err(storage_error)? } else { None },
     }))
+}
+
+fn local_address_line(config: &str) -> Option<(&str, &str)> {
+    config.lines().rev().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "local-address").then_some((line, value))
+    })
+}
+
+fn configured_address(config: &str) -> Option<IpAddr> {
+    let (_, value) = local_address_line(config)?;
+    let mut addresses = value
+        .split([',', ' ', '\t'])
+        .filter(|item| !item.is_empty());
+    let mut external = None;
+    addresses.try_for_each(|item| {
+        let ip = item.parse::<IpAddr>().ok()?;
+        if !ip.is_loopback() && (!listen::usable(ip) || external.replace(ip).is_some()) {
+            return None;
+        }
+        Some(())
+    })?;
+    external
 }
 
 fn render(address: IpAddr) -> String {
@@ -333,7 +384,11 @@ fn configure(fs: &FsRoot, address: IpAddr, gid: u32) -> io::Result<()> {
     )
 }
 
-async fn verify_listener(host: &PhpHost<'_>, deadline: Instant) -> Result<(), ResponseError> {
+async fn verify_listener(
+    host: &PhpHost<'_>,
+    address: IpAddr,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
     if unit_state(host, deadline).await?.1 != "active" || !ping(host, deadline).await {
         return Err(package_failed(
             "Verify active PowerDNS and its control socket",
@@ -354,6 +409,11 @@ async fn verify_listener(host: &PhpHost<'_>, deadline: Instant) -> Result<(), Re
     {
         return Err(conflict(
             "PowerDNS is not using Lpanel's dedicated BIND registry.",
+        ));
+    }
+    if configured_address(&text) != Some(address) {
+        return Err(conflict(
+            "PowerDNS is not listening on the selected local DNS address.",
         ));
     }
     // Root is outside every managed zone. An authoritative server with an
@@ -417,15 +477,18 @@ pub(crate) async fn recover(
         return Ok(());
     };
     let change: Install = serde_json::from_slice(&bytes).map_err(|_| interrupted())?;
-    let config = PanelConfig::read(fs).map_err(storage_error)?;
+    let config = ConfigFile::read(fs, SETTINGS).map_err(storage_error)?;
     if config_hash(&config.text) != change.config_hash {
         // Configuration is the commit point. The old flag remains visible
         // throughout installation, including when recovering a crash.
+        let _writer = firewall::writer_lock(fs, deadline)
+            .await
+            .map_err(storage_error)?;
         let firewall_result = async {
-            let _writer = firewall::writer_lock(fs, deadline)
-                .await
+            let address = config
+                .firewall_address(fs, change.previous_powerdns.as_ref())
                 .map_err(storage_error)?;
-            firewall::set_dns_ports(fs, runner, config.firewall_address()).await
+            firewall::set_dns_ports(fs, runner, address).await
         }
         .await;
         let host = PhpHost {
@@ -447,6 +510,26 @@ pub(crate) async fn recover(
                 "Stop PowerDNS during rollback",
             )
             .await?;
+        }
+        if let Some(previous) = change.previous_powerdns {
+            fs.write_atomic(
+                CONFIG,
+                previous.text.as_bytes(),
+                previous.mode,
+                previous.owner,
+            )
+            .map_err(storage_error)?;
+            if change.was_active {
+                unit_action(
+                    &host,
+                    &["restart", "--", UNIT],
+                    deadline,
+                    "Restore the previous PowerDNS listener",
+                )
+                .await?;
+                let address = configured_address(&previous.text).ok_or_else(interrupted)?;
+                verify_listener(&host, address, deadline).await?;
+            }
         }
         if let Some(plan) = change.plan {
             if load == "loaded" {
@@ -502,18 +585,25 @@ async fn install(
     servers: Vec<String>,
     deadline: Instant,
     group: fn() -> io::Result<u32>,
+    interfaces: fn() -> io::Result<listen::InterfaceAddresses>,
 ) -> Result<Value, ResponseError> {
-    let config = PanelConfig::read(&ops.fs).map_err(storage_error)?;
-    let address = config
-        .address()
+    let config = ConfigFile::read(&ops.fs, SETTINGS).map_err(storage_error)?;
+    let public = config
+        .public_address()
         .ok_or_else(|| conflict("Set a usable panel public IP before enabling DNS."))?;
-    let next = config.edit(true, Some(&servers));
+    let address = listen::select(
+        &ops.fs,
+        public,
+        config.setting(LISTEN),
+        &interfaces().map_err(storage_error)?,
+    )?;
+    let next = config.edit(true, Some((&servers, address)));
     let host = PhpHost::from(ops);
     let (load, active) = unit_state(&host, deadline).await?;
     if next == config.text {
         verify_paths(host.fs, group).map_err(storage_error)?;
-        verify_listener(&host, deadline).await?;
-        return Ok(json!({"applied": true}));
+        verify_listener(&host, address, deadline).await?;
+        return Ok(json!({"applied": true, "listen_ip": address}));
     }
     let fresh = load == "not-found" && active == "inactive";
     let apt;
@@ -551,10 +641,28 @@ async fn install(
         verify_paths(host.fs, group).map_err(storage_error)?;
         None
     };
+    let (previous_powerdns, listener_update) = if fresh {
+        (None, None)
+    } else {
+        let current = ConfigFile::read(host.fs, CONFIG).map_err(storage_error)?;
+        if configured_address(&current.text) == Some(address) {
+            (None, None)
+        } else {
+            let (line, _) = local_address_line(&current.text)
+                .filter(|_| current.text.starts_with("# Managed by Lpanel\n") && configured_address(&current.text).is_some())
+                .ok_or_else(|| conflict("Configure the existing PowerDNS instance to listen on 127.0.0.1 and the selected local DNS address before enabling DNS."))?;
+            let next =
+                current
+                    .text
+                    .replacen(line, &format!("local-address=127.0.0.1,{address}"), 1);
+            (Some(current), Some(next))
+        }
+    };
     let change = Install {
         plan,
         was_active: active == "active",
         config_hash: config_hash(&next),
+        previous_powerdns,
     };
     host.fs
         .write_atomic(
@@ -588,13 +696,7 @@ async fn install(
             *ops.dns_setup_progress.lock().await = Some("dns_configure");
             configure(host.fs, address, group().map_err(storage_error)?).map_err(storage_error)?;
             verify_paths(host.fs, group).map_err(storage_error)?;
-            run_checked(
-                &host,
-                checks_command("/usr/sbin/pdns_server", &["--config=check"]),
-                deadline,
-                "Validate PowerDNS configuration",
-            )
-            .await?;
+            validate_config(&host, deadline).await?;
             unit_action(
                 &host,
                 &["unmask", "--", UNIT],
@@ -610,17 +712,38 @@ async fn install(
             )
             .await?;
         }
+        let _firewall = firewall::writer_lock(host.fs, deadline)
+            .await
+            .map_err(storage_error)?;
+        if let Some((next, previous)) = listener_update
+            .as_ref()
+            .zip(change.previous_powerdns.as_ref())
+        {
+            host.fs
+                .write_atomic(CONFIG, next.as_bytes(), previous.mode, previous.owner)
+                .map_err(storage_error)?;
+            validate_config(&host, deadline).await?;
+            if change.was_active {
+                unit_action(
+                    &host,
+                    &["restart", "--", UNIT],
+                    deadline,
+                    "Apply the new PowerDNS listener",
+                )
+                .await?;
+            }
+        }
         *ops.dns_setup_progress.lock().await = Some("dns_verify");
         if !change.was_active {
             unit_action(
                 &host,
                 &["start", "--", UNIT],
                 deadline,
-                "Start PowerDNS on the panel IP and 127.0.0.1",
+                "Start PowerDNS on the selected local address and 127.0.0.1",
             )
             .await?;
         }
-        verify_listener(&host, deadline).await?;
+        verify_listener(&host, address, deadline).await?;
         if fresh {
             unit_action(
                 &host,
@@ -630,9 +753,6 @@ async fn install(
             )
             .await?;
         }
-        let _firewall = firewall::writer_lock(host.fs, deadline)
-            .await
-            .map_err(storage_error)?;
         firewall::set_dns_ports(host.fs, host.runner, Some(address)).await?;
         if Instant::now() >= deadline {
             return Err(crate::operations::timed_out());
@@ -654,7 +774,18 @@ async fn install(
     }
     ops.recovery.clear_issue(RECOVERY).await;
     result?;
-    Ok(json!({"applied": true}))
+    Ok(json!({"applied": true, "listen_ip": address}))
+}
+
+async fn validate_config(host: &PhpHost<'_>, deadline: Instant) -> Result<(), ResponseError> {
+    run_checked(
+        host,
+        checks_command("/usr/sbin/pdns_server", &["--config=check"]),
+        deadline,
+        "Validate PowerDNS configuration",
+    )
+    .await
+    .map(drop)
 }
 
 pub(crate) async fn enable(
@@ -677,7 +808,7 @@ pub(crate) async fn enable(
                 storage_error(error)
             }
         })?;
-        let result = install(&ops, servers, deadline, dns::powerdns_group).await;
+        let result = install(&ops, servers, deadline, dns::powerdns_group, listen::interfaces).await;
         *ops.dns_setup_progress.lock().await = None;
         result
     })
@@ -694,7 +825,7 @@ pub(crate) async fn disable(
     let _guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
         .await
         .map_err(config_error)?;
-    let config = PanelConfig::read(&ops.fs).map_err(storage_error)?;
+    let config = ConfigFile::read(&ops.fs, SETTINGS).map_err(storage_error)?;
     if config.flag(ENABLED) {
         config
             .publish(&ops.fs, &config.edit(false, None))
@@ -739,6 +870,13 @@ mod tests {
 
     fn fixture_group() -> io::Result<u32> {
         Ok(agent_owner().gid)
+    }
+
+    fn fixture_interfaces() -> io::Result<listen::InterfaceAddresses> {
+        Ok(vec![
+            ("other".into(), "10.0.1.53".parse().unwrap()),
+            ("ens18".into(), "100.0.0.9".parse().unwrap()),
+        ])
     }
 
     impl CommandRunner for Runner {
@@ -801,6 +939,10 @@ mod tests {
                                 assert!(self.fs.system_path(DROPIN).is_file());
                                 state.active = true;
                             }
+                            "restart" => {
+                                unchanged();
+                                assert!(state.installed && state.active && !state.masked);
+                            }
                             "enable" => {
                                 assert!(state.active && state.probes == 2);
                                 unchanged();
@@ -814,7 +956,7 @@ mod tests {
                     }
                     "/usr/sbin/pdns_server" => {
                         assert_eq!(args, ["--config=check"]);
-                        assert!(state.installed && state.masked);
+                        assert!(state.installed && (state.masked || state.active));
                         unchanged();
                         return output("", 0);
                     }
@@ -823,7 +965,7 @@ mod tests {
                         return match args.as_slice() {
                             ["ping"] => output("PONG\n", 0),
                             ["current-config", "diff"] => {
-                                output(&render("192.0.2.53".parse().unwrap()), 0)
+                                output(&fs::read_to_string(self.fs.system_path(CONFIG))?, 0)
                             }
                             _ => panic!("unexpected control arguments {args:?}"),
                         };
@@ -841,7 +983,13 @@ mod tests {
                         );
                         unchanged();
                         state.probes += 1;
-                        return output(if self.reject_probe { "SERVFAIL" } else { SOA }, 0);
+                        let config = fs::read_to_string(self.fs.system_path(CONFIG))?;
+                        let reject = self.reject_probe && config.contains("100.0.0.9");
+                        if reject && args[4] == "+notcp" {
+                            // A failed UDP verification skips the TCP query.
+                            state.probes += 1;
+                        }
+                        return output(if reject { "SERVFAIL" } else { SOA }, 0);
                     }
                     _ => (),
                 }
@@ -935,6 +1083,7 @@ mod tests {
             "etc/apt/sources.list.d",
             "etc/apt/preferences.d",
             "etc/lpanel",
+            "proc/net",
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -943,6 +1092,7 @@ mod tests {
             "ID=debian\nVERSION_CODENAME=bookworm\n",
         )
         .unwrap();
+        fs::write(root.join("proc/net/route"), V4_ROUTES).unwrap();
         let fs = FsRoot::new(root).unwrap();
         fs.write_atomic(SETTINGS, INITIAL.as_bytes(), 0o640, agent_owner())
             .unwrap();
@@ -968,19 +1118,22 @@ mod tests {
             "LPANEL_DNS_ENABLED=false\n",
             "LPANEL_DNS_NAMESERVERS='old.example.net'\n",
         );
-        let original = PanelConfig {
+        let original = ConfigFile {
             text: text.into(),
             owner: agent_owner(),
             mode: 0o640,
         };
         assert!(!original.flag(ENABLED));
-        let text = original.edit(true, Some(&["ns.example.net".into()]));
+        let text = original.edit(
+            true,
+            Some((&["ns.example.net".into()], "100.0.0.9".parse().unwrap())),
+        );
         assert!(text.starts_with("OTHER=\"first line\nLPANEL_DNS_ENABLED=true\nlast line\"\n"));
-        let active = PanelConfig { text, ..original };
+        let active = ConfigFile { text, ..original };
         assert!(active.flag(ENABLED));
         assert_eq!(active.setting(SERVERS), Some("ns.example.net"));
         let text = active.edit(false, None);
-        let disabled = PanelConfig { text, ..active };
+        let disabled = ConfigFile { text, ..active };
         assert!(!disabled.flag(ENABLED));
         assert!(disabled.flag(SERVING));
         assert_eq!(disabled.setting(SERVERS), Some("ns.example.net"));
@@ -994,6 +1147,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebinds_an_existing_managed_listener_or_restores_it_on_failure() {
+        for reject_probe in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (fs, runner, ops) = fixture(root.path(), false, reject_probe);
+            fs.durable_protected_directory(Path::new("/etc/powerdns"))
+                .unwrap();
+            let previous = "192.0.2.53".parse().unwrap();
+            configure(&fs, previous, fixture_group().unwrap()).unwrap();
+            runner.state.lock().unwrap().installed = true;
+            runner.state.lock().unwrap().active = true;
+
+            let result = install(
+                &ops,
+                vec!["ns1.example.com".into()],
+                Instant::now() + Duration::from_secs(20),
+                fixture_group,
+                fixture_interfaces,
+            )
+            .await;
+            assert_eq!(result.is_ok(), !reject_probe, "{result:?}");
+            assert_eq!(enabled(&fs).unwrap(), Some(!reject_probe));
+            assert!(runner.state.lock().unwrap().active);
+            let config = fs::read_to_string(fs.system_path(CONFIG)).unwrap();
+            let expected = if reject_probe {
+                previous
+            } else {
+                "100.0.0.9".parse().unwrap()
+            };
+            assert_eq!(config, render(expected));
+            assert!(!fs.system_path(JOURNAL).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn detects_third_party_packages_and_rolls_back_a_failed_listener() {
         for (reject_apt, reject_probe) in [(false, false), (true, false), (false, true)] {
             let root = tempfile::tempdir().unwrap();
@@ -1004,6 +1191,7 @@ mod tests {
                 vec!["ns1.example.com".into(), "ns2.example.com".into()],
                 deadline,
                 fixture_group,
+                fixture_interfaces,
             )
             .await;
             let success = !reject_apt && !reject_probe;
@@ -1032,7 +1220,7 @@ mod tests {
                 for option in [
                     "launch=bind",
                     "bind-check-interval=0",
-                    "local-address=127.0.0.1,192.0.2.53",
+                    "local-address=127.0.0.1,100.0.0.9",
                     "local-port=53",
                     "disable-axfr=yes",
                     "dnsupdate=no",
@@ -1054,7 +1242,7 @@ mod tests {
                 assert_eq!(enabled(&fs).unwrap(), Some(false));
                 assert_eq!(
                     firewall_address(&fs).unwrap(),
-                    Some("192.0.2.53".parse().unwrap())
+                    Some("100.0.0.9".parse().unwrap())
                 );
                 assert!(runner.state.lock().unwrap().active);
                 assert_eq!(
@@ -1071,5 +1259,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    const V4_ROUTES: &str = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+        other 00000000 0101000A 0003 0 0 200 00000000 0 0 0\n\
+        lo 00000000 00000000 0201 0 0 0 00000000 0 0 0\n\
+        ens18 00000000 01000064 0003 0 0 100 00000000 0 0 0\n";
+
+    #[test]
+    fn selects_local_public_address_or_validated_override_before_default_route() {
+        let root = tempfile::tempdir().unwrap();
+        let (fs, _, _) = fixture(root.path(), false, false);
+        let interfaces = fixture_interfaces().unwrap();
+        let select = |public: &str, explicit| {
+            listen::select(&fs, public.parse().unwrap(), explicit, &interfaces)
+        };
+        assert_eq!(select("192.0.2.53", None).unwrap().to_string(), "100.0.0.9");
+        assert_eq!(select("10.0.1.53", None).unwrap().to_string(), "10.0.1.53");
+        assert_eq!(
+            select("100.0.0.9", Some("10.0.1.53")).unwrap().to_string(),
+            "10.0.1.53"
+        );
+        for invalid in [
+            "192.0.2.53",
+            "bad address",
+            "0.0.0.0",
+            "::",
+            "127.0.0.53",
+            "",
+        ] {
+            assert!(
+                select("100.0.0.9", Some(invalid))
+                    .unwrap_err()
+                    .message
+                    .contains(LISTEN)
+            );
+        }
+        assert!(select("2001:db8::53", None).is_err());
+    }
+
+    #[test]
+    fn selects_an_ipv6_address_on_the_ipv6_default_route() {
+        let root = tempfile::tempdir().unwrap();
+        let (fs, _, _) = fixture(root.path(), false, false);
+        let zero = "0".repeat(32);
+        fs::write(fs.system_path("/proc/net/ipv6_route"), format!(
+            "{zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200200 lo\n\
+             {zero} 00 {zero} 00 fe800000000000000000000000000001 00000100 00000001 00000000 00000003 wan6\n"
+        )).unwrap();
+        let mut interfaces = fixture_interfaces().unwrap();
+        interfaces.extend([
+            ("ens18".into(), "fd00::1".parse().unwrap()),
+            ("wan6".into(), "fe80::53".parse().unwrap()),
+            ("wan6".into(), "fd01::53".parse().unwrap()),
+        ]);
+        let address =
+            listen::select(&fs, "2001:db8::53".parse().unwrap(), None, &interfaces).unwrap();
+        assert_eq!(address.to_string(), "fd01::53");
     }
 }

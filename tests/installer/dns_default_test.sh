@@ -14,8 +14,11 @@ sed -e 's|^PREFIX=.*|PREFIX="$DNS_FIXTURE/panel"|' \
 cat >>"$work/installer" <<'STUB'
 preflight() { :; }
 panel_main() {
-  PUBLIC_IP="192.0.2.53"
+  PUBLIC_IP="${DNS_TEST_PUBLIC_IP:-192.0.2.53}"
   prepare_authoritative_dns
+  if [[ $FRESH_PANEL -eq 1 ]]; then
+    { printf 'LPANEL_PUBLIC_IP="%s"\n' "$PUBLIC_IP"; panel_dns_settings; } >"$ETC/lpanel.conf"
+  fi
   mkdir -p "$PREFIX/current/venv/bin"
   ln -sfn "$DNS_FIXTURE/bin/lpanel" "$PREFIX/current/venv/bin/lpanel"
   install_authoritative_dns
@@ -39,12 +42,19 @@ if [[ "${DNS_PROBE_FAIL:-}" == yes ]]; then
   exit 1
 fi
 apt-get install pdns-server pdns-backend-bind bind9-dnsutils
-printf 'Nameservers %s\nCreate DNS-only A records at the parent provider pointing to 192.0.2.53.\nAllow UDP and TCP port 53.\n' "$4"
+source "$DNS_FIXTURE/etc/lpanel.conf"
+printf 'Nameservers %s\nCreate DNS-only A records at the parent provider pointing to %s.\n' "$4" "$LPANEL_PUBLIC_IP"
+if [[ -n ${DNS_TEST_LOCAL_IP:-} ]]; then
+  printf 'Listening on %s (public %s) - forward UDP/TCP 53 on your router\n' "$DNS_TEST_LOCAL_IP" "$LPANEL_PUBLIC_IP"
+else
+  printf 'Allow UDP and TCP port 53.\n'
+fi
 STUB
 chmod +x "$work/bin/"*
 
 run_fresh() {
   rm -rf -- "$work/panel" "$work/packages" "$work/nameservers"
+  rm -f -- "$work/etc/lpanel.conf"
   bash "$work/installer" --role panel "$@" >"$work/out" 2>"$work/err"
 }
 run_fresh --panel-domain panel.ludomhost.net
@@ -52,6 +62,20 @@ run_fresh --panel-domain panel.ludomhost.net
 grep -Fq 'pdns-server pdns-backend-bind bind9-dnsutils' "$work/packages"
 grep -Fq 'DNS-only A records' "$work/out"
 grep -Fq 'UDP and TCP port 53' "$work/out"
+
+DNS_TEST_PUBLIC_IP=180.191.125.148 DNS_TEST_LOCAL_IP=100.0.0.9 run_fresh --panel-domain panel.example.net
+[[ "$(cat "$work/etc/lpanel.conf")" == $'LPANEL_PUBLIC_IP="180.191.125.148"\nLPANEL_DNS_ENABLED=false' ]]
+grep -Fq 'DNS-only A records at the parent provider pointing to 180.191.125.148' "$work/out"
+grep -Fxq 'Listening on 100.0.0.9 (public 180.191.125.148) - forward UDP/TCP 53 on your router' "$work/out"
+
+LPANEL_DNS_LISTEN='fd00:0:0:0:0:0:0:53' run_fresh --panel-domain panel.example.net
+grep -Fxq 'LPANEL_DNS_LISTEN="fd00::53"' "$work/etc/lpanel.conf"
+if LPANEL_DNS_LISTEN='192.0.2.53/24' run_fresh --panel-domain panel.example.net; then
+  echo 'Installer accepted an invalid listen address.' >&2
+  exit 1
+fi
+grep -Fq 'LPANEL_DNS_LISTEN must be a usable unicast IP address' "$work/err"
+[[ ! -e "$work/etc/lpanel.conf" && ! -e "$work/packages" ]]
 
 run_fresh --panel-domain panel.test --dns-nameservers 'ns.example.net ns2.example.net'
 [[ "$(cat "$work/nameservers")" == "ns.example.net ns2.example.net" ]]

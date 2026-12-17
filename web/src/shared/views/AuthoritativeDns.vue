@@ -22,6 +22,8 @@ watch(() => props.status.nameservers.join(' '), () => {
 }, { immediate: true })
 const names = computed(() => nameservers.value.map((name) => name.trim()).filter(Boolean))
 const recordType = computed(() => props.status.public_ip?.includes(':') ? 'AAAA' : 'A')
+const listener = computed(() => props.status.powerdns?.listen_ip)
+const forwarded = computed(() => listener.value && props.status.public_ip && listener.value !== props.status.public_ip)
 const health = computed(() => {
   const service = props.status.powerdns
   if (!service) return { label: 'PowerDNS status unavailable', tone: 'warning' as const }
@@ -62,6 +64,7 @@ function disable() {
     </header>
     <p v-if="failure" role="alert">{{ failure }}</p>
     <p v-if="status.configuration_error" role="alert">{{ status.configuration_error }}</p>
+    <p v-if="listener">Listening on {{ listener }}<template v-if="forwarded"> (public {{ status.public_ip }}) - forward UDP/TCP 53 on your router</template></p>
     <template v-if="status.enabled">
       <p>Create these {{ recordType }} records at the nameservers’ parent DNS provider. Set them to DNS only.</p>
       <dl class="nameserver-records">
@@ -70,7 +73,7 @@ function disable() {
           <dd v-if="status.public_ip"><span>{{ recordType }}</span> <code>{{ status.public_ip }}</code></dd>
         </div>
       </dl>
-      <p>Allow inbound UDP and TCP port 53. After a zone is published, check delegation with <code>dig +trace your-zone.example NS</code>.</p>
+      <p><template v-if="!forwarded">Allow inbound UDP and TCP port 53. </template>After a zone is published, check delegation with <code>dig +trace your-zone.example NS</code>.</p>
       <div><button type="button" :disabled="busy || tracking" @click="disable">Disable DNS</button></div>
     </template>
     <form v-else class="dns-enable" @submit.prevent="enable">

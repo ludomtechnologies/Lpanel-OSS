@@ -7209,6 +7209,8 @@ export interface components {
         PowerDnsStatus: {
             /** Active */
             active: boolean;
+            /** Listen Ip */
+            listen_ip?: string | null;
             /** Paths Secure */
             paths_secure: boolean;
             /** Ping */

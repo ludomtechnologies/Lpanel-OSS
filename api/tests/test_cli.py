@@ -1671,7 +1671,7 @@ def test_dns_cli_uses_the_panel_job_and_refuses_to_guess(
 ) -> None:
     from lpanel.services import dns_setup, jobs
 
-    monkeypatch.setenv("LPANEL_PUBLIC_IP", "192.0.2.53")
+    monkeypatch.setenv("LPANEL_PUBLIC_IP", "180.191.125.148")
     monkeypatch.setenv("LPANEL_PANEL_DOMAIN", "panel.example.net")
     assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
     engine = db.create_db_engine(f"sqlite:///{db_path}")
@@ -1681,13 +1681,34 @@ def test_dns_cli_uses_the_panel_job_and_refuses_to_guess(
         job = jobs.claim_next_job(engine, include_kind=dns_setup.KIND)
         assert job is not None
         changes.append(job.params)
-        jobs.finish_job(engine, job.id, jobs.JobOutcome())
+        jobs.finish_job(
+            engine, job.id, jobs.JobOutcome(result={"listen_ip": "100.0.0.9"})
+        )
 
     monkeypatch.setattr(cli, "sleep", finish_queued_job)
     result = runner.invoke(cli.app, ["dns", "enable"])
     assert result.exit_code == 0, result.output
     assert "ns1.example.net ns2.example.net" in result.stdout
     assert "DNS-only A records" in result.stdout
+    guidance = "Listening on 100.0.0.9 (public 180.191.125.148) - forward UDP/TCP 53 on your router"
+    assert "pointing to 180.191.125.148" in result.stdout
+    assert guidance in result.stdout
+    monkeypatch.setattr(
+        dns_setup,
+        "status",
+        lambda *_args: dns_setup.DnsSetupStatus(
+            enabled=True,
+            nameservers=[],
+            public_ip="180.191.125.148",
+            powerdns=dns_setup.PowerDnsStatus(
+                active=True, ping=True, paths_secure=True, listen_ip="100.0.0.9"
+            ),
+            pending_job_id=None,
+            configuration_error=None,
+        ),
+    )
+    status = runner.invoke(cli.app, ["dns", "status"])
+    assert status.exit_code == 0 and guidance in status.stdout
     disabled = runner.invoke(cli.app, ["dns", "disable"])
     assert disabled.exit_code == 0, disabled.output
     assert "Published zones continue serving" in disabled.stdout

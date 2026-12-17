@@ -2,7 +2,14 @@ import asyncio
 from ipaddress import ip_address
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    IPvAnyAddress,
+    JsonValue,
+    ValidationError,
+)
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
@@ -33,6 +40,7 @@ class PowerDnsStatus(BaseModel):
     active: bool
     ping: bool
     paths_secure: bool
+    listen_ip: str | None = None
 
 
 class DnsSetupStatus(BaseModel):
@@ -50,6 +58,7 @@ class Progress(BaseModel):
 
 class Applied(BaseModel):
     applied: Literal[True]
+    listen_ip: IPvAnyAddress | None = None
 
 
 def default_nameservers(settings: Settings) -> list[str]:
@@ -69,6 +78,12 @@ def public_ip(settings: Settings) -> str | None:
     if address.is_unspecified or address.is_loopback or address.is_multicast:
         return None
     return str(address)
+
+
+def listener_guidance(listen_ip: str, public: str | None) -> str:
+    if public and listen_ip != public:
+        return f"Listening on {listen_ip} (public {public}) - forward UDP/TCP 53 on your router"
+    return f"Listening on {listen_ip}"
 
 
 def pending(db: Session) -> Job | None:
@@ -129,7 +144,7 @@ def status(settings: Settings, db: Session, agent: AgentClient) -> DnsSetupStatu
             issue = str(error)
 
     powerdns = None
-    if settings.dns_enabled:
+    if settings.dns_enabled or settings.dns_serving:
         try:
             powerdns = asyncio.run(
                 system.call_agent(agent, "dns.status", PowerDnsStatus)
@@ -185,11 +200,14 @@ async def run_job(engine: Engine, agent: AgentClient, job: Job) -> jobs.JobOutco
                 await jobs.run_db_operation(
                     jobs.save_progress, engine, job.id, {"phases": phases.copy()}
                 )
-        await task
+        applied = await task
     except AgentError as error:
         return jobs.JobOutcome(result={"phases": phases}, error=error.message)
     finally:
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-    return jobs.JobOutcome(result={"phases": phases})
+    result: dict[str, object] = {"phases": phases}
+    if applied.listen_ip is not None:
+        result["listen_ip"] = str(applied.listen_ip)
+    return jobs.JobOutcome(result=result)

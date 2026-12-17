@@ -1123,12 +1123,21 @@ async fn unsupported_socket_matching_keeps_ports_closed_and_reports_health() {
 fn dns_listener_allows_both_transports_on_the_serving_address_in_each_policy() {
     let mut state = preview();
     state.config.policy.enabled = true;
-    let address = "192.0.2.53".parse().unwrap();
-    let open = rules::render(&state, NOW, Some(90), false, Some(address));
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("etc/lpanel")).unwrap();
+    std::fs::write(
+        root.path().join("etc/lpanel/lpanel.conf"),
+        "LPANEL_PUBLIC_IP=180.191.125.148\nLPANEL_DNS_SERVING=true\nLPANEL_DNS_BOUND_ADDRESS=100.0.0.9\n",
+    )
+    .unwrap();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let address = dns_package::firewall_address(&fs).unwrap();
+    let open = rules::render(&state, NOW, Some(90), false, address);
     assert!(
         open.batch
-            .contains("ip daddr 192.0.2.53 meta l4proto { tcp, udp } th dport 53 accept")
+            .contains("ip daddr 100.0.0.9 meta l4proto { tcp, udp } th dport 53 accept")
     );
+    assert!(!open.batch.contains("180.191.125.148"));
     assert_eq!(open.batch.matches("jump dns_listener").count(), 2);
     let closed = rules::render(&state, NOW, Some(90), false, None);
     assert!(closed.batch.contains("chain dns_listener {\n    return"));

@@ -18,7 +18,7 @@ const record = { name: '@', type: 'A', ttl: 300, value: '192.0.2.5' }
 const summary = { domain, status: 'published' }
 const setup = {
   enabled: true, nameservers: servers, public_ip: '192.0.2.53',
-  powerdns: { active: true, ping: true, paths_secure: true },
+  powerdns: { active: true, ping: true, paths_secure: true, listen_ip: '100.0.0.9' },
   configuration_error: null, pending_job_id: null,
 }
 const detail = { ...summary, revision: 4, nameservers: servers, record_limit: 3, records: [record] }
@@ -235,6 +235,7 @@ test('DNS setup renders prefilled names, tracks installation, and shows delegati
   expect(root.content).toContain('Installing the PowerDNS distribution packages')
   expect(root.content).toContain('Verifying PowerDNS and DNS replies over loopback')
   expect(root.content).toContain('192.0.2.53')
+  expect(root.content).toContain('Listening on 100.0.0.9 (public 192.0.2.53) - forward UDP/TCP 53 on your router')
   expect(root.content).toContain('dig +trace')
   await vi.waitFor(() => expect(root.content).toContain(domain))
 })
