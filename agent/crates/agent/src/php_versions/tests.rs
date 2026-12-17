@@ -87,10 +87,49 @@ fn policy_with_pins(count: usize) -> String {
     policy
 }
 
-fn expected_preferences(origin: &str) -> String {
+fn previous_preferences(origin: &str) -> String {
     format!(
         "Package: php[0-9]* php-common php-*-common\nPin: release o={origin}\nPin-Priority: 501\n\nPackage: *:any\nPin: release o={origin}\nPin-Priority: -1\n"
     )
+}
+
+fn expected_preferences(origin: &str) -> String {
+    format!(
+        "Package: php[0-9]* php-common php-*-common\nPin: release o={origin}\nPin-Priority: 501\n\nPackage: php:any /^php-/:any\nPin: release o={origin}\nPin-Priority: -1\n\nPackage: *:any\nPin: release o={origin}\nPin-Priority: -1\n"
+    )
+}
+
+#[test]
+fn php_metapackage_pin_precedes_approved_libraries_and_vendor_default() {
+    let (_dir, ops) = setup(Arc::new(FakeRunner::default()));
+    let approved = BTreeSet::from(["libpcre2-8-0".to_owned()]);
+    for (repo, origin) in [
+        (Repository::Sury, "deb.sury.org"),
+        (Repository::Ppa, "LP-PPA-ondrej-php"),
+    ] {
+        let active = ManagedRepository {
+            repository: repo,
+            pin_format: PinFormat::Current,
+            approved: approved.clone(),
+        };
+        let simulated = repository::SimulationPreferences::new(&ops.fs).unwrap();
+        for (relaxed, priority) in [(false, -1), (true, 501)] {
+            let option = simulated.write(&active, &approved, relaxed).unwrap();
+            let dir = option.strip_prefix("Dir::Etc::preferencesparts=").unwrap();
+            let actual = fs::read_to_string(Path::new(dir).join("lpanel-php")).unwrap();
+            let expected = expected_preferences(origin).replace(
+                "Package: *:any\n",
+                &format!(
+                    "Explanation: System libraries approved by a LUDOM PANEL administrator\nPackage: libpcre2-8-0:any\nPin: release o={origin}\nPin-Priority: 501\n\nPackage: *:any\n"
+                ),
+            );
+            let (prefix, _) = expected.rsplit_once("-1\n").unwrap();
+            assert_eq!(actual, format!("{prefix}{priority}\n"));
+            if !relaxed {
+                assert_eq!(actual, repo.preferences(&approved));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -370,7 +409,7 @@ async fn startup_keeps_sury_when_ppa_is_empty_and_switches_after_ppa_publishes()
         migrate_repository(&ops).await;
         let active = platform.managed_source(&ops.fs).unwrap().unwrap();
         assert_eq!(active.repository, Repository::Sury);
-        assert!(!active.legacy);
+        assert_eq!(active.pin_format, PinFormat::Current);
         assert_eq!(
             read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap(),
             legacy.as_bytes()
@@ -384,9 +423,16 @@ async fn startup_keeps_sury_when_ppa_is_empty_and_switches_after_ppa_publishes()
     write(
         dir.path(),
         PREFERENCES_PATH,
-        &expected_preferences("deb.sury.org").replace("Package: *:any\n", "Package: *\n"),
+        &previous_preferences("deb.sury.org").replace("Package: *:any\n", "Package: *\n"),
     );
-    assert!(platform.managed_source(&ops.fs).unwrap().unwrap().legacy);
+    assert_eq!(
+        platform
+            .managed_source(&ops.fs)
+            .unwrap()
+            .unwrap()
+            .pin_format,
+        PinFormat::Legacy
+    );
     migrate_repository(&ops).await;
     assert_eq!(
         platform
@@ -395,6 +441,48 @@ async fn startup_keeps_sury_when_ppa_is_empty_and_switches_after_ppa_publishes()
             .unwrap()
             .repository,
         Repository::Ppa
+    );
+    assert!(ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn startup_upgrades_deployed_pins_and_preserves_approvals_after_retry() {
+    let runner = Arc::new(FakeRunner::new(
+        [output(100, "broken preferences"), output(0, POLICY)]
+            .into_iter()
+            .chain(empty_ppa()),
+    ));
+    let (root, ops) = setup(runner);
+    let platform = distribution(&ops.fs).unwrap();
+    let source = Repository::Sury.source(&platform);
+    let old = previous_preferences("deb.sury.org").replace(
+        "Package: *:any\n",
+        "Explanation: System libraries approved by a LUDOM PANEL administrator\nPackage: libpcre2-8-0:any\nPin: release o=deb.sury.org\nPin-Priority: 501\n\nPackage: *:any\n",
+    );
+    write(root.path(), SOURCE_PATH, &source);
+    write(root.path(), PREFERENCES_PATH, &old);
+    let read_pins = || fs::read_to_string(ops.fs.system_path(PREFERENCES_PATH)).unwrap();
+    assert_eq!(
+        platform
+            .managed_source(&ops.fs)
+            .unwrap()
+            .unwrap()
+            .pin_format,
+        PinFormat::BeforeMetapackagePin
+    );
+
+    migrate_repository(&ops).await;
+    assert_eq!(read_pins(), old);
+    assert!(ops.fs.journals().unwrap().is_empty());
+
+    migrate_repository(&ops).await;
+    let active = platform.managed_source(&ops.fs).unwrap().unwrap();
+    assert_eq!(active.pin_format, PinFormat::Current);
+    assert_eq!(active.approved, BTreeSet::from(["libpcre2-8-0".to_owned()]));
+    assert_eq!(read_pins(), Repository::Sury.preferences(&active.approved));
+    assert_eq!(
+        fs::read_to_string(ops.fs.system_path(SOURCE_PATH)).unwrap(),
+        source
     );
     assert!(ops.fs.journals().unwrap().is_empty());
 }
@@ -1730,6 +1818,96 @@ fn sury_install_fixture(scenario: PackageScenario) -> (TempDir, Operations, Arc<
     );
     runner.host.lock().unwrap().installed(LIBRARY, "10.46");
     (root, ops, runner)
+}
+
+#[tokio::test]
+async fn php86_proposal_lists_pcre2_upgrades_when_sury_keeps_ubuntu_metapackages() {
+    const REVISION: &str = "8.6.0-8+debsuryorg26.04.1+1";
+    const UBUNTU_META: &str = "2:8.5+99ubuntu1";
+    const SURY_META: &str = "2:8.6+108+debsuryorg26.04.1+1";
+    let libraries = ["libpcre2-32-0", "libpcre2-8-0", "libpcre2-posix3"];
+    let php_packages = BASE_PACKAGES.iter().copied().chain(["common"]);
+    let mut inventory = String::from("php-common\tall\t2:99ubuntu1\tii \n");
+    let mut fixed = String::from("Inst php-common [2:99ubuntu1] (2:108 Sury [all])\n");
+    let mut sources = format!("php-common | 2:108 | {SURY_INDEX}\n");
+    for library in libraries {
+        writeln!(inventory, "{library}\tamd64\t10.46\tii ").unwrap();
+        writeln!(fixed, "Inst {library} [10.46] (10.49 Sury [amd64])").unwrap();
+        writeln!(sources, "{library} | 10.49 | {SURY_INDEX}").unwrap();
+    }
+    for suffix in php_packages {
+        writeln!(fixed, "Inst php8.6-{suffix} ({REVISION} Sury [amd64])").unwrap();
+        writeln!(sources, "php8.6-{suffix} | {REVISION} | {SURY_INDEX}").unwrap();
+    }
+    let mut previous = fixed.clone();
+    for suffix in BASE_PACKAGES {
+        writeln!(inventory, "php-{suffix}\tall\t{UBUNTU_META}\tii ").unwrap();
+        writeln!(
+            previous,
+            "Inst php-{suffix} [{UBUNTU_META}] ({SURY_META} Sury [all])"
+        )
+        .unwrap();
+    }
+    for (simulation, selects_metapackages) in [(&previous, true), (&fixed, false)] {
+        let mut commands = vec![
+            output(0, &unit_properties("inactive", "")),
+            output(0, POLICY), // Validate the pin migration before refreshing indexes.
+            output(0, ""),
+            output(0, POLICY),
+            output(0, "php8.6-fpm - PHP FPM\n"),
+            output(0, &format!("php8.6-fpm | {REVISION} | {SURY_INDEX}\n")),
+            output(0, ""),
+            output(0, &inventory),
+            output(0, ""),
+            output(100, "php8.6-fpm : Depends: libpcre2-8-0 (>= 10.47)"),
+            output(0, simulation),
+        ];
+        commands.extend((0..4).map(|_| output(1, ""))); // None of the upgrades is a downgrade.
+        if !selects_metapackages {
+            commands.extend([output(0, &sources), output(0, &fixed)]);
+            commands.extend((0..4).map(|_| output(1, "")));
+        }
+        let runner = Arc::new(FakeRunner::new(commands));
+        let (root, ops) = setup(runner.clone());
+        let platform = distribution(&ops.fs).unwrap();
+        write(
+            root.path(),
+            SOURCE_PATH,
+            &Repository::Sury.source(&platform),
+        );
+        write(
+            root.path(),
+            PREFERENCES_PATH,
+            &previous_preferences("deb.sury.org"),
+        );
+        let result = manage(&ops, Action::Install, &params("8.6"), deadline()).await;
+        if selects_metapackages {
+            let error = result.unwrap_err();
+            assert!(matches!(error.code, ErrorCode::Conflict));
+            assert_eq!(
+                error.message,
+                format!(
+                    "APT would change packages outside the reversible PHP package plan. APT selected php-bcmath {SURY_META}."
+                )
+            );
+        } else {
+            let proposal = result.unwrap();
+            assert_eq!(proposal["status"], "needs_confirmation");
+            assert_eq!(proposal["version"], "8.6");
+            assert_eq!(proposal["packages"], json!(libraries.map(|name| json!({
+                "name": name, "architecture": "amd64", "current_version": "10.46", "new_version": "10.49"
+            }))));
+            assert_eq!(proposal["digest"].as_str().unwrap().len(), 64);
+        }
+        assert!(runner.calls().iter().all(|command| {
+            !command.args.iter().any(|arg| arg == "install")
+                || command.args.iter().any(|arg| arg == "--simulate")
+        }));
+        let active = platform.managed_source(&ops.fs).unwrap().unwrap();
+        assert_eq!(active.pin_format, PinFormat::Current);
+        assert!(active.approved.is_empty());
+        assert!(ops.fs.journals().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

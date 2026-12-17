@@ -67,14 +67,26 @@ impl Repository {
     }
 
     pub(super) fn preferences(self, approved: &BTreeSet<String>) -> String {
-        self.render_preferences(approved, -1)
+        self.render_preferences(approved, -1, true)
     }
 
-    fn render_preferences(self, approved: &BTreeSet<String>, default: i32) -> String {
+    fn render_preferences(
+        self,
+        approved: &BTreeSet<String>,
+        default: i32,
+        block_metapackages: bool,
+    ) -> String {
         let origin = self.origin();
         let mut contents = format!(
             "Package: php[0-9]* php-common php-*-common\nPin: release o={origin}\nPin-Priority: 501\n\n"
         );
+        if block_metapackages {
+            // APT uses the first matching package-specific pin. Keep shared
+            // PHP helpers eligible and block default-PHP switches in discovery.
+            contents.push_str(&format!(
+                "Package: php:any /^php-/:any\nPin: release o={origin}\nPin-Priority: -1\n\n"
+            ));
+        }
         if !approved.is_empty() {
             let names = approved
                 .iter()
@@ -106,11 +118,65 @@ impl Repository {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PinFormat {
+    Legacy,
+    BeforeMetapackagePin,
+    Current,
+}
+
 #[derive(Debug)]
 pub(super) struct ManagedRepository {
     pub(super) repository: Repository,
-    pub(super) legacy: bool,
+    pub(super) pin_format: PinFormat,
     pub(super) approved: BTreeSet<String>,
+}
+
+impl ManagedRepository {
+    pub(super) async fn migrate_metapackage_pin(
+        &mut self,
+        os: &Distribution,
+        host: &PhpHost<'_>,
+        guard: &ConfigGuard,
+        health: &crate::config_txn::RecoveryHealth,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        if self.pin_format != PinFormat::BeforeMetapackagePin {
+            return Ok(());
+        }
+        repository_transaction(host.fs, os, self.repository, &self.approved)?
+            .apply_locked(guard, host.runner, deadline, health)
+            .await
+            .map_err(config_error)?;
+        self.pin_format = PinFormat::Current;
+        Ok(())
+    }
+}
+
+fn repository_transaction(
+    fs: &FsRoot,
+    os: &Distribution,
+    repository: Repository,
+    approved: &BTreeSet<String>,
+) -> Result<ConfigTxn, ResponseError> {
+    let mut txn = ConfigTxn::new(fs.clone());
+    txn.stage(
+        PREFERENCES_PATH,
+        repository.preferences(approved).as_bytes(),
+        0o644,
+        agent_owner(),
+    )
+    .map_err(fs_error)?;
+    txn.stage(
+        SOURCE_PATH,
+        repository.source(os).as_bytes(),
+        0o644,
+        agent_owner(),
+    )
+    .map_err(fs_error)?;
+    // Validate Signed-By across all sources and load the new preferences.
+    txn.test(apt_command(APT_CACHE, ["policy"], Duration::from_secs(15)));
+    Ok(txn)
 }
 
 impl Distribution {
@@ -131,12 +197,6 @@ impl Distribution {
                 {
                     continue;
                 }
-                let legacy = (repository == Repository::Sury && preferences == LEGACY_PREFERENCES)
-                    || preferences
-                        == repository
-                            .preferences(&BTreeSet::new())
-                            .replace("Package: *:any\n", "Package: *\n")
-                            .as_bytes();
                 let approved = std::str::from_utf8(&preferences)
                     .ok()
                     .and_then(|text| text.split_once(PIN_COMMENT))
@@ -149,19 +209,34 @@ impl Distribution {
                             .collect::<BTreeSet<_>>()
                     })
                     .unwrap_or_default();
-                if legacy
-                    || (approved.len() <= MAX_APPROVED_PACKAGES
-                        && approved
-                            .iter()
-                            .all(|name| name.len() <= 200 && packages::valid_package_name(name))
-                        && preferences == repository.preferences(&approved).as_bytes())
+                if approved.len() > MAX_APPROVED_PACKAGES
+                    || !approved
+                        .iter()
+                        .all(|name| name.len() <= 200 && packages::valid_package_name(name))
                 {
-                    return Ok(Some(ManagedRepository {
-                        repository,
-                        legacy,
-                        approved,
-                    }));
+                    continue;
                 }
+                let previous = repository.render_preferences(&approved, -1, false);
+                let pin_format = if preferences == repository.preferences(&approved).as_bytes() {
+                    PinFormat::Current
+                } else if preferences == previous.as_bytes() {
+                    PinFormat::BeforeMetapackagePin
+                } else if (repository == Repository::Sury && preferences == LEGACY_PREFERENCES)
+                    || (approved.is_empty()
+                        && preferences
+                            == previous
+                                .replace("Package: *:any\n", "Package: *\n")
+                                .as_bytes())
+                {
+                    PinFormat::Legacy
+                } else {
+                    continue;
+                };
+                return Ok(Some(ManagedRepository {
+                    repository,
+                    pin_format,
+                    approved,
+                }));
             }
         }
         Err(conflict(
@@ -276,36 +351,27 @@ pub(super) async fn enable_source(
 ) -> Result<(), ResponseError> {
     let os = distribution(&ops.fs)
         .ok_or_else(|| conflict("The PHP repository is unavailable for this distribution."))?;
-    let active = os.managed_source(&ops.fs)?;
-    let repository =
-        if os.origin == "Ubuntu" && ppa_has_php(&PhpHost::from(ops), &os, deadline).await? {
-            Repository::Ppa
-        } else {
-            Repository::Sury
-        };
+    let mut active = os.managed_source(&ops.fs)?;
+    let host = PhpHost::from(ops);
+    if let Some(active) = &mut active {
+        active
+            .migrate_metapackage_pin(&os, &host, guard, &ops.recovery, deadline)
+            .await?;
+    }
+    let repository = if os.origin == "Ubuntu" && ppa_has_php(&host, &os, deadline).await? {
+        Repository::Ppa
+    } else {
+        Repository::Sury
+    };
     let current = active.filter(|active| active.repository == repository);
-    if current.as_ref().is_some_and(|active| !active.legacy) {
+    if current
+        .as_ref()
+        .is_some_and(|active| active.pin_format == PinFormat::Current)
+    {
         return Ok(());
     }
-    let preferences =
-        repository.preferences(&current.map(|active| active.approved).unwrap_or_default());
-    let mut txn = ConfigTxn::new(ops.fs.clone());
-    txn.stage(
-        PREFERENCES_PATH,
-        preferences.as_bytes(),
-        0o644,
-        agent_owner(),
-    )
-    .map_err(fs_error)?;
-    txn.stage(
-        SOURCE_PATH,
-        repository.source(&os).as_bytes(),
-        0o644,
-        agent_owner(),
-    )
-    .map_err(fs_error)?;
-    // Validate Signed-By across all sources before refreshing the managed index.
-    txn.test(apt_command(APT_CACHE, ["policy"], Duration::from_secs(15)));
+    let approved = current.map(|active| active.approved).unwrap_or_default();
+    let mut txn = repository_transaction(&ops.fs, &os, repository, &approved)?;
     txn.test(apt_command(
         APT_GET,
         [
@@ -333,7 +399,7 @@ pub(crate) async fn migrate_repository(ops: &Operations) {
         let Some(active) = os.managed_source(&ops.fs)? else {
             return Ok(());
         };
-        if os.origin != "Ubuntu" && !active.legacy {
+        if os.origin != "Ubuntu" && active.pin_format == PinFormat::Current {
             return Ok(());
         }
         let deadline = Instant::now() + PACKAGE_TIMEOUT;
@@ -375,7 +441,9 @@ impl SimulationPreferences {
         let default = if relaxed { 501 } else { -1 };
         fs::write(
             path,
-            active.repository.render_preferences(approved, default),
+            active
+                .repository
+                .render_preferences(approved, default, true),
         )
         .map_err(fs_error)?;
         Ok(format!(

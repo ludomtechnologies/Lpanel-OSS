@@ -47,7 +47,7 @@ mod repository;
 pub(crate) use packages::{DistributionDependency, DistributionInstall};
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
 pub(crate) use repository::migrate_repository;
-use repository::{ManagedRepository, Repository, enable_source};
+use repository::{ManagedRepository, PinFormat, Repository, enable_source};
 
 pub(crate) struct PhpHost<'a> {
     pub fs: &'a FsRoot,
@@ -201,7 +201,7 @@ pub(crate) async fn list(
         "third_party_enabled": active.is_some(),
         "third_party_name": active.as_ref().map(|source| source.repository.name())
             .or_else(|| platform.as_ref().filter(|os| os.origin == "Debian").map(|_| Repository::Sury.name())),
-        "third_party_needs_update": active.as_ref().is_some_and(|source| source.legacy),
+        "third_party_needs_update": active.as_ref().is_some_and(|source| source.pin_format != PinFormat::Current),
         "versions": versions.into_iter().map(|(version, offer)| json!({
             "version": version,
             "installed": installed.contains(&version),
@@ -704,11 +704,16 @@ async fn install(
     let platform = distribution(ops.fs).ok_or_else(|| {
         conflict("PHP-FPM package management is unavailable for this distribution.")
     })?;
-    let active = platform.managed_source(ops.fs)?;
-    if active.as_ref().is_some_and(|source| source.legacy) {
-        return Err(conflict(
-            "Update the managed PHP repository before installing PHP.",
-        ));
+    let mut active = platform.managed_source(ops.fs)?;
+    if let Some(active) = &mut active {
+        if active.pin_format == PinFormat::Legacy {
+            return Err(conflict(
+                "Update the managed PHP repository before installing PHP.",
+            ));
+        }
+        active
+            .migrate_metapackage_pin(&platform, ops, guard, health, deadline)
+            .await?;
     }
     apt_output(
         ops,
