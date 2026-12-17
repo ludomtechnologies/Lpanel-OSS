@@ -60,6 +60,7 @@ LIMITS = {
     "max_sites": 4,
     "max_databases": 2,
 }
+UNRESTRICTED_PHP: dict[str, list[str]] = {"php_allowed_versions": []}
 PLAN = {
     "name": "Starter",
     "price_cents": 250,
@@ -154,7 +155,7 @@ def test_invitations_owner_scope_and_account_assignment(app: FastAPI) -> None:
         browser(app, 1, host="admin") as admin,
         browser(app) as visitor,
     ):
-        assert reseller.get(PRIVILEGES).json() == LIMITS
+        assert reseller.get(PRIVILEGES).json() == LIMITS | UNRESTRICTED_PHP
         assert reseller.get("/api/auth/me").json()["role"] == "reseller"
         result = reseller.post(
             CLIENTS, json={"name": "Owned", "email": "OWNED@example.test"}
@@ -466,7 +467,9 @@ def test_reseller_activation_admin_privileges_and_revocation(app: FastAPI) -> No
         )
         updated = admin.put(f"{ADMIN}/{reseller['id']}", json=changes)
         assert updated.status_code == 200
-        assert invited.get(PRIVILEGES).json() == changes["privileges"]
+        assert (
+            invited.get(PRIVILEGES).json() == changes["privileges"] | UNRESTRICTED_PHP
+        )
         assert (
             invited.post(
                 CLIENTS,
@@ -613,7 +616,7 @@ def test_reinvite_uses_only_the_latest_privileges(app: FastAPI) -> None:
             row for row in admin.get(ADMIN).json()["items"] if row["email"] == email
         )
         assert created["name"] == "Corrected"
-        assert created["privileges"] == updated
+        assert created["privileges"] == updated | UNRESTRICTED_PHP
 
 
 def test_concurrent_reinvites_leave_one_redeemable_token(app: FastAPI) -> None:
@@ -887,7 +890,7 @@ def test_stale_reseller_edit_cannot_restore_access(
         latest = next(row for row in admin.get(ADMIN).json()["items"] if row["id"] == 2)
         assert latest["status"] == "disabled"
         assert latest["name"] == current["name"]
-        assert latest["privileges"] == expected_privileges
+        assert latest["privileges"] == expected_privileges | UNRESTRICTED_PHP
         assert latest["revision"] == current["revision"] + 1
         assert reseller.get(PRIVILEGES).status_code == 401
 

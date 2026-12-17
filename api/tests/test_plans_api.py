@@ -209,6 +209,8 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "allow_python": True,
             "allow_redis": True,
             "ssh_enabled": False,
+            "php_allowed_versions": [],
+            "php_default_version": None,
             "revision": 0,
         }
         path = f"{ADMIN_PLANS}/{plan['id']}"
