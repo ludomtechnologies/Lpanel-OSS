@@ -82,12 +82,14 @@ async def site_php_versions(
                     plan, versions, catalog.default_version
                 ),
             )
-        plans = php_policy.account_plans(db, user.id)
+        plans = php_policy.plans_for_owner(db, user.id)
+        if not plans:
+            return php_versions.SitePhpVersions(versions=[], default_version=None)
         eligible = catalog.versions
-        for _, plan in plans:
+        for plan in plans:
             eligible = php_policy.for_plan(db, plan, eligible)
         default = (
-            php_policy.default_for(plans[0][1], eligible, catalog.default_version)
+            php_policy.default_for(plans[0], eligible, catalog.default_version)
             if len(plans) == 1
             else catalog.default_version
             if catalog.default_version in eligible

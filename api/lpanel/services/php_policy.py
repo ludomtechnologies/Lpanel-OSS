@@ -106,14 +106,14 @@ def validate_policy(
             raise PhpPolicyError("PHP versions exceed the reseller's allocation.")
 
 
-def account_plans(db: Session, owner_id: int) -> Sequence[tuple[Account, Plan]]:
-    rows = db.execute(
-        select(Account, Plan)
-        .join(Plan, Plan.id == Account.plan_id)
+def plans_for_owner(db: Session, owner_id: int) -> Sequence[Plan]:
+    return db.scalars(
+        select(Plan)
+        .join(Account, Account.plan_id == Plan.id)
         .where(Account.owner_user_id == owner_id, Account.deletion_pending.is_(False))
-        .order_by(Account.id)
-    )
-    return [(account, plan) for account, plan in rows]
+        .distinct()
+        .order_by(Plan.id)
+    ).all()
 
 
 class CliChoice(BaseModel):
