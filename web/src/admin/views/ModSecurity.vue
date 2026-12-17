@@ -2,10 +2,10 @@
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.waf, 'Could not load ModSecurity status.')
+const { data, pending, error, refresh } = useSettingsResource(api.waf, 'Could not load ModSecurity status.')
 const { busy, run } = useAction()
 
 const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Installing ModSecurity', '/settings/modsecurity', settled)

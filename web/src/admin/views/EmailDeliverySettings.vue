@@ -4,11 +4,11 @@ import { ref, watch } from 'vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.mailRelay, 'Could not load email delivery settings.')
+const { data, pending, error, refresh } = useSettingsResource(api.mailRelay, 'Could not load email delivery settings.')
 const { busy, run } = useAction()
 const host = ref('')
 const port = ref(587)

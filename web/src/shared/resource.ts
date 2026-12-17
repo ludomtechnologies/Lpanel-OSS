@@ -6,7 +6,7 @@ import { useToasts } from './toasts'
 export function useResource<T>(
   load: (signal: AbortSignal) => Promise<T>,
   fallback: string,
-  { keepDataOnError = false } = {},
+  { keepDataOnError = false, timeoutMs }: { keepDataOnError?: boolean; timeoutMs?: number } = {},
 ) {
   const data = shallowRef<T | null>(null)
   const pending = ref(true)
@@ -17,24 +17,38 @@ export function useResource<T>(
     request?.abort()
     const current = new globalThis.AbortController()
     request = current
+    const timer = timeoutMs === undefined ? undefined : globalThis.setTimeout(
+      () => current.abort(new ApiError(408, 'The request timed out.')),
+      timeoutMs,
+    )
+    const cancelled = new Promise<never>((_, reject) => {
+      current.signal.addEventListener('abort', () => reject(current.signal.reason), { once: true })
+    })
     pending.value = true
     error.value = ''
     try {
-      const result = await load(current.signal)
-      if (!current.signal.aborted) data.value = result
+      const result = await Promise.race([cancelled, Promise.resolve().then(() => load(current.signal))])
+      if (request === current) data.value = result
     } catch (failure) {
-      if (current.signal.aborted) return
+      if (request !== current) return
       if (!keepDataOnError) data.value = null
       error.value = failure instanceof ApiError && [404, 501].includes(failure.status)
         ? 'This feature is unavailable on this server.'
         : apiErrorMessage(failure, fallback)
     } finally {
-      if (!current.signal.aborted) pending.value = false
+      globalThis.clearTimeout(timer)
+      if (request === current) {
+        request = undefined
+        pending.value = false
+      }
     }
   }
 
   onMounted(refresh)
-  onScopeDispose(() => request?.abort())
+  onScopeDispose(() => {
+    request?.abort()
+    request = undefined
+  })
   return { data, pending, error, refresh }
 }
 

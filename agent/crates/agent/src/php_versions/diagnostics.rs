@@ -1,36 +1,38 @@
 use super::packages::{valid_arch, valid_package_name};
 use super::{Output, ResponseError, package_failed, valid_package_version};
 
-const LOG_LIMIT: usize = 2048;
+const LOG_LIMIT: usize = 512;
+const LOG_SEPARATOR: &str = " | ";
 pub(super) const SIMULATE_STEP: &str = "Check the APT package plan";
 
 pub(super) fn simulation_error(output: &Output, php_version: Option<&str>) -> ResponseError {
+    let Some(php_version) = php_version else {
+        return package_failed(SIMULATE_STEP);
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut needs = Vec::new();
     let tail = diagnostic_tail(&stdout, &stderr);
-    tracing::warn!(status = %output.status, apt_diagnostics = %tail, "APT simulation failed");
+    tracing::warn!(php_version, status = %output.status, apt_diagnostics = %tail, "APT simulation failed");
 
-    if let Some(php_version) = php_version {
-        for line in stdout.lines().chain(stderr.lines()) {
-            if let Some((dependency, _)) = unmet_dependency(line)
-                && !needs.contains(&dependency)
-            {
-                needs.push(dependency);
-                if needs.len() == 3 {
-                    break;
-                }
+    for line in stdout.lines().chain(stderr.lines()) {
+        if let Some((dependency, _)) = unmet_dependency(line)
+            && !needs.contains(&dependency)
+        {
+            needs.push(dependency);
+            if needs.len() == 3 {
+                break;
             }
         }
-        if !needs.is_empty() {
-            return ResponseError::new(
-                lpanel_proto::ErrorCode::CommandFailed,
-                format!(
-                    "PHP {php_version} needs {}, which APT could not install from the allowed sources.",
-                    needs.join(", ")
-                ),
-            );
-        }
+    }
+    if !needs.is_empty() {
+        return ResponseError::new(
+            lpanel_proto::ErrorCode::CommandFailed,
+            format!(
+                "PHP {php_version} needs {}, which APT could not install from the allowed sources.",
+                needs.join(", ")
+            ),
+        );
     }
     package_failed(SIMULATE_STEP)
 }
@@ -103,14 +105,17 @@ fn diagnostic_tail(stdout: &str, stderr: &str) -> String {
                 }
             }
         };
-        size += safe.len() + 1;
+        size += safe.len();
+        if !lines.is_empty() {
+            size += LOG_SEPARATOR.len();
+        }
         if size > LOG_LIMIT {
             break;
         }
         lines.push(safe);
     }
     lines.reverse();
-    lines.join("\n")
+    lines.join(LOG_SEPARATOR)
 }
 
 #[cfg(test)]
@@ -146,6 +151,7 @@ mod tests {
         let tail = diagnostic_tail(&stdout, stderr);
         assert!(tail.len() <= LOG_LIMIT);
         assert!(tail.len() > LOG_LIMIT - 100);
+        assert!(!tail.contains('\n'));
         assert!(tail.ends_with("Depends: libbar >= 1.2 but it is not going to be installed"));
         assert!(!tail.contains("secret") && !tail.contains('\x1b'));
     }

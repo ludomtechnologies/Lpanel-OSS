@@ -4,10 +4,10 @@ import { computed } from 'vue'
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
-import { formatDate, useAction, useResource } from '../resource'
+import { formatDate, useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.phpMyAdmin, 'Could not load phpMyAdmin status.')
+const { data, pending, error, refresh } = useSettingsResource(api.phpMyAdmin, 'Could not load phpMyAdmin status.')
 const { busy, run } = useAction()
 const controlsDisabled = computed(() => busy.value || pending.value || tracking.value)
 

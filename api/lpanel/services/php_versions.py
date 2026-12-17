@@ -34,7 +34,6 @@ class PhpVersionOffer(BaseModel):
     installed: bool
     distribution: bool
     third_party: bool
-    unavailable_reason: str | None = None
 
 
 class PhpVersionCatalog(BaseModel):

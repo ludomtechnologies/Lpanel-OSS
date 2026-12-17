@@ -173,40 +173,19 @@ pub(crate) async fn list(
         Some(os) => os.managed_source(&ops.fs)?,
         None => None,
     };
-    let current = active.as_ref().filter(|source| !source.legacy);
-    let mut unavailable = BTreeMap::new();
     let mut offers = match &platform {
         Some(os) => {
             let host = PhpHost::from(ops);
             let policy = source_policy(&host, deadline).await?;
             let official = official_indexes(&policy, os);
-            let offers = catalog(
+            catalog(
                 &host,
                 os,
                 &official,
                 active.as_ref().map(|source| source.repository),
                 deadline,
             )
-            .await?;
-            if offers.keys().any(|version| !installed.contains(version)) {
-                let before = PackageState::read(&host, deadline).await?;
-                let sources = InstallSources {
-                    platform: os,
-                    official: &official,
-                    active: current,
-                };
-                for (version, offer) in &offers {
-                    if (active.as_ref().is_none_or(|source| !source.legacy)
-                        || offer.distribution.is_some())
-                        && !installed.contains(version)
-                        && let Err(error) =
-                            sources.plan(&host, &before, version, offer, deadline).await
-                    {
-                        unavailable.insert(version.clone(), error.message);
-                    }
-                }
-            }
-            offers
+            .await?
         }
         None => BTreeMap::new(),
     };
@@ -227,7 +206,6 @@ pub(crate) async fn list(
             "installed": installed.contains(&version),
             "distribution": offer.distribution.is_some(),
             "third_party": offer.third_party.is_some(),
-            "unavailable_reason": unavailable.get(&version),
         })).collect::<Vec<_>>(),
     }))
 }

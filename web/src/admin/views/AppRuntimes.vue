@@ -6,14 +6,14 @@ import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import StatusPill from '../../shared/components/StatusPill.vue'
 import { useConfirmation } from '../../shared/confirmation'
-import { useAction, useResource } from '../../shared/resource'
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.runtimeStatus, 'Could not load app runtimes.')
+const { data, pending, error, refresh } = useSettingsResource(api.runtimeStatus, 'Could not load app runtimes.')
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'App runtime change', '/settings/app-runtimes', () => { void refresh() })

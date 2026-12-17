@@ -5,12 +5,12 @@ import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
-import { useAction, useResource } from '../../shared/resource'
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import { useAdminApi, type AdminSchema } from '../api'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(
+const { data, pending, error, refresh } = useSettingsResource(
   api.phpVersions,
   'Could not load PHP versions. Retry or check the LUDOM PANEL agent log for details.',
 )
@@ -114,14 +114,13 @@ function remove(version: string) {
             <tr v-for="entry in data.versions" :key="entry.version" role="row">
               <th scope="row" role="rowheader">{{ entry.version }}</th>
               <td role="cell" data-label="Status">
-                {{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : entry.unavailable_reason ? 'Unavailable' : 'Available' }}
-                <p v-if="entry.unavailable_reason">{{ entry.unavailable_reason }}</p>
+                {{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : 'Available' }}
               </td>
               <td role="cell" data-label="Distribution">{{ entry.distribution ? 'Offered' : '—' }}</td>
               <td role="cell" data-label="Third-party repository">{{ entry.third_party ? 'Offered' : '—' }}</td>
               <td role="cell" data-label="Actions">
                 <div class="actions">
-                  <button v-if="!entry.installed && !entry.unavailable_reason && !data.third_party_needs_update" type="button" :disabled="disabled" :aria-label="`Install PHP ${entry.version}`" @click="apply({ action: 'install', version: entry.version })">
+                  <button v-if="!entry.installed && !data.third_party_needs_update" type="button" :disabled="disabled" :aria-label="`Install PHP ${entry.version}`" @click="apply({ action: 'install', version: entry.version })">
                     Install
                   </button>
                   <template v-else-if="entry.installed && entry.version !== data.default_version">

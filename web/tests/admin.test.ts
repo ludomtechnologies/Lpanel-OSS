@@ -1079,16 +1079,12 @@ const phpCatalog: AdminSchema['PhpVersionsView'] = {
 const phpListFailure = 'Read APT source policy failed because command output exceeded 4 MiB.'
 const phpDependencyFailure = 'PHP 8.3 needs libpcre2-8-0 >= 10.47, which APT could not install from the allowed sources.'
 
-test('PHP versions shows the blocking dependency and omits the install action', async () => {
-  const catalog = { ...phpCatalog, versions: phpCatalog.versions.map(entry =>
-    entry.version === '8.3' ? { ...entry, unavailable_reason: phpDependencyFailure } : entry,
-  ) }
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(catalog))
+test('PHP versions offers the install action for an indexed package', async () => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(phpCatalog))
   const root = await mountAdminTerminal(PhpVersions, '/settings/php')
 
-  await vi.waitFor(() => expect(root.content).toContain(phpDependencyFailure))
-  expect(root.content).toContain('Unavailable')
-  expect(root.findAll('button').some(({ props }) => props['aria-label'] === 'Install PHP 8.3')).toBe(false)
+  await vi.waitFor(() => expect(root.content).toContain('Available'))
+  expect(root.findAll('button').some(({ props }) => props['aria-label'] === 'Install PHP 8.3')).toBe(true)
 })
 
 test('PHP versions reports an empty PPA while keeping the installed version visible', async () => {
@@ -1118,6 +1114,35 @@ test.each([
   await vi.waitFor(() => expect(root.content).toContain('Ubuntu (resolute)'))
   expect(root.content).not.toContain(message)
   expect(fetchMock.mock.calls.map(([input]) => new URL((input as Request).url).pathname)).toEqual([path, path])
+})
+
+test('PHP versions replaces a stalled catalog with Retry and ignores a late response', async () => {
+  vi.useFakeTimers()
+  let resolveFirst: (response: Response) => void = () => {}
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    .mockResolvedValueOnce(Response.json(phpCatalog))
+  const root = await mountAdminTerminal(PhpVersions, '/settings/php')
+
+  await vi.advanceTimersByTimeAsync(34_999)
+  expect(root.content).toContain('Loading…')
+  const first = fetchMock.mock.calls[0][0] as Request
+  expect(first.signal.aborted).toBe(false)
+
+  await vi.advanceTimersByTimeAsync(1)
+  expect(first.signal.aborted).toBe(true)
+  expect(root.content).not.toContain('Loading…')
+  expect(root.content).toContain('The request timed out.')
+
+  root.button('Retry').click()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(root.content).toContain('Ubuntu (resolute)')
+  expect(root.content).not.toContain('The request timed out.')
+
+  resolveFirst(Response.json({ ...phpCatalog, os: 'Late catalog' }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(root.content).toContain('Ubuntu (resolute)')
+  expect(root.content).not.toContain('Late catalog')
 })
 
 test.each([

@@ -6863,8 +6863,6 @@ export interface components {
             installed: boolean;
             /** Third Party */
             third_party: boolean;
-            /** Unavailable Reason */
-            unavailable_reason?: string | null;
             /** Version */
             version: string;
         };

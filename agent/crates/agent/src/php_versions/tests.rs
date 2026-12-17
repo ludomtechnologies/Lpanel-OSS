@@ -93,33 +93,8 @@ fn expected_preferences(origin: &str) -> String {
     )
 }
 
-fn ppa_simulation() -> String {
-    let mut plan =
-        String::from("Inst php-common [2:99ubuntu1] (2:103 LP-PPA-ondrej-php:resolute [all])\n");
-    for suffix in BASE_PACKAGES {
-        writeln!(
-            plan,
-            "Inst php8.4-{suffix} (8.4.1-1 LP-PPA-ondrej-php:resolute [amd64])"
-        )
-        .unwrap();
-    }
-    plan
-}
-
-fn ppa_revisions() -> String {
-    let mut revisions = format!("php-common | 2:103 | {ONDREJ_PPA} resolute/main amd64 Packages\n");
-    for suffix in BASE_PACKAGES {
-        writeln!(
-            revisions,
-            "php8.4-{suffix} | 8.4.1-1 | {ONDREJ_PPA} resolute/main amd64 Packages"
-        )
-        .unwrap();
-    }
-    revisions
-}
-
 #[tokio::test]
-async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_repositories() {
+async fn catalog_reports_sources_without_simulating_installs() {
     let policy = policy_with_pins(2234);
     assert!(policy.len() > MAX_CAPTURE_BYTES);
     let runner = Arc::new(FakeRunner::new([
@@ -129,11 +104,6 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         output(0, &policy),
         output(0, NAMES),
         output(0, OFFERS),
-        output(0, "php-common\tall\t2:99ubuntu1\tii \n"),
-        output(0, "php-common\n"),
-        output(0, &ppa_simulation()),
-        output(1, ""), // dpkg --compare-versions: not a downgrade
-        output(0, &ppa_revisions()),
     ]));
     let (dir, ops) = setup(runner.clone());
     fpm(dir.path(), "8.5");
@@ -144,7 +114,7 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         json!({
             "os": "Ubuntu (resolute)", "default_version": "8.5", "third_party_enabled": false,
             "third_party_name": null, "third_party_needs_update": false,
-            "versions": [{"version": "8.5", "installed": true, "distribution": true, "third_party": false, "unavailable_reason": null}],
+            "versions": [{"version": "8.5", "installed": true, "distribution": true, "third_party": false}],
         })
     );
     let platform = distribution(&ops.fs).unwrap();
@@ -155,13 +125,20 @@ async fn catalog_reports_sources_and_ignores_removed_packages_and_foreign_reposi
         &Repository::Ppa.preferences(&BTreeSet::new()),
     );
     let after = list(&ops, &Map::new(), deadline()).await.unwrap();
-    assert!(runner.calls()[3].test_stdout_limit() >= policy.len());
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 6);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.args.iter().any(|arg| arg == APT_CACHE))
+    );
+    assert!(calls[3].test_stdout_limit() >= policy.len());
     assert_eq!(after["third_party_enabled"], true);
     assert_eq!(
         after["versions"],
         json!([
-            {"version": "8.4", "installed": false, "distribution": false, "third_party": true, "unavailable_reason": null},
-            {"version": "8.5", "installed": true, "distribution": true, "third_party": true, "unavailable_reason": null}
+            {"version": "8.4", "installed": false, "distribution": false, "third_party": true},
+            {"version": "8.5", "installed": true, "distribution": true, "third_party": true}
         ])
     );
 }
@@ -210,7 +187,7 @@ async fn empty_resolute_ppa_does_not_offer_stale_ubuntu_sury_packages() {
     assert_eq!(
         catalog["versions"],
         json!([
-            {"version": "8.5", "installed": true, "distribution": false, "third_party": false, "unavailable_reason": null}
+            {"version": "8.5", "installed": true, "distribution": false, "third_party": false}
         ])
     );
 }
@@ -449,7 +426,7 @@ async fn enabling_php_source_falls_back_when_ppa_has_no_php_for_native_architect
 }
 
 #[tokio::test]
-async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
+async fn debian_keeps_sury_and_reports_a_blocked_library_in_the_install() {
     const DEBIAN_OFFER: &str = "php8.4-fpm | 8.4.28-5+debsuryorg | https://packages.sury.org/php trixie/main amd64 Packages\n";
     const DEBIAN_POLICY: &str = "Package files:\n -1 https://packages.sury.org/php trixie/main amd64 Packages\n     release o=deb.sury.org,a=trixie,n=trixie,c=main,b=amd64\n";
     const FAILURE: &str =
@@ -459,10 +436,6 @@ async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
         output(0, DEBIAN_POLICY),
         output(0, NAMES),
         output(0, DEBIAN_OFFER),
-        output(0, "libpcre2-8-0\tamd64\t10.46-1\tii \n"),
-        output(0, ""),
-        output(100, FAILURE),
-        output(100, FAILURE),
         output(0, &unit_properties("inactive", "")),
         output(0, ""),
         output(0, DEBIAN_POLICY),
@@ -495,7 +468,7 @@ async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
     assert_eq!(
         catalog["versions"],
         json!([
-            {"version": "8.4", "installed": false, "distribution": false, "third_party": true, "unavailable_reason": REASON}
+            {"version": "8.4", "installed": false, "distribution": false, "third_party": true}
         ])
     );
     let error = manage(&ops, Action::Install, &params("8.4"), deadline())
@@ -507,11 +480,15 @@ async fn debian_keeps_sury_and_reports_a_blocked_library_before_installing() {
         read_file(&ops.fs, SOURCE_PATH, 8192).unwrap().unwrap(),
         source.as_bytes()
     );
+    let calls = runner.calls();
+    let installs: Vec<_> = calls
+        .iter()
+        .filter(|call| call.args.iter().any(|arg| arg == "install"))
+        .collect();
+    assert_eq!(installs.len(), 2);
     assert!(
-        runner
-            .calls()
+        installs
             .iter()
-            .filter(|call| call.args.iter().any(|arg| arg == "install"))
             .all(|call| call.args.iter().any(|arg| arg == "--simulate"))
     );
 }
@@ -1760,7 +1737,7 @@ async fn proposes_exact_library_changes_reasks_and_applies_only_a_matching_diges
     let (_root, ops, runner) = sury_install_fixture(PackageScenario::default());
     let catalog = list(&ops, &Map::new(), deadline()).await.unwrap();
     assert_eq!(catalog["third_party_name"], "packages.sury.org");
-    assert_eq!(catalog["versions"][1]["unavailable_reason"], Value::Null);
+    assert_eq!(catalog["versions"][1]["third_party"], true);
     let mut request = params("8.5");
     let proposal = manage(&ops, Action::Install, &request, deadline())
         .await

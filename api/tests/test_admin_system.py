@@ -1386,14 +1386,12 @@ def test_php_manager_uses_audited_jobs_and_reports_available_versions(
                 "installed": True,
                 "distribution": True,
                 "third_party": True,
-                "unavailable_reason": None,
             },
             {
                 "version": "8.4",
                 "installed": False,
                 "distribution": False,
                 "third_party": True,
-                "unavailable_reason": dependency_failure,
             },
         ],
     }
@@ -1417,7 +1415,13 @@ def test_php_manager_uses_audited_jobs_and_reports_available_versions(
             assert failed.status_code == 502
             assert failed.json() == {"code": "command_failed", "detail": reason}
             fake_agent.queue_result(catalog)
-            assert (await api.get(path)).json() == {**catalog, "pending_job_id": None}
+            listed = await api.get(path)
+            assert listed.status_code == 200
+            assert listed.json() == {**catalog, "pending_job_id": None}
+            assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+                ("php.list", {}),
+                ("php.list", {}),
+            ]
             invalid = await api.post(
                 path, json={"change": {"action": "install", "version": "../8.4"}}
             )

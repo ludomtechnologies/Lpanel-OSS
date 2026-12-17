@@ -5,11 +5,11 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { appLabels } from '../../shared/quick-apps'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.appSettings, 'Could not load app settings.')
+const { data, pending, error, refresh } = useSettingsResource(api.appSettings, 'Could not load app settings.')
 const { busy, run } = useAction()
 const drafts = ref<AdminSchema['AppSettings'][] | null>(null)
 type SetDraft = { slug: string; plugins: string; theme: string }

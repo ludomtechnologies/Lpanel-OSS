@@ -2,10 +2,10 @@
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import { useAdminApi } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.sshComponent, 'Could not load jailed SSH status.')
+const { data, pending, error, refresh } = useSettingsResource(api.sshComponent, 'Could not load jailed SSH status.')
 const { busy, run } = useAction()
 
 const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Installing jailed SSH', '/settings/ssh', settled)

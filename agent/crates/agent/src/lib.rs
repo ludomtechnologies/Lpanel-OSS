@@ -345,7 +345,9 @@ fn log_operation_failure(operation: &str, error: &ResponseError) {
 }
 
 fn operation_failed(operation: &str, id: String, error: ResponseError) -> Response {
-    log_operation_failure(operation, &error);
+    if operation != "php.list" {
+        log_operation_failure(operation, &error);
+    }
     Response::failure(Some(id), error)
 }
 

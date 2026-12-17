@@ -6,7 +6,7 @@ import { panelBrandingKey } from '../../shared/branding'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
 import LandingContentFields from './LandingContentFields.vue'
 import { landingDraft, type LandingDraft } from './landing-settings'
 
@@ -15,7 +15,7 @@ const props = defineProps<{ section: 'general' | 'landing' }>()
 const api = useAdminApi()
 const branding = inject(panelBrandingKey, null)
 const toast = useToasts()
-const { data: settings, pending, error, refresh } = useResource(api.settings, 'Could not load settings.')
+const { data: settings, pending, error, refresh } = useSettingsResource(api.settings, 'Could not load settings.')
 const save = useAction()
 const brandName = ref('')
 const logoUrl = ref('')
