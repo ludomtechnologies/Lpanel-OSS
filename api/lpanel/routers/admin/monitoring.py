@@ -40,9 +40,10 @@ def dashboard_samples(
     after: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
     network: Device | None = None,
     disk: Device | None = None,
+    breakdown: bool = False,
 ) -> metrics.DashboardSamples:
     samples = metrics.dashboard_samples(
-        db, server, window, int(time()), after, network, disk
+        db, server, window, int(time()), after, network, disk, breakdown=breakdown
     )
     if samples is None:
         raise HTTPException(404, "Monitoring server not found.")

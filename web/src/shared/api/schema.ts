@@ -160,6 +160,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/audit-log/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export Audit Log */
+        get: operations["export_audit_log_api_admin_audit_log_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/backups/database-restore-status": {
         parameters: {
             query?: never;
@@ -694,6 +711,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/guard/dashboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dashboard */
+        get: operations["dashboard_api_admin_guard_dashboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/guard/policy": {
         parameters: {
             query?: never;
@@ -806,6 +840,23 @@ export interface paths {
         };
         /** Admin Login Logs */
         get: operations["admin_login_logs_api_admin_login_logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/login-logs/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Login Summary */
+        get: operations["admin_login_summary_api_admin_login_logs_summary_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4023,6 +4074,16 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** ActiveScan */
+        ActiveScan: {
+            /** Account */
+            account: string | null;
+            /** Account Id */
+            account_id: string | null;
+            /** Findings */
+            findings: number | null;
+            job: components["schemas"]["GuardScanJob"];
+        };
         /** AdminInventory */
         AdminInventory: {
             /** Node Lts */
@@ -4471,15 +4532,27 @@ export interface components {
         AuditEntry: {
             /** Action */
             action: string;
+            /** Actor */
+            actor?: string | null;
             /**
              * Created At
              * Format: date-time
              */
             created_at: string;
+            /** Details */
+            details?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
             /** Id */
             id: number;
             /** Ip */
             ip: string | null;
+            /**
+             * Result
+             * @default recorded
+             * @enum {string}
+             */
+            result?: "recorded" | "requested" | "success" | "failed";
             /** Target */
             target: string;
             /** User Id */
@@ -5860,6 +5933,22 @@ export interface components {
             /** Id */
             id: string;
         };
+        /** GuardActivity */
+        GuardActivity: {
+            /** Account */
+            account: string | null;
+            /** Action */
+            action: string;
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Id */
+            id: string;
+            /** Path */
+            path: string | null;
+        };
         /** GuardAllowEntry */
         GuardAllowEntry: {
             /** Id */
@@ -5871,6 +5960,48 @@ export interface components {
             kind: "hash" | "path";
             /** Value */
             value: string;
+        };
+        /** GuardCount */
+        GuardCount: {
+            /** Count */
+            count: number;
+            /** Label */
+            label: string;
+        };
+        /** GuardDashboard */
+        GuardDashboard: {
+            /** Accounts */
+            accounts: components["schemas"]["GuardCount"][];
+            /** Active */
+            active: components["schemas"]["ActiveScan"][];
+            /** Activity */
+            activity: components["schemas"]["GuardActivity"][];
+            /** Days */
+            days: components["schemas"]["GuardDay"][];
+            /** Files 7D */
+            files_7d: number;
+            /** Files 24H */
+            files_24h: number;
+            last_scan: components["schemas"]["GuardScanJob"] | null;
+            /** Last Scan Account */
+            last_scan_account: string | null;
+            /** Quarantined */
+            quarantined: number;
+            /** Queued */
+            queued: number;
+            /** Restored */
+            restored: number;
+            /** Rules */
+            rules: components["schemas"]["GuardCount"][];
+            /** Threats */
+            threats: number;
+        };
+        /** GuardDay */
+        GuardDay: {
+            /** At */
+            at: number;
+            /** Count */
+            count: number;
         };
         /** GuardDetection */
         GuardDetection: {
@@ -6237,6 +6368,8 @@ export interface components {
             occurred_at: string;
             /** Principal */
             principal: string | null;
+            /** Recent Ip Failures */
+            recent_ip_failures?: number | null;
             /**
              * Source
              * @enum {string}
@@ -6248,6 +6381,8 @@ export interface components {
             throttle_scope: ("ip" | "pair") | null;
             /** Two Factor Used */
             two_factor_used: boolean | null;
+            /** User Agent */
+            user_agent?: string | null;
         };
         /** LoginPage */
         LoginPage: {
@@ -6271,6 +6406,17 @@ export interface components {
             /** Csrf Token */
             csrf_token: string;
             user: components["schemas"]["UserView"];
+        };
+        /** LoginSummary */
+        LoginSummary: {
+            /** Approximate */
+            approximate: boolean;
+            /** Failed */
+            failed: number;
+            /** Throttled */
+            throttled: number;
+            /** Unique Ips */
+            unique_ips: number;
         };
         /** MailboxEdit */
         MailboxEdit: {
@@ -9032,7 +9178,14 @@ export interface operations {
     audit_log_api_admin_audit_log_get: {
         parameters: {
             query?: {
+                action?: string | null;
+                actor?: string | null;
                 before_id?: string | null;
+                category?: string | null;
+                q?: string | null;
+                result?: ("recorded" | "requested" | "success" | "failed") | null;
+                since?: string | null;
+                until?: string | null;
             };
             header?: never;
             path?: never;
@@ -9047,6 +9200,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Page_AuditEntry_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_audit_log_api_admin_audit_log_export_get: {
+        parameters: {
+            query?: {
+                action?: string | null;
+                actor?: string | null;
+                category?: string | null;
+                q?: string | null;
+                result?: ("recorded" | "requested" | "success" | "failed") | null;
+                since?: string | null;
+                until?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": unknown;
                 };
             };
             /** @description Validation Error */
@@ -10122,6 +10312,7 @@ export interface operations {
         parameters: {
             query?: {
                 before?: string | null;
+                quarantined?: boolean;
             };
             header?: never;
             path: {
@@ -10178,6 +10369,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dashboard_api_admin_guard_dashboard_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GuardDashboard"];
                 };
             };
         };
@@ -10361,6 +10572,11 @@ export interface operations {
         parameters: {
             query?: {
                 before_id?: string | null;
+                ip?: string | null;
+                principal?: string | null;
+                result?: ("success" | "failed" | "locked") | null;
+                since?: string | null;
+                until?: string | null;
             };
             header?: never;
             path?: never;
@@ -10384,6 +10600,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_login_summary_api_admin_login_logs_summary_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginSummary"];
                 };
             };
         };
@@ -10788,9 +11024,10 @@ export interface operations {
         parameters: {
             query?: {
                 after?: number | null;
+                breakdown?: boolean;
                 disk?: string | null;
                 network?: string | null;
-                window?: "live" | "1h" | "24h" | "7d";
+                window?: "live" | "1h" | "24h" | "7d" | "30d";
             };
             header?: never;
             path: {
@@ -14239,6 +14476,7 @@ export interface operations {
         parameters: {
             query?: {
                 before?: string | null;
+                quarantined?: boolean;
             };
             header?: never;
             path: {

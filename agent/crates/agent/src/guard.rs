@@ -72,6 +72,8 @@ struct ScanResult {
     errors: u32,
     clamav: ClamStatus,
     first_unrecorded_path: Option<String>,
+    #[serde(skip)]
+    last_path: Option<String>,
 }
 
 struct Prune {
@@ -234,8 +236,15 @@ pub(crate) async fn dispatch(
             Store::account(fs, &user, account_id, &home)
         }
         .map_err(rpc_error)?;
-        if let GuardParams::List { before, .. } = params {
-            return store.list(&user, before.as_deref()).map_err(rpc_error);
+        if let GuardParams::List {
+            before,
+            quarantined,
+            ..
+        } = params
+        {
+            return store
+                .list(&user, before.as_deref(), quarantined)
+                .map_err(rpc_error);
         }
         ops.guard
             .account(
@@ -386,7 +395,13 @@ impl Scanner {
                     scan.batch(target, &rules, &quarantine, deadline)?;
                     store.save_scan(&scan)?;
                 }
-                serde_json::to_value(scan.result).map_err(io::Error::other)
+                let mut response = serde_json::to_value(&scan.result).map_err(io::Error::other)?;
+                if !scan.result.complete
+                    && let Some(path) = scan.result.last_path
+                {
+                    response["last_path"] = json!(path);
+                }
+                Ok(response)
             }
             GuardParams::UploadScan {
                 account_id,
@@ -627,6 +642,7 @@ impl Scan {
         }
         let mut walk = files::Walk::resume(home, &self.cursor)?;
         let mut batch = FileScan::new(target, rules, quarantine, result, records)?;
+        let mut last_path = None;
         for _ in 0..PAGE_ENTRIES {
             if Instant::now() >= end {
                 break;
@@ -648,7 +664,14 @@ impl Scan {
                 }
             };
             batch.inspect(&path, deadline)?;
+            last_path = Some(path);
         }
+        batch.result.last_path = last_path.map(|path| {
+            files::display_path(target.user, path.as_os_str().as_bytes())
+                .chars()
+                .take(2048)
+                .collect()
+        });
         self.cursor = walk.positions();
         Ok(())
     }

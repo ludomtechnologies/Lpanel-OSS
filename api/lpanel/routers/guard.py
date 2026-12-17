@@ -19,14 +19,16 @@ from lpanel.db import write_transaction
 from lpanel.models import Account, User
 from lpanel.routers.dependencies import (
     Agent,
+    Authenticated,
     Db,
     PanelUser,
     client_ip,
     require_admin,
     require_client,
 )
-from lpanel.services import guard
+from lpanel.services import guard, guard_dashboard
 from lpanel.services.audit import audit
+from lpanel.services.auth import utcnow
 from lpanel.services.jobs import run_db_operation
 
 admin_router = APIRouter(prefix="/guard", dependencies=[Depends(require_admin)])
@@ -112,6 +114,14 @@ class GuardRequestLimits:
                     self._active_clients.remove(owner_id)
 
 
+@admin_router.get("/dashboard")
+def dashboard(
+    db: Db, response: Response, _current: Authenticated
+) -> guard_dashboard.GuardDashboard:
+    response.headers["Cache-Control"] = "no-store"
+    return guard_dashboard.dashboard(db, utcnow())
+
+
 @admin_router.get("/policy")
 def policy(db: Db) -> guard.GuardPolicy:
     return guard.policy(db)
@@ -147,13 +157,18 @@ async def findings(
     agent: Agent,
     user: PanelUser,
     before: guard.GuardId | None = None,
+    quarantined: bool = False,
 ) -> GuardAccountFindings:
     account_id, owner_id = _account_id(id), _owner(user)
+    if quarantined and owner_id is not None:
+        raise HTTPException(403, "Only administrators can filter the quarantine.")
     username = _account(db, account_id, owner_id).username
     db.rollback()
     limits: GuardRequestLimits = request.app.state.guard_request_limits
     async with limits.slot(owner_id):
-        page = await guard.findings(agent, account_id, username, before)
+        page = await guard.findings(
+            agent, account_id, username, before, quarantined=quarantined
+        )
     # The username can be reused after account deletion. Revalidate the SQL
     # account identity in a fresh transaction before releasing paths.
     if _account(db, account_id, owner_id).username != username:
@@ -161,7 +176,9 @@ async def findings(
     job = guard.latest_scan(db, account_id)
     return GuardAccountFindings(
         **page.model_dump(),
-        last_scan=guard.GuardScanJob.from_job(job) if job is not None else None,
+        last_scan=guard.GuardScanJob.from_job(job, checkpoint=owner_id is None)
+        if job is not None
+        else None,
     )
 
 
@@ -226,6 +243,7 @@ async def change(
 
     async with limits.slot(owner_id, remediation=True):
         username = await run_db_operation(record_request)
+        details["account"] = username
         # Guard resolves the opaque ID in this account's current Unix identity.
         params: dict[str, JsonValue] = {
             "user": username,

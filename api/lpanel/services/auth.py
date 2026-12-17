@@ -295,6 +295,7 @@ def record_login_result(
     ip: str,
     *,
     success: bool,
+    user_agent: str = "",
 ) -> None:
     now = utcnow()
     login_history.record(
@@ -302,6 +303,7 @@ def record_login_result(
         LoginEvent(
             user_id=user.id if user else None,
             principal=(user.email or user.username) if user else None,
+            user_agent=user_agent[:512] or None,
             source="panel",
             external=False,
             occurred_at=now,
@@ -314,7 +316,12 @@ def record_login_result(
 
 
 def _record_login_throttle(
-    db: Session, role: Role, ip: str, normalized_ip: str, scope: Literal["ip", "pair"]
+    db: Session,
+    role: Role,
+    ip: str,
+    normalized_ip: str,
+    scope: Literal["ip", "pair"],
+    user_agent: str,
 ) -> None:
     try:
         with write_transaction(db, busy_timeout_ms=THROTTLE_LOG_BUSY_TIMEOUT_MS):
@@ -330,6 +337,7 @@ def _record_login_throttle(
                     two_factor_used=False,
                     throttle_bucket=f"{role}:{normalized_ip}",
                     throttle_scope=scope,
+                    user_agent=user_agent[:512] or None,
                 ),
                 now,
             )
@@ -515,7 +523,7 @@ def _login(
         scope: Literal["ip", "pair"] = (
             "ip" if error.scope == f"{role}:login:ip" else "pair"
         )
-        _record_login_throttle(db, role, ip, normalized_ip, scope)
+        _record_login_throttle(db, role, ip, normalized_ip, scope, user_agent)
         raise
     if user is None or not eligible:
         limited = False
@@ -531,7 +539,7 @@ def _login(
                 else:
                     _record_attempt(db, [identity_bucket], now)
             rejected = current if current and user and current.id == user.id else None
-            record_login_result(db, rejected, ip, success=False)
+            record_login_result(db, rejected, ip, success=False, user_agent=user_agent)
         if limited:
             raise RateLimited
         return None
@@ -551,6 +559,7 @@ def _login(
                 current if current and current.role == role else None,
                 ip,
                 success=False,
+                user_agent=user_agent,
             )
             return None
         if priority and previous_token:
@@ -571,7 +580,7 @@ def _login(
             )
         )
         record_auth_action(db, "auth.login", current.id, ip)
-        record_login_result(db, current, ip, success=True)
+        record_login_result(db, current, ip, success=True, user_agent=user_agent)
     return current, session_token, csrf_token
 
 

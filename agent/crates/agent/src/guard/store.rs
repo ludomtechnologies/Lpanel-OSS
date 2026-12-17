@@ -566,17 +566,33 @@ impl<'a> Store<'a> {
         self.ids()?.iter().map(|id| self.read(id)).collect()
     }
 
-    pub(super) fn list(&self, user: &str, before: Option<&str>) -> io::Result<Value> {
+    pub(super) fn list(
+        &self,
+        user: &str,
+        before: Option<&str>,
+        quarantined: bool,
+    ) -> io::Result<Value> {
         let ids = self.ids()?;
         let mut page = ids
             .iter()
             .filter(|id| before.is_none_or(|before| id.as_str() < before));
         let mut items = Vec::new();
         let mut last = None;
-        for id in page.by_ref().take(PAGE_SIZE) {
+        let budget = if quarantined {
+            PAGE_SIZE * 4
+        } else {
+            PAGE_SIZE
+        };
+        for id in page.by_ref().take(budget) {
             last = Some(id);
             match self.read(id) {
-                Ok(finding) => items.push(finding.view(user)),
+                Ok(finding) if !quarantined || finding.status == Status::Quarantined => {
+                    items.push(finding.view(user));
+                    if items.len() == PAGE_SIZE {
+                        break;
+                    }
+                }
+                Ok(_) => (),
                 // Retention may remove an entry after this page snapshots IDs.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error),

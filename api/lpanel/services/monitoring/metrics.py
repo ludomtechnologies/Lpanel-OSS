@@ -15,7 +15,7 @@ from lpanel.models import MetricBucket, MonitoringServer, Node, OutboxEmail
 
 log = logging.getLogger(__name__)
 Window = Literal["1h", "24h", "7d", "30d"]
-DashboardWindow = Literal["live", "1h", "24h", "7d"]
+DashboardWindow = Literal["live", "1h", "24h", "7d", "30d"]
 WINDOWS: dict[Window, tuple[int, int]] = {
     "1h": (15, 3600),
     "24h": (120, 86400),
@@ -319,6 +319,8 @@ def dashboard_samples(
     after: int | None,
     network: str | None,
     disk: str | None,
+    *,
+    breakdown: bool = False,
 ) -> DashboardSamples | None:
     registered = db.get(MonitoringServer, server)
     if (
@@ -367,14 +369,34 @@ def dashboard_samples(
         .order_by(MetricBucket.start)
     ):
         rows.setdefault(at, {})[key] = amount / count
+    readings = {key: latest[key] for key in (*keys, *DASHBOARD_LATEST) if key in latest}
+    if breakdown:
+        readings.update(
+            {
+                key: latest[key]
+                for prefix, devices, rates in (
+                    ("disk.io.", disks, DISK_RATES),
+                    ("network.", interfaces, NETWORK_RATES),
+                )
+                for device in devices
+                for rate in rates
+                if (key := f"{prefix}{device}.{rate}") in latest
+            }
+        )
+        readings.update(
+            {
+                key: latest[key]
+                for key in sorted(latest)
+                if key.startswith(("disk.space.", "disk.inodes."))
+                and key.endswith(".percent")
+            }
+        )
     return DashboardSamples(
         step=step,
         start=start,
         end=now,
         sampled_at=registered.sampled_at if registered else None,
-        latest={
-            key: latest[key] for key in (*keys, *DASHBOARD_LATEST) if key in latest
-        },
+        latest=readings,
         cores=sum(
             key.startswith("cpu.core.") and key[9:].isascii() and key[9:].isdigit()
             for key in latest

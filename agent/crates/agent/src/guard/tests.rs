@@ -438,7 +438,18 @@ async fn scan_resumes_after_another_account_and_an_agent_restart() {
     });
     assert_eq!(fixture.call("guard.scan", params.clone()).await["ok"], true);
     params["start"] = json!(false);
-    let partial = fixture.call("guard.scan", params.clone()).await;
+    let mut partial = fixture.call("guard.scan", params.clone()).await;
+    let progress_path = partial["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("last_path");
+    assert!(
+        progress_path
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("/home/alice/")
+    );
     assert_eq!(partial["result"]["complete"], false);
     assert_eq!(partial["result"]["scanned"], PAGE_ENTRIES - 1);
     assert!(!first.exists());
