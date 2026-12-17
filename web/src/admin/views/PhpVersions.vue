@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
@@ -17,6 +17,7 @@ const { data, pending, error, refresh } = useSettingsResource(
 )
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
+const libraries = ref<{ name: string; architecture: string; installed: string | null; next: string }[]>([])
 const { track, tracking, failure, dismiss } = useManagedTerminalJob(
   () => data.value?.pending_job_id, 'Managing PHP versions', '/settings/php', (completed) => {
     if (completed?.status === 'ok' && completed.result?.status === 'needs_confirmation') {
@@ -49,25 +50,26 @@ function askAboutLibraries(result: NonNullable<AdminSchema['JobView']['result']>
   if (typeof version !== 'string' || typeof digest !== 'string' || !Array.isArray(packages)) return
   const changes = packages.flatMap((entry) => {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return []
-    const { name, current_version, new_version } = entry
-    if (typeof name !== 'string' || typeof new_version !== 'string') return []
-    if (current_version === null) return [`${name} ${new_version} (new)`]
-    return typeof current_version === 'string' ? [`${name} ${current_version} → ${new_version}`] : []
+    const { name, architecture, current_version, new_version } = entry
+    if (typeof name !== 'string' || typeof architecture !== 'string' || typeof new_version !== 'string'
+      || (current_version !== null && typeof current_version !== 'string')) return []
+    return [{ name, architecture, installed: current_version, next: new_version }]
   })
   if (changes.length !== packages.length) return
   dismiss()
+  libraries.value = changes
   confirmation.value = {
     title: `Install PHP ${version}`,
     message: changes.length
-      ? `Installing PHP ${version} will also upgrade or install the system libraries listed below from the PHP repository. Other programs such as nginx use them.`
+      ? `Installing PHP ${version} also changes these system packages from the PHP repository.`
       : `The package plan changed. It now requires no system library changes. Install PHP ${version}?`,
-    details: changes,
     action: changes.length ? 'Upgrade and install' : 'Install',
     run: () => apply({ action: 'install', version, confirmation_digest: digest }),
   }
 }
 
 function remove(version: string) {
+  libraries.value = []
   confirmation.value = {
     title: 'Remove PHP ' + version,
     message: `Remove the PHP ${version} FPM service from this server?`,
@@ -140,6 +142,52 @@ function remove(version: string) {
         <p v-else>No installed PHP versions or package offers were found.</p>
       </template>
     </ResourceState>
-    <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
+    <ConfirmDialog v-if="confirmation" v-bind="confirmation" :class="{ 'php-upgrade-dialog': libraries.length }"
+      @close="closeConfirmation" @confirm="confirmAction">
+      <template v-if="libraries.length">
+        <table class="php-upgrade-table" aria-label="System package changes">
+          <thead><tr><th scope="col">Package</th><th scope="col">Installed</th><th scope="col">New</th></tr></thead>
+          <tbody>
+            <tr v-for="entry in libraries" :key="`${entry.name}:${entry.architecture}`">
+              <th scope="row">{{ entry.name }}</th>
+              <td>{{ entry.installed ?? 'Not installed' }}</td>
+              <td>{{ entry.next }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="php-upgrade-warning"><strong>System-wide change.</strong> Other programs such as nginx use these packages.</p>
+      </template>
+    </ConfirmDialog>
   </section>
 </template>
+
+
+<style scoped>
+.php-upgrade-dialog {
+  width: min(42rem, calc(100% - 2rem));
+  inset: 0;
+  margin: auto;
+  max-block-size: calc(100dvh - 2rem);
+}
+.php-upgrade-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  margin-block-end: var(--space-4);
+  font-size: var(--text-sm);
+}
+.php-upgrade-table :is(th, td) {
+  padding: var(--space-2);
+  text-align: left;
+  vertical-align: top;
+  border-block-end: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.php-upgrade-table :is(th, td):not(:first-child) { text-align: right; }
+.php-upgrade-table td { font-family: var(--mono); }
+.php-upgrade-table thead { background: var(--surface); }
+.php-upgrade-warning {
+  padding: var(--space-3);
+  border-inline-start: 3px solid var(--warning-text);
+}
+</style>

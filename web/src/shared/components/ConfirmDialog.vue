@@ -24,6 +24,7 @@ function submit() {
     <ul v-if="details?.length">
       <li v-for="(detail, index) in details" :key="index">{{ detail }}</li>
     </ul>
+    <slot />
     <form @submit.prevent="submit">
       <label v-if="verification" class="field">
         <span>Type <strong>{{ verification }}</strong> to confirm</span>

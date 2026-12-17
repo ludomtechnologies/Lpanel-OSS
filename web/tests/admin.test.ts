@@ -1334,8 +1334,8 @@ test('PHP install asks about system libraries, supports cancel, and re-asks when
   const confirmation = () => root.findAll('dialog').find(({ props }) => props['aria-label'] === 'Install PHP 8.3')
   await vi.waitFor(() => expect(root.content).toContain('Active PHP repository · packages.sury.org'))
   clickInstall()
-  await vi.waitFor(() => expect(confirmation()?.content).toContain('libpcre2-8-0 10.46 → 10.49'))
-  expect(confirmation()?.content).toContain('Other programs such as nginx use them.')
+  await vi.waitFor(() => expect(confirmation()?.findAll('table')[0]?.content).toContain('libpcre2-8-0'))
+  expect(confirmation()?.content).toContain('Other programs such as nginx use these packages.')
   confirmation()!.button('Cancel').click()
   await vi.waitFor(() => expect(confirmation()).toBeUndefined())
   expect(submits).toHaveLength(1)
@@ -1343,7 +1343,7 @@ test('PHP install asks about system libraries, supports cancel, and re-asks when
   clickInstall()
   await vi.waitFor(() => expect(confirmation()).toBeDefined())
   confirmation()!.button('Upgrade and install').click()
-  await vi.waitFor(() => expect(confirmation()?.content).toContain('libpcre2-8-0 10.46 → 10.49-2'))
+  await vi.waitFor(() => expect(confirmation()?.findAll('td').map(cell => cell.content)).toEqual(['10.46', '10.49-2']))
   confirmation()!.button('Upgrade and install').click()
   const install = { action: 'install', version: '8.3' }
   await vi.waitFor(() => expect(submits).toEqual([
