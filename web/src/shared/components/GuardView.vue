@@ -5,6 +5,7 @@ import { guardFindingsKey, useGuardApi, type GuardAction, type GuardFinding, typ
 import { useConfirmation } from '../confirmation'
 import { formatDate, useAction, useResource } from '../resource'
 import { useToasts } from '../toasts'
+import { useVisiblePolling } from '../visible-polling'
 import ConfirmDialog from './ConfirmDialog.vue'
 import DataTable from './DataTable.vue'
 import EmptyState from './EmptyState.vue'
@@ -21,24 +22,39 @@ const toast = useToasts()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const { busy, run } = useAction()
 const { busy: saving, run: runSave } = useAction()
-const requestedAccount = api.admin && typeof route?.query.account === 'string' && /^\d+$/.test(route.query.account) ? route.query.account : ''
+const requestedAccount = api.admin && typeof route?.query.account === 'string' && /^[1-9][0-9]{0,18}$/.test(route.query.account) ? route.query.account : ''
 const accountId = ref(requestedAccount)
 const before = ref<string>()
+const view = ref<'findings' | 'quarantine'>('findings')
+const emit = defineEmits<{ changed: [] }>()
 const policyDraft = ref<GuardPolicy | null>(null)
 const severities = ['high', 'medium', 'low'] as const
-const accounts = useResource((signal) => api.accounts(undefined, signal), 'Could not load Guard accounts.')
-const policy = useResource(api.policy, 'Could not load the Guard policy.')
+function readSignal(signal: globalThis.AbortSignal) {
+  return globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(12_000)])
+}
+const accounts = useResource((signal) => api.accounts(undefined, readSignal(signal)), 'Could not load Guard accounts.')
+const policy = useResource((signal) => api.policy(readSignal(signal)), 'Could not load the Guard policy.')
 const { data, pending, error, refresh } = useResource(
-  (signal) => accountId.value ? api.findings(accountId.value, before.value, signal) : Promise.resolve(null),
+  (signal) => accountId.value ? api.findings(accountId.value, before.value, readSignal(signal), view.value === 'quarantine') : Promise.resolve(null),
   'Could not load Guard findings.',
   { keepDataOnError: true },
 )
 const lastScan = computed(() => data.value?.last_scan)
 const scanPending = computed(() => lastScan.value?.status === 'queued' || lastScan.value?.status === 'running')
 const allowList = computed(() => data.value?.allow_list ?? [])
+const accountName = computed(() => accounts.data.value?.items.find(item => item.id === accountId.value)?.username)
+const hasThreats = ref(false)
+watch(accountId, () => { hasThreats.value = false })
+const scanDisabled = computed(() => !accountId.value || (!data.value && pending.value) || busy.value || scanPending.value)
+watch(() => route?.query.account, (value) => {
+  if (api.admin && typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value)) accountId.value = value
+})
 
 watch(data, (page) => {
-  if (page && !before.value) flagFindings(page.items.some(({ status }) => status === 'detected' || status === 'conflict'))
+  if (page && !before.value && view.value === 'findings') {
+    hasThreats.value = page.items.some(({ status }) => status === 'detected' || status === 'conflict')
+    flagFindings(hasThreats.value)
+  }
 })
 
 watch(accounts.data, (page) => {
@@ -47,16 +63,15 @@ watch(accounts.data, (page) => {
 watch(policy.data, (value) => {
   policyDraft.value = value && { ...value, quarantine: [...value.quarantine] }
 })
-watch(accountId, () => {
+watch([accountId, view], () => {
   data.value = null
   before.value = undefined
   void refresh()
 })
-watch([scanPending, pending, error], ([scanning, loading, failure], _old, onCleanup) => {
-  if (!scanning || loading || failure) return
-  const timer = globalThis.setTimeout(refresh, 3_000)
-  onCleanup(() => globalThis.clearTimeout(timer))
-})
+useVisiblePolling(() => {
+  if (!pending.value && accountId.value && (scanPending.value || (api.admin && !before.value))) void refresh()
+}, api.admin ? 5_000 : 3_000)
+
 
 function loadAccounts() {
   const current = accounts.data.value
@@ -80,6 +95,7 @@ function scan() {
     await api.scan(id, signal)
     if (signal.aborted) return
     toast.show('Guard scan queued.')
+    emit('changed')
     page()
   }, 'Could not queue a Guard scan.')
 }
@@ -111,6 +127,7 @@ function requestAction(action: GuardAction, id: string, value: string) {
         await api.act(account, { action, id }, signal)
         if (signal.aborted) return
         toast.show('Guard action completed.')
+        emit('changed')
         await refresh()
       }, 'Could not complete the Guard action.')
     },
@@ -133,36 +150,16 @@ function tone(severity: GuardFinding['severity']) {
 
 <template>
   <section aria-labelledby="guard-title">
-    <PageHeader title="Guard" description="Scan hosting accounts and review suspicious files." heading-id="guard-title">
-      <button id="scan-account" class="primary" type="button" :disabled="!accountId || pending || busy || scanPending" @click="scan">Scan account</button>
-      <template #secondary>
-        <button type="button" :disabled="!accountId || pending || busy" @click="refresh">Refresh</button>
-      </template>
+    <PageHeader title="Guard" :description="api.admin ? 'Malware protection for hosting accounts.' : 'Scan hosting accounts and review suspicious files.'" heading-id="guard-title">
+      <button v-if="!$slots.dashboard" id="scan-account" class="primary" type="button" :disabled="scanDisabled" @click="scan">Scan account</button>
+      <button type="button" :disabled="(!accountId && !api.admin) || pending || busy" @click="refresh(); emit('changed')">Refresh</button>
     </PageHeader>
 
-    <PanelCard v-if="api.admin" class="guard-card">
-      <h3>Scan policy</h3>
-      <ResourceState :pending="policy.pending.value" :error="policy.error.value" @retry="policy.refresh">
-        <form v-if="policyDraft" @submit.prevent="savePolicy">
-          <fieldset :disabled="saving">
-            <label class="field"><span><input v-model="policyDraft.scheduled" type="checkbox"> Scan accounts daily</span></label>
-            <label class="field"><span><input v-model="policyDraft.on_upload" type="checkbox"> Scan web files on upload</span></label>
-            <fieldset class="guard-options">
-              <legend>Auto-quarantine severities</legend>
-              <label v-for="severity in severities" :key="severity">
-                <input v-model="policyDraft.quarantine" type="checkbox" :value="severity"> {{ severity }}
-              </label>
-            </fieldset>
-            <label class="field">Retention in days
-              <input v-model.number="policyDraft.retention_days" type="number" min="1" max="365" step="1" required>
-            </label>
-            <button type="submit">Save policy</button>
-          </fieldset>
-        </form>
-      </ResourceState>
-    </PanelCard>
+    <slot name="dashboard" :policy="policy.data.value" :has-threats="hasThreats"
+      :account-name="accountName" :scan="scan" :scan-disabled="scanDisabled" />
 
-    <PanelCard class="guard-card">
+    <PanelCard id="guard-account" class="guard-card">
+      <h3 v-if="api.admin">Account inspection</h3>
       <ResourceState :pending="accounts.pending.value" :error="accounts.error.value" @retry="accounts.refresh">
         <div v-if="accounts.data.value?.items.length">
           <label class="field">Hosting account
@@ -187,8 +184,12 @@ function tone(severity: GuardFinding['severity']) {
       </div>
     </PanelCard>
 
-    <ResourceState v-if="accountId" :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.items.length" label="Guard findings" :rows="data.items" :search-text="item => [item.path, item.severity, item.status].join(' ')" :sort-text="item => item.path" server-page v-slot="{ rows: displayed }">
+    <nav v-if="api.admin && accountId" class="segmented guard-tabs" aria-label="Guard records">
+      <button type="button" :aria-pressed="view === 'findings'" @click="view = 'findings'">Findings</button>
+      <button type="button" :aria-pressed="view === 'quarantine'" @click="view = 'quarantine'">Quarantine</button>
+    </nav>
+    <ResourceState v-if="accountId" :pending="pending && !data" :error="error" @retry="refresh">
+      <DataTable v-if="data?.items.length" :label="view === 'quarantine' ? 'Quarantined files' : 'Guard findings'" :compact="api.admin" :rows="data.items" :search-text="item => [item.path, item.severity, item.status].join(' ')" :sort-text="item => item.path" server-page v-slot="{ rows: displayed }">
         <thead role="rowgroup">
           <tr role="row">
             <th role="columnheader" scope="col">Original path</th>
@@ -233,7 +234,7 @@ function tone(severity: GuardFinding['severity']) {
           </tr>
         </tbody>
       </DataTable>
-      <EmptyState v-else title="No Guard findings." />
+      <EmptyState v-else :title="data?.next_before ? 'No matching files on this page' : view === 'quarantine' ? 'No quarantined files' : 'No threats found'" />
       <div class="actions guard-pages" v-if="before || data?.next_before">
         <button type="button" v-if="before" :disabled="busy" @click="page()">Newest findings</button>
         <button type="button" v-if="data?.next_before" :disabled="busy" @click="page(data.next_before)">Older findings</button>
@@ -249,11 +250,38 @@ function tone(severity: GuardFinding['severity']) {
       </PanelCard>
     </ResourceState>
 
+    <PanelCard v-if="api.admin" class="guard-card guard-policy">
+      <details>
+        <summary>Scan policy</summary>
+      <ResourceState :pending="policy.pending.value" :error="policy.error.value" @retry="policy.refresh">
+        <form v-if="policyDraft" @submit.prevent="savePolicy">
+          <fieldset :disabled="saving">
+            <label class="field"><span><input v-model="policyDraft.scheduled" type="checkbox"> Scan accounts daily</span></label>
+            <label class="field"><span><input v-model="policyDraft.on_upload" type="checkbox"> Scan web files on upload</span></label>
+            <fieldset class="guard-options">
+              <legend>Auto-quarantine severities</legend>
+              <label v-for="severity in severities" :key="severity">
+                <input v-model="policyDraft.quarantine" type="checkbox" :value="severity"> {{ severity }}
+              </label>
+            </fieldset>
+            <label class="field">Retention in days
+              <input v-model.number="policyDraft.retention_days" type="number" min="1" max="365" step="1" required>
+            </label>
+            <button type="submit">Save policy</button>
+          </fieldset>
+        </form>
+      </ResourceState>
+      </details>
+    </PanelCard>
+
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
   </section>
 </template>
 
 <style scoped>
+.guard-tabs { margin-block: var(--space-3); }
+.guard-policy summary { font-weight: 650; }
+.guard-policy form { margin-top: var(--space-3); }
 .guard-card { margin-block: var(--space-4); }
 .guard-options { display: flex; flex-wrap: wrap; gap: var(--space-3); }
 .guard-options legend { margin-bottom: var(--space-2); }

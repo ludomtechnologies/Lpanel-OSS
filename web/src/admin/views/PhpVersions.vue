@@ -3,14 +3,15 @@ import { computed } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
+import StatusPill from '../../shared/components/StatusPill.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
-import { useAction, useResource } from '../../shared/resource'
+import { useAction, useSettingsResource } from '../resource'
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import { useAdminApi, type AdminSchema } from '../api'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(
+const { data, pending, error, refresh } = useSettingsResource(
   api.phpVersions,
   'Could not load PHP versions. Retry or check the LUDOM PANEL agent log for details.',
 )
@@ -114,7 +115,7 @@ function remove(version: string) {
             <tr v-for="entry in data.versions" :key="entry.version" role="row">
               <th scope="row" role="rowheader">{{ entry.version }}</th>
               <td role="cell" data-label="Status">
-                {{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : entry.unavailable_reason ? 'Unavailable' : 'Available' }}
+                <StatusPill :tone="entry.installed ? 'success' : undefined">{{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : entry.unavailable_reason ? 'Unavailable' : 'Available' }}</StatusPill>
                 <p v-if="entry.unavailable_reason">{{ entry.unavailable_reason }}</p>
               </td>
               <td role="cell" data-label="Distribution">{{ entry.distribution ? 'Offered' : '—' }}</td>

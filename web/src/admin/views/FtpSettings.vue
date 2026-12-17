@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
+import StatusPill from '../../shared/components/StatusPill.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.ftpSettings, 'Could not load FTPS settings.')
+const { data, pending, error, refresh } = useSettingsResource(api.ftpSettings, 'Could not load FTPS settings.')
 const { busy, run } = useAction()
 
 const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Configuring FTPS', '/settings/ftp', settled)
@@ -28,7 +29,7 @@ function change(enabled: boolean) {
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
         <dl class="admin-details">
-          <dt>Status</dt><dd>{{ data.running ? 'Running' : data.enabled ? 'Stopped' : data.installed ? 'Disabled' : 'Available to install' }}</dd>
+          <dt>Status</dt><dd><StatusPill :tone="data.running ? 'success' : data.enabled ? 'warning' : undefined">{{ data.running ? 'Running' : data.enabled ? 'Stopped' : data.installed ? 'Disabled' : 'Available to install' }}</StatusPill></dd>
           <dt>Host</dt><dd>{{ data.host }}</dd>
           <dt>Control port</dt><dd>{{ data.port }}</dd>
           <dt>Passive TCP ports</dt><dd>{{ data.passive_ports }}</dd>

@@ -4,11 +4,15 @@ import { ref, watch } from 'vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
+import { trackSettingsDraft } from '../settings-form'
+import SettingsField from '../components/SettingsField.vue'
+import SettingsSave from '../components/SettingsSave.vue'
+import StatusPill from '../../shared/components/StatusPill.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.mailRelay, 'Could not load email delivery settings.')
+const { data, pending, error, refresh } = useSettingsResource(api.mailRelay, 'Could not load email delivery settings.')
 const { busy, run } = useAction()
 const host = ref('')
 const port = ref(587)
@@ -18,13 +22,17 @@ const adopt = ref(false)
 const recipient = ref('')
 const delivery = ref<AdminSchema['RelayDelivery']>()
 
-watch(data, (config) => {
+function resetRelay(config = data.value) {
   host.value = config?.host ?? ''
   port.value = config?.port ?? 587
   username.value = config?.username ?? ''
   password.value = ''
   adopt.value = false
-})
+}
+watch(data, resetRelay)
+const dirty = trackSettingsDraft(() => !!data.value && (host.value !== (data.value.host ?? '')
+  || port.value !== (data.value.port ?? 587) || username.value !== (data.value.username ?? '')
+  || password.value !== '' || adopt.value))
 
 function saveRelay() {
   const body: AdminSchema['RelaySettings'] = {
@@ -34,7 +42,6 @@ function saveRelay() {
     password: password.value || null,
     adopt_existing: adopt.value,
   }
-  password.value = ''
   return run(async (signal) => {
     data.value = await api.saveMailRelay(body, signal)
     toast.show('Outbound SMTP relay saved.')
@@ -61,38 +68,35 @@ function sendTest() {
     <h3 id="email-delivery-heading">Email delivery</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
-        <p>Outbound SMTP relay {{ data.enabled ? 'enabled' : 'disabled' }}</p>
+        <p><StatusPill :tone="data.enabled ? 'success' : undefined">{{ data.enabled ? 'Enabled' : 'Disabled' }}</StatusPill></p>
         <form class="admin-form" method="post" @submit.prevent="saveRelay">
-          <div class="form-grid">
-            <label class="field">Relay host
+          <div>
+            <SettingsField label="Relay host">
               <input v-model.trim="host" required maxlength="253" :disabled="busy">
-            </label>
-            <label class="field">Port
+            </SettingsField>
+            <SettingsField label="Port">
               <input v-model.number="port" type="number" min="1" max="65535" required :disabled="busy">
-            </label>
-            <label class="field">Username
+            </SettingsField>
+            <SettingsField label="Username">
               <input v-model="username" required maxlength="512" :disabled="busy">
-            </label>
-            <label class="field">Password
+            </SettingsField>
+            <SettingsField label="Password" :help="data.password_set ? 'Leave empty to keep the saved password.' : undefined">
               <input v-model="password" type="password" autocomplete="new-password" maxlength="512" :required="!data.password_set" :disabled="busy">
-              <small v-if="data.password_set">Leave empty to keep the saved password.</small>
-            </label>
+            </SettingsField>
           </div>
           <label v-if="data.unmanaged_relay_detected" class="actions">
             <input v-model="adopt" type="checkbox" required :disabled="busy">
             Replace existing Postfix relay settings with these settings.
           </label>
-          <div class="actions settings-save">
-            <button class="primary" type="submit" :disabled="busy || (data.unmanaged_relay_detected && !adopt)">
-              {{ data.enabled ? 'Save relay' : 'Enable relay' }}
-            </button>
-            <button v-if="data.enabled" type="button" :disabled="busy" @click="disableRelay">Disable relay</button>
-          </div>
+          <SettingsSave v-if="dirty" :busy="busy" submit :label="data.enabled ? 'Save relay' : 'Enable relay'"
+            :disabled="data.unmanaged_relay_detected && !adopt" @discard="resetRelay()" />
+          <button v-if="data.enabled" type="button" :disabled="busy || dirty" @click="disableRelay">Disable relay</button>
         </form>
-        <form class="admin-form" method="post" @submit.prevent="sendTest">
-          <label class="field">Test recipient
+        <form class="admin-form smtp-test" method="post" @submit.prevent="sendTest">
+          <h3>Test delivery</h3>
+          <SettingsField label="Test recipient">
             <input v-model.trim="recipient" type="email" required maxlength="254" :disabled="busy">
-          </label>
+          </SettingsField>
           <div class="actions">
             <button type="submit" :disabled="busy">Send test email</button>
           </div>

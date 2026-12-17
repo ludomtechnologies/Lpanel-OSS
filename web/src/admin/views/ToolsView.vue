@@ -1,14 +1,24 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
-import { formatDate, useAction, useResource } from '../resource'
+import { formatDate, useAction, useSettingsResource } from '../resource'
+import { trackSettingsDraft } from '../settings-form'
+import SettingsField from '../components/SettingsField.vue'
+import SettingsSave from '../components/SettingsSave.vue'
+import StatusPill from '../../shared/components/StatusPill.vue'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.phpMyAdmin, 'Could not load phpMyAdmin status.')
+const { data, pending, error, refresh } = useSettingsResource(api.phpMyAdmin, 'Could not load phpMyAdmin status.')
 const { busy, run } = useAction()
+const autoUpdate = ref(false)
+function discard() { autoUpdate.value = data.value?.auto_update ?? false }
+watch(data, (current, previous) => {
+  if (!previous || autoUpdate.value === previous.auto_update) autoUpdate.value = current?.auto_update ?? false
+})
+const dirty = trackSettingsDraft(() => !!data.value && autoUpdate.value !== data.value.auto_update)
 const controlsDisabled = computed(() => busy.value || pending.value || tracking.value)
 
 const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Managing phpMyAdmin', '/settings/phpmyadmin', updateSettled)
@@ -35,13 +45,11 @@ function update() {
   }, 'Could not queue the phpMyAdmin update.')
 }
 
-function changeAutoUpdate(event: globalThis.Event) {
-  const checkbox = event.currentTarget as globalThis.HTMLInputElement
-  const enabled = checkbox.checked
-  checkbox.checked = data.value?.auto_update ?? false
+function changeAutoUpdate() {
+  const enabled = autoUpdate.value
   void run(async (signal) => {
     await api.setPhpMyAdminAutoUpdate(enabled, signal)
-    if (!signal.aborted) await refresh()
+    if (data.value && !signal.aborted) data.value = { ...data.value, auto_update: enabled }
   }, 'Could not save the phpMyAdmin update setting.')
 }
 </script>
@@ -52,20 +60,18 @@ function changeAutoUpdate(event: globalThis.Event) {
       <ResourceState :pending="pending" :error="error" @retry="refresh">
         <template v-if="data">
           <dl class="admin-details">
-            <dt>Installed version</dt><dd>{{ data.installed_version ?? 'Not installed' }}</dd>
+            <dt>Installed version</dt><dd><StatusPill :tone="data.installed_version ? 'success' : undefined">{{ data.installed_version ?? 'Not installed' }}</StatusPill></dd>
             <dt>Latest version</dt><dd>{{ data.latest_version ?? 'Unknown' }}</dd>
             <dt>Last checked</dt><dd>{{ formatDate(data.checked_at) }}</dd>
           </dl>
           <p v-if="data.check_failed" role="status">The phpMyAdmin version feed could not be checked.</p>
-          <p>
-            <label>
-              <input type="checkbox" role="switch" :checked="data.auto_update" :disabled="controlsDisabled" @change="changeAutoUpdate">
-              Auto-update phpMyAdmin (patch releases only)
-            </label>
-          </p>
+          <SettingsField label="Auto-update phpMyAdmin" help="Automatically install patch releases.">
+            <input v-model="autoUpdate" type="checkbox" role="switch" :disabled="controlsDisabled">
+          </SettingsField>
+          <SettingsSave v-if="dirty" :busy="busy" :disabled="tracking" @discard="discard" @save="changeAutoUpdate" />
           <div class="actions">
-            <button type="button" :disabled="controlsDisabled" @click="check">Check now</button>
-            <button class="primary" type="button" :disabled="controlsDisabled || !data.update_available" @click="update">
+            <button type="button" :disabled="controlsDisabled || dirty" @click="check">Check now</button>
+            <button class="primary" type="button" :disabled="controlsDisabled || dirty || !data.update_available" @click="update">
               {{ tracking ? 'Updating…' : data.installed_version ? 'Update' : 'Install' }}
             </button>
           </div>

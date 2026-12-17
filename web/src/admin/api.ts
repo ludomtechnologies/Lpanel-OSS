@@ -148,8 +148,20 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async deleteUser(user_id: number, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/admin/users/{user_id}', { params: { path: { user_id } }, signal }))
     },
-    async auditLog(beforeId: string | undefined, signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/audit-log', { params: { query: { before_id: beforeId } }, signal }))
+    async auditLog(query: paths['/api/admin/audit-log']['get']['parameters']['query'], signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/audit-log', { params: { query }, signal }))
+    },
+    async exportAuditLog(query: paths['/api/admin/audit-log/export']['get']['parameters']['query'], signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/audit-log/export', { params: { query }, parseAs: 'blob', signal }))
+    },
+    async loginLogs(query: paths['/api/admin/login-logs']['get']['parameters']['query'], signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/login-logs', { params: { query }, signal }))
+    },
+    async loginSummary(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/login-logs/summary', { signal }))
+    },
+    async guardDashboard(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/guard/dashboard', { signal }))
     },
     async jobs(beforeId: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/jobs', { params: { query: { before_id: beforeId } }, signal }))

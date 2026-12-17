@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { useManagedTerminalJob } from '../../shared/terminal-jobs'
+import StatusPill from '../../shared/components/StatusPill.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
-import { useAction, useResource } from '../resource'
+import { useAction, useSettingsResource } from '../resource'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.waf, 'Could not load ModSecurity status.')
+const { data, pending, error, refresh } = useSettingsResource(api.waf, 'Could not load ModSecurity status.')
 const { busy, run } = useAction()
 
 const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'Installing ModSecurity', '/settings/modsecurity', settled)
@@ -27,7 +28,8 @@ async function settled() {
     <h3 id="modsecurity-title">ModSecurity</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
-        <p v-if="data.enabled">Enabled. Clients can configure the OWASP Core Rule Set for their sites.</p>
+        <p><StatusPill :tone="data.enabled ? 'success' : undefined">{{ data.enabled ? 'Enabled' : data.unavailable_reason ? 'Unavailable' : 'Disabled' }}</StatusPill></p>
+        <p v-if="data.enabled">Clients can configure the OWASP Core Rule Set for their sites.</p>
         <p v-else-if="data.unavailable_reason">{{ data.unavailable_reason }}</p>
         <template v-else>
           <p>Install the distribution’s nginx connector and OWASP Core Rule Set to make the web firewall available to clients.</p>

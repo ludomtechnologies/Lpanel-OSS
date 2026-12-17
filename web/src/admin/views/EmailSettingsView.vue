@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
-import { useResource } from '../resource'
+import { useSettingsResource } from '../resource'
 import EmailDeliverySettings from './EmailDeliverySettings.vue'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.settings, 'Could not load SMTP sender settings.')
+const { data, pending, error, refresh } = useSettingsResource(api.settings, 'Could not load SMTP sender settings.')
 </script>
 
 <template>

@@ -23,11 +23,13 @@ const certificateFilter = ref('all')
 watch(() => route?.query.certificate, (value) => {
   if (typeof value === 'string') certificateFilter.value = 'expiring'
 }, { immediate: true })
+const selectedSite = computed(() => typeof route?.query.site === 'string' ? route.query.site : '')
 const filteredSites = computed(() => (data.value ?? []).filter(
-  (site) => certificateFilter.value === 'all' || (certificateFilter.value === 'expiring'
+  (site) => (!selectedSite.value || selectedSite.value === String(site.id))
+    && (certificateFilter.value === 'all' || (certificateFilter.value === 'expiring'
     ? site.certificate?.expires_at && Date.parse(site.certificate.expires_at) <= Date.now() + 14 * 86_400_000
       && (typeof route?.query.certificate !== 'string' || route.query.certificate === 'all' || route.query.certificate === site.domain)
-    : site.ssl_enabled === (certificateFilter.value === 'enabled')),
+    : site.ssl_enabled === (certificateFilter.value === 'enabled'))),
 ))
 const siteSearch = (site: { domain: string; aliases: string[]; pointers: string[] }) => [site.domain, ...site.aliases, ...site.pointers].join(' ')
 const editing = ref<{ site: AdminSchema['AdminSiteView']; php: string; aliases: string; pointers: string } | null>(null)
@@ -111,6 +113,7 @@ function issue(site: AdminSchema['AdminSiteView']) {
         </div>
       </fieldset>
     </form>
+    <p v-if="selectedSite" class="actions">Website #{{ selectedSite }} <RouterLink :to="{ name: 'sites' }">Show all websites</RouterLink></p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <DataTable v-if="data?.length" label="Sites" :rows="filteredSites" :search-text="siteSearch" :sort-text="site => site.domain">
         <template #filters>

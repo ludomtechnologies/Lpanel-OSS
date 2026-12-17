@@ -28,7 +28,7 @@ async function mount(view: Component, role: 'admin' | 'client', respond: (url: U
   app.provide(panelApiKey, createPanelApi(role, 'https://panel.example.test'))
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/', name: 'sites', component: view }],
+    routes: [{ path: '/', name: 'sites', component: view }, { path: '/services', name: 'services', component: view }],
   })
   app.use(router)
   await router.push('/')
@@ -49,6 +49,12 @@ test('the admin switches servers, metric series, and history windows', async () 
       { key: 'panel', label: 'Panel server', sampled_at: 300, live: true, alerts: [] },
       { key: 'node:01', label: 'Web node', sampled_at: 300, live: true, alerts: ['Memory'] },
     ])
+    if (url.pathname.endsWith('/samples')) return Response.json({
+      step: 15, start: 0, end: 300, sampled_at: 300, cores: 4,
+      latest: { 'cpu.total': 30, 'network.eth0.rx_bytes_per_s': 1280 },
+      interfaces: ['eth0'], disks: [], network: 'eth0', disk: null,
+      buckets: [{ at: 285, values: { 'cpu.total': 30 } }, { at: 300, values: { 'cpu.total': 31 } }],
+    })
     if (url.pathname.startsWith('/api/admin/monitoring/servers/')) return Response.json({
       step: 15, start: 0, end: 300,
       metric: url.searchParams.get('metric') || 'cpu.total',
@@ -57,16 +63,17 @@ test('the admin switches servers, metric series, and history windows', async () 
     })
     return Response.json({ month: '2026-12', sites: [], services: [], next_before_id: null })
   })
-  await vi.waitFor(() => expect(root.findAll('canvas')).toHaveLength(1))
-  const [server, period, metric] = root.findAll('select')
+  await vi.waitFor(() => expect(root.content).toContain('30%'))
+  const [server] = root.findAll('select')
   choose(server, 'node:01')
-  await vi.waitFor(() => expect(requests.some((url) => url.pathname.endsWith('node:01') || url.pathname.endsWith('node%3A01'))).toBe(true))
-  expect(root.content).toContain('Memory above threshold')
-  await vi.waitFor(() => expect(metric.props.disabled).toBe(false))
-  choose(period, '7d')
-  choose(metric, 'network.eth0.rx_bytes_per_s')
-  await vi.waitFor(() => expect(requests.at(-1)?.searchParams.get('metric')).toBe('network.eth0.rx_bytes_per_s'))
-  expect(requests.at(-1)?.searchParams.get('window')).toBe('7d')
+  await vi.waitFor(() => expect(requests.some((url) => /node(?::|%3A)01\/samples/.test(url.pathname))).toBe(true))
+  await vi.waitFor(() => expect(root.content).toContain('Memory above threshold'))
+  root.button('7 days').click()
+  const metric = root.findAll('select').find(select => select.options.some(option => option.value === 'network.eth0.rx_bytes_per_s'))
+  expect(metric).toBeDefined()
+  choose(metric!, 'network.eth0.rx_bytes_per_s')
+  await vi.waitFor(() => expect(requests.some(url => url.searchParams.get('metric') === 'network.eth0.rx_bytes_per_s'
+    && url.searchParams.get('window') === '7d')).toBe(true))
   await vi.waitFor(() => expect(root.findAll('canvas')[0]?.props['aria-label']).toContain('Network · eth0 · Receive bytes/s'))
 })
 
