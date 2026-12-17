@@ -13,7 +13,7 @@ use lpanel_proto::{
     ErrorCode, ResponseError,
     validate::dns::{self, Zone},
 };
-use nix::unistd::Group;
+use nix::unistd::{Group, User};
 use rustix::{fs::fgetxattr_query, io::Errno};
 use serde_json::{Map, Value, json};
 use tokio::{task::spawn_blocking, time::Instant};
@@ -30,11 +30,11 @@ use crate::{
 pub(crate) mod replica;
 mod signing;
 
-const DIRECTORY: &str = "/etc/powerdns/lpanel";
-const REGISTRY: &str = "/etc/powerdns/lpanel/named.conf";
-const ZONES: &str = "/etc/powerdns/lpanel/zones";
-const DIRECTORY_MODE: u32 = 0o750;
-const FILE_MODE: u32 = 0o640;
+pub(crate) const DIRECTORY: &str = "/etc/powerdns/lpanel";
+pub(crate) const REGISTRY: &str = "/etc/powerdns/lpanel/named.conf";
+pub(crate) const ZONES: &str = "/etc/powerdns/lpanel/zones";
+pub(crate) const DIRECTORY_MODE: u32 = 0o750;
+pub(crate) const FILE_MODE: u32 = 0o640;
 const CONTROL: &str = "/usr/bin/pdns_control";
 const UTIL: &str = "/usr/bin/pdnsutil";
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
@@ -54,10 +54,24 @@ pub(crate) async fn apply<F: Future<Output = Result<(), ResponseError>>>(
     apply_with_group(ops, params, deadline, powerdns_group, authorize).await
 }
 
-fn powerdns_group() -> io::Result<u32> {
-    Group::from_name("pdns")?
-        .map(|group| group.gid.as_raw())
-        .filter(|gid| *gid != 0)
+pub(crate) fn powerdns_identity() -> io::Result<Option<u32>> {
+    let group = Group::from_name("pdns")?;
+    let gid = group.as_ref().map(|entry| entry.gid.as_raw());
+    if group.is_some_and(|entry| {
+        !(1..1000).contains(&entry.gid.as_raw()) || entry.mem.iter().any(|name| name != "pdns")
+    }) || User::from_name("pdns")?.is_some_and(|user| {
+        !(1..1000).contains(&user.uid.as_raw()) || Some(user.gid.as_raw()) != gid
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PowerDNS needs a dedicated system user and group",
+        ));
+    }
+    Ok(gid)
+}
+
+pub(crate) fn powerdns_group() -> io::Result<u32> {
+    powerdns_identity()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing PowerDNS service group"))
 }
 
@@ -99,6 +113,19 @@ async fn apply_with_group<F: Future<Output = Result<(), ResponseError>>>(
     let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
         .await
         .map_err(config_error)?;
+    if crate::php_versions::dns_package::enabled(&ops.fs).map_err(|source| {
+        config_error(ConfigError::File {
+            action: "read DNS settings",
+            path: "/etc/lpanel/lpanel.conf".into(),
+            source,
+        })
+    })? == Some(false)
+    {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "Authoritative DNS is disabled.",
+        ));
+    }
     check_dispatch_deadline(dispatch_deadline)?;
     let ping = Command::new(CONTROL, CLI_TIMEOUT).args(["ping"]);
     let output = run_before_deadline(ops.runner.as_ref(), &ping, "PowerDNS preflight", deadline)
@@ -188,7 +215,7 @@ fn zone_path(domain: &str) -> PathBuf {
     Path::new(ZONES).join(domain)
 }
 
-fn check_access(file: &File, gid: u32, mode: u32) -> io::Result<()> {
+pub(crate) fn check_access(file: &File, gid: u32, mode: u32) -> io::Result<()> {
     let metadata = file.metadata()?;
     let insecure = || {
         io::Error::new(
@@ -210,7 +237,7 @@ fn check_access(file: &File, gid: u32, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn private_file(fs: &FsRoot, path: &Path, gid: u32) -> io::Result<File> {
+pub(crate) fn private_file(fs: &FsRoot, path: &Path, gid: u32) -> io::Result<File> {
     let file = fs.open_trusted_file(path, 0o022)?;
     check_access(&file, gid, FILE_MODE)?;
     Ok(file)
@@ -295,7 +322,7 @@ fn prepare(
     Ok(Some(txn))
 }
 
-fn registry_names(fs: &FsRoot, gid: u32) -> io::Result<BTreeSet<String>> {
+pub(crate) fn registry_names(fs: &FsRoot, gid: u32) -> io::Result<BTreeSet<String>> {
     fs.protected_names(Path::new(ZONES))?
         .iter()
         .filter_map(|name| dns::zone_domain(name.to_str()?).ok())
@@ -333,7 +360,7 @@ fn render(zone: &Zone, serial: u32) -> String {
     result
 }
 
-fn registry(names: &BTreeSet<String>) -> String {
+pub(crate) fn registry(names: &BTreeSet<String>) -> String {
     let mut output = String::from("// Managed by Lpanel\n");
     for domain in names {
         let _ = writeln!(

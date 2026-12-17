@@ -151,13 +151,6 @@ class InstallProgress(BaseModel):
     )
 
 
-def _save_progress(engine: Engine, job_id: int, result: dict[str, object]) -> None:
-    with Session(engine) as db, write_transaction(db):
-        job = db.get(Job, job_id)
-        if job is not None and job.status == "running":
-            job.result = result
-
-
 async def install(engine: Engine, agent: AgentClient, job: Job) -> jobs.JobOutcome:
     try:
         change = change_adapter.validate_python(job.params)
@@ -187,7 +180,7 @@ async def install(engine: Engine, agent: AgentClient, job: Job) -> jobs.JobOutco
             if progress.phase is not None and progress.phase not in phases:
                 phases.append(progress.phase)
                 await jobs.run_db_operation(
-                    _save_progress, engine, job.id, {"phases": phases.copy()}
+                    jobs.save_progress, engine, job.id, {"phases": phases.copy()}
                 )
         await task
     except AgentError as error:

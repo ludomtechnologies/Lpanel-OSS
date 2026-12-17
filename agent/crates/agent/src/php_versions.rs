@@ -38,6 +38,7 @@ const BASE_PACKAGES: &[&str] = &[
 ];
 
 mod diagnostics;
+pub(crate) mod dns_package;
 pub(crate) mod ftp_package;
 pub(crate) mod hosted_network_package;
 pub(crate) mod packages;

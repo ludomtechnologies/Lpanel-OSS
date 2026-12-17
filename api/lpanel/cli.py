@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Annotated
 
 import typer
@@ -37,10 +38,13 @@ from lpanel.license.service import (
 )
 from lpanel.main import create_app
 from lpanel.middleware import PMA_EXCHANGE_SOCKET
+from lpanel.models import Job
 from lpanel.services import (
     accounts,
     admin,
     databases,
+    dns,
+    dns_setup,
     mail,
     mail_relay,
     mailer,
@@ -59,6 +63,7 @@ from lpanel.services.hosted_config import HostedConfigConflict
 app = typer.Typer(
     help="LUDOM PANEL control panel commands.", pretty_exceptions_show_locals=False
 )
+dns_app = typer.Typer(help="Manage authoritative DNS.")
 db_app = typer.Typer(help="Manage panel schema and hosted databases.")
 admin_app = typer.Typer(help="Manage panel administrators.")
 plan_app = typer.Typer(help="Manage hosting plans.")
@@ -72,6 +77,7 @@ user_app = typer.Typer(help="Manage panel users.")
 order_app = typer.Typer(help="Review and decide hosting orders.")
 license_app = typer.Typer(help="Manage the panel license.")
 app.add_typer(db_app, name="db")
+app.add_typer(dns_app, name="dns")
 app.add_typer(admin_app, name="admin")
 app.add_typer(plan_app, name="plan")
 app.add_typer(account_app, name="account")
@@ -889,6 +895,85 @@ def replace_license_key() -> None:
     if refusal:
         raise _fail(REPLACEMENT_MESSAGES[refusal])
     typer.echo("License state: active")
+
+
+def _change_dns(panel: _Panel, data: dns_setup.EnableDns | None) -> str | None:
+    job = dns_setup.queue(panel.session, panel.settings, data, None, None)
+    until = monotonic() + dns_setup.RESPONSE_TIMEOUT + 15
+    while monotonic() < until:
+        with panel.session.begin():
+            row = panel.session.get(Job, int(job.job_id), populate_existing=True)
+            if row is not None and row.status == "ok":
+                address = (row.result or {}).get("listen_ip")
+                return address if isinstance(address, str) else None
+            if row is not None and row.status == "failed":
+                raise _fail(row.error or "The authoritative DNS change failed.")
+        sleep(0.5)
+    raise _fail(
+        f"DNS job {job.job_id} is still pending. Check its status in Admin → Domain settings."
+    )
+
+
+@dns_app.command("enable")
+def dns_enable(
+    nameservers: Annotated[
+        str | None, typer.Option(help="Space-separated nameserver hostnames.")
+    ] = None,
+) -> None:
+    """Provision PowerDNS and enable DNS publishing."""
+    with _panel_session() as panel:
+        configured = (
+            nameservers if nameservers is not None else panel.settings.dns_nameservers
+        )
+        if configured or nameservers is not None:
+            names = dns.normalize_nameservers(configured.split())
+        else:
+            names = dns_setup.default_nameservers(panel.settings)
+            if not names:
+                raise _fail(
+                    "Specify --nameservers. The panel hostname has no usable parent domain."
+                )
+        listener = _change_dns(panel, dns_setup.EnableDns(nameservers=names))
+        address = dns_setup.public_ip(panel.settings)
+    typer.echo(f"Authoritative DNS enabled. Nameservers: {' '.join(names)}")
+    record = "AAAA" if address and ":" in address else "A"
+    typer.echo(
+        f"Create DNS-only {record} records for these names at their parent domain's DNS provider, pointing to {address}."
+    )
+    if listener:
+        typer.echo(dns_setup.listener_guidance(listener, address))
+    if not listener or listener == address:
+        typer.echo("Allow inbound UDP and TCP port 53 to reach the server.")
+
+
+@dns_app.command("status")
+def dns_status() -> None:
+    """Show DNS publication and PowerDNS listener status."""
+    with _panel_session(read_only=True) as panel:
+        status = dns_setup.status(panel.settings, panel.session, panel.agent)
+    typer.echo(
+        f"Authoritative DNS publication {'enabled' if status.enabled else 'disabled'}."
+    )
+    if status.configuration_error:
+        typer.echo(status.configuration_error)
+    if status.powerdns and status.powerdns.listen_ip:
+        typer.echo(
+            dns_setup.listener_guidance(status.powerdns.listen_ip, status.public_ip)
+        )
+    elif status.powerdns and not status.powerdns.active:
+        typer.echo("PowerDNS inactive.")
+    elif status.enabled or status.powerdns:
+        typer.echo("PowerDNS listener address unavailable.")
+
+
+@dns_app.command("disable")
+def dns_disable() -> None:
+    """Disable DNS publishing while keeping existing zones online."""
+    with _panel_session() as panel:
+        _change_dns(panel, None)
+    typer.echo(
+        "Authoritative DNS editing and publication disabled. Published zones continue serving."
+    )
 
 
 @app.command()

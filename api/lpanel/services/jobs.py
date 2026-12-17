@@ -153,6 +153,13 @@ def claim_next_job(
         return job
 
 
+def save_progress(engine: Engine, job_id: int, result: dict[str, object]) -> None:
+    with Session(engine) as db, write_transaction(db):
+        job = db.get(Job, job_id)
+        if job is not None and job.status == "running":
+            job.result = result
+
+
 def finish_job(engine: Engine, job_id: int, outcome: JobOutcome) -> None:
     with Session(engine) as db, write_transaction(db):
         job = db.get(Job, job_id)

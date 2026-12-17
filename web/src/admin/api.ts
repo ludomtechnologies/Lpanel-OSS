@@ -12,6 +12,15 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
+    async dnsStatus(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/dns/status', { signal }))
+    },
+    async enableDns(nameservers: string[], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/dns/enable', { body: { nameservers }, signal }))
+    },
+    async disableDns(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/dns/disable', { signal }))
+    },
     async dnsZones(after: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/dns/zones', { params: { query: { after } }, signal }))
     },

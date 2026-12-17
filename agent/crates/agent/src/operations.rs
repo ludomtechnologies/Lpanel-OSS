@@ -101,6 +101,7 @@ pub(crate) struct Operations {
     pub(crate) firewall: Arc<Mutex<firewall::Firewall>>,
     firewall_boot_issue: Option<ServiceRecoveryError>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
+    pub(crate) dns_setup_progress: Arc<Mutex<Option<&'static str>>>,
     pub(crate) runtime_install_progress: Arc<Mutex<Option<&'static str>>>,
     pub(crate) runtime_install_lock: Arc<Mutex<()>>,
     pub(crate) runtime_builds: Arc<hosted_runtime::BuildJobs>,
@@ -648,6 +649,27 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("ssl.renew_due", |ops, params, deadline| {
         Box::pin(site::ssl::renew_due(ops, params, deadline))
     }),
+    ("dns.enable", |ops, params, deadline| {
+        Box::pin(crate::php_versions::dns_package::enable(
+            ops, params, deadline,
+        ))
+    }),
+    ("dns.disable", |ops, params, deadline| {
+        Box::pin(crate::php_versions::dns_package::disable(
+            ops, params, deadline,
+        ))
+    }),
+    ("dns.status", |ops, params, deadline| {
+        Box::pin(crate::php_versions::dns_package::status(
+            ops, params, deadline,
+        ))
+    }),
+    ("dns.setup_progress", |ops, params, _| {
+        Box::pin(async move {
+            lpanel_proto::validate::dns::component_empty_params(params)?;
+            Ok(json!({"phase": *ops.dns_setup_progress.lock().await}))
+        })
+    }),
     ("dns.validate", |_, params, _| {
         Box::pin(async move { dns::validate(params) })
     }),
@@ -786,6 +808,7 @@ impl Operations {
             license_refresh: Arc::default(),
             firewall: Arc::default(),
             joomla_checksums: Arc::default(),
+            dns_setup_progress: Arc::default(),
             runtime_install_progress: Arc::default(),
             runtime_install_lock: Arc::default(),
             runtime_builds: Arc::default(),

@@ -4,6 +4,10 @@ use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth};
 
 use super::*;
 
+fn render(state: &State, now: u64, preview: Option<u64>, ftp: bool) -> rules::Rules {
+    rules::render(state, now, preview, ftp, None)
+}
+
 const NOW: u64 = 2_000;
 
 fn output(code: i32, stdout: &str, stderr: &str) -> Output {
@@ -83,7 +87,7 @@ fn rules_render_independent_ipv4_and_ipv6_lists_and_timed_preview() {
             expires_at: NOW,
         },
     ];
-    let rendered = rules::render(&state, NOW, Some(90), false);
+    let rendered = render(&state, NOW, Some(90), false);
     let batch = rendered.batch;
     assert!(
         batch.starts_with("add table inet lpanel_firewall\ndelete table inet lpanel_firewall\n")
@@ -132,7 +136,7 @@ fn admin_exception_follows_denies_and_covers_only_panel_ports() {
             },
             ..State::default()
         };
-        let batch = rules::render(&state, NOW, None, false).batch;
+        let batch = render(&state, NOW, None, false).batch;
         let chain = batch.split_once("chain confirmed {").unwrap().1;
         let family = if ip.is_ipv4() { "ip" } else { "ip6" };
         let suffix = if ip.is_ipv4() { 4 } else { 6 };
@@ -168,7 +172,7 @@ fn proxied_policy_protects_http_on_all_trusted_edges() {
         config,
         ..State::default()
     };
-    let batch = rules::render(&state, NOW, None, false).batch;
+    let batch = render(&state, NOW, None, false).batch;
     let chain = batch.split("chain confirmed").nth(1).unwrap();
     assert!(batch.contains("elements = { 198.51.100.0/24 }"));
     let proxy = "ip saddr @confirmed_proxies4 tcp dport { 443 } accept";
@@ -211,10 +215,10 @@ async fn proxy_refresh_waits_for_nginx_and_replaces_both_address_families() {
     let mut refreshed = confirmed(old.clone());
     refreshed.config.cloudflare = true;
     refreshed.config.proxy_networks = vec!["203.0.113.0/24".into(), "2001:db8:2::/48".into()];
-    let applied = rules::render(&refreshed, NOW, None, false);
+    let applied = render(&refreshed, NOW, None, false);
     let mut no_ranges = refreshed.clone();
     no_ranges.config.proxy_networks.clear();
-    let empty = rules::render(&no_ranges, NOW, None, false);
+    let empty = render(&no_ranges, NOW, None, false);
     let runner = std::sync::Arc::new(FakeRunner::new(
         verified(&applied)
             .into_iter()
@@ -314,7 +318,7 @@ async fn removal_checks_that_the_managed_table_is_absent() {
     };
     persist(&fs, &state);
     for table in ["lpanel_firewall", "unrelated"] {
-        let restored = rules::render(&state, NOW, None, false);
+        let restored = render(&state, NOW, None, false);
         let runner = FakeRunner::new(
             [
                 Ok(output(0, "", "")),
@@ -349,9 +353,9 @@ async fn watchdog_rolls_back_and_rejects_a_stale_confirmation() {
         ..State::default()
     };
     let runner = FakeRunner::new(
-        verified(&rules::render(&pending, NOW, Some(90), false))
+        verified(&render(&pending, NOW, Some(90), false))
             .into_iter()
-            .chain(verified(&rules::render(&restored, NOW + 90, None, false))),
+            .chain(verified(&render(&restored, NOW + 90, None, false))),
     );
     let ops = ops(fs.clone(), runner);
     let mut fw = Firewall::default();
@@ -403,7 +407,7 @@ async fn preview_only_port_is_filtered_on_cancel_and_lease_expiry() {
             ..Configuration::default()
         };
         pending.pending.as_mut().unwrap().config.policy.tcp_ports = [443, 8443].into();
-        let preview_rules = rules::render(&pending, NOW, Some(90), false);
+        let preview_rules = render(&pending, NOW, Some(90), false);
         let preview_chain = preview_rules.batch.split("chain preview {").nth(1).unwrap();
         assert!(preview_chain.contains("tcp dport { 443, 8443 } accept"));
         let after_lease = preview_rules
@@ -420,7 +424,7 @@ async fn preview_only_port_is_filtered_on_cancel_and_lease_expiry() {
         assert!(input.contains("meta nfproto @preview_lease jump preview\n    jump confirmed"));
 
         let restored = confirmed(pending.clone());
-        let applied = rules::render(&restored, NOW, None, false);
+        let applied = render(&restored, NOW, None, false);
         let runner = std::sync::Arc::new(FakeRunner::new(verified(&applied)));
         let ops = Operations::new(fs, runner.clone(), RecoveryHealth::default());
         let tick = Instant::now();
@@ -479,7 +483,7 @@ async fn boot_installs_only_the_confirmed_policy_and_keeps_unexpired_bans() {
     journal.begin(&fs, &old, Status::Previewing).unwrap();
     let mut restored = confirmed(old);
     restored.bans.pop();
-    let rendered = rules::render(&restored, NOW + 4, None, false);
+    let rendered = render(&restored, NOW + 4, None, false);
     let runner = FakeRunner::new(verified(&rendered).into_iter().take(2));
     restore_at_boot(&fs, &runner, NOW + 4).await.unwrap();
     let calls = runner.calls();
@@ -535,7 +539,7 @@ async fn startup_reports_failed_boot_restore_and_retries_the_highest_committed_g
     };
     let mut journal = persist(&fs, &state);
     journal.begin(&fs, &preview(), Status::Previewing).unwrap();
-    let rendered = rules::render(&state, NOW, None, false);
+    let rendered = render(&state, NOW, None, false);
     let runner = std::sync::Arc::new(FakeRunner::new(
         [
             Ok(output(1, "", "table missing")),
@@ -586,12 +590,7 @@ async fn an_unverified_apply_restores_the_previous_rules() {
             Ok(output(0, "wrong generation", "")),
         ]
         .into_iter()
-        .chain(verified(&rules::render(
-            &State::default(),
-            NOW,
-            None,
-            false,
-        ))),
+        .chain(verified(&render(&State::default(), NOW, None, false))),
     );
     let ops = ops(fs.clone(), runner);
     let mut fw = Firewall::default();
@@ -643,7 +642,7 @@ async fn every_commit_write_failure_preserves_the_previous_generation_after_rest
             ..previous.clone()
         };
         let runner = FakeRunner::new(
-            verified(&rules::render(&candidate, NOW, None, false))
+            verified(&render(&candidate, NOW, None, false))
                 .into_iter()
                 .chain([Ok(output(1, "", "could not validate during live rollback"))]),
         );
@@ -675,7 +674,7 @@ async fn every_commit_write_failure_preserves_the_previous_generation_after_rest
             [22, 443].into(),
             "{step:?}"
         );
-        let restored = rules::render(&previous, NOW, None, false);
+        let restored = render(&previous, NOW, None, false);
         let runner = FakeRunner::new(verified(&restored));
         restore_at_boot(&restarted, &runner, NOW).await.unwrap();
         assert_eq!(
@@ -702,7 +701,7 @@ async fn boot_keeps_the_highest_committed_generation_over_stale_records() {
         b"stale",
     )
     .unwrap();
-    let rendered = rules::render(&state, NOW, None, false);
+    let rendered = render(&state, NOW, None, false);
     let runner = FakeRunner::new(verified(&rendered).into_iter().take(2));
     restore_at_boot(&fs, &runner, NOW).await.unwrap();
     assert_eq!(
@@ -731,11 +730,11 @@ async fn confirmed_policy_bans_at_threshold_and_unban_resets_the_counter() {
         expires_at: NOW + BAN_SECONDS,
     });
     let runner = FakeRunner::new(
-        verified(&rules::render(&preview(), NOW, Some(90), false))
+        verified(&render(&preview(), NOW, Some(90), false))
             .into_iter()
-            .chain(verified(&rules::render(&confirmed, NOW, None, false)))
-            .chain(verified(&rules::render(&banned, NOW, None, false)))
-            .chain(verified(&rules::render(&confirmed, NOW, None, false))),
+            .chain(verified(&render(&confirmed, NOW, None, false)))
+            .chain(verified(&render(&banned, NOW, None, false)))
+            .chain(verified(&render(&confirmed, NOW, None, false))),
     );
     let ops = ops(fs.clone(), runner);
     let mut fw = Firewall::default();
@@ -958,8 +957,8 @@ fn ftps_listener_rules_require_the_service_slice_and_limit_new_control_connectio
         },
         ..preview()
     };
-    let enabled = rules::render(&state, NOW, Some(90), true);
-    let closed = rules::render(&state, NOW, Some(90), false);
+    let enabled = render(&state, NOW, Some(90), true);
+    let closed = render(&state, NOW, Some(90), false);
     let jump = "tcp dport @ftp_ports jump ftps_listener";
     for chain in ["preview", "confirmed"] {
         let policy = enabled
@@ -1118,4 +1117,29 @@ async fn unsupported_socket_matching_keeps_ports_closed_and_reports_health() {
         assert!(batch.contains("drop comment"));
         assert!(!batch.contains("accept"));
     }
+}
+
+#[test]
+fn dns_listener_allows_both_transports_on_the_serving_address_in_each_policy() {
+    let mut state = preview();
+    state.config.policy.enabled = true;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("etc/lpanel")).unwrap();
+    std::fs::write(
+        root.path().join("etc/lpanel/lpanel.conf"),
+        "LPANEL_PUBLIC_IP=180.191.125.148\nLPANEL_DNS_SERVING=true\nLPANEL_DNS_BOUND_ADDRESS=100.0.0.9\n",
+    )
+    .unwrap();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let address = dns_package::firewall_address(&fs).unwrap();
+    let open = rules::render(&state, NOW, Some(90), false, address);
+    assert!(
+        open.batch
+            .contains("ip daddr 100.0.0.9 meta l4proto { tcp, udp } th dport 53 accept")
+    );
+    assert!(!open.batch.contains("180.191.125.148"));
+    assert_eq!(open.batch.matches("jump dns_listener").count(), 2);
+    let closed = rules::render(&state, NOW, Some(90), false, None);
+    assert!(closed.batch.contains("chain dns_listener {\n    return"));
+    assert!(!closed.batch.contains("th dport 53 accept"));
 }

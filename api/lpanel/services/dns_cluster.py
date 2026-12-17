@@ -20,7 +20,7 @@ from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import write_transaction
 from lpanel.models import DnsReplica, DnsZone, Node, Setting
-from lpanel.services import node_transport
+from lpanel.services import dns_settings, node_transport
 from lpanel.services.audit import audit
 from lpanel.site_names import domain_key, proper_suffixes
 
@@ -696,11 +696,11 @@ async def reconcile(engine: Engine, agent: AgentClient, settings: Settings) -> N
 async def run(
     engine: Engine, agent: AgentClient, settings: Settings, stop: asyncio.Event
 ) -> None:
-    if not settings.dns_enabled:
-        return
     while not stop.is_set():
         try:
-            await reconcile(engine, agent, settings)
+            current = await asyncio.to_thread(dns_settings.live, settings)
+            if current.dns_enabled:
+                await reconcile(engine, agent, current)
         except (OSError, ValueError, SQLAlchemyError) as error:
             logger.warning(
                 "DNS replica reconciliation could not continue (%s)",

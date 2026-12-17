@@ -2,23 +2,30 @@
 
 import { createPinia } from 'pinia'
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 
 import '../src/shared/views/DnsDetails.vue' // Load the lazy view before starting timed renderer assertions.
 import DnsView from '../src/shared/views/DnsView.vue'
 import { createPanelApi, panelApiKey, type PanelRole } from '../src/shared/api/panel'
 import type { components } from '../src/shared/api/schema'
+import { terminalLines } from '../src/shared/terminal-lines'
+import { provideTerminalJobs } from '../src/shared/terminal-jobs'
 import { renderer, TestNode } from './renderer'
 
 const domain = 'shop.customer.test'
 const servers = ['ns1.dns.example.net', 'ns2.dns.example.net']
 const record = { name: '@', type: 'A', ttl: 300, value: '192.0.2.5' }
 const summary = { domain, status: 'published' }
+const setup = {
+  enabled: true, nameservers: servers, public_ip: '192.0.2.53',
+  powerdns: { active: true, ping: true, paths_secure: true, listen_ip: '100.0.0.9' },
+  configuration_error: null, pending_job_id: null,
+}
 const detail = { ...summary, revision: 4, nameservers: servers, record_limit: 3, records: [record] }
 
 afterEach(() => vi.restoreAllMocks())
 
-function mount(role: PanelRole, respond: (request: Request) => Response | Promise<Response>) {
+function mount(role: PanelRole, respond: (request: Request) => Response | Promise<Response>, respondSetup = true) {
   const requests: Request[] = []
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const request = input as Request
@@ -26,10 +33,20 @@ function mount(role: PanelRole, respond: (request: Request) => Response | Promis
     if (new URL(request.url).pathname === '/api/auth/csrf') {
       return Response.json({ csrf_token: 'dns-csrf' })
     }
+    if (new URL(request.url).pathname === '/api/admin/dns/status' && respondSetup) {
+      return Response.json(setup)
+    }
     return respond(request)
   })
-  const app = renderer.createApp(DnsView)
-  app.use(createPinia()).provide(panelApiKey, createPanelApi(role, 'https://panel.example.test'))
+  const api = createPanelApi(role, 'https://panel.example.test')
+  const app = renderer.createApp(defineComponent({
+    setup() {
+      const terminal = provideTerminalJobs(() => null, api.job)
+      return () => h('main', [h(DnsView), h('pre', terminal.selected.value
+        ? terminalLines(terminal.selected.value).map(({ text }) => text).join('\n') : '')])
+    },
+  }))
+  app.use(createPinia()).provide(panelApiKey, api)
   const root = new TestNode('root')
   app.mount(root)
   onTestFinished(() => app.unmount())
@@ -186,4 +203,61 @@ test('clients can read the verified registrar DS for their zone', async () => {
   root.button(domain).click()
   await vi.waitFor(() => expect(root.content).toContain(ds))
   expect(root.content).not.toContain('Disable DNSSEC')
+})
+
+
+test('DNS setup renders prefilled names, tracks installation, and shows delegation after success', async () => {
+  let enabled = false
+  const { root, requests } = mount('admin', async (request) => {
+    const path = new URL(request.url).pathname
+    if (path.endsWith('/dns/status')) {
+      return Response.json({ ...setup, enabled, powerdns: enabled ? setup.powerdns : null })
+    }
+    if (path.endsWith('/dns/zones')) return Response.json({ items: [summary], next_after: null })
+    if (path.endsWith('/dns/enable')) {
+      expect(request.headers.get('X-CSRF-Token')).toBe('dns-csrf')
+      expect(await request.json()).toEqual({ nameservers: ['ns1.dns.example.net', 'dns2.example.net'] })
+      return Response.json({ job_id: '42' }, { status: 202 })
+    }
+    expect(path).toBe('/api/admin/jobs/42')
+    enabled = true
+    return Response.json({
+      id: '42', kind: 'dns.configure', status: 'ok', created_at: '2026-12-17T00:00:00',
+      finished_at: '2026-12-17T00:00:00', result: { phases: ['apt_install', 'dns_verify'] },
+    })
+  }, false)
+  await vi.waitFor(() => expect(root.content).toContain('Enable authoritative DNS'))
+  expect(input(root, 'Nameserver 1').value).toBe(servers[0])
+  expect(requests.some((request) => request.url.endsWith('/dns/zones'))).toBe(false)
+  fill(input(root, 'Nameserver 2'), 'dns2.example.net')
+  submit(root)
+  await vi.waitFor(() => expect(root.content).toContain('PowerDNS active'))
+  expect(root.content).toContain('Installing the PowerDNS distribution packages')
+  expect(root.content).toContain('Verifying PowerDNS and DNS replies over loopback')
+  expect(root.content).toContain('192.0.2.53')
+  expect(root.content).toContain('Listening on 100.0.0.9 (public 192.0.2.53) - forward UDP/TCP 53 on your router')
+  expect(root.content).toContain('dig +trace')
+  await vi.waitFor(() => expect(root.content).toContain(domain))
+})
+
+test('disabling requires confirmation and returns to the DNS setup form', async () => {
+  let enabled = true
+  const { root, requests } = mount('admin', (request) => {
+    const path = new URL(request.url).pathname
+    if (path.endsWith('/dns/status')) return Response.json({ ...setup, enabled })
+    if (path.endsWith('/dns/zones')) return Response.json({ items: [], next_after: null })
+    if (path.endsWith('/dns/disable')) return Response.json({ job_id: '44' }, { status: 202 })
+    expect(path).toBe('/api/admin/jobs/44')
+    enabled = false
+    return Response.json({
+      id: '44', kind: 'dns.configure', status: 'ok', created_at: '2026-12-17T00:00:00',
+      finished_at: '2026-12-17T00:00:00',
+    })
+  }, false)
+  await vi.waitFor(() => expect(root.content).toContain('PowerDNS active'))
+  root.button('Disable DNS').click()
+  await vi.waitFor(() => expect(root.content).toContain('Published zones will continue serving.'))
+  expect(requests.filter((request) => request.url.endsWith('/dns/disable'))).toHaveLength(0)
+  submit(root)
+  await vi.waitFor(() => expect(root.content).toContain('Enable authoritative DNS'))
 })

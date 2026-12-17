@@ -83,6 +83,9 @@ Panel server options:
   --channel stable|beta     Update channel (default: stable)
   --no-auto-update          Install, but don't apply updates automatically
   --repo OWNER/NAME         GitHub repo to install from (default: $LPANEL_REPO_DEFAULT)
+  --dns-nameservers "LIST"  Space-separated authoritative nameservers (default: ns1 and ns2 under
+                            the Client Panel Domain's parent)
+  --no-dns                  Skip authoritative DNS on a new panel server
   --skip-ssl                Don't request Let's Encrypt certificates now
   --cloudflare-token TOKEN  Cloudflare DNS API token (or env LPANEL_CLOUDFLARE_TOKEN).
                             Optional hidden prompt when a domain is proxied; used for DNS-01 SSL.
@@ -135,6 +138,7 @@ NODE_BIND_ADDRESS=""
 PANEL_IP=""; INSECURE_TLS=0
 LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_TYPES=""
 MYSQL_PROVIDER=""
+NO_DNS=0; DNS_NAMESERVERS=""; DNS_LISTEN=""; DNS_INSTALL_SUMMARY=""; FRESH_PANEL=0
 SMTP_RELAY=""; SMTP_RELAY_USER=""; SMTP_RELAY_PASSWORD_FILE=""
 SMTP_RELAY_HOST=""; SMTP_RELAY_PORT=587
 ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
@@ -205,6 +209,10 @@ while [[ $# -gt 0 ]]; do
       LOCAL_RELEASE="$2"; shift 2 ;;
     --no-auto-update) AUTO_UPDATE="no"; shift ;;
     --repo)           REPO="${2:-}"; shift 2 ;;
+    --dns-nameservers)
+      [[ -n "${2:-}" && "$2" != --* ]] || die "--dns-nameservers requires a quoted list"
+      DNS_NAMESERVERS="$2"; shift 2 ;;
+    --no-dns)        NO_DNS=1; shift ;;
     --skip-ssl)       SKIP_SSL=1; shift ;;
     --cloudflare-token)
       [[ -n "${2:-}" ]] || die "--cloudflare-token requires a token"
@@ -793,6 +801,69 @@ author_site_links() {
   printf '  Product site https://%s/\n  Author back-office https://%s/author/\n' "$AUTHOR_DOMAIN" "$AUTHOR_DOMAIN"
 }
 
+prepare_authoritative_dns() {
+  if [[ -e "$PREFIX/current" || -e "$ETC/lpanel.conf" ]]; then
+    [[ -z "$DNS_NAMESERVERS" && $NO_DNS -eq 0 ]] ||
+      die "DNS installer options apply to new panel installs. Use lpanel dns on this server."
+    return 0
+  fi
+  FRESH_PANEL=1
+  if [[ $NO_DNS -eq 1 ]]; then
+    DNS_INSTALL_SUMMARY="Authoritative DNS disabled by --no-dns."
+    return 0
+  fi
+  if [[ -n ${LPANEL_DNS_LISTEN+x} ]]; then
+    # Validate before writing the override into the panel's environment file.
+    # The agent checks local assignment and handles default-route selection.
+    DNS_LISTEN="$(python3 -I - "$LPANEL_DNS_LISTEN" <<'PY'
+import ipaddress
+import sys
+
+try:
+    ip = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if ip.is_unspecified or ip.is_loopback or ip.is_multicast or (
+    ip.version == 6 and (ip.scope_id or ip.is_link_local or ip.ipv4_mapped)
+) or str(ip) == '255.255.255.255':
+    sys.exit(1)
+print(ip)
+PY
+    )" || die "LPANEL_DNS_LISTEN must be a usable unicast IP address"
+  fi
+  if [[ "$PUBLIC_IP" == "(unknown)" || -z "$PUBLIC_IP" ]]; then
+    DNS_INSTALL_SUMMARY="Authoritative DNS disabled because the server public IP could not be detected."
+  elif [[ -z "$DNS_NAMESERVERS" ]]; then
+    local base="${PANEL_DOMAIN#*.}"
+    if [[ "$base" == "$PANEL_DOMAIN" ]] || ! valid_domain "$base" || ! valid_domain "ns1.$base"; then
+      DNS_INSTALL_SUMMARY="Authoritative DNS disabled because the panel hostname has no usable parent domain. Supply --dns-nameservers or enable DNS in Admin → Domain settings."
+    else
+      DNS_NAMESERVERS="ns1.$base ns2.$base"
+    fi
+  fi
+  if [[ -n "$DNS_INSTALL_SUMMARY" ]]; then warn "$DNS_INSTALL_SUMMARY"; fi
+}
+
+panel_dns_settings() {
+  if [[ $FRESH_PANEL -eq 0 && -f "$ETC/lpanel.conf" ]]; then
+    awk '/^[[:blank:]]*LPANEL_DNS[A-Z0-9_]*[[:blank:]]*=/' "$ETC/lpanel.conf"
+  else
+    printf '%s\n' 'LPANEL_DNS_ENABLED=false'
+    if [[ -n "$DNS_LISTEN" ]]; then printf 'LPANEL_DNS_LISTEN="%s"\n' "$DNS_LISTEN"; fi
+  fi
+}
+
+install_authoritative_dns() {
+  [[ $FRESH_PANEL -eq 1 && $NO_DNS -eq 0 && -z "$DNS_INSTALL_SUMMARY" ]] || return 0
+  info "Installing and testing authoritative PowerDNS"
+  # Use the agent's journaled setup and listener selection, including on NAT hosts.
+  # Activation is complete, so the job can run with the shared config lock.
+  if ! DNS_INSTALL_SUMMARY="$("$PREFIX/current/venv/bin/lpanel" dns enable --nameservers "$DNS_NAMESERVERS" 2>>"$LOG/install.log")"; then
+    DNS_INSTALL_SUMMARY="Authoritative DNS setup failed. See $LOG/install.log and Admin → Domain settings for the job result."
+    warn "$DNS_INSTALL_SUMMARY"
+  fi
+}
+
 print_summary_and_confirm() {
   printf '\n%sSummary%s\n' "$C_BOLD" "$C_RESET"
   printf '  Admin Panel          https://%s\n' "$ADMIN_DOMAIN"
@@ -817,6 +888,11 @@ print_summary_and_confirm() {
     printf '  PHP web server       nginx + PHP-FPM\n'
   fi
   printf '  Server IP            %s   OS %s %s (%s)\n' "$PUBLIC_IP" "$OS_ID" "$OS_VER" "$ARCH"
+  if [[ -n "$DNS_INSTALL_SUMMARY" ]]; then
+    printf '  %s\n' "$DNS_INSTALL_SUMMARY"
+  elif [[ $FRESH_PANEL -eq 1 ]]; then
+    printf '  DNS nameservers      %s\n' "$DNS_NAMESERVERS"
+  fi
   printf '  MySQL provider       %s\n' "$MYSQL_PROVIDER"
   if [[ -n "$LOCAL_RELEASE" ]]; then
     printf '  Release tarball      %s\n' "$LOCAL_RELEASE"
@@ -1660,6 +1736,8 @@ setup_base() {
   install -d -m 0755 /var/cache/lpanel
   store_cloudflare_token
 
+  local dns_settings
+  dns_settings="$(panel_dns_settings)"
   umask 027
   cat >"$ETC/lpanel.conf" <<EOF
 # LUDOM PANEL configuration — read by the installer, updater and systemd units.
@@ -1672,6 +1750,7 @@ LPANEL_MAIL_HOST="$MAIL_HOST"
 LPANEL_LANDING_DOMAIN="$LANDING_DOMAIN"
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
 LPANEL_PUBLIC_IP="$PUBLIC_IP"
+$dns_settings
 LPANEL_ROLE="panel"
 LPANEL_WEB_STACK="$WEB_STACK"
 LPANEL_MYSQL_PROVIDER="$MYSQL_PROVIDER"
@@ -2208,6 +2287,8 @@ DNS records to add at your DNS provider (if you haven't already):
   TXT   $LANDING_DOMAIN      "v=spf1 a:$MAIL_HOST -all"
   PTR   $PUBLIC_IP           $MAIL_HOST   (set this "reverse DNS" at your server provider)
 
+$DNS_INSTALL_SUMMARY
+
 Useful commands:
   lpanel-system ssl          retry SSL certificates after DNS is in place
   lpanel-update --check      see whether an update is available
@@ -2228,6 +2309,7 @@ panel_main() {
   ensure_bootstrap_tools
   ask_questions
   check_dns
+  prepare_authoritative_dns
   ask_cloudflare_token
   PRIVATE_IPS_STR="$(detect_private_ips)"; PRIVATE_IPS_STR="${PRIVATE_IPS_STR% }"
   print_summary_and_confirm
@@ -2282,6 +2364,7 @@ panel_main() {
   fi
 
   systemctl enable --now lpanel-update.timer >/dev/null 2>&1
+  install_authoritative_dns
   print_done
   if [[ $WITH_AUTHOR -eq 1 ]]; then install_author_site; fi
 }
@@ -2851,6 +2934,9 @@ main() {
   preflight
   choose_role
   parse_smtp_relay
+  [[ $NO_DNS -eq 0 || -z "$DNS_NAMESERVERS" ]] || die "--dns-nameservers and --no-dns cannot be combined"
+  [[ "$ROLE" == panel || ( $NO_DNS -eq 0 && -z "$DNS_NAMESERVERS" ) ]] ||
+    die "DNS installer options are only available on panel servers"
   [[ "$ROLE" == panel || -z "$MYSQL_PROVIDER" ]] || die "--mysql-provider is only available on panel servers"
   MYSQL_PROVIDER="${MYSQL_PROVIDER:-mariadb}"
   if [[ -n "$LOCAL_RELEASE" ]]; then

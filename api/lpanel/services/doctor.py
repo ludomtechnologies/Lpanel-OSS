@@ -26,7 +26,7 @@ from cryptography import x509
 from lpanel import db
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.config import Settings
-from lpanel.services import author_host, backups, system
+from lpanel.services import author_host, backups, dns_setup, system
 from lpanel.services.author_host import origin_tls as _origin_tls
 from lpanel.site_names import domain_key
 
@@ -424,11 +424,31 @@ def nginx_check() -> tuple[str, bool, str]:
     return _check("nginx configuration", _nginx)
 
 
+def _powerdns(path: Path) -> str:
+    status = asyncio.run(
+        system.call_agent(AgentClient(path), "dns.status", dns_setup.PowerDnsStatus)
+    )
+    failed = [
+        name
+        for name, passed in (
+            ("pdns.service active", status.active),
+            ("pdns_control ping", status.ping),
+            ("managed path ownership and modes", status.paths_secure),
+        )
+        if not passed
+    ]
+    if failed:
+        raise ValueError(f"Failed checks for {', '.join(failed)}.")
+    return "PowerDNS is active, responds to ping, and has secure managed paths."
+
+
 def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
     agent_socket = _check("Agent socket", partial(_agent_socket, settings.agent_socket))
     yield agent_socket
     if agent_socket[1]:
         yield _check("Agent health", partial(_agent_health, settings.agent_socket))
+    if settings.dns_enabled:
+        yield _check("Authoritative DNS", partial(_powerdns, settings.agent_socket))
     if settings.mail_hosting:
         yield _check("Mail storage", partial(_mail_storage, settings.agent_socket))
     yield _database_restore_quota(settings.agent_socket)

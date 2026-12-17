@@ -10,6 +10,7 @@ const jobTitles = new Map([
   ['appinstall.run', 'Application installation'],
   ['appinstall.update', 'Updating application'],
   ['runtime.install', 'Installing app runtimes'],
+  ['dns.configure', 'Configuring authoritative DNS'],
   ['runtime.build', 'Preparing hosted app'],
   ['php.manage', 'Managing PHP versions'],
   ['tools.phpmyadmin.install', 'Installing phpMyAdmin'],
@@ -30,6 +31,12 @@ const runtimePhases = new Map([
   ['apt_install', 'Installing Redis with the default service disabled'],
   ['network_install', 'Installing the distribution slirp4netns package'],
   ['redis_verify', 'Checking Redis ACLs and systemd readiness'],
+])
+const dnsPhases = new Map([
+  ['apt_plan', 'Checking the distribution package plan'],
+  ['apt_install', 'Installing the PowerDNS distribution packages'],
+  ['dns_configure', 'Configuring the BIND backend and zone storage'],
+  ['dns_verify', 'Verifying PowerDNS and DNS replies over loopback'],
 ])
 const appPhases = new Map([
   ['prepare', 'Preparing the installation'], ['tools', 'Preparing installation tools'],
@@ -96,10 +103,11 @@ export function terminalLines(entry: TerminalEntry): TerminalLine[] {
       }
     }
   }
-  if (job?.kind === 'runtime.install' && status !== 'queued') {
+  if ((job?.kind === 'runtime.install' || job?.kind === 'dns.configure') && status !== 'queued') {
+    const labels = job.kind === 'dns.configure' ? dnsPhases : runtimePhases
     const phases = Array.isArray(job.result?.phases) ? job.result.phases : []
     for (const [index, phase] of phases.entries()) {
-      const text = typeof phase === 'string' ? runtimePhases.get(phase) : undefined
+      const text = typeof phase === 'string' ? labels.get(phase) : undefined
       if (text) lines.push({ at, text, tone: index === phases.length - 1 && pending ? 'running' : 'muted' })
     }
   }

@@ -35,6 +35,7 @@ from lpanel.services import (
     database_quota,
     dns,
     dns_cluster,
+    dns_setup,
     ftp,
     git_repositories,
     guard,
@@ -119,6 +120,7 @@ def create_app(
         system.NGINX_STOP: partial(system.run_service_control, agent, engine),
         system.SERVICE_CONTROL: partial(system.run_service_control, agent, engine),
         ftp.CONFIGURE: partial(ftp.run_job, agent),
+        dns_setup.KIND: partial(dns_setup.run_job, engine, agent),
         runtime_jobs.INSTALL: partial(runtime_jobs.install, engine, agent),
         runtime_jobs.BUILD: partial(runtime_jobs.build, engine, agent, database_path),
         appinstall.INSTALL: partial(
@@ -150,6 +152,7 @@ def create_app(
                     wordpress.MANAGE: 2,
                     appinstall.INSTALL: 1,
                     php_versions.MANAGE: 1,
+                    dns_setup.KIND: 1,
                     runtime_jobs.INSTALL: 1,
                     runtime_jobs.BUILD: 4,
                     ftp.CONFIGURE: 1,
@@ -165,6 +168,7 @@ def create_app(
                     system.SERVICE_CONTROL: 1,
                 },
                 recovery_handlers={
+                    dns_setup.KIND: partial(dns_setup.run_job, engine, agent),
                     runtime_jobs.BUILD: partial(
                         runtime_jobs.build, engine, agent, database_path, recover=True
                     ),

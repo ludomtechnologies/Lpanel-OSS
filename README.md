@@ -45,7 +45,7 @@ For a panel server it asks for:
 
 It checks DNS and activates the license, shows a summary and asks you to confirm. It then:
 
-- installs nginx, PHP-FPM, the selected MySQL-compatible server, Postfix and certbot
+- installs nginx, PHP-FPM, the selected MySQL-compatible server, Postfix, certbot and PowerDNS
 - downloads and verifies the latest LUDOM PANEL release
 - starts the services and creates an admin account
 - requests Let's Encrypt certificates for every domain whose DNS already points at the server
@@ -92,6 +92,13 @@ For DNS hosting on the panel server, see [Authoritative DNS setup](docs/DNS.md).
 Enable optional FTPS under **Admin → Tools**. FTP passwords use Argon2id with `m=7168` KiB (7 MiB), `t=5`, and `p=1`. Pure-FTPd allows up to 50 connections total and four per source IP. Its 512 MiB memory cap covers 350 MiB for up to 50 concurrent password checks and leaves 162 MiB for the daemon, workers, and TLS.
 
 For plan-based client shell access, see [Jailed SSH setup](docs/JAILED-SSH.md).
+
+Authoritative DNS is enabled on new panel servers. The installer defaults to
+`ns1` and `ns2` under the Client Panel Domain’s parent and prints the DNS-only
+A records to create. Allow inbound UDP and TCP port 53. Use
+`--dns-nameservers "ns1.example.net ns2.example.net"` to choose your nameservers
+or `--no-dns` to skip setup. Existing panels can enable it under **Admin → Domain settings**
+or with `sudo lpanel dns enable`. [Authoritative DNS setup](docs/DNS.md)
 
 ## Author install
 

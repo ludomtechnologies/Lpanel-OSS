@@ -71,6 +71,33 @@ struct Request {
     records: Value,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enable {
+    nameservers: Vec<String>,
+}
+
+pub fn enable_params(params: &Map<String, Value>) -> Result<Vec<String>, ResponseError> {
+    let request: Enable = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("expected DNS nameservers"))?;
+    if !(1..=8).contains(&request.nameservers.len()) {
+        return Err(invalid("configure between 1 and 8 nameservers"));
+    }
+    let names: Vec<_> = request
+        .nameservers
+        .iter()
+        .map(|name| normalize_domain(name.strip_suffix('.').unwrap_or(name)))
+        .collect::<Result<_, _>>()?;
+    if names.iter().collect::<HashSet<_>>().len() != names.len() {
+        return Err(invalid("nameservers must be distinct"));
+    }
+    Ok(names)
+}
+
+pub fn component_empty_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    super::empty_params(params, "expected no DNS component parameters")
+}
+
 pub fn zone_domain(value: &str) -> Result<String, ResponseError> {
     let normalized = normalize_domain(value)?;
     if value != normalized {

@@ -3790,6 +3790,19 @@ async fn recover_inner(
             }
             continue;
         }
+        if path == Path::new(crate::php_versions::dns_package::JOURNAL) {
+            if let Err(error) = crate::php_versions::dns_package::recover(
+                fs,
+                runner,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .await
+            {
+                record_service_error(report, "PowerDNS package transaction", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         if path == Path::new(crate::php_versions::redis_package::JOURNAL) {
             if let Err(error) = crate::php_versions::redis_package::recover(
                 fs,
