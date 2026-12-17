@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AppDialog from '../../shared/components/AppDialog.vue'
+import PhpCliPicker from '../../shared/components/PhpCliPicker.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import Badge from '../../shared/components/StatusPill.vue'
@@ -27,13 +29,14 @@ const selectedAccount = computed(() => props.section === 'accounts' && typeof ro
 const { busy: savingIp, run } = useAction()
 const { busy: deletingUser, run: runDelete } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
+const phpEdit = ref<{ id: string; username: string }>()
 const ipEdit = ref<{ id: number; username: string; address: string }>()
 const pages = ref<(string | undefined)[]>([undefined])
 const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
   clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined', 'Actions'] },
-  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP'] },
+  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP', 'CLI PHP'] },
   jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
 }
 const directory = computed(() => directories[props.section])
@@ -111,6 +114,7 @@ const visibleRows = computed(() => data.value?.rows.filter(({ id }) => !selected
 watch(() => props.section, () => {
   closeConfirmation()
   ipEdit.value = undefined
+  phpEdit.value = undefined
   pages.value = [undefined]
   void refresh()
 })
@@ -184,6 +188,10 @@ function goTo(next: string | null) {
               </template>
               <template v-else>{{ cell ?? '—' }}</template>
             </td>
+            <td v-if="section === 'accounts'" role="cell" data-label="CLI PHP">
+              <button type="button" :disabled="row.cells[3] === 'deleting'"
+                @click="phpEdit = { id: String(row.id), username: String(row.cells[0]) }">CLI PHP</button>
+            </td>
             <td v-if="section === 'clients'" role="cell" data-label="Actions">
               <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(Number(row.id), String(row.cells[0]))">Delete</button>
             </td>
@@ -197,6 +205,11 @@ function goTo(next: string | null) {
       <span>Page {{ pages.length }}</span>
       <button type="button" :disabled="pending || data?.next == null" @click="data?.next != null && goTo(data.next)">Next</button>
     </nav>
+    <AppDialog v-if="phpEdit" :label="`CLI PHP for ${phpEdit.username}`" close-button @close="phpEdit = undefined">
+      <p><strong>{{ phpEdit.username }}</strong></p>
+      <PhpCliPicker :key="phpEdit.id" :load="signal => api.cliPhp(phpEdit!.id, signal)"
+        :save="(version, signal) => api.setCliPhp(phpEdit!.id, version, signal)" />
+    </AppDialog>
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
   </section>
 </template>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PhpPlanFields from '../../shared/components/PhpPlanFields.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import { useConfirmation } from '../../shared/confirmation'
@@ -21,6 +22,7 @@ type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_orde
 
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
+const loadPhp = async (signal: globalThis.AbortSignal) => (await api.system(signal)).php_versions ?? []
 const route = useRoute()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.plans, 'Could not load plans.')
@@ -47,7 +49,7 @@ function edit(plan?: Plan) {
     const runtimeLimits = plan.runtime_limits
       ? { ...plan.runtime_limits, build_minutes: plan.runtime_limits.build_minutes ?? 5 } : null
     editing.value = {
-      original: { ...plan, ...permissions, runtime_limits: runtimeLimits },
+      original: { ...plan, ...permissions, runtime_limits: runtimeLimits, php_allowed_versions: plan.php_allowed_versions ?? [], php_default_version: plan.php_default_version ?? null },
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, mail_quota_mb: plan.mail_quota_mb ?? '', bandwidth_gb: plan.bandwidth_gb,
@@ -55,6 +57,8 @@ function edit(plan?: Plan) {
         max_sites: plan.max_sites, max_databases: plan.max_databases, max_domain_attachments: plan.max_domain_attachments,
         max_db_user_connections: plan.max_db_user_connections, max_cron_jobs: plan.max_cron_jobs, is_public: plan.is_public,
         ssh_enabled: plan.ssh_enabled,
+        php_allowed_versions: plan.php_allowed_versions ?? [],
+        php_default_version: plan.php_default_version ?? null,
         ...permissions,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
         runtime_limits: runtimeLimits ? { ...runtimeLimits } : null,
@@ -70,6 +74,7 @@ function edit(plan?: Plan) {
       disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, inode_limit: '', dedicated_ips: 0, max_sites: 1, max_databases: 1,
       max_db_user_connections: 20, max_cron_jobs: 5, max_domain_attachments: 10, ssh_enabled: false, featureLines: '', is_public: false,
       allow_node: true, allow_python: true, allow_redis: true,
+      php_allowed_versions: [], php_default_version: null,
       laravel_limits: null,
       runtime_limits: null,
     },
@@ -101,11 +106,11 @@ function sameLimits(left: AdminSchema['RuntimeLimits'] | null | undefined, right
 
 function save() {
   if (!editing.value) return
-  const { original, form: { featureLines, laravel_limits, runtime_limits, ...fields } } = editing.value
+  const { original, form: { featureLines, laravel_limits, runtime_limits, php_allowed_versions, ...fields } } = editing.value
   const body = { ...fields, mail_quota_mb: fields.mail_quota_mb === '' ? null : Number(fields.mail_quota_mb), inode_limit: fields.inode_limit === '' ? null : Number(fields.inode_limit), name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
   void run(async (signal) => {
     if (!original) {
-      await api.createPlan({ ...body, laravel_limits, runtime_limits })
+      await api.createPlan({ ...body, laravel_limits, runtime_limits, php_allowed_versions })
     } else {
       const patch: AdminSchema['PlanUpdate'] = { revision: original.revision }
       for (const field of Object.keys(fields) as (keyof typeof fields)[]) {
@@ -115,6 +120,10 @@ function save() {
         && (body.features.length !== original.features.length
           || body.features.some((feature, index) => feature !== original.features[index]))) {
         patch.features = body.features
+      }
+      const originalPhp = original.php_allowed_versions ?? []
+      if (php_allowed_versions.length !== originalPhp.length || php_allowed_versions.some(version => !originalPhp.includes(version))) {
+        patch.php_allowed_versions = php_allowed_versions
       }
       if (!sameLimits(laravel_limits, original.laravel_limits)) patch.laravel_limits = laravel_limits
       if (!sameLimits(runtime_limits, original.runtime_limits) || runtime_limits?.build_minutes !== original.runtime_limits?.build_minutes) patch.runtime_limits = runtime_limits
@@ -260,6 +269,8 @@ function saveOrder() {
           <label class="field">Maximum service tasks<input v-model.number="editing.form.runtime_limits.tasks_max" type="number" min="1" max="4096" required></label>
         </div>
         <label v-if="editing.original?.reseller_id == null" class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
+        <PhpPlanFields v-model:allowed="editing.form.php_allowed_versions"
+          v-model:default-version="editing.form.php_default_version" :load="loadPhp" show-default />
         <label class="actions"><input v-model="editing.form.ssh_enabled" type="checkbox">Allow jailed SSH</label>
         <div class="actions form-actions">
           <button class="primary" type="submit">Save plan</button>

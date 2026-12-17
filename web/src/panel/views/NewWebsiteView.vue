@@ -27,7 +27,6 @@ let mounted = true
 onScopeDispose(() => { mounted = false })
 const accounts = useResource(api.accounts, 'Could not load hosting accounts. Try again in a moment.')
 const catalog = useResource(api.appCatalog, 'Could not load the app choices.')
-const php = useResource(api.sitePhpVersions, 'Could not load the server PHP version.')
 const installExisting = computed(() => route.query.app === 'wordpress' && route.query.mode !== 'new')
 const sites = useResource(api.sites, 'Could not load your websites.')
 const eligibleSites = computed(() => sites.data.value?.filter((site) =>
@@ -42,6 +41,14 @@ const step = ref(0)
 const labels = ['Website address', 'Choose what to put on it', 'Review and start']
 const domain = ref('')
 const accountId = ref<number>()
+const phpVersion = ref('')
+const php = useResource(signal => accountId.value === undefined
+  ? Promise.resolve(null)
+  : api.sitePhpVersions(signal, accountId.value), 'Could not load PHP versions on this plan.')
+watch(accountId, () => {
+  phpVersion.value = ''
+  void php.refresh()
+})
 const available = computed(() => accounts.data.value?.filter(({ id, status, site_count, plan }) =>
   Number.isSafeInteger(id) && status === 'active' && site_count < plan.max_sites) ?? [])
 const parentId = ref<number>()
@@ -115,7 +122,12 @@ function submit() {
     let site = existing.value
     if (!selectingExisting.value && accountId.value !== undefined) {
       try {
-        site = await api.createSite({ account_id: accountId.value, domain: target, ...(parent.value ? { parent_site_id: parent.value.id } : {}) }, signal)
+        site = await api.createSite({
+          account_id: accountId.value,
+          domain: target,
+          ...(parent.value ? { parent_site_id: parent.value.id } : {}),
+          ...(phpVersion.value && !parentOptions.value.length ? { php_version: phpVersion.value } : {}),
+        }, signal)
       } catch (error) {
         if (!signal.aborted) message.value = error instanceof ApiError && error.status === 403
           ? 'Ask your hosting provider to approve this website address, then try again.'
@@ -204,7 +216,13 @@ function submit() {
                     </select>
                   </label>
                   <label class="check-row"><input v-model="secure" type="checkbox"> Request a free security certificate</label>
-                  <small>Your site uses your account’s PHP version automatically. Server default{{ php.data.value?.default_version ? ` is ${php.data.value.default_version}` : ' is selected by your provider' }}.</small>
+                  <small v-if="parentOptions.length">This site will use PHP {{ parentOptions[0].php_version }}, shared by websites on this account.</small>
+                  <label v-else-if="php.data.value?.versions.length" class="field">PHP version
+                    <select v-model="phpVersion" :disabled="php.pending.value">
+                      <option value="">Plan default{{ php.data.value.default_version ? ` (PHP ${php.data.value.default_version})` : '' }}</option>
+                      <option v-for="version in php.data.value.versions" :key="version" :value="version">PHP {{ version }}</option>
+                    </select>
+                  </label>
                 </details>
               </template>
             </template>

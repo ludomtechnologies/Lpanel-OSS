@@ -7,7 +7,7 @@ type Schemas = components['schemas']
 export type PanelUser = Schemas['UserView']
 export type PanelRole = Exclude<PanelUser['role'], 'reseller'>
 export type LoginData = Schemas['LoginRequest']
-export type Job = Schemas['JobView'] | Schemas['ClientJobView']
+export type Job = (Schemas['JobView'] | Schemas['ClientJobView']) & { packageOutput?: Schemas['PackageOutput'] }
 type JobId = paths['/api/admin/jobs/{id}']['get']['parameters']['path']['id']
 export const CSRF_HEADER = 'X-CSRF-Token'
 
@@ -76,7 +76,21 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
     },
     async job(id: JobId, signal: AbortSignal) {
       const path = role === 'admin' ? '/api/admin/jobs/{id}' : '/api/client/jobs/{id}'
-      return responseData(await api.GET(path, { params: { path: { id } }, cache: 'no-store', signal }))
+      const job: Job = {
+        ...responseData(await api.GET(path, { params: { path: { id } }, cache: 'no-store', signal })),
+        packageOutput: undefined,
+      }
+      if (role === 'admin' && ['php.manage', 'runtime.install', 'dns.configure'].includes(job.kind)) {
+        try {
+          const log = responseData(await api.GET('/api/admin/jobs/{id}/output', {
+            params: { path: { id } }, cache: 'no-store', signal,
+          }))
+          if (Array.isArray(log.lines)) job.packageOutput = log
+        } catch {
+          // The job status remains available if package logs expire or the agent restarts.
+        }
+      }
+      return job
     },
   }
 }

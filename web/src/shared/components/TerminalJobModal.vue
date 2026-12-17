@@ -16,6 +16,9 @@ const now = ref(Date.now())
 const pending = computed(() => terminalPending(props.entry.snapshot) && !props.entry.unavailable)
 const status = computed(() => props.entry.snapshot?.status)
 const lines = computed(() => terminalLines(props.entry))
+const packageOutput = computed(() => props.entry.snapshot?.job?.packageOutput)
+const packageLines = computed(() => packageOutput.value?.lines ?? [])
+const trimmed = computed(() => packageOutput.value?.trimmed ?? 0)
 const target = computed(() => installTarget(props.entry.snapshot?.job))
 const elapsed = computed(() => {
   const { snapshot, startedAt } = props.entry
@@ -42,7 +45,7 @@ function scrollToEnd() {
 }
 
 onMounted(scrollToEnd)
-watch(lines, scrollToEnd, { flush: 'post' })
+watch([lines, packageLines], scrollToEnd, { flush: 'post' })
 
 function scrolled() {
   const element = log.value
@@ -55,7 +58,10 @@ function toggleScroll() {
 }
 
 async function copyLog() {
-  const text = lines.value.map(({ at, text, label }) => `[${lineTime(at)}] ${text}${label ? `  ${label}` : ''}`).join('\n')
+  const text = packageLines.value.length ? [
+    ...(trimmed.value ? [`[${trimmed.value} older lines trimmed]`] : []),
+    ...packageLines.value.map(line => line.text),
+  ].join('\n') : lines.value.map(({ at, text, label }) => `[${lineTime(at)}] ${text}${label ? `  ${label}` : ''}`).join('\n')
   try {
     await globalThis.navigator.clipboard.writeText(text)
     copyStatus.value = 'Log copied'
@@ -78,7 +84,7 @@ async function retryLocal() {
 </script>
 
 <template>
-  <AppDialog class="terminal-job" :label="terminalTitle(entry)" @close="emit('close')">
+  <AppDialog class="terminal-job" :class="{ 'package-terminal': packageOutput }" :label="terminalTitle(entry)" @close="emit('close')">
     <div class="terminal-titlebar">
       <Terminal :size="19" aria-hidden="true" />
       <h2>{{ terminalTitle(entry) }}</h2>
@@ -99,9 +105,13 @@ async function retryLocal() {
       </button>
     </div>
 
+    <p v-if="trimmed" class="terminal-trimmed" role="status">{{ trimmed }} older lines trimmed</p>
     <div ref="log" class="terminal-log" role="log" aria-label="Installation log" aria-live="polite"
       aria-relevant="additions" tabindex="0" @scroll="scrolled">
-      <ol>
+      <ol v-if="packageLines.length" class="package-output">
+        <li v-for="(line, index) in packageLines" :key="(trimmed + index)" :class="line.kind">{{ line.text }}</li>
+      </ol>
+      <ol v-else>
         <li v-for="(line, index) in lines" :key="`${line.at}:${line.text}:${index}`" :class="line.tone">
           <span class="line-time">[{{ lineTime(line.at) }}]</span>
           <span class="line-symbol" aria-hidden="true">{{ line.tone === 'ok' ? '✓' : line.tone === 'failed' ? '×' : line.tone === 'running' ? '›' : '·' }}</span>
@@ -111,7 +121,8 @@ async function retryLocal() {
     </div>
     <div class="terminal-log-controls">
       <button type="button" :aria-pressed="!following" @click="toggleScroll">{{ following ? 'Pause scrolling' : 'Resume scrolling' }}</button>
-      <span role="status">{{ copyStatus }}</span>
+      <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
+      <span v-else-if="packageOutput">{{ packageLines.length }} lines</span>
     </div>
 
     <div v-if="entry.error" class="terminal-notice" role="status">{{ entry.error }}</div>
@@ -161,6 +172,32 @@ async function retryLocal() {
   --surface: #192536;
   --surface-raised: #111925;
 }
+.terminal-job.package-terminal {
+  inset: 0;
+  margin: auto;
+  width: min(56rem, calc(100% - 1.5rem));
+}
+.package-terminal .terminal-log {
+  background: #300a24;
+  color: #f7edf4;
+  border-color: #664052;
+  min-height: min(16rem, 43dvh);
+  max-height: min(26rem, 48dvh);
+}
+.package-output li {
+  display: block;
+  padding-block: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.package-output .phase {
+  color: #f4c789;
+  font-weight: 700;
+  margin-block: .6em .2em;
+}
+.package-output .phase:first-child { margin-block-start: 0; }
+.package-output .command { color: #b9efa4; }
+.package-terminal .terminal-trimmed { margin: 0 1.15rem .35rem; color: #f4c789; }
 .terminal-job::backdrop { background: #070b15b8; }
 .terminal-job :deep(.dialog-body) { padding: 0; }
 .terminal-job :is(h2, h3, p) { margin: 0; color: inherit; }

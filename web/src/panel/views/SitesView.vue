@@ -6,7 +6,7 @@ import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { computed, ref, watchPostEffect } from 'vue'
+import { computed, ref, watch, watchPostEffect } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -41,7 +41,6 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
   const [accounts, sites] = await Promise.all([api.accounts(signal), api.sites(signal)])
   return { accounts, sites }
 }, 'Could not load your sites.')
-const php = useResource(api.sitePhpVersions, 'Could not load installed PHP versions.')
 const available = computed(() => data.value?.accounts.filter(
   (account) => account.status === 'active' && account.site_count < account.plan.max_sites,
 ) ?? [])
@@ -75,9 +74,15 @@ const domainUsage = computed(() => {
 })
 const installing = ref<ClientSchema['SiteView'] | null>(null)
 const phpVersion = ref('')
-const phpOptions = computed(() => {
-  if (!editing.value) return []
-  return [...new Set([editing.value.php_version, ...(php.data.value?.versions ?? [])])]
+const phpAccountId = computed(() => editing.value?.account_id ?? scopedSite.value?.account_id)
+const php = useResource(signal => phpAccountId.value === undefined
+  ? Promise.resolve(null)
+  : api.sitePhpVersions(signal, phpAccountId.value), 'Could not load PHP versions on this plan.')
+watch(phpAccountId, () => { void php.refresh() })
+const phpOptions = computed(() => php.data.value?.versions ?? [])
+const phpUnavailable = computed(() => {
+  const version = (editing.value ?? scopedSite.value)?.php_version
+  return !php.pending.value && php.data.value && version && !phpOptions.value.includes(version) ? version : null
 })
 
 function refreshSites() {
@@ -123,7 +128,7 @@ function savePhp() {
     await api.setSitePhp(site.id, { php_version: version }, signal)
     if (signal.aborted) return
     editing.value = null
-    toast.show('Account PHP version updated.')
+    toast.show('Site PHP version updated.')
     await refresh()
     emit('changed')
   }, 'Could not change the PHP version.')
@@ -181,7 +186,11 @@ function remove(site: ClientSchema['SiteView']) {
       <section v-if="scope && scopedSite" class="client-surface">
         <h3>{{ scope.editor === 'domains' ? 'Domain names' : 'PHP version' }}</h3>
         <p v-if="scope.editor === 'domains'">Aliases: {{ scopedSite.aliases.join(', ') || 'None' }} · Parked domains: {{ scopedSite.pointers.join(', ') || 'None' }}</p>
-        <p v-else>Current version: {{ scopedSite.php_version }}</p>
+        <template v-else>
+          <p>Current version: {{ scopedSite.php_version }}</p>
+          <p>This site's tools use PHP {{ scopedSite.php_version }}.</p>
+          <p v-if="phpUnavailable" role="status"><Badge tone="warning">PHP {{ phpUnavailable }} is no longer available on this plan.</Badge></p>
+        </template>
         <template v-if="scopedEditable">
           <button v-if="scope.editor === 'domains' && !domainEditor" type="button"
             :disabled="busy || (!!scopedSite.pending_action && scopedSite.pending_action !== 'set_aliases')"
@@ -192,10 +201,14 @@ function remove(site: ClientSchema['SiteView']) {
       </section>
       <form v-if="editing" class="client-surface client-form" @submit.prevent="savePhp">
         <h3>Change PHP for {{ editing.domain }}</h3>
-        <p>This changes the PHP-FPM version for every site on the account.</p>
+        <p>This changes PHP-FPM and the PHP used by tools for every site on this account.</p>
+        <p v-if="phpUnavailable && !scope" role="status"><Badge tone="warning">PHP {{ phpUnavailable }} is no longer available on this plan.</Badge></p>
         <fieldset :disabled="busy">
-          <label class="field">Installed PHP version
+          <label class="field">PHP version allowed by your plan
             <select v-model="phpVersion" :disabled="php.pending.value || !!php.error.value" required>
+              <option v-if="!phpOptions.includes(editing.php_version)" :value="editing.php_version" disabled>
+                {{ editing.php_version }} (current)
+              </option>
               <option v-for="version in phpOptions" :key="version" :value="version">
                 {{ version }}{{ version === php.data.value?.default_version ? ' (default)' : '' }}
               </option>
@@ -205,7 +218,7 @@ function remove(site: ClientSchema['SiteView']) {
             <button type="button" @click="php.refresh">Retry</button>
           </small>
           <div class="actions">
-            <button class="primary" type="submit" :disabled="php.pending.value || !!php.error.value || phpVersion === editing.php_version">Save PHP version</button>
+            <button class="primary" type="submit" :disabled="php.pending.value || !!php.error.value || !phpOptions.includes(phpVersion) || phpVersion === editing.php_version">Save PHP version</button>
             <button type="button" @click="editing = null">Cancel</button>
           </div>
         </fieldset>

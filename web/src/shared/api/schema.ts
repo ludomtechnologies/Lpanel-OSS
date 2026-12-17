@@ -831,6 +831,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/jobs/{id}/output": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Job Output */
+        get: operations["get_job_output_api_admin_jobs__id__output_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/license": {
         parameters: {
             query?: never;
@@ -1846,6 +1863,24 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/admin/tools/ssh/{account_id}/php": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Cli Php */
+        get: operations["get_cli_php_api_admin_tools_ssh__account_id__php_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set Cli Php */
+        patch: operations["set_cli_php_api_admin_tools_ssh__account_id__php_patch"];
         trace?: never;
     };
     "/api/admin/tools/ssh/enable": {
@@ -3734,6 +3769,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/ssh/{account_id}/php": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Cli Php */
+        get: operations["get_cli_php_api_client_ssh__account_id__php_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set Cli Php */
+        patch: operations["set_cli_php_api_client_ssh__account_id__php_patch"];
+        trace?: never;
+    };
     "/api/client/traffic/sites": {
         parameters: {
             query?: never;
@@ -3992,6 +4045,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/reseller/plans/php-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Plan Php Versions */
+        get: operations["plan_php_versions_api_reseller_plans_php_versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/reseller/privileges": {
         parameters: {
             query?: never;
@@ -4221,6 +4291,10 @@ export interface components {
              * @enum {string}
              */
             period: "monthly" | "yearly";
+            /** Php Allowed Versions */
+            php_allowed_versions?: string[] | null;
+            /** Php Default Version */
+            php_default_version?: string | null;
             /** Price Cents */
             price_cents: number;
             /** Reseller Id */
@@ -4672,6 +4746,11 @@ export interface components {
             /** Revision */
             revision: number;
         };
+        /** CliChoice */
+        CliChoice: {
+            /** Version */
+            version: string | null;
+        };
         /** ClientAccountUpgrade */
         ClientAccountUpgrade: {
             /** Account Id */
@@ -4873,6 +4952,8 @@ export interface components {
             domain: string;
             /** Parent Site Id */
             parent_site_id?: number | null;
+            /** Php Version */
+            php_version?: string | null;
         };
         /** ClientSiteDomains */
         ClientSiteDomains: {
@@ -4965,6 +5046,15 @@ export interface components {
             status: "active" | "disabled";
             /** Username */
             username: string | null;
+        };
+        /** CliView */
+        CliView: {
+            /** Effective Version */
+            effective_version: string | null;
+            /** Selected Version */
+            selected_version: string | null;
+            /** Versions */
+            versions: string[];
         };
         /** ComponentView */
         ComponentView: {
@@ -6913,6 +7003,23 @@ export interface components {
             /** User Id */
             user_id: number;
         };
+        /** PackageLine */
+        PackageLine: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "phase" | "command" | "output";
+            /** Text */
+            text: string;
+        };
+        /** PackageOutput */
+        PackageOutput: {
+            /** Lines */
+            lines: components["schemas"]["PackageLine"][];
+            /** Trimmed */
+            trimmed: number;
+        };
         /** Page[AuditEntry] */
         Page_AuditEntry_: {
             /** Items */
@@ -7173,6 +7280,10 @@ export interface components {
              * @enum {string}
              */
             period: "monthly" | "yearly";
+            /** Php Allowed Versions */
+            php_allowed_versions?: string[];
+            /** Php Default Version */
+            php_default_version?: string | null;
             /** Price Cents */
             price_cents: number;
             runtime_limits?: components["schemas"]["RuntimeLimits"] | null;
@@ -7280,6 +7391,10 @@ export interface components {
              * @enum {string}
              */
             period?: "monthly" | "yearly";
+            /** Php Allowed Versions */
+            php_allowed_versions?: string[];
+            /** Php Default Version */
+            php_default_version?: string | null;
             /** Price Cents */
             price_cents?: number;
             /** Revision */
@@ -7748,6 +7863,10 @@ export interface components {
              * @enum {string}
              */
             period: "monthly" | "yearly";
+            /** Php Allowed Versions */
+            php_allowed_versions?: string[];
+            /** Php Default Version */
+            php_default_version?: string | null;
             /** Price Cents */
             price_cents: number;
         };
@@ -7782,6 +7901,10 @@ export interface components {
              * @enum {string}
              */
             period: "monthly" | "yearly";
+            /** Php Allowed Versions */
+            php_allowed_versions?: string[];
+            /** Php Default Version */
+            php_default_version?: string | null;
             /** Price Cents */
             price_cents: number;
             /** Revision */
@@ -7814,6 +7937,10 @@ export interface components {
              * @enum {string}
              */
             period: "monthly" | "yearly";
+            /** Php Allowed Versions */
+            php_allowed_versions?: string[] | null;
+            /** Php Default Version */
+            php_default_version?: string | null;
             /** Price Cents */
             price_cents: number;
             /** Revision */
@@ -7844,6 +7971,8 @@ export interface components {
             max_plans: number;
             /** Max Sites */
             max_sites: number;
+            /** Php Allowed Versions */
+            php_allowed_versions?: string[];
         };
         /** ResellerView */
         ResellerView: {
@@ -10660,6 +10789,37 @@ export interface operations {
             };
         };
     };
+    get_job_output_api_admin_jobs__id__output_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PackageOutput"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_license_view_api_admin_license_get: {
         parameters: {
             query?: never;
@@ -12745,6 +12905,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ComponentView"];
+                };
+            };
+        };
+    };
+    get_cli_php_api_admin_tools_ssh__account_id__php_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CliView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_cli_php_api_admin_tools_ssh__account_id__php_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CliChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CliView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -16678,7 +16904,9 @@ export interface operations {
     };
     site_php_versions_api_client_sites_php_versions_get: {
         parameters: {
-            query?: never;
+            query?: {
+                account_id?: (number | string) | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -16692,6 +16920,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SitePhpVersions"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -16801,6 +17038,72 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cli_php_api_client_ssh__account_id__php_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CliView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_cli_php_api_client_ssh__account_id__php_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CliChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CliView"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -17304,6 +17607,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    plan_php_versions_api_reseller_plans_php_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SitePhpVersions"];
                 };
             };
         };

@@ -9,6 +9,7 @@ import DataTable from '../../shared/components/DataTable.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import Card from '../../shared/components/PanelCard.vue'
 import PlanCapacityFields from '../../shared/components/PlanCapacityFields.vue'
+import PhpPlanFields from '../../shared/components/PhpPlanFields.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { useAction, useResource } from '../../shared/resource'
@@ -17,6 +18,7 @@ import { useToasts } from '../../shared/toasts'
 type Plan = components['schemas']['ResellerPlanView']
 type PlanFields = components['schemas']['ResellerPlanFields']
 const api = usePanelApi().client
+const loadPhp = async (signal: globalThis.AbortSignal) => responseData(await api.GET('/api/reseller/plans/php-versions', { signal })).versions
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(async (signal) => {
   const [plans, privileges, allocation] = await Promise.all([
@@ -33,7 +35,7 @@ const form = ref<{ original?: Pick<Plan, 'id' | 'revision'>; fields: PlanFields 
 function edit(plan?: Plan) {
   if (plan) {
     const { id, revision, ...fields } = plan
-    form.value = { original: { id, revision }, fields }
+    form.value = { original: { id, revision }, fields: { ...fields, php_allowed_versions: fields.php_allowed_versions ?? [] } }
   } else {
     form.value = { fields: {
       name: '', description: '', currency: 'USD', period: 'monthly', price_cents: 0,
@@ -109,6 +111,10 @@ function remove(plan: Plan) {
             @change="(key, value) => { if (form) form.fields[key] = value }"
             @inodes="(value) => { if (form) form.fields.inode_limit = value }"
           />
+          <PhpPlanFields :allowed="form.fields.php_allowed_versions ?? []"
+            v-model:default-version="form.fields.php_default_version" :load="loadPhp" show-default
+            empty-label="Leave all versions unchecked to inherit your PHP allocation."
+            @update:allowed="selection => { if (form) form.fields.php_allowed_versions = selection }" />
           <div class="actions">
             <Button variant="primary" type="submit" :loading="busy">Save plan</Button>
             <Button :disabled="busy" @click="form = undefined">Cancel</Button>

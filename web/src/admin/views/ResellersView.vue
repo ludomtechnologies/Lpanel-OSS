@@ -8,6 +8,7 @@ import DataTable from '../../shared/components/DataTable.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import Card from '../../shared/components/PanelCard.vue'
 import PlanCapacityFields from '../../shared/components/PlanCapacityFields.vue'
+import PhpPlanFields from '../../shared/components/PhpPlanFields.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
@@ -15,6 +16,7 @@ import { useToasts } from '../../shared/toasts'
 type Reseller = components['schemas']['ResellerView']
 type ResellerEdit = components['schemas']['ResellerEdit']
 const api = usePanelApi().client
+const loadPhp = async (signal: globalThis.AbortSignal) => responseData(await api.GET('/api/admin/system/info', { signal })).php_versions ?? []
 const toast = useToasts()
 const cursor = ref<string>()
 const { data, pending, error, refresh } = useResource(async (signal) => responseData(
@@ -35,6 +37,7 @@ function edit(reseller?: Reseller) {
       name: reseller?.name ?? '',
       status: reseller?.status ?? 'active',
       privileges: reseller ? { ...reseller.privileges } : {
+        php_allowed_versions: [],
         can_manage_clients: true, can_manage_plans: true, max_clients: 0, max_plans: 0,
         disk_mb: 1, bandwidth_gb: 0, max_sites: 0, max_databases: 0, inode_limit: null, dedicated_ips: 0,
       },
@@ -103,6 +106,8 @@ function save() {
             @inodes="(value) => { if (form) form.values.privileges.inode_limit = value }"
           />
         </div>
+        <PhpPlanFields :allowed="form.values.privileges.php_allowed_versions ?? []" :load="loadPhp"
+          heading="PHP allocation" @update:allowed="selection => { if (form) form.values.privileges.php_allowed_versions = selection }" />
         <div class="actions">
           <Button variant="primary" type="submit" :loading="busy">Save reseller</Button>
           <Button :disabled="busy" @click="form = undefined">Cancel</Button>

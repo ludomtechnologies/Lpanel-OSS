@@ -6,6 +6,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { responseData, usePanelApi } from '../../shared/api/panel'
 import EmptyState from '../../shared/components/EmptyState.vue'
+import PhpCliPicker from '../../shared/components/PhpCliPicker.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
@@ -140,6 +141,9 @@ onBeforeUnmount(() => {
           <button v-if="active" type="button" @click="disconnect">Disconnect</button>
           <button v-else class="primary" type="button" :disabled="!account?.enabled || !account.available" @click="connect">Connect</button>
         </div>
+        <PhpCliPicker v-if="account?.available" :key="account.id"
+          :load="signal => api.cliPhp(accountId, signal)"
+          :save="(version, signal) => api.setCliPhp(accountId, version, signal)" />
         <p v-if="account && !account.available">The terminal is unavailable for this account.</p>
         <p v-else-if="account && !account.enabled">Your hosting plan does not include terminal access.</p>
         <p v-else>One terminal per account, up to two across your accounts. Idle sessions close after five minutes.</p>

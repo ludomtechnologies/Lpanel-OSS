@@ -2,6 +2,7 @@
 
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
+import { createPinia } from 'pinia'
 
 import { sendTerminalInput, terminalSize, terminalUrl } from '../src/panel/terminal'
 import TerminalView from '../src/panel/views/TerminalView.vue'
@@ -63,12 +64,13 @@ test('the browser displays the rate-limit reason and waits for another click', a
   const connect = vi.fn(function () { return socket })
   vi.stubGlobal('WebSocket', connect)
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    if ((input as Request).url.endsWith('/api/client/ssh/1/php')) return Response.json({ versions: ['8.5', '8.6'], selected_version: '8.6', effective_version: '8.6' })
     if ((input as Request).url.endsWith('/api/auth/csrf')) return Response.json({ csrf_token: 'csrf' })
     return Response.json({ accounts: [{ id: '1', username: 'alice', enabled: true, available: true }] })
   })
   const root = new TestNode('root')
   const app = renderer.createApp(TerminalView)
-  app.provide(panelApiKey, createPanelApi('client', origin)).mount(root)
+  app.provide(panelApiKey, createPanelApi('client', origin)).use(createPinia()).mount(root)
   onTestFinished(() => app.unmount())
   await vi.waitFor(() => expect(root.button('Connect').props.disabled).toBe(false))
   root.button('Connect').click()

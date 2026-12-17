@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
+import PhpCliPicker from '../../shared/components/PhpCliPicker.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
@@ -65,7 +66,7 @@ function revoke(key: ClientSchema['SshKeyView']) {
 
 <template>
   <section>
-    <PageHeader title="SSH keys" description="Manage the public keys used to open a jailed shell for your hosting account." />
+    <PageHeader title="SSH keys" description="Manage SSH keys and the PHP version for your hosting account’s shell." />
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <EmptyState v-if="!data?.accounts?.length" title="You have no hosting accounts." />
       <div v-else class="surface ssh-keys">
@@ -74,6 +75,9 @@ function revoke(key: ClientSchema['SshKeyView']) {
             <option v-for="entry in data.accounts" :key="entry.id" :value="entry.id">{{ entry.username }}</option>
           </select>
         </label>
+        <PhpCliPicker v-if="account?.available" :key="account.id"
+          :load="signal => api.cliPhp(accountId, signal)"
+          :save="(version, signal) => api.setCliPhp(accountId, version, signal)" />
         <template v-if="account">
           <p v-if="!account.available">SSH is unavailable for this account.</p>
           <p v-else-if="!account.enabled">Your hosting plan does not include SSH access.</p>

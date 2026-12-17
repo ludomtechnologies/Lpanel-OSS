@@ -17,6 +17,16 @@ export function createClientApi({ role, client: api }: PanelApi) {
   if (role !== 'client') throw new Error('Client API requires the client panel.')
 
   return {
+    async cliPhp(account_id: string | number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/ssh/{account_id}/php', {
+        params: { path: { account_id } }, signal,
+      }))
+    },
+    async setCliPhp(account_id: string | number, version: string | null, signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/client/ssh/{account_id}/php', {
+        params: { path: { account_id } }, body: { version }, signal,
+      }))
+    },
     async gitRepositories(site_id: number, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites/{site_id}/git', { params: { path: { site_id } }, signal }))
     },
@@ -112,8 +122,8 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id } }, cache: 'no-store', signal,
       }))
     },
-    async sitePhpVersions(signal: AbortSignal) {
-      return responseData(await api.GET('/api/client/sites/php-versions', { signal }))
+    async sitePhpVersions(signal: AbortSignal, account_id?: number) {
+      return responseData(await api.GET('/api/client/sites/php-versions', { signal, params: { query: { account_id } } }))
     },
     async ftpLogins(id: number, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts/{id}/ftp', { params: { path: { id } }, signal }))

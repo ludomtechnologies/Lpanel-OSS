@@ -602,7 +602,7 @@ test('database creation only offers accounts with quota and protects the returne
   expect(router.currentRoute.value.name).toBe('home')
 })
 
-test('a site PHP change is sent to the live account-wide operation', async () => {
+test('a site PHP change offers the account plan versions and preserves the current runtime label', async () => {
   const site = { id: 3, account_id: account.id, domain: 'example.test', aliases: [], pointers: [], ssl_enabled: false }
   let phpVersion = '8.3'
   const { root, requests } = await mountPanel('/sites', (request) => {
@@ -610,7 +610,8 @@ test('a site PHP change is sent to the live account-wide operation', async () =>
       case '/api/client/accounts': return Response.json([account])
       case '/api/client/sites': return Response.json([{ ...site, php_version: phpVersion }])
       case '/api/client/sites/php-versions':
-        return Response.json({ versions: ['8.3', '8.4', '8.5'], default_version: '8.4' })
+        expect(new URL(request.url).searchParams.get('account_id')).toBe(String(account.id))
+        return Response.json({ versions: ['8.4', '8.5'], default_version: '8.4' })
       case '/api/client/sites/3/php':
         phpVersion = '8.4'
         return Response.json({ ...site, php_version: phpVersion })
@@ -621,13 +622,15 @@ test('a site PHP change is sent to the live account-wide operation', async () =>
   root.button('Change PHP').click()
   await nextTick()
   const form = root.findAll('form').find(({ content }) => content.includes('Save PHP version'))!
-  expect(form.content).toContain('every site on the account')
+  expect(form.content).toContain('every site on this account')
   const [selector] = form.findAll('select')
-  expect(selector.options.map(({ content }) => content.trim())).toEqual(['8.3', '8.4 (default)', '8.5'])
+  await vi.waitFor(() => expect(selector.options.map(({ content }) => content.trim())).toEqual(['8.3 (current)', '8.4 (default)', '8.5']))
+  expect(selector.options[0].props.disabled).toBe('')
+  expect(form.content).toContain('no longer available on this plan')
   selectOption(selector, '8.4 (default)')
   await nextTick()
   submit(form)
-  await vi.waitFor(() => expect(root.content).toContain('Account PHP version updated.'))
+  await vi.waitFor(() => expect(root.content).toContain('Site PHP version updated.'))
   const patch = requests.find(({ method }) => method === 'PATCH')
   expect(patch?.url).toBe(`${origin}/api/client/sites/3/php`)
   expect(patch?.headers.get('X-CSRF-Token')).toBe('client-token')

@@ -12,6 +12,16 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
+    async cliPhp(account_id: string | number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/ssh/{account_id}/php', {
+        params: { path: { account_id } }, signal,
+      }))
+    },
+    async setCliPhp(account_id: string | number, version: string | null, signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/admin/tools/ssh/{account_id}/php', {
+        params: { path: { account_id } }, body: { version }, signal,
+      }))
+    },
     async dnsStatus(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/dns/status', { signal }))
     },

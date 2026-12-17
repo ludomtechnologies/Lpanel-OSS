@@ -532,6 +532,7 @@ test('a stale reseller edit submits its original revision and requires reopening
   const detail = 'This reseller changed. Reload before editing.'
   const fetchMock = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json({ items: [opened], next_before_id: null }))
+    .mockResolvedValueOnce(Response.json({ php_versions: ['8.5', '8.6'] }))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
     .mockResolvedValueOnce(Response.json({ detail }, { status: 409 }))
     .mockResolvedValueOnce(Response.json({ items: [latest], next_before_id: null }))
@@ -604,6 +605,7 @@ test.each(['description', 'limits', 'disable'] as const)('a stale plan form send
   const conflict = 'This plan changed. Cancel this edit and refresh the plan.'
   const fetchMock = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json([opened]))
+    .mockResolvedValueOnce(Response.json({ php_versions: ['8.5', '8.6'] }))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
     .mockResolvedValueOnce(Response.json({ detail: conflict }, { status: 409 }))
   const pinia = createPinia()
@@ -1353,4 +1355,76 @@ test('PHP install asks about system libraries, supports cancel, and re-asks when
     { body: { change: { ...install, confirmation_digest: proposals[2].digest } }, csrf: 'admin-token' },
   ]))
   await vi.waitFor(() => expect(root.content).toContain('Completed successfully'))
+})
+
+test('administrator terminal displays live package commands, output and the trim count', async () => {
+  let finished = false
+  const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const req = input as Request
+    switch (new URL(req.url).pathname) {
+      case '/api/admin/tools/php-versions':
+        return Response.json(req.method === 'POST' ? { job_id: '14' } : phpCatalog)
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/jobs/14':
+        return Response.json({ id: 14, kind: 'php.manage', status: finished ? 'ok' : 'running', created_at: baseline.checked_at })
+      case '/api/admin/jobs/14/output':
+        return Response.json({ trimmed: 42, lines: [
+          { kind: 'phase', text: 'Install PHP-FPM' },
+          { kind: 'command', text: 'root@panel:~# apt-get install php8.3-fpm' },
+          { kind: 'output', text: finished ? 'Setting up php8.3-fpm' : 'Unpacking php8.3-fpm' },
+        ] })
+      default: throw new Error('Unexpected request')
+    }
+  })
+  const root = await mountAdminTerminal(PhpVersions, '/settings/php')
+  const install = () => root.findAll('button').find(({ props }) => props['aria-label'] === 'Install PHP 8.3')
+  await vi.waitFor(() => expect(install()).toBeDefined())
+  install()!.click()
+  await vi.waitFor(() => expect(root.content).toContain('Unpacking php8.3-fpm'))
+  expect(root.content).toContain('root@panel:~# apt-get install php8.3-fpm')
+  expect(root.content).toContain('42 older lines trimmed')
+  root.button('Pause scrolling').click()
+  await vi.waitFor(() => expect(root.button('Resume scrolling')).toBeDefined())
+  finished = true
+  await vi.waitFor(() => expect(root.content).toContain('Completed successfully'), { timeout: 3000 })
+  expect(root.content).toContain('Setting up php8.3-fpm')
+  expect(fetched.mock.calls.some(([request]) => (request as Request).url.endsWith('/api/admin/jobs/14/output'))).toBe(true)
+})
+
+test('the plan editor saves checked runtime versions and its selected default', async () => {
+  const plan = { ...starter, php_allowed_versions: ['8.5', '8.6'], php_default_version: '8.6' }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const req = input as Request
+    switch (new URL(req.url).pathname) {
+      case '/api/admin/plans': return Response.json([plan])
+      case '/api/admin/system/info': return Response.json({ php_versions: ['8.3', '8.5', '8.6'] })
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case `/api/admin/plans/${plan.id}`: return Response.json(plan)
+      default: throw new Error('Unexpected request')
+    }
+  })
+  const app = renderer.createApp(PlansView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.button('Edit')).toBeDefined())
+  root.button('Edit').click()
+  const php = () => root.findAll('select').find(select => select.options.some(option => option.content === 'PHP 8.6'))
+  await vi.waitFor(() => expect(php()).toBeDefined())
+  const checkbox = root.findAll('label').find(label => label.content.includes('PHP 8.6') && label.findAll('input').length)!
+  const toggle = checkbox.findAll('input')[0].props.onChange as () => void
+  toggle()
+  await nextTick()
+  const select = root.findAll('select').find(item => item.options.some(option => option.content === 'PHP 8.5'))!
+  select.options.find(option => option.content === 'PHP 8.5')!.selected = true
+  select.dispatchEvent(new Event('change'))
+  await nextTick()
+  const form = root.findAll('form')[0]
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  const patch = () => fetchMock.mock.calls.map(([input]) => input as Request).find(({ method }) => method === 'PATCH')
+  await vi.waitFor(() => expect(patch()).toBeDefined())
+  const request = patch()
+  expect(await request?.json()).toEqual({ revision: plan.revision, php_allowed_versions: ['8.5'], php_default_version: '8.5' })
 })
