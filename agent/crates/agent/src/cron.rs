@@ -525,9 +525,17 @@ async fn execute(ops: &Operations, due: &Due) -> Result<bool, ResponseError> {
         (lifecycle, owner, saved.job.clone(), recipient)
     };
     let home = Path::new("/home").join(&due.user);
-    let cli = php::policy(&ops.fs, ops.runner.as_ref(), &due.user)
-        .await
-        .map_err(state_error)?;
+    let cli = match php::policy(&ops.fs, ops.runner.as_ref(), &due.user).await {
+        Ok(cli) => cli,
+        Err(error) if matches!(&job.kind, CronKind::Script { .. }) => {
+            tracing::warn!(account = %due.user, %error, "could not read cron PHP policy");
+            php::PhpCli::default()
+        }
+        Err(error) => {
+            ops.cron_status.missed(due);
+            return Err(state_error(error));
+        }
+    };
     if let CronKind::Php { php_version, .. } = &job.kind {
         if let Err(error) = php_program(&ops.fs, php_version) {
             ops.cron_status.missed(due);
@@ -647,7 +655,8 @@ struct Launch {
 
 pub(crate) fn launch() -> io::Result<()> {
     let input = io::stdin();
-    let launch: Launch = serde_json::from_reader(input.lock().take(8192))?;
+    // Leave room for quoted arguments and the agent-generated PHP command directory.
+    let launch: Launch = serde_json::from_reader(input.lock().take(32 * 1024))?;
     let Launch { user, job, php_bin } = launch;
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid cron job");
     validate::account_name(&user).map_err(|_| invalid())?;
@@ -951,7 +960,7 @@ mod tests {
             })
         };
         let runner = Arc::new(FakeRunner::new([
-            output(br#"{"allowed":null,"preferred":null,"plan_default":null}"#),
+            Err(io::Error::other("fixture PHP policy lookup unavailable")),
             Ok(Output {
                 status: std::process::ExitStatus::from_raw(nix::libc::SIGKILL),
                 stdout: b"job output\n".to_vec(),

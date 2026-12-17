@@ -491,7 +491,7 @@ pub(crate) fn cron_bin(fs: &FsRoot, cli: &PhpCli) -> io::Result<tempfile::TempDi
             let name = entry?.file_name();
             if name.as_encoded_bytes().starts_with(b"php")
                 || name.as_encoded_bytes().starts_with(b"phar")
-                || matches!(name.to_str(), Some("composer" | "wp"))
+                || name == "composer"
             {
                 continue;
             }
@@ -503,9 +503,11 @@ pub(crate) fn cron_bin(fs: &FsRoot, cli: &PhpCli) -> io::Result<tempfile::TempDi
         }
     }
     for version in &cli.versions {
-        let target = tool("php", version);
-        if executable(fs, &target).is_some() {
-            symlink(&target, dir.path().join(format!("php{version}")))?;
+        for name in std::iter::once(&"php").chain(CLI_TOOLS) {
+            let target = tool(name, version);
+            if executable(fs, &target).is_some() {
+                symlink(target, dir.path().join(format!("{name}{version}")))?;
+            }
         }
     }
     if let Some(version) = &cli.default {
@@ -547,6 +549,7 @@ mod tests {
             "home/bob",
             "usr/bin",
             "usr/sbin",
+            "opt/lpanel/tools/bin",
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -557,6 +560,13 @@ mod tests {
                 .join(MULTIARCH)
                 .join(Path::new(LOADER).file_name().unwrap()),
             b"loader",
+            0o755,
+            agent_owner(),
+        )
+        .unwrap();
+        fs.write_atomic(
+            "/opt/lpanel/tools/bin/wp",
+            b"test phar",
             0o755,
             agent_owner(),
         )
@@ -630,6 +640,15 @@ mod tests {
             Path::new("/usr/bin/php8.6")
         );
         assert!(!cron.path().join("php8.5").is_symlink());
+        assert!(!cron.path().join("php-config8.5").is_symlink());
+        assert_eq!(
+            fs::read_link(cron.path().join("php-config8.6")).unwrap(),
+            Path::new("/usr/bin/php-config8.6")
+        );
+        assert_eq!(
+            fs::read_link(cron.path().join("wp")).unwrap(),
+            Path::new("/opt/lpanel/tools/bin/wp")
+        );
         assert_eq!(fs::metadata(cron.path()).unwrap().mode() & 0o022, 0);
     }
 
