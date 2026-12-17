@@ -243,7 +243,6 @@ async def change(
 
     async with limits.slot(owner_id, remediation=True):
         username = await run_db_operation(record_request)
-        details["account"] = username
         # Guard resolves the opaque ID in this account's current Unix identity.
         params: dict[str, JsonValue] = {
             "user": username,
@@ -269,7 +268,7 @@ async def change(
                 finding.status != "recovered" or finding.recovered_path is None
             ):
                 raise AgentProtocolError("Guard did not confirm recovery.")
-            details.update(path=finding.path, status=finding.status)
+            details.update(account=username, path=finding.path, status=finding.status)
             if finding.recovered_path is not None:
                 details["recovered_path"] = finding.recovered_path
         await run_db_operation(record_completion)
