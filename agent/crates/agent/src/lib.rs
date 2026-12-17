@@ -38,6 +38,7 @@ pub use modsecurity::{
 };
 pub mod monitoring;
 mod operations;
+mod package_log;
 mod php_versions;
 mod phpmyadmin;
 mod pki;
@@ -294,11 +295,32 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
     };
     let deadline = deadline + (timeout - REQUEST_TIMEOUT);
     let operation = OPERATIONS.iter().find(|(name, _)| *name == request.op);
+    let package = match request.op.as_str() {
+        "php.install" | "php.remove" | "php.enable_source" | "dns.enable" => true,
+        "runtime.manage" => matches!(
+            request
+                .params
+                .get("action")
+                .and_then(serde_json::Value::as_str),
+            Some("node_install" | "node_remove" | "redis_install" | "network_install")
+        ),
+        _ => false,
+    };
+    let log = if package {
+        request
+            .id
+            .strip_prefix("package-")
+            .and_then(|id| lpanel_proto::validate::package_job_id(id).ok())
+            .and_then(|id| ops.package_logs.start(&ops.fs, id))
+    } else {
+        None
+    };
+
     let result = match operation {
         Some(_) if expired => Err(ResponseError::new(ErrorCode::Internal, "request timed out")),
         // Operations enforce their deadline and finish any required rollback
         // before returning. Dropping the operation here could race that rollback.
-        Some((_, op)) => op(ops, &request.params, deadline).await,
+        Some((_, op)) => package_log::scope(log, op(ops, &request.params, deadline)).await,
         None => Err(ResponseError::new(ErrorCode::NotFound, "unknown operation")),
     };
 

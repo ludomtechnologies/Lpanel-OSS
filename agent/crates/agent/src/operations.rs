@@ -101,6 +101,7 @@ pub(crate) struct Operations {
     pub(crate) firewall: Arc<Mutex<firewall::Firewall>>,
     firewall_boot_issue: Option<ServiceRecoveryError>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
+    pub(crate) package_logs: Arc<crate::package_log::PackageLogs>,
     pub(crate) dns_setup_progress: Arc<Mutex<Option<&'static str>>>,
     pub(crate) runtime_install_progress: Arc<Mutex<Option<&'static str>>>,
     pub(crate) runtime_install_lock: Arc<Mutex<()>>,
@@ -342,6 +343,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("php.list", |ops, params, deadline| {
         Box::pin(php_versions::list(ops, params, deadline))
+    }),
+    ("package.output", |ops, params, _| {
+        Box::pin(async move {
+            let id = validate::package_log_params(params)?;
+            Ok(ops.package_logs.snapshot(id))
+        })
     }),
     ("php.enable_source", |ops, params, deadline| {
         Box::pin(php_versions::manage(
@@ -808,6 +815,7 @@ impl Operations {
             license_refresh: Arc::default(),
             firewall: Arc::default(),
             joomla_checksums: Arc::default(),
+            package_logs: Arc::default(),
             dns_setup_progress: Arc::default(),
             runtime_install_progress: Arc::default(),
             runtime_install_lock: Arc::default(),

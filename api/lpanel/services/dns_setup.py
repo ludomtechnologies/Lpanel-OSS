@@ -181,7 +181,12 @@ async def run_job(engine: Engine, agent: AgentClient, job: Job) -> jobs.JobOutco
     phases: list[str] = []
     task = asyncio.create_task(
         system.call_agent(
-            agent, f"dns.{action}", Applied, params, response_timeout=RESPONSE_TIMEOUT
+            agent,
+            f"dns.{action}",
+            Applied,
+            params,
+            response_timeout=RESPONSE_TIMEOUT,
+            package_job_id=job.id,
         )
     )
     try:

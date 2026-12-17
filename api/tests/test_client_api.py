@@ -4675,3 +4675,54 @@ def test_cli_php_and_cron_respect_plan_ownership_and_csrf(
             (1, {"version": "8.5"}),
             (3, {"version": "8.6"}),
         ]
+
+
+def test_package_output_is_admin_only_and_validates_buffer(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(
+            Job(
+                id=9,
+                kind="php.manage",
+                params={"action": "install", "version": "8.6"},
+                status="running",
+            )
+        )
+
+    async def exercise() -> None:
+        path = "/api/admin/jobs/9/output"
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as client,
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="https://admin.example.test",
+                headers=headers("admin"),
+            ) as admin,
+        ):
+            assert (await client.get(path)).status_code == 403
+            assert (await admin.get(path, headers=headers("alice"))).status_code in {
+                401,
+                403,
+            }
+            assert (await client.get(BASE + "/jobs/9/output")).status_code == 404
+            assert (await admin.get("/api/admin/jobs/2/output")).status_code == 404
+            assert not fake_agent.calls
+            log = {
+                "lines": [{"kind": "output", "text": "Unpacking php8.6-cli"}],
+                "trimmed": 17,
+            }
+            fake_agent.queue_result(log)
+            result = await admin.get(path)
+            assert result.json() == log
+            assert result.headers["cache-control"] == "no-store"
+            assert fake_agent.calls[-1]["params"] == {"job_id": "9"}
+            fake_agent.queue_result(
+                {"lines": [{"kind": "output", "text": "x" * 2048}] * 129, "trimmed": 0}
+            )
+            assert (await admin.get(path)).json() == {"lines": [], "trimmed": 0}
+
+    asyncio.run(exercise())

@@ -61,6 +61,7 @@ async fn apply_change(
     match action {
         RuntimeAction::NodeRemove { ref version } => {
             *ops.runtime_install_progress.lock().await = Some("remove");
+            crate::package_log::phase("Checking app usage and removing the runtime");
             remove_node(&ops.fs, version)
         }
         RuntimeAction::RedisInstall => {
@@ -102,6 +103,7 @@ async fn install_node(
             .map_err(internal)?
     };
     *ops.runtime_install_progress.lock().await = Some("resolve");
+    crate::package_log::phase("Finding the latest release in this LTS line");
     let staging = TempDir::with_prefix_in(".install-", &dir).map_err(internal)?;
     let releases = download(
         ops,
@@ -140,6 +142,7 @@ async fn install_node(
     let filename = format!("{root}.tar.xz");
     let release_url = format!("{RELEASES}/v{version}");
     *ops.runtime_install_progress.lock().await = Some("signature");
+    crate::package_log::phase("Verifying the Node.js release signature");
     let sums = download(
         ops,
         &staging,
@@ -177,6 +180,7 @@ async fn install_node(
     .await?;
     let expected = checksum(&fs::read_to_string(sums).map_err(internal)?, &filename)?;
     *ops.runtime_install_progress.lock().await = Some("download");
+    crate::package_log::phase("Downloading the Node.js archive");
     let archive = download(
         ops,
         &staging,
@@ -187,10 +191,12 @@ async fn install_node(
     )
     .await?;
     *ops.runtime_install_progress.lock().await = Some("checksum");
+    crate::package_log::phase("Checking the archive against the signed checksum");
     let verified_archive = tokio::task::spawn_blocking(move || verify_archive(&archive, &expected))
         .await
         .map_err(internal)??;
     *ops.runtime_install_progress.lock().await = Some("extract");
+    crate::package_log::phase("Unpacking verified files");
     let tar = staging.path().join("runtime.tar");
     checked(
         ops,
@@ -222,6 +228,7 @@ async fn install_node(
         return Ok(());
     }
     *ops.runtime_install_progress.lock().await = Some("publish");
+    crate::package_log::phase("Publishing the Node.js runtime");
     publish(&extracted, &dir.join(version))
 }
 

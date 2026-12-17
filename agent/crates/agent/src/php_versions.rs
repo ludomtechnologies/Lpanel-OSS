@@ -531,7 +531,7 @@ pub(crate) async fn manage(
     };
     let ops = ops.clone();
     // Finish package/config rollback and keep both locks if the caller disconnects.
-    tokio::spawn(async move {
+    crate::package_log::detach(async move {
         let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)?;
@@ -744,6 +744,7 @@ async fn install(
         official: &official,
         active: active.as_ref(),
     };
+    crate::package_log::phase("Checking the PHP package plan");
     let (mut plan, libraries) = sources.plan(ops, &before, version, offer, deadline).await?;
     if !libraries.is_empty() || confirmed.is_some() {
         // BTreeMap iteration makes this stable across equivalent APT output.
@@ -810,6 +811,8 @@ async fn install(
         let mut args = install_args(&plan.requests);
         args.insert(0, "--no-allow-downgrades");
         package_run(&package_host, &args, deadline, "Install PHP-FPM").await?;
+        crate::package_log::phase("Verifying PHP-FPM and nginx");
+        crate::package_log::phase("Verifying PHP package removal");
         plan.verify(ops, before, deadline).await?;
         if let Some(current) = preserve {
             txn.write_default(&current)?;
@@ -1318,13 +1321,15 @@ fn apt_command(
     args: impl IntoIterator<Item = impl Into<OsString>>,
     timeout: Duration,
 ) -> Command {
-    let mut command = Command::new("/usr/bin/env", timeout).args([
-        "-i",
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-        "LC_ALL=C",
-        "DEBIAN_FRONTEND=noninteractive",
-        program,
-    ]);
+    let mut command = Command::new("/usr/bin/env", timeout)
+        .clear_environment()
+        .args([
+            "-i",
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "LC_ALL=C",
+            "DEBIAN_FRONTEND=noninteractive",
+            program,
+        ]);
     if program == APT_GET {
         command = command.args([
             "-o",
@@ -1373,6 +1378,10 @@ async fn apt_output_with_failure(
         Duration::from_secs(90),
     )
     .stdout_limit(APT_OUTPUT_LIMIT + 1);
+    if program == APT_GET && args.contains(&"update") {
+        crate::package_log::phase(step);
+        command = command.package_prompt(program);
+    }
     if args.first() == Some(&"--simulate") {
         command = command.capture_output_tail();
     }
@@ -1401,6 +1410,7 @@ pub(crate) async fn package_run(
     if remaining.is_zero() {
         return Err(package_failed(step));
     }
+    crate::package_log::phase(step);
     let command = package_mutation(ops, APT_GET, args, remaining);
     match ops.runner.run(&command).await {
         Ok(output) if output.status.success() => Ok(()),
@@ -1433,6 +1443,7 @@ fn package_mutation(
         // Ubuntu's APT hook can restart processes using old libraries.
         command.args.insert(4, "NEEDRESTART_MODE=l".into());
     }
+    let command = command.package_prompt(program);
     match host.package_unit {
         Some(unit) => command.wrap(
             "/usr/bin/systemd-run",

@@ -2312,3 +2312,21 @@ fn replacement_license_key_matches_shared_normalization_fixtures() {
         }
     }
 }
+
+/// Package terminal logs are addressed by positive SQLite job IDs.
+pub fn package_job_id(value: &str) -> Result<u64, ResponseError> {
+    let id = value.parse::<i64>().ok().filter(|id| *id > 0);
+    id.filter(|id| id.to_string() == value)
+        .map(|id| id as u64)
+        .ok_or_else(|| invalid("invalid package job ID"))
+}
+
+pub fn package_log_params(params: &Map<String, Value>) -> Result<u64, ResponseError> {
+    if params.len() == 1
+        && let Some(id) = params.get("job_id").and_then(Value::as_str)
+    {
+        package_job_id(id)
+    } else {
+        Err(invalid("expected a package job ID"))
+    }
+}

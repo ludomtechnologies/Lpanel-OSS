@@ -37,6 +37,7 @@ pub struct Command {
     clear_environment: bool,
     stdout_limit: usize,
     capture_output_tail: bool,
+    package_prompt: Option<String>,
     working_directory: Option<PathBuf>,
     stop_after_stdout_limit: bool,
     #[cfg(test)]
@@ -77,6 +78,7 @@ impl Command {
             clear_environment: false,
             stdout_limit: MAX_CAPTURE_BYTES,
             capture_output_tail: false,
+            package_prompt: None,
             working_directory: None,
             stop_after_stdout_limit: false,
             #[cfg(test)]
@@ -158,6 +160,30 @@ impl Command {
         self
     }
 
+    pub(crate) fn package_prompt(mut self, program: &str) -> Self {
+        if let Some(index) = self.args.iter().position(|arg| arg == program) {
+            let args = self
+                .args
+                .iter()
+                .skip(index + 1)
+                .map(|arg| arg.to_string_lossy());
+            let mut prompt = PathBuf::from(program).file_name().map_or_else(
+                || program.to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            for arg in args {
+                prompt.push(' ');
+                if arg.contains(char::is_whitespace) {
+                    prompt.push_str(&format!("{arg:?}"));
+                } else {
+                    prompt.push_str(&arg);
+                }
+            }
+            self.package_prompt = Some(prompt);
+        }
+        self
+    }
+
     pub(crate) fn working_directory(mut self, path: PathBuf) -> Self {
         // The child changes directory before exec closes inherited descriptors.
         self.working_directory = Some(path);
@@ -233,6 +259,12 @@ impl CommandRunner for RealRunner {
                 None if command.input.is_some() => Stdio::piped(),
                 None => Stdio::null(),
             };
+            let log = command
+                .package_prompt
+                .as_deref()
+                .and_then(crate::package_log::command);
+            let stdout_log = log.clone().map(crate::package_log::OutputStream::new);
+            let stderr_log = log.map(crate::package_log::OutputStream::new);
             let mut child = process
                 .args(&command.args)
                 .stdin(stdin)
@@ -265,6 +297,7 @@ impl CommandRunner for RealRunner {
                                 &mut captured_stdout,
                                 command.stdout_limit,
                                 false,
+                                stdout_log,
                             )
                             .await?;
                             if captured_stdout.len() == command.stdout_limit
@@ -279,6 +312,7 @@ impl CommandRunner for RealRunner {
                                 &mut captured_stdout,
                                 command.stdout_limit,
                                 command.capture_output_tail,
+                                stdout_log,
                             )
                             .await?
                         }
@@ -293,6 +327,7 @@ impl CommandRunner for RealRunner {
                         &mut captured_stderr,
                         MAX_CAPTURE_BYTES,
                         command.capture_output_tail,
+                        stderr_log,
                     ),
                     write_input
                 )?;
@@ -345,6 +380,7 @@ async fn capture(
     captured: &mut Vec<u8>,
     limit: usize,
     tail: bool,
+    mut log: Option<crate::package_log::OutputStream>,
 ) -> io::Result<()> {
     if tail {
         let mut recent = std::collections::VecDeque::new();
@@ -354,6 +390,9 @@ async fn capture(
             if read == 0 {
                 *captured = recent.into();
                 return Ok(());
+            }
+            if let Some(log) = log.as_mut() {
+                log.feed(&buffer[..read]);
             }
             let keep = read.min(limit);
             let excess = (recent.len() + keep).saturating_sub(limit);
@@ -367,6 +406,9 @@ async fn capture(
         if read == 0 {
             return Ok(());
         }
+        if let Some(log) = log.as_mut() {
+            log.feed(&buffer[..read]);
+        }
         let keep = read.min(limit - captured.len());
         captured.extend_from_slice(&buffer[..keep]);
     }
@@ -378,9 +420,15 @@ async fn captures_the_end_of_an_overlong_output_stream() {
     let mut input = vec![b'x'; MAX_CAPTURE_BYTES * 2];
     input.extend_from_slice(b"APT diagnostic");
     let mut captured = Vec::new();
-    capture(input.as_slice(), &mut captured, MAX_CAPTURE_BYTES, true)
-        .await
-        .unwrap();
+    capture(
+        input.as_slice(),
+        &mut captured,
+        MAX_CAPTURE_BYTES,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(captured.len(), MAX_CAPTURE_BYTES);
     assert!(captured.ends_with(b"APT diagnostic"));
 }

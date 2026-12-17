@@ -45,6 +45,7 @@ pub(crate) async fn install(ops: &Operations, deadline: Instant) -> Result<(), R
         ));
     }
     *ops.runtime_install_progress.lock().await = Some("apt_plan");
+    crate::package_log::phase("Checking the distribution package plan");
     let apt = repository::RuntimeApt::new(&ops.fs)?;
     let host = apt.host(&ops.fs, ops.runner.as_ref(), PACKAGE_UNIT);
     let Some(change) =
@@ -70,6 +71,7 @@ pub(crate) async fn install(ops: &Operations, deadline: Instant) -> Result<(), R
         )
         .map_err(fs_error)?;
     *ops.runtime_install_progress.lock().await = Some("network_install");
+    crate::package_log::phase("Installing the distribution slirp4netns package");
     let result = async {
         change.apply(&host, deadline).await?;
         if !network::available(host.fs) {

@@ -223,6 +223,7 @@ pub(crate) async fn recover(
 
 pub(crate) async fn install(ops: &Operations, deadline: Instant) -> Result<(), ResponseError> {
     *ops.runtime_install_progress.lock().await = Some("apt_plan");
+    crate::package_log::phase("Checking the distribution package plan");
     let host = PhpHost::from(ops);
     if committed(host.fs)? {
         if unit_state(&host, deadline).await? != ("masked".into(), "inactive".into()) {
@@ -270,6 +271,7 @@ pub(crate) async fn install(ops: &Operations, deadline: Instant) -> Result<(), R
             ));
         }
         *ops.runtime_install_progress.lock().await = Some("apt_install");
+        crate::package_log::phase("Installing Redis with the default service disabled");
         change.plan.apply(&host, deadline).await?;
         unit(&host, "stop", UNIT, deadline).await?;
         disable_vendor_links(&host, deadline).await?;
@@ -279,6 +281,7 @@ pub(crate) async fn install(ops: &Operations, deadline: Instant) -> Result<(), R
             ));
         }
         *ops.runtime_install_progress.lock().await = Some("redis_verify");
+        crate::package_log::phase("Checking Redis ACLs and systemd readiness");
         verify(&host, deadline).await?;
         host.fs
             .replace_atomic_with_rollback(Path::new(MARKER), b"1\n", 0o600, agent_owner())

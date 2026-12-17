@@ -529,8 +529,14 @@ async def call_agent[T: BaseModel](
     params: dict[str, JsonValue] | None = None,
     *,
     response_timeout: float | None = None,
+    package_job_id: int | None = None,
 ) -> T:
-    result = await agent.call(op, params, response_timeout=response_timeout)
+    if package_job_id is None:
+        result = await agent.call(op, params, response_timeout=response_timeout)
+    else:
+        result = await agent.call(
+            op, params, response_timeout=response_timeout, package_job_id=package_job_id
+        )
     try:
         return result_type.model_validate(result)
     except ValidationError:

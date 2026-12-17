@@ -151,9 +151,11 @@ pub(crate) async fn dispatch(
             return Ok(json!({"phase": *ops.runtime_install_progress.lock().await}));
         }
         let ops = ops.clone();
-        return tokio::spawn(async move { install::change(&ops, action, deadline).await })
-            .await
-            .map_err(internal)?;
+        return crate::package_log::detach(
+            async move { install::change(&ops, action, deadline).await },
+        )
+        .await
+        .map_err(internal)?;
     };
     let ops = ops.clone();
     tokio::spawn(async move { manage(&ops, action, target, deadline).await })

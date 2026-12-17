@@ -616,6 +616,7 @@ async fn install(
             }
         }
         *ops.dns_setup_progress.lock().await = Some("apt_plan");
+        crate::package_log::phase("Checking the distribution package plan");
         apt = repository::RuntimeApt::new(host.fs)?;
         let apt_host = apt.host(host.fs, host.runner, PACKAGE_UNIT);
         Some(
@@ -685,6 +686,7 @@ async fn install(
                 return Err(package_failed("Verify the PowerDNS installation mask"));
             }
             *ops.dns_setup_progress.lock().await = Some("apt_install");
+            crate::package_log::phase("Installing the PowerDNS distribution packages");
             let apt = repository::RuntimeApt::new(host.fs)?;
             plan.apply(&apt.host(host.fs, host.runner, PACKAGE_UNIT), deadline)
                 .await?;
@@ -694,6 +696,7 @@ async fn install(
                 ));
             }
             *ops.dns_setup_progress.lock().await = Some("dns_configure");
+            crate::package_log::phase("Configuring the BIND backend and zone storage");
             configure(host.fs, address, group().map_err(storage_error)?).map_err(storage_error)?;
             verify_paths(host.fs, group).map_err(storage_error)?;
             validate_config(&host, deadline).await?;
@@ -734,6 +737,7 @@ async fn install(
             }
         }
         *ops.dns_setup_progress.lock().await = Some("dns_verify");
+        crate::package_log::phase("Verifying PowerDNS and DNS replies over loopback");
         if !change.was_active {
             unit_action(
                 &host,
@@ -795,7 +799,7 @@ pub(crate) async fn enable(
 ) -> Result<Value, ResponseError> {
     let servers = validate::dns::enable_params(params)?;
     let ops = ops.clone();
-    tokio::spawn(async move {
+    crate::package_log::detach(async move {
         let _guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)?;

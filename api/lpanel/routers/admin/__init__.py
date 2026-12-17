@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -34,6 +34,7 @@ from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import (
     SESSION_COOKIE,
+    Agent,
     Authenticated,
     Db,
     client_ip,
@@ -41,7 +42,7 @@ from lpanel.routers.dependencies import (
 )
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.routers.mail import admin_router as mail_router
-from lpanel.services import admin
+from lpanel.services import admin, package_output
 from lpanel.services.jobs import find_job
 
 router = APIRouter(
@@ -148,3 +149,14 @@ def get_job(id: JobId, db: Db) -> JobView:
     if job is None:
         raise HTTPException(404, "Job not found.")
     return JobView.model_validate(job)
+
+
+@router.get("/jobs/{id}/output")
+async def get_job_output(
+    id: JobId, db: Db, agent: Agent, response: Response
+) -> package_output.PackageOutput:
+    job = find_job(db, id)
+    if job is None or job.kind not in package_output.KINDS:
+        raise HTTPException(404, "Package job not found.")
+    response.headers["Cache-Control"] = "no-store"
+    return await package_output.read(agent, job)

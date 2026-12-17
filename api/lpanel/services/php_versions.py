@@ -185,12 +185,12 @@ def _recorded_confirmation(
 
 
 async def _install(
-    agent: AgentClient, change: PhpInstallChange
+    agent: AgentClient, change: PhpInstallChange, job_id: int
 ) -> Applied | NeedsConfirmation:
     params: dict[str, JsonValue] = {"version": change.version}
     if change.confirmation_digest is not None:
         params["confirmation_digest"] = change.confirmation_digest
-    result = await agent.call("php.install", params)
+    result = await agent.call("php.install", params, package_job_id=job_id)
     try:
         parsed = _INSTALL_RESULT.validate_python(result)
     except ValidationError:
@@ -210,10 +210,10 @@ async def run_job(
     try:
         result: Applied | NeedsConfirmation
         if isinstance(change, PhpInstallChange):
-            result = await _install(agent, change)
+            result = await _install(agent, change, job.id)
         elif isinstance(change, PhpVersionChange) and change.action == "remove":
             result = await jobs.run_db_operation(
-                _remove, agent, engine, database_path, change.version
+                _remove, agent, engine, database_path, change.version, job.id
             )
         else:
             params: dict[str, JsonValue] = (
@@ -222,7 +222,7 @@ async def run_job(
                 else {}
             )
             result = await system.call_agent(
-                agent, f"php.{change.action}", Applied, params
+                agent, f"php.{change.action}", Applied, params, package_job_id=job.id
             )
     except AgentError as error:
         return jobs.JobOutcome(error=error.message)
@@ -230,7 +230,7 @@ async def run_job(
 
 
 def _remove(
-    agent: AgentClient, engine: Engine, database_path: Path, version: str
+    agent: AgentClient, engine: Engine, database_path: Path, version: str, job_id: int
 ) -> Applied:
     with (
         Session(engine) as db,
@@ -253,5 +253,11 @@ def _remove(
             )
         with hosted_config.dispatch(db, _PACKAGE_TIMEOUT):
             return asyncio.run(
-                system.call_agent(agent, "php.remove", Applied, {"version": version})
+                system.call_agent(
+                    agent,
+                    "php.remove",
+                    Applied,
+                    {"version": version},
+                    package_job_id=job_id,
+                )
             )

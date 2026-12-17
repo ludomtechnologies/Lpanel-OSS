@@ -140,6 +140,7 @@ class AgentClient:
         file_chunks: AsyncIterable[bytes] | None = None,
         authorize_dns: Callable[[str], bool] | None = None,
         git_data: bytes | None = None,
+        package_job_id: int | None = None,
     ) -> JsonValue:
         """Call the agent. After a transport failure, the operation may have run."""
         streaming = op == "appinstall.run"
@@ -169,7 +170,9 @@ class AgentClient:
                 elif op == "appinstall.update":
                     rpc_timeout = _LARAVEL_UPDATE_TIMEOUT
 
-        request_id = uuid4().hex
+        request_id = (
+            uuid4().hex if package_job_id is None else f"package-{package_job_id}"
+        )
         try:
             request = json.dumps(
                 {"id": request_id, "op": op, "params": dict(params or {})},

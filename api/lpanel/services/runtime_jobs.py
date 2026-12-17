@@ -158,7 +158,12 @@ async def install(engine: Engine, agent: AgentClient, job: Job) -> jobs.JobOutco
         return jobs.JobOutcome(error="Invalid runtime installation parameters.")
     task = asyncio.create_task(
         system.call_agent(
-            agent, "runtime.manage", Applied, change.model_dump(), response_timeout=610
+            agent,
+            "runtime.manage",
+            Applied,
+            change.model_dump(),
+            response_timeout=610,
+            package_job_id=job.id,
         )
     )
     phases: list[str] = []
