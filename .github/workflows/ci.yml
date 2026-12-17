@@ -16,6 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup target add x86_64-unknown-linux-musl
+      - name: Check agent workspace for musl
+        env:
+          # Cargo check type-checks the musl target without linking the binaries.
+          CC_x86_64_unknown_linux_musl: gcc
+        run: cargo check --locked --workspace --all-targets --target x86_64-unknown-linux-musl
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test agent

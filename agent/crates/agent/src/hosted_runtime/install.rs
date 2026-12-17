@@ -4,6 +4,7 @@ use std::{
     path::Component,
 };
 
+use nix::{NixPath, libc};
 use ring::digest::Context;
 use tempfile::TempDir;
 
@@ -407,14 +408,26 @@ fn publish(staged: &Path, destination: &Path) -> Result<(), ResponseError> {
 }
 
 fn rename(source: &Path, destination: &Path) -> io::Result<()> {
-    nix::fcntl::renameat2(
-        nix::fcntl::AT_FDCWD,
-        source,
-        nix::fcntl::AT_FDCWD,
-        destination,
-        nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-    )?;
-    Ok(())
+    let result = source.with_nix_path(|source| {
+        destination.with_nix_path(|destination| {
+            // Call the kernel directly for musl. Both C strings outlive the syscall.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    source.as_ptr(),
+                    libc::AT_FDCWD,
+                    destination.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            }
+        })
+    })??;
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn sync_rename(source: &Path, destination: &Path) -> Result<(), ResponseError> {
@@ -551,6 +564,21 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn publish_refuses_to_replace_an_existing_runtime_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged");
+        let destination = root.path().join("installed");
+        fs::create_dir(&staged).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(staged.join(MARKER), b"").unwrap();
+
+        let error = publish(&staged, &destination).unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        assert!(staged.join(MARKER).is_file());
+        assert!(fs::read_dir(&destination).unwrap().next().is_none());
     }
 
     #[tokio::test]

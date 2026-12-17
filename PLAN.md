@@ -404,6 +404,9 @@ Added in M12–M17:
 - [x] **T9.6 Cloudflare support**
   Restore real client IPs globally from validated, cached Cloudflare IPv4/IPv6 ranges with a daily safe refresh. Recognize proxied installer domains, support optional DNS-01 credentials, and document DNS modes, TLS, portal WAF rules, upload limits and per-IP rate limiting. Cover failures and certificate selection in installer tests.
 
+- [x] **T9.7 Restore musl release compatibility**
+  Publish hosted Node.js runtimes using the Linux rename syscall with atomic no-replace semantics. Check all Rust workspace targets on x86_64 musl in CI and verify a locked release build.
+
 ## M10 — Additional servers: app / web / lb (v1.1) *(read `docs/NODES.md` first)*
 
 - [ ] **T10.1 `lpanel-node` agent: mTLS server and heartbeat**
