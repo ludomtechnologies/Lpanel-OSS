@@ -21,7 +21,7 @@ from lpanel.agent import BOOT_ID_PATH, AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import write_transaction
 from lpanel.models import Account, DnsReplica, DnsZone, Setting, Site
-from lpanel.services import client_budgets, dns_cluster
+from lpanel.services import client_budgets, dns_cluster, dns_settings
 from lpanel.services.audit import audit
 from lpanel.site_names import domain_key, pending_names, proper_suffixes, stored_name
 
@@ -137,17 +137,18 @@ class ZoneConflict(ValueError):
 RECORDS = TypeAdapter(list[DnsRecord])
 
 
-def nameservers(settings: Settings) -> list[str]:
+def normalize_nameservers(values: Sequence[str]) -> list[str]:
     try:
-        names = [
-            domain_key(value.removesuffix("."))
-            for value in settings.dns_nameservers.split()
-        ]
+        names = [domain_key(value.removesuffix(".")) for value in values]
     except ValueError:
         raise DnsUnavailable("Authoritative DNS nameservers are invalid.") from None
     if not 1 <= len(names) <= 8 or len(set(names)) != len(names):
         raise DnsUnavailable("Configure between 1 and 8 distinct DNS nameservers.")
     return names
+
+
+def nameservers(settings: Settings) -> list[str]:
+    return normalize_nameservers(settings.dns_nameservers.split())
 
 
 def require_enabled(settings: Settings) -> list[str]:
@@ -695,6 +696,7 @@ def stage_parked_zones(
     db: Session, settings: Settings, site: Site, account: Account, names: set[str]
 ) -> list[str]:
     staged = staged_zones(site)
+    settings = dns_settings.live(settings)
     if not names or not settings.dns_enabled:
         return staged
     template = read_template(db, settings)
@@ -1067,6 +1069,7 @@ def publish(
 def publish_staged(
     engine: Engine, agent: AgentClient, settings: Settings, names: list[str]
 ) -> None:
+    settings = dns_settings.live(settings)
     for name in names:
         job = claim(engine, settings, staged_domain=name)
         if job is None:
@@ -1183,30 +1186,11 @@ def finish(engine: Engine, job: Publication, receipt: DnsReceipt | None) -> None
 async def run(
     engine: Engine, agent: AgentClient, settings: Settings, stop: asyncio.Event
 ) -> None:
-    if not settings.dns_enabled:
-        return
     while not stop.is_set():
         try:
-            await asyncio.to_thread(reconcile_inventory, engine, settings)
-            # Refresh the hosting inventory after each bounded batch.
-            for _ in range(10):
-                if (
-                    stop.is_set()
-                    or (job := await asyncio.to_thread(claim, engine, settings)) is None
-                ):
-                    break
-                try:
-                    receipt = await asyncio.to_thread(
-                        publish, engine, agent, settings, job
-                    )
-                    await asyncio.to_thread(finish, engine, job, receipt)
-                except (AgentError, ValueError) as error:
-                    logger.warning(
-                        "DNS publication failed for %s (%s)",
-                        job.domain,
-                        type(error).__name__,
-                    )
-                    await asyncio.to_thread(finish, engine, job, None)
+            current = await asyncio.to_thread(dns_settings.live, settings)
+            if current.dns_enabled:
+                await reconcile_batch(engine, agent, current, stop)
         except (OSError, ValueError, SQLAlchemyError) as error:
             logger.warning(
                 "DNS reconciliation could not continue (%s)", type(error).__name__
@@ -1215,3 +1199,23 @@ async def run(
             await asyncio.wait_for(stop.wait(), 5)
         except TimeoutError:
             pass
+
+
+async def reconcile_batch(
+    engine: Engine, agent: AgentClient, settings: Settings, stop: asyncio.Event
+) -> None:
+    await asyncio.to_thread(reconcile_inventory, engine, settings)
+    for _ in range(10):
+        if (
+            stop.is_set()
+            or (job := await asyncio.to_thread(claim, engine, settings)) is None
+        ):
+            break
+        try:
+            receipt = await asyncio.to_thread(publish, engine, agent, settings, job)
+            await asyncio.to_thread(finish, engine, job, receipt)
+        except (AgentError, ValueError) as error:
+            logger.warning(
+                "DNS publication failed for %s (%s)", job.domain, type(error).__name__
+            )
+            await asyncio.to_thread(finish, engine, job, None)

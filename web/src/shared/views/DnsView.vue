@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 
 import { createAdminApi } from '../../admin/api'
 import { createClientApi } from '../../panel/api'
@@ -12,6 +12,7 @@ import ResourceState from '../components/PanelResourceState.vue'
 import StatusPill from '../components/StatusPill.vue'
 import { useAction, useResource } from '../resource'
 import { useToasts } from '../toasts'
+import AuthoritativeDns from './AuthoritativeDns.vue'
 import type { Details, ZoneStatus } from './DnsDetails.vue'
 
 type Schemas = components['schemas']
@@ -36,8 +37,10 @@ const zoneStatuses: Record<DnsStatus, ZoneStatus> = {
   withdrawn: { label: 'Withdrawn', tone: 'info' },
 }
 
+const setup = useResource(async (signal) => admin?.dnsStatus(signal) ?? null, 'Could not load authoritative DNS settings.')
+const showZones = computed(() => !admin || Boolean(setup.data.value?.enabled))
 const zones = useResource(async (signal) => {
-  if (props.domain) return null
+  if (props.domain || !showZones.value) return null
   if (admin) return admin.dnsZones(start.value, signal)
   return { items: await clientApi().dnsZones(signal), next_after: null }
 }, 'Could not load DNS zones.')
@@ -64,6 +67,13 @@ const details = useResource(async (signal) => {
   return data
 }, 'Could not load DNS records.')
 const { busy, run } = useAction()
+watch(showZones, (enabled) => {
+  if (!enabled) {
+    start.value = undefined
+    select(null)
+  }
+  void zones.refresh()
+})
 
 function select(value: typeof selection.value) {
   selection.value = value
@@ -71,7 +81,8 @@ function select(value: typeof selection.value) {
 }
 
 function refresh() {
-  void zones.refresh()
+  if (admin) void setup.refresh()
+  if (showZones.value) void zones.refresh()
   if (selection.value) void details.refresh()
 }
 
@@ -117,12 +128,15 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
 <template>
   <section aria-labelledby="dns-title">
     <PageHeader title="Domain settings" :description="admin ? 'Manage domain records and choose which records new domains start with.' : 'Manage the records for your website addresses.'" heading-id="dns-title">
-      <button v-if="admin && zones.data.value" type="button" :disabled="busy" @click="select({ type: 'template' })">Default zone template</button>
+      <button v-if="admin && showZones && zones.data.value" type="button" :disabled="busy" @click="select({ type: 'template' })">Default zone template</button>
       <template #secondary>
-        <button type="button" :disabled="busy || zones.pending.value || details.pending.value" @click="refresh">Refresh</button>
+        <button type="button" :disabled="busy || setup.pending.value || zones.pending.value || details.pending.value" @click="refresh">Refresh</button>
       </template>
     </PageHeader>
-    <ResourceState v-if="!domain" :pending="zones.pending.value" :error="zones.error.value" @retry="zones.refresh">
+    <ResourceState v-if="admin" :pending="setup.pending.value && !setup.data.value" :error="setup.error.value" @retry="setup.refresh">
+      <AuthoritativeDns v-if="setup.data.value" :status="setup.data.value" @changed="setup.refresh" />
+    </ResourceState>
+    <ResourceState v-if="!domain && showZones" :pending="zones.pending.value" :error="zones.error.value" @retry="zones.refresh">
       <template v-if="zones.data.value?.items.length">
         <DataTable label="DNS zones" :rows="zones.data.value.items" :search-text="zone => zone.domain" :sort-text="zone => zone.domain"
           :server-page="Boolean(admin)" v-slot="{ rows }">
@@ -141,7 +155,7 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
       </template>
       <EmptyState v-else title="No DNS zones" />
     </ResourceState>
-    <section v-if="selection" :class="admin ? 'admin-surface' : 'client-surface'" class="dns-details" aria-labelledby="dns-records-title">
+    <section v-if="selection && showZones" :class="admin ? 'admin-surface' : 'client-surface'" class="dns-details" aria-labelledby="dns-records-title">
       <h3 id="dns-records-title">{{ selection.type === 'template' ? 'Default zone template' : selection.domain }}</h3>
       <ResourceState :pending="details.pending.value" :error="details.error.value" @retry="details.refresh">
         <component

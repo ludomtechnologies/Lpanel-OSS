@@ -24,6 +24,7 @@ use crate::{
     config_txn::{self, ServiceRecoveryError},
     fs_root::FsRoot,
     operations::Operations,
+    php_versions::dns_package,
 };
 use logs::{Attempts, Event, Source};
 
@@ -228,6 +229,7 @@ impl Firewall {
                 now,
                 None,
                 ftp_ports_open(&ops.fs).map_err(storage_error)?,
+                dns_package::firewall_address(&ops.fs).map_err(storage_error)?,
             );
             if !verify(ops.runner.as_ref(), &rules).await {
                 install(ops.runner.as_ref(), &rules).await?;
@@ -358,6 +360,7 @@ impl Firewall {
             now,
             preview.map(|_| PREVIEW.as_secs()),
             ftp_ports_open(&ops.fs).map_err(storage_error)?,
+            dns_package::firewall_address(&ops.fs).map_err(storage_error)?,
         );
         check(ops.runner.as_ref(), &rules).await?;
         check_deadline(deadline)?;
@@ -411,6 +414,7 @@ impl Firewall {
                 now,
                 None,
                 ftp_ports_open(&ops.fs).map_err(storage_error)?,
+                dns_package::firewall_address(&ops.fs).map_err(storage_error)?,
             ),
         )
         .await?;
@@ -540,7 +544,13 @@ pub(crate) async fn restore_at_boot(
     if state.is_some() || crate::ftp::enabled(fs)? {
         // The FTP slice has not started yet. Keep its ports closed until the
         // agent installs and verifies the socket filter for the live slice.
-        let rules = rules::render(&state.unwrap_or_default(), now, None, false);
+        let rules = rules::render(
+            &state.unwrap_or_default(),
+            now,
+            None,
+            false,
+            dns_package::firewall_address(fs)?,
+        );
         check(runner, &rules).await.map_err(response_io)?;
         // nft acknowledges the entire transaction. A separate read can fail
         // after that commit, when it is too late to leave the old table intact.
@@ -557,7 +567,7 @@ pub(crate) fn ftp_ports_open(fs: &FsRoot) -> io::Result<bool> {
     }
 }
 
-async fn writer_lock(
+pub(crate) async fn writer_lock(
     fs: &FsRoot,
     deadline: Instant,
 ) -> io::Result<nix::fcntl::Flock<std::fs::File>> {
@@ -570,6 +580,58 @@ async fn writer_lock(
             }
             result => return result,
         }
+    }
+}
+
+// The DNS transaction holds the firewall writer lock through its config
+// commit. Update just the listener chain so an active preview stays intact.
+pub(crate) async fn set_dns_ports(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    address: Option<IpAddr>,
+) -> Result<(), ResponseError> {
+    let Some(state) = Journal::load(fs)?.1 else {
+        return Ok(());
+    };
+    let chain = ["inet", rules::TABLE, rules::DNS];
+    let list = || nft().args(["list", "chain"]).args(chain);
+    let current = runner.run(&list()).await.map_err(storage_error)?;
+    if !current.status.success() {
+        // Bring forward a firewall table from a release without this chain.
+        // Such a table can only hold the old agent's confirmed policy.
+        return install(
+            runner,
+            &rules::render(
+                &confirmed(state),
+                unix_time(),
+                None,
+                ftp_ports_open(fs).map_err(storage_error)?,
+                address,
+            ),
+        )
+        .await;
+    }
+    let rule = rules::dns_rule(address);
+    let name = chain.join(" ");
+    let marker = address.map_or_else(
+        || "Lpanel DNS closed".to_owned(),
+        |ip| format!("Lpanel DNS {ip}"),
+    );
+    let rendered = rules::Rules {
+        batch: format!("flush chain {name}\nadd rule {name} {rule} comment \"{marker}\"\n"),
+        marker,
+    };
+    check(runner, &rendered).await?;
+    apply_batch(runner, &rendered).await?;
+    let output = runner.run(&list()).await.map_err(storage_error)?;
+    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&rendered.marker)
+    {
+        Ok(())
+    } else {
+        Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "Could not verify the live DNS firewall rules.",
+        ))
     }
 }
 
@@ -625,6 +687,7 @@ pub(crate) async fn refresh_ftp(fs: &FsRoot, runner: &dyn CommandRunner) -> io::
                 unix_time(),
                 None,
                 false,
+                dns_package::firewall_address(fs)?,
             ),
         )
         .await
@@ -864,7 +927,13 @@ pub(crate) async fn remove(
         && let Some(state) = state
         && let Err(error) = install(
             runner,
-            &rules::render(&state, unix_time(), None, ftp_ports_open(fs)?),
+            &rules::render(
+                &state,
+                unix_time(),
+                None,
+                ftp_ports_open(fs)?,
+                dns_package::firewall_address(fs)?,
+            ),
         )
         .await
     {

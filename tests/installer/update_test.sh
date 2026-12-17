@@ -476,6 +476,13 @@ jq -e --arg id "$attention_attempt"   '.state == "needs_attention" and .attempt_
 ln -sfn "$test_root/opt/releases/1.2.3" "$test_root/opt/current"
 rm -r -- "$candidate"
 
+# A regular upgrade must leave the DNS settings and published registry intact.
+cp "$test_root/etc/lpanel.conf" "$test_root/config-without-dns"
+mkdir -p "$test_root/etc/powerdns/lpanel"
+printf 'published zone registry\n' >"$test_root/etc/powerdns/lpanel/named.conf"
+printf '%s\n' 'LPANEL_DNS_ENABLED="true"' 'LPANEL_DNS_NAMESERVERS="ns1.example.net ns2.example.net"' >>"$test_root/etc/lpanel.conf"
+cp "$test_root/etc/lpanel.conf" "$test_root/config-with-dns"
+
 success_attempt=3123456789abcdef0123456789abcdef
 rm -f -- "$status"
 mkdir -- "$status"
@@ -487,6 +494,11 @@ jq -e --arg id "$success_attempt" '.state == "updated" and .attempt_id == $id an
 output="$(bash "$test_root/update" --rollback 2>&1)"
 [[ "$output" == *'could not publish update status (rolled_back)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
+
+cmp "$test_root/etc/lpanel.conf" "$test_root/config-with-dns"
+[[ "$(cat "$test_root/etc/powerdns/lpanel/named.conf")" == "published zone registry" ]]
+cp "$test_root/config-without-dns" "$test_root/etc/lpanel.conf"
+rm -rf -- "$test_root/etc/powerdns"
 
 # A version-pinned downgrade runs the outgoing phpMyAdmin-aware activator.
 rmdir "$status"
@@ -535,4 +547,6 @@ UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --version 1.2.2
 [[ -f "$test_root/revocation-activator.called" && ! -e "$test_root/activation.called" ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.2 ]]
 [[ ! -L "$test_root/opt/releases/.pending-update" ]]
-printf 'Updater status, license and lock tests passed\n'
+cmp "$test_root/etc/lpanel.conf" "$test_root/config-without-dns"
+[[ ! -e "$test_root/etc/powerdns" ]]
+printf 'Updater status, license, lock and DNS preservation tests passed\n'

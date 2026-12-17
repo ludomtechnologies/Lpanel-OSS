@@ -1664,3 +1664,43 @@ def test_host_configuration_cli_passes_secrets_through_input_only(
         result.exit_code == 0 and "active" in result.output and key not in result.output
     )
     assert calls[-1] == ("license.replace_key", {"key": key + "\n"})
+
+
+def test_dns_cli_uses_the_panel_job_and_refuses_to_guess(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lpanel.services import dns_setup, jobs
+
+    monkeypatch.setenv("LPANEL_PUBLIC_IP", "192.0.2.53")
+    monkeypatch.setenv("LPANEL_PANEL_DOMAIN", "panel.example.net")
+    assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
+    engine = db.create_db_engine(f"sqlite:///{db_path}")
+    changes = []
+
+    def finish_queued_job(_seconds: float) -> None:
+        job = jobs.claim_next_job(engine, include_kind=dns_setup.KIND)
+        assert job is not None
+        changes.append(job.params)
+        jobs.finish_job(engine, job.id, jobs.JobOutcome())
+
+    monkeypatch.setattr(cli, "sleep", finish_queued_job)
+    result = runner.invoke(cli.app, ["dns", "enable"])
+    assert result.exit_code == 0, result.output
+    assert "ns1.example.net ns2.example.net" in result.stdout
+    assert "DNS-only A records" in result.stdout
+    disabled = runner.invoke(cli.app, ["dns", "disable"])
+    assert disabled.exit_code == 0, disabled.output
+    assert "Published zones continue serving" in disabled.stdout
+    monkeypatch.setenv("LPANEL_PANEL_DOMAIN", "example.net")
+    missing = runner.invoke(cli.app, ["dns", "enable"])
+    assert missing.exit_code != 0 and "Specify --nameservers" in missing.output
+    explicit = runner.invoke(
+        cli.app, ["dns", "enable", "--nameservers", "NS1.Other.NET. ns2.other.net"]
+    )
+    assert explicit.exit_code == 0, explicit.output
+    assert changes == [
+        {"action": "enable", "nameservers": ["ns1.example.net", "ns2.example.net"]},
+        {"action": "disable"},
+        {"action": "enable", "nameservers": ["ns1.other.net", "ns2.other.net"]},
+    ]
+    engine.dispose()

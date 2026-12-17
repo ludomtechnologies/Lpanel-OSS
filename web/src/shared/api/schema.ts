@@ -386,6 +386,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/dns/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Disable Dns */
+        post: operations["disable_dns_api_admin_dns_disable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/dns/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enable Dns */
+        post: operations["enable_dns_api_admin_dns_enable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/dns/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dns Status */
+        get: operations["dns_status_api_admin_dns_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/dns/template": {
         parameters: {
             query?: never;
@@ -5250,6 +5301,20 @@ export interface components {
             /** Next Rollover At */
             next_rollover_at: number | null;
         };
+        /** DnsSetupStatus */
+        DnsSetupStatus: {
+            /** Configuration Error */
+            configuration_error: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Nameservers */
+            nameservers: string[];
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            powerdns: components["schemas"]["PowerDnsStatus"] | null;
+            /** Public Ip */
+            public_ip: string | null;
+        };
         /** DnsTemplateView */
         DnsTemplateView: {
             /** Nameservers */
@@ -5365,6 +5430,11 @@ export interface components {
         EnableAccepted: {
             /** Job Id */
             job_id: string;
+        };
+        /** EnableDns */
+        EnableDns: {
+            /** Nameservers */
+            nameservers: string[];
         };
         /** ErrorPageRule */
         ErrorPageRule: {
@@ -7134,6 +7204,15 @@ export interface components {
             state: string;
             /** Subject */
             subject: string;
+        };
+        /** PowerDnsStatus */
+        PowerDnsStatus: {
+            /** Active */
+            active: boolean;
+            /** Paths Secure */
+            paths_secure: boolean;
+            /** Ping */
+            ping: boolean;
         };
         /** PublicPlanDetailView */
         PublicPlanDetailView: {
@@ -9552,6 +9631,79 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disable_dns_api_admin_dns_disable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+        };
+    };
+    enable_dns_api_admin_dns_enable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnableDns"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Accepted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dns_status_api_admin_dns_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsSetupStatus"];
                 };
             };
         };

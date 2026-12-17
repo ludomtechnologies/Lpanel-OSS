@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 import test_sites
@@ -1080,3 +1081,167 @@ def test_dnssec_withdrawal_waits_only_after_a_signing_claim(
     dns.reconcile_inventory(engine, settings)
     with Session(engine) as db:
         assert db.get(DnsZone, domain) is None
+
+
+def test_admin_dns_setup_routes_require_a_browser_session_csrf_and_admin(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            for action, data in (
+                ("enable", {"nameservers": ["ns.example.net"]}),
+                ("disable", None),
+            ):
+                url = f"/api/admin/dns/{action}"
+                for headers, code in (
+                    ({"Cookie": "", "X-CSRF-Token": ""}, 401),
+                    ({**ADMIN_HEADERS, "X-CSRF-Token": ""}, 403),
+                    (CLIENT_HEADERS, 401),
+                    ({**ADMIN_HEADERS, "Host": settings.panel_domain}, 403),
+                ):
+                    response = await client.post(url, headers=headers, json=data)
+                    assert response.status_code == code, (action, response.text)
+            assert fake_agent.calls == []
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        assert db.scalar(select(AuditLog)) is None
+
+
+def test_dns_setup_applies_live_config_and_audits_both_actions(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lpanel.models import Job
+    from lpanel.services import dns_settings, dns_setup, jobs
+
+    path = tmp_path / "lpanel.conf"
+    path.write_text("LPANEL_DNS_ENABLED=false\n")
+    monkeypatch.setattr(dns_settings, "PANEL_CONFIG", path)
+    settings.panel_domain = "panel.example.net"
+    settings.public_ip = "192.0.2.53"
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            base = "/api/admin/dns"
+            disabled = (await client.get(f"{base}/status")).json()
+            assert disabled["enabled"] is False
+            assert disabled["nameservers"] == ["ns1.example.net", "ns2.example.net"]
+            assert fake_agent.calls == []
+            assert (await client.get(ADMIN_ZONES)).status_code == 503
+            for names in (
+                ["localhost"],
+                ["ns.example.net", "NS.EXAMPLE.NET."],
+                ["192.0.2.53"],
+            ):
+                assert (
+                    await client.post(f"{base}/enable", json={"nameservers": names})
+                ).status_code == 422
+
+            change = {"nameservers": ["NS1.Example.NET.", "ns2.example.net"]}
+            requested = await client.post(f"{base}/enable", json=change)
+            assert requested.status_code == 202
+            assert (
+                await client.post(f"{base}/enable", json=change)
+            ).json() == requested.json()
+            assert (await client.post(f"{base}/disable")).status_code == 409
+            job = jobs.claim_next_job(engine, include_kind=dns_setup.KIND)
+            assert job is not None and job.id == int(requested.json()["job_id"])
+
+            async def enabled() -> dict[str, JsonValue]:
+                path.write_text(
+                    'LPANEL_DNS_ENABLED="true"\n'
+                    'LPANEL_DNS_NAMESERVERS="ns1.example.net ns2.example.net"\n'
+                )
+                return {"ok": True, "result": {"applied": True}}
+
+            fake_agent.queue_response(enabled())
+            agent = AgentClient(fake_agent.socket_path)
+            outcome = await dns_setup.run_job(engine, agent, job)
+            assert outcome.error is None
+            jobs.finish_job(engine, job.id, outcome)
+            assert (await client.get(ADMIN_ZONES)).json() == {
+                "items": [],
+                "next_after": None,
+            }
+            fake_agent.queue_result(
+                {"active": True, "ping": True, "paths_secure": True}
+            )
+            status = (await client.get(f"{base}/status")).json()
+            assert status["enabled"] is True and status["powerdns"]["active"] is True
+            assert status["public_ip"] == "192.0.2.53"
+
+            response = await client.post(f"{base}/disable")
+            job = jobs.claim_next_job(engine, include_kind=dns_setup.KIND)
+            assert response.status_code == 202 and job is not None
+
+            async def disabled_again() -> dict[str, JsonValue]:
+                path.write_text(path.read_text().replace('"true"', '"false"'))
+                return {"ok": True, "result": {"applied": True}}
+
+            fake_agent.queue_response(disabled_again())
+            outcome = await dns_setup.run_job(engine, agent, job)
+            assert outcome.error is None
+            jobs.finish_job(engine, job.id, outcome)
+            assert (await client.get(ADMIN_ZONES)).status_code == 503
+            assert (await client.get(f"{base}/status")).json()["enabled"] is False
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "dns.enable",
+        "dns.status",
+        "dns.disable",
+    ]
+    assert fake_agent.calls[0]["params"] == {
+        "nameservers": ["ns1.example.net", "ns2.example.net"]
+    }
+    with Session(engine) as db:
+        assert db.scalars(select(Job.status).order_by(Job.id)).all() == ["ok", "ok"]
+        assert db.execute(
+            select(AuditLog.action, AuditLog.user_id)
+            .where(AuditLog.action.in_(("dns.enable", "dns.disable")))
+            .order_by(AuditLog.id)
+        ).all() == [("dns.enable", 1), ("dns.disable", 1)]
+
+
+def test_doctor_checks_powerdns_only_when_enabled(
+    settings: Settings, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lpanel.services import doctor
+
+    monkeypatch.setattr(doctor, "_checks", lambda _: iter(()))
+    monkeypatch.setattr(doctor, "_check_php_fpm", lambda: iter(()))
+    monkeypatch.setattr(doctor, "_agent_socket", lambda _: "connected")
+    monkeypatch.setattr(doctor, "_agent_health", lambda _: "healthy")
+    monkeypatch.setattr(
+        doctor, "_database_restore_quota", lambda _: ("Quota", True, "")
+    )
+
+    async def exercise() -> None:
+        async with fake_agent.serve():
+            rows = await asyncio.to_thread(lambda: list(doctor.checks(settings)))
+            assert all(row[0] != "Authoritative DNS" for row in rows)
+            assert fake_agent.calls == []
+            settings.dns_enabled = True
+            fake_agent.queue_result(
+                {"active": True, "ping": True, "paths_secure": True}
+            )
+            rows = await asyncio.to_thread(lambda: list(doctor.checks(settings)))
+            assert next(row for row in rows if row[0] == "Authoritative DNS")[1] is True
+            fake_agent.queue_result(
+                {"active": False, "ping": False, "paths_secure": False}
+            )
+            rows = await asyncio.to_thread(lambda: list(doctor.checks(settings)))
+            _, passed, detail = next(
+                row for row in rows if row[0] == "Authoritative DNS"
+            )
+            assert passed is False
+            assert "pdns.service active" in detail
+            assert "pdns_control ping" in detail
+            assert "managed path ownership and modes" in detail
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == ["dns.status", "dns.status"]

@@ -10,6 +10,7 @@ use super::{Ban, Configuration, State};
 use crate::ftp::{CONNECTIONS_PER_SOURCE, SLICE};
 
 pub(super) const TABLE: &str = "lpanel_firewall";
+pub(super) const DNS: &str = "dns_listener";
 pub(super) const FTPS: &str = "ftps_listener";
 const FTP_PORTS: &str = "ftp_ports";
 const FTPS_ADMITTED: &str = "0x40000000";
@@ -65,7 +66,23 @@ pub(super) struct Rules {
     pub(super) marker: String,
 }
 
-pub(super) fn render(state: &State, now: u64, preview_seconds: Option<u64>, ftp: bool) -> Rules {
+pub(super) fn dns_rule(address: Option<IpAddr>) -> String {
+    match address {
+        Some(ip) => format!(
+            "{} daddr {ip} meta l4proto {{ tcp, udp }} th dport 53 accept",
+            family(ip)
+        ),
+        None => "return".to_owned(),
+    }
+}
+
+pub(super) fn render(
+    state: &State,
+    now: u64,
+    preview_seconds: Option<u64>,
+    ftp: bool,
+    dns: Option<IpAddr>,
+) -> Rules {
     // Add then delete also works on the first apply, when the table is absent.
     let mut batch =
         format!("add table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
@@ -108,6 +125,7 @@ pub(super) fn render(state: &State, now: u64, preview_seconds: Option<u64>, ftp:
     let mut ftp_chain = format!("  chain {FTPS} {{\n");
     ftp_rules(&mut ftp_chain, "    ", ftp);
     ftp_chain.push_str("  }\n");
+    let _ = writeln!(ftp_chain, "  chain {DNS} {{\n    {}\n  }}", dns_rule(dns));
     batch.insert_str(ftp_start, &ftp_chain);
     batch.push_str("  }\n}\n");
     let mut sets = String::new();
@@ -218,6 +236,7 @@ fn policy(batch: &mut String, name: &str, config: &Configuration) {
         if *brute_force {
             batch.push_str("    ip saddr @bans4 drop\n    ip6 saddr @bans6 drop\n");
         }
+        let _ = writeln!(batch, "    jump {DNS}");
         if !tcp_ports.is_empty() {
             let ports = tcp_ports
                 .iter()

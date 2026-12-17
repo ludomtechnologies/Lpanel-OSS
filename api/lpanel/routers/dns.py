@@ -15,6 +15,7 @@ from lpanel.agent import (
 from lpanel.models import User
 from lpanel.routers.dependencies import (
     Agent,
+    Authenticated,
     Client,
     Db,
     LicenseRestrictionResponse,
@@ -23,7 +24,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import dns
+from lpanel.services import dns, dns_settings, dns_setup
 from lpanel.services.client_budgets import RateLimited
 from lpanel.services.dns_cluster import ClusterConfiguration
 from lpanel.site_names import domain_key
@@ -42,7 +43,11 @@ class DnsZonePage(BaseModel):
 def dns_errors() -> Iterator[None]:
     try:
         yield
-    except (dns.DnsUnavailable, ClusterConfiguration) as error:
+    except (
+        dns_settings.DnsSettingsUnavailable,
+        dns.DnsUnavailable,
+        ClusterConfiguration,
+    ) as error:
         raise HTTPException(503, str(error)) from None
     except dns.ZoneMissing as error:
         raise HTTPException(404, str(error)) from None
@@ -69,12 +74,39 @@ def canonical_domain(value: str) -> str:
         raise dns.ZoneMissing("DNS zone not found.") from None
 
 
+@admin_router.get("/status")
+def dns_status(request: Request, db: Db, agent: Agent) -> dns_setup.DnsSetupStatus:
+    with dns_errors():
+        return dns_setup.status(get_settings(request), db, agent)
+
+
+@admin_router.post("/enable", status_code=202)
+def enable_dns(
+    data: dns_setup.EnableDns, request: Request, db: Db, session: Authenticated
+) -> dns_setup.Accepted:
+    with dns_errors():
+        try:
+            return dns_setup.queue(
+                db, get_settings(request), data, session[1].id, client_ip(request)
+            )
+        except dns.DnsUnavailable as error:
+            raise HTTPException(422, str(error)) from None
+
+
+@admin_router.post("/disable", status_code=202)
+def disable_dns(request: Request, db: Db, session: Authenticated) -> dns_setup.Accepted:
+    with dns_errors():
+        return dns_setup.queue(
+            db, get_settings(request), None, session[1].id, client_ip(request)
+        )
+
+
 @admin_router.get("/zones")
 def list_dns_zones(
     request: Request, db: Db, after: Annotated[str | None, Query(max_length=253)] = None
 ) -> DnsZonePage:
     with dns_errors():
-        dns.require_enabled(get_settings(request))
+        dns.require_enabled(dns_settings.live(get_settings(request)))
         rows = dns.admin_zones(db, canonical_domain(after) if after else None)
         return DnsZonePage(
             items=[dns.summarize(row) for row in rows[:50]],
@@ -85,7 +117,7 @@ def list_dns_zones(
 @admin_router.get("/zones/{domain}")
 def get_dns_zone(domain: DnsDomain, request: Request, db: Db) -> dns.DnsAdminZoneView:
     with dns_errors():
-        settings = get_settings(request)
+        settings = dns_settings.live(get_settings(request))
         dns.require_enabled(settings)
         return dns.admin_zone_view(dns.get_zone(db, canonical_domain(domain)), settings)
 
@@ -99,7 +131,7 @@ def put_dnssec(
     user: Annotated[User, Depends(require_admin)],
 ) -> dns.DnsAdminZoneView:
     with dns_errors():
-        settings = get_settings(request)
+        settings = dns_settings.live(get_settings(request))
         dns.require_enabled(settings)
         return dns.change_dnssec(
             db, canonical_domain(domain), data, user.id, client_ip(request), settings
@@ -109,7 +141,7 @@ def put_dnssec(
 @admin_router.get("/template")
 def get_dns_template(request: Request, db: Db) -> dns.DnsTemplateView:
     with dns_errors():
-        return dns.read_template(db, get_settings(request))
+        return dns.read_template(db, dns_settings.live(get_settings(request)))
 
 
 @admin_router.put("/template")
@@ -121,7 +153,7 @@ def put_dns_template(
     user: Annotated[User, Depends(require_admin)],
 ) -> dns.DnsTemplateView:
     with dns_errors():
-        nameservers = dns.require_enabled(get_settings(request))
+        nameservers = dns.require_enabled(dns_settings.live(get_settings(request)))
         params = dns.zone_params(
             "template.invalid", nameservers, dns.record_json(data.records)
         )
@@ -134,7 +166,7 @@ def list_own_dns_zones(
     request: Request, db: Db, client: Client
 ) -> list[dns.DnsZoneSummary]:
     with dns_errors():
-        dns.require_enabled(get_settings(request))
+        dns.require_enabled(dns_settings.live(get_settings(request)))
         return dns.client_zones(db, client.id)
 
 
@@ -143,7 +175,7 @@ def get_own_dns_zone(
     domain: DnsDomain, request: Request, db: Db, client: Client
 ) -> dns.DnsZoneView:
     with dns_errors():
-        settings = get_settings(request)
+        settings = dns_settings.live(get_settings(request))
         dns.require_enabled(settings)
         return dns.zone_view(
             dns.get_zone(db, canonical_domain(domain), client.id), settings
@@ -162,7 +194,7 @@ def put_own_dns_zone(
     agent: Agent,
 ) -> dns.DnsZoneView:
     with dns_errors():
-        settings = get_settings(request)
+        settings = dns_settings.live(get_settings(request))
         dns.require_enabled(settings)
         name = canonical_domain(domain)
         params = dns.validate_change(db, name, data, client.id, settings)

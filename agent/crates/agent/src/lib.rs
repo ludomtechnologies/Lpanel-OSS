@@ -257,7 +257,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "mail.reconcile"
         | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "mail.relay" => Duration::from_secs(40),
-        "postgresql.enable" => php_versions::PACKAGE_TIMEOUT,
+        "postgresql.enable" | "dns.enable" => php_versions::PACKAGE_TIMEOUT,
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
