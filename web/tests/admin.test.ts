@@ -1308,7 +1308,10 @@ test('the admin site editor can clear parked domains and retain aliases', async 
 
 test('PHP install asks about system libraries, supports cancel, and re-asks when the plan changes', async () => {
   const catalog = { ...phpCatalog, third_party_name: 'packages.sury.org' }
-  const packageChange = { name: 'libpcre2-8-0', architecture: 'amd64', current_version: '10.46', new_version: '10.49' }
+  const packageChange = {
+    name: 'libpcre2-8-0', architecture: 'amd64',
+    current_version: '10.46-1ubuntu0.1', new_version: '10.49-1+debsuryorg26.04.1+1',
+  }
   const proposals = [
     { status: 'needs_confirmation', version: '8.3', digest: 'a'.repeat(64), packages: [packageChange] },
     { status: 'needs_confirmation', version: '8.3', digest: 'b'.repeat(64), packages: [packageChange] },
@@ -1337,6 +1340,10 @@ test('PHP install asks about system libraries, supports cancel, and re-asks when
   await vi.waitFor(() => expect(root.content).toContain('Active PHP repository · packages.sury.org'))
   clickInstall()
   await vi.waitFor(() => expect(confirmation()?.findAll('table')[0]?.content).toContain('libpcre2-8-0'))
+  expect(confirmation()?.findAll('td').map(cell => [cell.content, cell.props.class])).toEqual([
+    [packageChange.current_version, 'php-upgrade-version'],
+    [packageChange.new_version, 'php-upgrade-version'],
+  ])
   expect(confirmation()?.content).toContain('Other programs such as nginx use these packages.')
   confirmation()!.button('Cancel').click()
   await vi.waitFor(() => expect(confirmation()).toBeUndefined())
@@ -1345,7 +1352,9 @@ test('PHP install asks about system libraries, supports cancel, and re-asks when
   clickInstall()
   await vi.waitFor(() => expect(confirmation()).toBeDefined())
   confirmation()!.button('Upgrade and install').click()
-  await vi.waitFor(() => expect(confirmation()?.findAll('td').map(cell => cell.content)).toEqual(['10.46', '10.49-2']))
+  await vi.waitFor(() => expect(confirmation()?.findAll('td').map(cell => cell.content)).toEqual([
+    packageChange.current_version, '10.49-2',
+  ]))
   confirmation()!.button('Upgrade and install').click()
   const install = { action: 'install', version: '8.3' }
   await vi.waitFor(() => expect(submits).toEqual([

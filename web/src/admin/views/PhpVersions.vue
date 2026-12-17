@@ -145,16 +145,24 @@ function remove(version: string) {
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" :class="{ 'php-upgrade-dialog': libraries.length }"
       @close="closeConfirmation" @confirm="confirmAction">
       <template v-if="libraries.length">
-        <table class="php-upgrade-table" aria-label="System package changes">
-          <thead><tr><th scope="col">Package</th><th scope="col">Installed</th><th scope="col">New</th></tr></thead>
-          <tbody>
-            <tr v-for="entry in libraries" :key="`${entry.name}:${entry.architecture}`">
-              <th scope="row">{{ entry.name }}</th>
-              <td>{{ entry.installed ?? 'Not installed' }}</td>
-              <td>{{ entry.next }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="php-upgrade-table-scroll" role="region" aria-label="System package changes" tabindex="0">
+          <table class="php-upgrade-table" aria-label="System package changes">
+            <thead>
+              <tr>
+                <th scope="col">Package</th>
+                <th scope="col" class="php-upgrade-version">Installed</th>
+                <th scope="col" class="php-upgrade-version">New</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="entry in libraries" :key="`${entry.name}:${entry.architecture}`">
+                <th scope="row">{{ entry.name }}</th>
+                <td class="php-upgrade-version">{{ entry.installed ?? 'Not installed' }}</td>
+                <td class="php-upgrade-version">{{ entry.next }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <p class="php-upgrade-warning"><strong>System-wide change.</strong> Other programs such as nginx use these packages.</p>
       </template>
     </ConfirmDialog>
@@ -164,16 +172,19 @@ function remove(version: string) {
 
 <style scoped>
 .php-upgrade-dialog {
-  width: min(42rem, calc(100% - 2rem));
+  width: min(720px, calc(100% - 2rem));
   inset: 0;
   margin: auto;
   max-block-size: calc(100dvh - 2rem);
 }
-.php-upgrade-table {
-  width: 100%;
-  table-layout: fixed;
-  border-collapse: collapse;
+.php-upgrade-table-scroll {
+  overflow-x: auto;
   margin-block-end: var(--space-4);
+}
+.php-upgrade-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
   font-size: var(--text-sm);
 }
 .php-upgrade-table :is(th, td) {
@@ -181,9 +192,11 @@ function remove(version: string) {
   text-align: left;
   vertical-align: top;
   border-block-end: 1px solid var(--border);
-  overflow-wrap: anywhere;
 }
-.php-upgrade-table :is(th, td):not(:first-child) { text-align: right; }
+.php-upgrade-table .php-upgrade-version {
+  text-align: right;
+  white-space: nowrap;
+}
 .php-upgrade-table td { font-family: var(--mono); }
 .php-upgrade-table thead { background: var(--surface); }
 .php-upgrade-warning {
