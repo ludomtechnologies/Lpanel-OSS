@@ -3,6 +3,7 @@ use std::{
     future::Future,
     io::Read,
     path::Path,
+    process::Output,
     sync::{Arc, Mutex},
 };
 
@@ -14,6 +15,8 @@ const MAX_JOBS: usize = 12;
 const MAX_LINES: usize = 5_000;
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_LINE: usize = 2048;
+const ERROR_LINES: usize = 20;
+const ERROR_BYTES: usize = 2048;
 
 type Sink = Arc<Mutex<JobLog>>;
 
@@ -166,6 +169,48 @@ pub(crate) fn phase(text: &str) {
     }
 }
 
+pub(crate) fn report_failure(message: &str, output: &Output) -> String {
+    let mut lines = VecDeque::<String>::new();
+    let mut bytes = 0;
+    // Give stderr the most space when the combined output exceeds the limit.
+    for stream in [&output.stdout, &output.stderr] {
+        let mut terminal = TerminalLines::default();
+        let mut push = |line: &str| {
+            let text = clean(line);
+            if text.is_empty() {
+                return;
+            }
+            bytes += text.len() + usize::from(!lines.is_empty());
+            lines.push_back(text);
+            while bytes > ERROR_BYTES || lines.len() > ERROR_LINES {
+                if let Some(old) = lines.pop_front() {
+                    bytes -= old.len() + 1;
+                }
+            }
+        };
+        // Captured output may start partway through a line, including a URL.
+        let stream = if stream.len() == crate::command::MAX_CAPTURE_BYTES {
+            stream
+                .iter()
+                .position(|byte| matches!(*byte, b'\n' | b'\r'))
+                .map_or(&[][..], |end| &stream[end + 1..])
+        } else {
+            stream.as_slice()
+        };
+        terminal.feed(stream, &mut push);
+        terminal.flush(push);
+    }
+    if let Some(sink) = sink()
+        && let Ok(mut log) = sink.lock()
+    {
+        log.push(Kind::Phase, message);
+        for line in &lines {
+            log.push(Kind::Output, line);
+        }
+    }
+    lines.make_contiguous().join("\n")
+}
+
 pub(crate) fn command(prompt: &str) -> Option<Sink> {
     let sink = sink()?;
     if let Ok(mut log) = sink.lock() {
@@ -187,6 +232,11 @@ enum Escape {
 
 pub(crate) struct OutputStream {
     sink: Sink,
+    terminal: TerminalLines,
+}
+
+#[derive(Default)]
+struct TerminalLines {
     line: Vec<u8>,
     escape: Escape,
 }
@@ -195,15 +245,34 @@ impl OutputStream {
     pub(crate) fn new(sink: Sink) -> Self {
         Self {
             sink,
-            line: Vec::new(),
-            escape: Escape::Text,
+            terminal: TerminalLines::default(),
         }
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        let sink = &self.sink;
+        self.terminal.feed(bytes, |line| log_output(sink, line));
+    }
+}
+
+impl Drop for OutputStream {
+    fn drop(&mut self) {
+        let sink = &self.sink;
+        self.terminal.flush(|line| log_output(sink, line));
+    }
+}
+
+fn log_output(sink: &Sink, line: &str) {
+    if let Ok(mut log) = sink.lock() {
+        log.push(Kind::Output, line);
+    }
+}
+
+impl TerminalLines {
+    fn feed(&mut self, bytes: &[u8], mut push: impl FnMut(&str)) {
         for &byte in bytes {
             if matches!(byte, b'\n' | b'\r') {
-                self.flush();
+                self.flush(&mut push);
                 self.escape = Escape::Text;
                 continue;
             }
@@ -230,25 +299,36 @@ impl OutputStream {
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, mut push: impl FnMut(&str)) {
         if !self.line.is_empty() {
-            if let Ok(mut log) = self.sink.lock() {
-                log.push(Kind::Output, &String::from_utf8_lossy(&self.line));
-            }
+            push(&String::from_utf8_lossy(&self.line));
             self.line.clear();
         }
     }
 }
 
-impl Drop for OutputStream {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
     use super::*;
+
+    #[test]
+    fn failure_tail_keeps_recent_lines_within_both_limits() {
+        let mut output = Output {
+            status: std::process::ExitStatus::from_raw(100 << 8),
+            stdout: "Older output\n".repeat(25).into_bytes(),
+            stderr: b"Final error".to_vec(),
+        };
+        let tail = report_failure("Install failed.", &output);
+        assert_eq!(tail.lines().count(), ERROR_LINES);
+        assert!(tail.ends_with("Final error"));
+
+        output.stdout = format!("{}\nRecent output\n", "λ".repeat(2048)).into_bytes();
+        let tail = report_failure("Install failed.", &output);
+        assert!(tail.len() <= ERROR_BYTES);
+        assert_eq!(tail, "Recent output\nFinal error");
+    }
 
     #[test]
     fn strips_controls_and_url_credentials_and_bounds_output_at_both_limits() {

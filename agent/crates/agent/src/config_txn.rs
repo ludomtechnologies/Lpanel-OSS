@@ -3615,6 +3615,9 @@ async fn prepare_configuration(
     let lock = Arc::new(lock_configuration(fs).await?);
     recover_locked_configuration(fs, runner, health).await?;
     if health.0.startup_suspensions_pending.load(Ordering::Relaxed) {
+        if let Err(error) = fs.cleanup_apt_workspaces() {
+            tracing::warn!(%error, "could not clean interrupted APT workspaces");
+        }
         recover_suspensions(fs, &lock, runner, health).await?;
         if let Err(error) = crate::site::hosting_tools::recover_credentials(fs) {
             health

@@ -53,6 +53,8 @@ pub(crate) const REBUILD_SNAPSHOT_PREFIX: &str = "rebuild-";
 pub(crate) const LEGACY_BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
 const LEGACY_CONFIG_BACKUPS: &str = "/var/lib/lpanel/backups/config";
 const DELETING_HOMES: &str = "/home/.lpanel-deleting";
+const APT_WORKSPACES: &str = "/var/lib/lpanel-agent/apt-workspaces";
+const APT_WORKSPACE_PREFIX: &str = "apt-";
 pub(crate) const JOURNAL_DIR: &str = "/var/lib/lpanel-agent/transactions";
 pub(crate) const COMMIT_GUARD_EXTENSION: &str = "commit";
 pub(crate) const RESTART_GUARD_EXTENSION: &str = "restart";
@@ -1558,6 +1560,36 @@ impl FsRoot {
 
     pub(crate) fn private_directory(&self, path: &Path) -> io::Result<File> {
         self.ensure_protected_directory(path, 0o077, false)
+    }
+
+    pub(crate) fn apt_workspace(&self) -> io::Result<tempfile::TempDir> {
+        let parent = self.private_directory(Path::new(APT_WORKSPACES))?;
+        // Pass a host path to APT so both the agent and systemd units can open it.
+        let parent_path = fs::read_link(directory_path(&parent))?;
+        tempfile::Builder::new()
+            .prefix(APT_WORKSPACE_PREFIX)
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(parent_path)
+    }
+
+    // Startup calls this under the configuration lock after package recovery.
+    pub(crate) fn cleanup_apt_workspaces(&self) -> io::Result<()> {
+        let path = Path::new(APT_WORKSPACES);
+        let directory = match self.trusted_directory(path) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        check_directory(&directory, 0o077)?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        for entry in fs::read_dir(directory_path(&directory))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if staging_name(&name, APT_WORKSPACE_PREFIX.as_bytes()) && entry.file_type()?.is_dir() {
+                self.remove_service_tree(&path.join(name), geteuid().as_raw(), deadline)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn durable_private_directory(&self, path: &Path) -> io::Result<File> {

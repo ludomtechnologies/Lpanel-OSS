@@ -69,6 +69,43 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }
 
+#[tokio::test]
+async fn package_run_returns_and_logs_the_sanitized_apt_error_tail() {
+    let (_root, ops) = setup(Arc::new(FakeRunner::new([Ok(Output {
+        status: ExitStatus::from_raw(100 << 8),
+        stdout: b"Reading package lists...\n".to_vec(),
+        stderr: b"Mirror https://user:secret@mirror.example/repo?token=secret\r\n\x1b[31mE: Unable to locate package pdns-server\x1b[0m\n".to_vec(),
+    })])));
+    let host = PhpHost {
+        package_unit: Some("lpanel-install-dns.service"),
+        ..PhpHost::from(&ops)
+    };
+    let job = 1;
+    let sink = ops.package_logs.start(&ops.fs, job);
+    let error = crate::package_log::scope(
+        sink,
+        package_run(
+            &host,
+            &["install", "pdns-server"],
+            deadline(),
+            "Install distribution packages",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(
+        error.message,
+        "Install distribution packages failed.\nReading package lists...\nMirror https://mirror.example\nE: Unable to locate package pdns-server"
+    );
+    let log = ops.package_logs.snapshot(job);
+    assert_eq!(
+        log["lines"].as_array().unwrap().last().unwrap(),
+        &json!({"kind": "output", "text": "E: Unable to locate package pdns-server"})
+    );
+    assert!(!log.to_string().contains("secret"));
+}
+
 fn params(version: &str) -> Map<String, Value> {
     Map::from_iter([("version".to_owned(), json!(version))])
 }

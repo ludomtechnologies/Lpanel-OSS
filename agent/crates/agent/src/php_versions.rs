@@ -1411,12 +1411,22 @@ pub(crate) async fn package_run(
         return Err(package_failed(step));
     }
     crate::package_log::phase(step);
-    let command = package_mutation(ops, APT_GET, args, remaining);
-    match ops.runner.run(&command).await {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) if output.status.code().is_some() => Err(package_failed(step)),
-        _ => Err(interrupted()),
+    let command = package_mutation(ops, APT_GET, args, remaining).capture_output_tail();
+    let output = ops.runner.run(&command).await.map_err(|_| interrupted())?;
+    if output.status.success() {
+        return Ok(());
     }
+    let mut error = if output.status.code().is_some() {
+        package_failed(step)
+    } else {
+        interrupted()
+    };
+    let tail = crate::package_log::report_failure(&error.message, &output);
+    if !tail.is_empty() {
+        error.message.push('\n');
+        error.message.push_str(&tail);
+    }
+    Err(error)
 }
 
 fn package_mutation(

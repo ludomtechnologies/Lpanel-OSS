@@ -480,7 +480,7 @@ pub(super) struct RuntimeApt {
 
 impl RuntimeApt {
     pub(super) fn new(fs: &FsRoot) -> Result<Self, ResponseError> {
-        let workspace = tempfile::tempdir().map_err(fs_error)?;
+        let workspace = fs.apt_workspace().map_err(fs_error)?;
         let sources = workspace.path().join("sources.list.d");
         let preferences = workspace.path().join("preferences.d");
         fs::create_dir(&sources).map_err(fs_error)?;
@@ -499,6 +499,7 @@ impl RuntimeApt {
         // omitted PHP source or replacing the system's package caches. APT
         // can reuse cached archives by filename and size, so use a separate
         // archive directory for these distro-only transactions and recovery.
+        // APT creates its partial/ download directory with sandbox ownership.
         let options = vec![
             "-o".into(),
             option("Dir::Etc::sourceparts=", &sources),
@@ -537,10 +538,47 @@ impl RuntimeApt {
 #[cfg(test)]
 pub(super) mod test_support {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     const DISTRO_SOURCE: &str = "/etc/apt/sources.list.d/debian.sources";
     const ADMIN_PIN: &str = "/etc/apt/preferences.d/local.pref";
     const LIBRARY_PIN: &str = "libpcre2-8-0";
+
+    #[test]
+    fn runtime_apt_uses_private_agent_state_and_cleans_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        fs::create_dir_all(fs.system_path(SOURCES_DIR)).unwrap();
+        fs::create_dir_all(fs.system_path("/var/cache/apt")).unwrap();
+        fs::write(fs.system_path(DISTRO_SOURCE), "Distribution source fixture").unwrap();
+        let apt = RuntimeApt::new(&fs).unwrap();
+        let workspace = apt
+            .options
+            .iter()
+            .find_map(|arg| arg.to_str()?.strip_prefix("Dir::Etc::sourceparts="))
+            .and_then(|sources| Path::new(sources).parent())
+            .unwrap()
+            .to_owned();
+        // Compare against the host layout inside the fake filesystem root.
+        let host_path = Path::new("/").join(workspace.strip_prefix(root.path()).unwrap());
+        assert!(!host_path.starts_with("/tmp") && !host_path.starts_with("/var/tmp"));
+        assert_eq!(
+            host_path.parent().unwrap(),
+            Path::new("/var/lib/lpanel-agent/apt-workspaces")
+        );
+        for directory in [&workspace, workspace.parent().unwrap()] {
+            let metadata = fs::metadata(directory).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+            assert_eq!(metadata.uid(), nix::unistd::geteuid().as_raw());
+        }
+        drop(apt);
+        assert!(!workspace.exists());
+
+        let stale = RuntimeApt::new(&fs).unwrap()._workspace.keep();
+        fs.cleanup_apt_workspaces().unwrap();
+        assert!(!stale.exists());
+        assert!(fs.system_path(DISTRO_SOURCE).exists());
+    }
 
     pub(in crate::php_versions) fn configure_php_repository(fs: &FsRoot) {
         let distro = distribution(fs).unwrap();
