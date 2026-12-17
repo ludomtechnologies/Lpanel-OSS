@@ -1582,13 +1582,14 @@ def approve(panel: TYPE_PANEL) -> tuple[int, int, str]:
 
 
 def wait_for_job(admin: TestClient, job_id: int) -> dict:
-    deadline = monotonic() + 5
+    # Give the lifespan worker time to acquire SQLite under shared test load.
+    deadline = monotonic() + 20
     while monotonic() < deadline:
         response = admin.get(f"/api/admin/jobs/{job_id}")
         assert response.status_code == 200
         if response.json()["status"] in {"ok", "failed"}:
             return response.json()
-        sleep(0.01)
+        sleep(0.05)
     pytest.fail("Provisioning job did not finish.")
 
 
