@@ -35,10 +35,16 @@ pub(crate) const REGISTRY: &str = "/etc/powerdns/lpanel/named.conf";
 pub(crate) const ZONES: &str = "/etc/powerdns/lpanel/zones";
 pub(crate) const DIRECTORY_MODE: u32 = 0o750;
 pub(crate) const FILE_MODE: u32 = 0o640;
-const CONTROL: &str = "/usr/bin/pdns_control";
+pub(crate) const CONTROL: &str = "/usr/bin/pdns_control";
 const UTIL: &str = "/usr/bin/pdnsutil";
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ZONE_BYTES: u64 = 450_000;
+
+pub(crate) fn is_pong(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout)
+        .trim()
+        .eq_ignore_ascii_case("pong")
+}
 
 pub(crate) fn validate(params: &Map<String, Value>) -> Result<Value, ResponseError> {
     dns::params(params)?;
@@ -127,14 +133,11 @@ async fn apply_with_group<F: Future<Output = Result<(), ResponseError>>>(
         ));
     }
     check_dispatch_deadline(dispatch_deadline)?;
-    let ping = Command::new(CONTROL, CLI_TIMEOUT).args(["ping"]);
+    let ping = Command::new(CONTROL, CLI_TIMEOUT).args(["rping"]);
     let output = run_before_deadline(ops.runner.as_ref(), &ping, "PowerDNS preflight", deadline)
         .await
         .map_err(config_error)?;
-    if !String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .eq_ignore_ascii_case("pong")
-    {
+    if !is_pong(&output.stdout) {
         return Err(ResponseError::new(
             ErrorCode::CommandFailed,
             "PowerDNS control socket did not respond",
@@ -996,6 +999,7 @@ mod tests {
                 .contains(DOMAIN)
         );
         let calls = runner.calls();
+        assert_eq!(calls[0].args, ["rping"]);
         assert_eq!(calls[1].args, ["check-all-zones", "exit-on-error"]);
         assert_eq!(calls[2].args, ["rediscover"]);
         assert_eq!(calls[3].args, ["bind-reload-now", "customer.example."]);

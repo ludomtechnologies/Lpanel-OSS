@@ -9,7 +9,7 @@ use rustix::{fs::fremovexattr, io::Errno};
 
 use super::*;
 use crate::{
-    dns::{self, DIRECTORY, DIRECTORY_MODE, FILE_MODE, REGISTRY, ZONES},
+    dns::{self, CONTROL, DIRECTORY, DIRECTORY_MODE, FILE_MODE, REGISTRY, ZONES},
     firewall,
     fs_root::Owner,
 };
@@ -25,7 +25,6 @@ const SETTINGS: &str = "/etc/lpanel/lpanel.conf";
 const CONFIG: &str = "/etc/powerdns/pdns.conf";
 const DROPIN_DIR: &str = "/etc/systemd/system/pdns.service.d";
 const DROPIN: &str = "/etc/systemd/system/pdns.service.d/50-lpanel-dns.conf";
-const CONTROL: &str = "/usr/bin/pdns_control";
 const LIMIT: u64 = 256 * 1024;
 const ENABLED: &str = "LPANEL_DNS_ENABLED";
 const SERVING: &str = "LPANEL_DNS_SERVING";
@@ -234,13 +233,37 @@ fn checks_command(program: &str, args: &[&str]) -> Command {
         .args(args.iter().copied())
 }
 
+fn verification_error(mut error: ResponseError, output: &Output) -> ResponseError {
+    let tail = crate::package_log::report_failure_with_limits(&error.message, output, 10, 1024);
+    if !tail.is_empty() {
+        error.message.push('\n');
+        error.message.push_str(&tail);
+    }
+    error
+}
+
+async fn run_dns_checked(
+    host: &PhpHost<'_>,
+    command: Command,
+    deadline: Instant,
+    step: &str,
+) -> Result<Output, ResponseError> {
+    let output = run_command(host, command.capture_output_tail(), deadline)
+        .await
+        .ok_or_else(|| package_failed(step))?;
+    if !output.status.success() {
+        return Err(verification_error(package_failed(step), &output));
+    }
+    Ok(output)
+}
+
 async fn unit_action(
     host: &PhpHost<'_>,
     args: &[&str],
     deadline: Instant,
     step: &str,
 ) -> Result<(), ResponseError> {
-    run_checked(
+    run_dns_checked(
         host,
         Command::new("/usr/bin/systemctl", Duration::from_secs(25))
             .clear_environment()
@@ -253,18 +276,31 @@ async fn unit_action(
     .map(drop)
 }
 
-async fn unit_state(
-    host: &PhpHost<'_>,
-    deadline: Instant,
-) -> Result<(String, String), ResponseError> {
-    let output = run_checked(
+struct UnitState {
+    load: String,
+    active: String,
+    output: Output,
+}
+
+impl UnitState {
+    fn verify(&self, load: Option<&str>, active: &str, step: &str) -> Result<(), ResponseError> {
+        if load.is_none_or(|load| self.load == load) && self.active == active {
+            return Ok(());
+        }
+        Err(verification_error(package_failed(step), &self.output))
+    }
+}
+
+async fn unit_state(host: &PhpHost<'_>, deadline: Instant) -> Result<UnitState, ResponseError> {
+    let step = "Read PowerDNS service state";
+    let output = run_dns_checked(
         host,
         checks_command(
             "/usr/bin/systemctl",
             &["show", "--property=LoadState,ActiveState", "--", UNIT],
         ),
         deadline,
-        "Read PowerDNS service state",
+        step,
     )
     .await?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -274,24 +310,23 @@ async fn unit_state(
             .map(str::to_owned)
     };
     match (field("LoadState="), field("ActiveState=")) {
-        (Some(load), Some(active)) => Ok((load, active)),
-        _ => Err(package_failed("Read PowerDNS service state")),
+        (Some(load), Some(active)) => Ok(UnitState {
+            load,
+            active,
+            output,
+        }),
+        _ => Err(verification_error(package_failed(step), &output)),
     }
 }
 
-async fn ping(host: &PhpHost<'_>, deadline: Instant) -> bool {
-    run_checked(
-        host,
-        checks_command(CONTROL, &["ping"]),
-        deadline,
-        "PowerDNS control socket",
-    )
-    .await
-    .is_ok_and(|output| {
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .eq_ignore_ascii_case("pong")
-    })
+async fn ping(host: &PhpHost<'_>, deadline: Instant) -> Result<(), ResponseError> {
+    let step = "Verify the PowerDNS control socket";
+    // The distro unit runs with --guardian=no, so probe the server instance.
+    let output = run_dns_checked(host, checks_command(CONTROL, &["rping"]), deadline, step).await?;
+    if !dns::is_pong(&output.stdout) {
+        return Err(verification_error(package_failed(step), &output));
+    }
+    Ok(())
 }
 
 fn verify_paths(fs: &FsRoot, group: fn() -> io::Result<u32>) -> io::Result<()> {
@@ -311,10 +346,10 @@ pub(crate) async fn status(
 ) -> Result<Value, ResponseError> {
     validate::dns::component_empty_params(params)?;
     let host = PhpHost::from(ops);
-    let active = unit_state(&host, deadline).await?.1 == "active";
+    let active = unit_state(&host, deadline).await?.active == "active";
     Ok(json!({
         "active": active,
-        "ping": active && ping(&host, deadline).await,
+        "ping": active && ping(&host, deadline).await.is_ok(),
         "paths_secure": verify_paths(host.fs, dns::powerdns_group).is_ok(),
         "listen_ip": if active { firewall_address(host.fs).map_err(storage_error)? } else { None },
     }))
@@ -330,7 +365,7 @@ fn local_address_line(config: &str) -> Option<(&str, &str)> {
 fn configured_address(config: &str) -> Option<IpAddr> {
     let (_, value) = local_address_line(config)?;
     let mut addresses = value
-        .split([',', ' ', '\t'])
+        .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
         .filter(|item| !item.is_empty());
     let mut external = None;
     addresses.try_for_each(|item| {
@@ -389,37 +424,42 @@ async fn verify_listener(
     address: IpAddr,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    if unit_state(host, deadline).await?.1 != "active" || !ping(host, deadline).await {
-        return Err(package_failed(
-            "Verify active PowerDNS and its control socket",
-        ));
-    }
-    let config = run_checked(
+    unit_state(host, deadline)
+        .await?
+        .verify(None, "active", "Verify PowerDNS is active")?;
+    ping(host, deadline).await?;
+    let step = "Read the running PowerDNS configuration";
+    let config = run_command(
         host,
         checks_command(CONTROL, &["current-config", "diff"]),
         deadline,
-        "Read the running PowerDNS configuration",
     )
-    .await?;
+    .await
+    .ok_or_else(|| package_failed(step))?;
+    if !config.status.success() {
+        return Err(running_config_error(package_failed(step), config));
+    }
     let text = String::from_utf8_lossy(&config.stdout);
     if !text.lines().any(|line| line.trim() == "launch=bind")
         || !text
             .lines()
             .any(|line| line.trim() == format!("bind-config={REGISTRY}"))
     {
-        return Err(conflict(
-            "PowerDNS is not using Lpanel's dedicated BIND registry.",
+        return Err(running_config_error(
+            conflict("PowerDNS is not using Lpanel's dedicated BIND registry."),
+            config,
         ));
     }
     if configured_address(&text) != Some(address) {
-        return Err(conflict(
-            "PowerDNS is not listening on the selected local DNS address.",
+        return Err(running_config_error(
+            conflict("PowerDNS is not listening on the selected local DNS address."),
+            config,
         ));
     }
     // Root is outside every managed zone. An authoritative server with an
     // empty registry refuses the SOA request, with a valid DNS response.
     for transport in ["+notcp", "+tcp"] {
-        let output = run_checked(
+        let output = run_dns_checked(
             host,
             checks_command(
                 "/usr/bin/dig",
@@ -445,12 +485,33 @@ async fn verify_listener(
             .lines()
             .any(|line| line.starts_with(";; ->>HEADER<<- opcode: QUERY, status: REFUSED,"))
         {
-            return Err(package_failed(
-                "Verify the authoritative SOA response over loopback",
+            return Err(verification_error(
+                package_failed("Verify the authoritative SOA response over loopback"),
+                &output,
             ));
         }
     }
     Ok(())
+}
+
+fn running_config_error(error: ResponseError, mut output: Output) -> ResponseError {
+    // The config dump can include credentials from a different backend or
+    // from control and API settings. Keep only the listener-related fields.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let config_dump = stdout.starts_with("# Autogenerated configuration file");
+    output.stdout = stdout
+        .lines()
+        .filter(|line| match line.split_once('=') {
+            Some((key, _)) => matches!(
+                key.trim(),
+                "launch" | "bind-config" | "local-address" | "local-port" | "socket-dir"
+            ),
+            None => !config_dump && !line.trim_start().starts_with('#'),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes();
+    verification_error(error, &output)
 }
 
 fn missing(fs: &FsRoot, path: &'static str) -> io::Result<bool> {
@@ -501,7 +562,7 @@ pub(crate) async fn recover(
             // APT may have timed out before its dpkg child exited.
             packages::settle_package_writer(&host, PACKAGE_UNIT, deadline).await?;
         }
-        let (load, active) = unit_state(&host, deadline).await?;
+        let UnitState { load, active, .. } = unit_state(&host, deadline).await?;
         if !change.was_active && active != "inactive" {
             unit_action(
                 &host,
@@ -569,11 +630,17 @@ pub(crate) async fn recover(
                 "Restore the original PowerDNS unit state",
             )
             .await?;
-            if unit_state(&host, deadline).await? != ("not-found".into(), "inactive".into()) {
-                return Err(package_failed("Verify removal of the PowerDNS service"));
-            }
-        } else if !change.was_active && unit_state(&host, deadline).await?.1 != "inactive" {
-            return Err(package_failed("Verify PowerDNS stopped after rollback"));
+            unit_state(&host, deadline).await?.verify(
+                Some("not-found"),
+                "inactive",
+                "Verify removal of the PowerDNS service",
+            )?;
+        } else if !change.was_active {
+            unit_state(&host, deadline).await?.verify(
+                None,
+                "inactive",
+                "Verify PowerDNS stopped after rollback",
+            )?;
         }
         firewall_result?;
     }
@@ -599,7 +666,7 @@ async fn install(
     )?;
     let next = config.edit(true, Some((&servers, address)));
     let host = PhpHost::from(ops);
-    let (load, active) = unit_state(&host, deadline).await?;
+    let UnitState { load, active, .. } = unit_state(&host, deadline).await?;
     if next == config.text {
         verify_paths(host.fs, group).map_err(storage_error)?;
         verify_listener(&host, address, deadline).await?;
@@ -682,19 +749,21 @@ async fn install(
                 "Mask PowerDNS before package installation",
             )
             .await?;
-            if unit_state(&host, deadline).await? != ("masked".into(), "inactive".into()) {
-                return Err(package_failed("Verify the PowerDNS installation mask"));
-            }
+            unit_state(&host, deadline).await?.verify(
+                Some("masked"),
+                "inactive",
+                "Verify the PowerDNS installation mask",
+            )?;
             *ops.dns_setup_progress.lock().await = Some("apt_install");
             crate::package_log::phase("Installing the PowerDNS distribution packages");
             let apt = repository::RuntimeApt::new(host.fs)?;
             plan.apply(&apt.host(host.fs, host.runner, PACKAGE_UNIT), deadline)
                 .await?;
-            if unit_state(&host, deadline).await? != ("masked".into(), "inactive".into()) {
-                return Err(package_failed(
-                    "Verify PowerDNS stayed stopped during installation",
-                ));
-            }
+            unit_state(&host, deadline).await?.verify(
+                Some("masked"),
+                "inactive",
+                "Verify PowerDNS stayed stopped during installation",
+            )?;
             *ops.dns_setup_progress.lock().await = Some("dns_configure");
             crate::package_log::phase("Configuring the BIND backend and zone storage");
             configure(host.fs, address, group().map_err(storage_error)?).map_err(storage_error)?;
@@ -782,7 +851,7 @@ async fn install(
 }
 
 async fn validate_config(host: &PhpHost<'_>, deadline: Instant) -> Result<(), ResponseError> {
-    run_checked(
+    run_dns_checked(
         host,
         checks_command("/usr/sbin/pdns_server", &["--config=check"]),
         deadline,
@@ -849,11 +918,31 @@ mod tests {
     };
 
     use super::*;
+    use crate::command::test_support::FakeRunner;
     use repository::test_support::{assert_runtime_apt, configure_php_repository};
 
     const INDEX: &str = "http://deb.debian.org/debian bookworm/main amd64 Packages";
     const INITIAL: &str = "LPANEL_PUBLIC_IP=\"192.0.2.53\"\nLPANEL_DNS_ENABLED=false\n";
+    const PONG: &str = "PONG\n";
+    const GUARDIAN_ERROR: &str = "Unknown command: 'PING'\n";
+    const ACTIVE: &str = "LoadState=loaded\nActiveState=active\n";
     const SOA: &str = ";; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 5\n";
+
+    fn config_diff(addresses: &str, port: u16) -> String {
+        format!(
+            "# Autogenerated configuration file based on running instance (2026-12-18)\n\n\
+             bind-config={REGISTRY}\nlaunch=bind\nlocal-address={addresses}\n\
+             local-port={port}\nsocket-dir=/run/pdns\n"
+        )
+    }
+
+    fn reply(stdout: &str, stderr: &str, code: i32) -> Output {
+        Output {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+            status: ExitStatus::from_raw(code << 8),
+        }
+    }
 
     #[derive(Debug, Default)]
     struct State {
@@ -896,13 +985,7 @@ mod tests {
                     .map(|arg| arg.to_str().unwrap())
                     .collect();
                 assert_runtime_apt(&self.fs, &args);
-                let output = |text: &str, code| {
-                    Ok(Output {
-                        stdout: text.as_bytes().to_vec(),
-                        stderr: Vec::new(),
-                        status: ExitStatus::from_raw(code << 8),
-                    })
-                };
+                let output = |text: &str, code| Ok(reply(text, "", code));
                 let unchanged = || {
                     assert_eq!(
                         fs::read_to_string(self.fs.system_path(SETTINGS)).unwrap(),
@@ -967,9 +1050,12 @@ mod tests {
                     CONTROL => {
                         assert!(state.active);
                         return match args.as_slice() {
-                            ["ping"] => output("PONG\n", 0),
+                            ["ping"] => output(GUARDIAN_ERROR, 1),
+                            ["rping"] => output(PONG, 0),
                             ["current-config", "diff"] => {
-                                output(&fs::read_to_string(self.fs.system_path(CONFIG))?, 0)
+                                let config = fs::read_to_string(self.fs.system_path(CONFIG))?;
+                                let (_, addresses) = local_address_line(&config).unwrap();
+                                output(&config_diff(&addresses.replace(',', ", "), 53), 0)
                             }
                             _ => panic!("unexpected control arguments {args:?}"),
                         };
@@ -1076,6 +1162,104 @@ mod tests {
                 output("", 0)
             })
         }
+    }
+
+    #[test]
+    fn reads_powerdns_5_config_diff_address_lists() {
+        assert_eq!(configured_address(&config_diff("127.0.0.2", 5353)), None);
+        for addresses in [
+            "127.0.0.1, 100.0.0.9",
+            "127.0.0.1,100.0.0.9",
+            "127.0.0.1 100.0.0.9",
+        ] {
+            assert_eq!(
+                configured_address(&config_diff(addresses, 53)),
+                Some("100.0.0.9".parse().unwrap())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probes_standalone_powerdns_and_checks_the_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        for (stdout, stderr, code) in [
+            (PONG, "", 0),
+            (" \tPoNg\r\n", "", 0),
+            (GUARDIAN_ERROR, "", 0),
+            ("", GUARDIAN_ERROR, 1),
+        ] {
+            let runner = FakeRunner::new([Ok(reply(stdout, stderr, code))]);
+            let host = PhpHost {
+                fs: &fs,
+                runner: &runner,
+                package_unit: None,
+                apt_options: &[],
+            };
+            let result = ping(&host, Instant::now() + Duration::from_secs(10)).await;
+            if stdout.trim().eq_ignore_ascii_case("pong") && code == 0 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().message.ends_with(GUARDIAN_ERROR.trim()));
+            }
+            let calls = runner.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].program, CONTROL);
+            assert_eq!(calls[0].args, ["rping"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_listener_assessment_output_without_config_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        let config = config_diff("127.0.0.1, 100.0.0.8", 53);
+        let runner = FakeRunner::new([
+            Ok(reply(ACTIVE, "", 0)),
+            Ok(reply(PONG, "", 0)),
+            Ok(reply(
+                &format!("{config}api-key=private-value\nprivate-continuation\n"),
+                "",
+                0,
+            )),
+        ]);
+        let host = PhpHost {
+            fs: &fs,
+            runner: &runner,
+            package_unit: None,
+            apt_options: &[],
+        };
+        let error = verify_listener(
+            &host,
+            "100.0.0.9".parse().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        assert!(error.message.contains("local-address=127.0.0.1, 100.0.0.8"));
+        assert!(!error.message.contains("private-"));
+    }
+
+    #[test]
+    fn limits_and_sanitizes_verification_diagnostics() {
+        let stdout: String = (0..12).map(|i| format!("line {i}\n")).collect();
+        let output = reply(
+            &stdout,
+            "\x1b[31mCannot connect\x1b[0m to https://user:secret@mirror.example/path\n",
+            1,
+        );
+        let error = verification_error(package_failed("Verify PowerDNS"), &output);
+        let (_, tail) = error.message.split_once('\n').unwrap();
+        assert_eq!(tail.lines().count(), 10);
+        assert!(tail.starts_with("line 3\n"));
+        assert!(tail.ends_with("Cannot connect to https://mirror.example"));
+
+        let output = reply("", &"é".repeat(801), 1);
+        let error = verification_error(package_failed("Verify PowerDNS"), &output);
+        let (_, tail) = error.message.split_once('\n').unwrap();
+        assert_eq!(tail.len(), 1024);
+        assert_eq!(tail, "é".repeat(512));
     }
 
     fn fixture(
@@ -1254,6 +1438,9 @@ mod tests {
                     dns::registry(&zone)
                 );
             } else {
+                if reject_probe {
+                    assert!(result.unwrap_err().message.ends_with("\nSERVFAIL"));
+                }
                 assert_eq!(
                     fs::read_to_string(fs.system_path(SETTINGS)).unwrap(),
                     INITIAL

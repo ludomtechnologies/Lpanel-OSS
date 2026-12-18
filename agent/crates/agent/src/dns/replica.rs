@@ -347,16 +347,13 @@ async fn daemon_active(
 async fn ping(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ResponseError> {
     let output = run_before_deadline(
         runner,
-        &Command::new(CONTROL, CLI_TIMEOUT).args(["ping"]),
+        &Command::new(CONTROL, CLI_TIMEOUT).args(["rping"]),
         "PowerDNS replica preflight",
         deadline,
     )
     .await
     .map_err(config_error)?;
-    if !String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .eq_ignore_ascii_case("pong")
-    {
+    if !is_pong(&output.stdout) {
         return Err(ResponseError::new(
             ErrorCode::CommandFailed,
             "PowerDNS control socket did not respond",
@@ -1599,7 +1596,7 @@ mod tests {
                 .iter()
                 .map(|command| command.args.clone())
                 .collect::<Vec<_>>(),
-            vec![vec!["ping"], vec!["ping"]]
+            vec![vec!["rping"], vec!["rping"]]
         );
         assert_eq!(expected_serial(&service.fs, DOMAIN).unwrap(), Some(57));
         assert_eq!(

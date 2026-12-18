@@ -170,19 +170,29 @@ pub(crate) fn phase(text: &str) {
 }
 
 pub(crate) fn report_failure(message: &str, output: &Output) -> String {
+    report_failure_with_limits(message, output, ERROR_LINES, ERROR_BYTES)
+}
+
+pub(crate) fn report_failure_with_limits(
+    message: &str,
+    output: &Output,
+    max_lines: usize,
+    max_bytes: usize,
+) -> String {
     let mut lines = VecDeque::<String>::new();
     let mut bytes = 0;
     // Give stderr the most space when the combined output exceeds the limit.
     for stream in [&output.stdout, &output.stderr] {
         let mut terminal = TerminalLines::default();
         let mut push = |line: &str| {
-            let text = clean(line);
+            let mut text = clean(line);
+            text.truncate(text[..text.floor_char_boundary(max_bytes)].trim_end().len());
             if text.is_empty() {
                 return;
             }
             bytes += text.len() + usize::from(!lines.is_empty());
             lines.push_back(text);
-            while bytes > ERROR_BYTES || lines.len() > ERROR_LINES {
+            while bytes > max_bytes || lines.len() > max_lines {
                 if let Some(old) = lines.pop_front() {
                     bytes -= old.len() + 1;
                 }
