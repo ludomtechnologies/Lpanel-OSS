@@ -284,6 +284,8 @@ a.breadcrumb-home:hover { text-decoration: underline; }
   background: var(--surface-raised);
   box-shadow: var(--shadow-overlay);
 }
+/* Give closed menus no layout boxes for the drawer's focus trap to find. */
+.user-menu:not([open]) .menu-popover { display: none; }
 .menu-account { overflow-wrap: anywhere; padding: var(--space-2); margin: 0; font-weight: 600; }
 .menu-popover button { width: 100%; justify-content: flex-start; }
 
