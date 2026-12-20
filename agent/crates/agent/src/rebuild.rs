@@ -10,7 +10,7 @@ use std::{
 
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{self, RebuildInput, RebuildState},
+    validate::{self, RebuildInput, RebuildSite, RebuildState},
 };
 use nix::time::{ClockId, clock_gettime};
 use serde_json::{Map, Value, json};
@@ -44,8 +44,48 @@ use crate::templates::SiteTemplates;
 
 pub(crate) use session::Sessions;
 
-const MAX_RENDER_WORKERS: usize = 4;
-const CONFIGS_PER_RENDER_WORKER: usize = 1_024;
+const MAX_PLAN_WORKERS: usize = 4;
+const ITEMS_PER_PLAN_WORKER: usize = 1_024;
+
+pub(crate) fn run_plan_workers<T: Send>(
+    items: usize,
+    run: impl Fn(usize, usize) -> Result<T, ResponseError> + Sync,
+) -> Result<Vec<T>, ResponseError> {
+    let workers = thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(MAX_PLAN_WORKERS)
+        .min(items.div_ceil(ITEMS_PER_PLAN_WORKER))
+        .max(1);
+    if workers == 1 {
+        return Ok(vec![run(0, 1)?]);
+    }
+
+    // These workers only read state. Join them before the caller releases the
+    // configuration locks, even if a worker rejects the plan.
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let runtime = runtime.as_ref();
+    let run = &run;
+    thread::scope(|scope| {
+        let handles = (1..workers)
+            .map(|index| {
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    let _runtime = runtime.map(tokio::runtime::Handle::enter);
+                    run(index, workers)
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(fs_error)?;
+        let mut results = vec![run(0, workers)];
+        results.extend(handles.into_iter().map(|handle| {
+            handle.join().unwrap_or_else(|_| {
+                Err(fs_error(io::Error::other(
+                    "configuration plan worker failed",
+                )))
+            })
+        }));
+        results.into_iter().collect()
+    })
+}
 
 pub(crate) async fn dispatch(
     ops: &Operations,
@@ -226,6 +266,14 @@ struct HostedSite {
     waf: Option<validate::waf::Policy>,
 }
 
+struct VhostInput<'a> {
+    site: &'a RebuildSite,
+    domain: String,
+    aliases: Vec<String>,
+    pointers: Vec<String>,
+    suspended: bool,
+}
+
 impl DesiredFile {
     fn render(&self, fs: &FsRoot) -> Result<String, ResponseError> {
         let config = match self {
@@ -301,6 +349,7 @@ fn index_desired<'a>(
     let domains = validate::DomainValidator::new(read_env);
     let php_root = fs.system_path(PHP_ROOT);
     let mut checked_php = HashSet::new();
+    let mut vhosts = Vec::with_capacity(state.sites.len());
     for site in &state.sites {
         check_deadline(deadline)?;
         let (suspended, account_php) = accounts.get_mut(site.user.as_str()).ok_or_else(|| {
@@ -350,15 +399,47 @@ fn index_desired<'a>(
                 ));
             }
         }
-        let mut normal = vhost_path(&domain);
-        let traffic_id = existing_traffic_id(fs, &site.user, &domain, &normal)?;
-        let (rules, stage_rules) = hosting_tools::rebuild_rules(
-            fs,
-            &site.user,
-            &domain,
-            site.site_tools.as_ref(),
-            &site.protected_paths,
-        )?;
+        vhosts.push(VhostInput {
+            site,
+            domain,
+            aliases,
+            pointers,
+            suspended: *suspended,
+        });
+    }
+
+    let saved = run_plan_workers(vhosts.len(), |index, workers| {
+        let size = vhosts.len().div_ceil(workers);
+        let start = index * size;
+        vhosts[start..(start + size).min(vhosts.len())]
+            .iter()
+            .map(|input| {
+                check_deadline(deadline)?;
+                let VhostInput { site, domain, .. } = input;
+                let path = vhost_path(domain);
+                let traffic_id = existing_traffic_id(fs, &site.user, domain, &path)?;
+                let (rules, stage_rules) = hosting_tools::rebuild_rules(
+                    fs,
+                    &site.user,
+                    domain,
+                    site.site_tools.as_ref(),
+                    &site.protected_paths,
+                )?;
+                Ok((path, traffic_id, rules, stage_rules))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    for (input, (mut normal, traffic_id, rules, stage_rules)) in
+        vhosts.into_iter().zip(saved.into_iter().flatten())
+    {
+        check_deadline(deadline)?;
+        let VhostInput {
+            site,
+            domain,
+            aliases,
+            pointers,
+            suspended,
+        } = input;
         let hosted = Arc::new(HostedSite {
             user: site.user.clone(),
             rules,
@@ -370,7 +451,7 @@ fn index_desired<'a>(
         if stage_rules {
             desired.rules.push(hosted.clone());
         }
-        if *suspended {
+        if suspended {
             desired.add(
                 normal.clone(),
                 DesiredFile::Vhost {
@@ -520,55 +601,17 @@ fn plan(
 
 impl Plan {
     fn validate_new_configs(&self, fs: &FsRoot, deadline: Instant) -> Result<(), ResponseError> {
-        fn render_all<'a>(
-            files: impl IntoIterator<Item = &'a DesiredFile>,
-            fs: &FsRoot,
-            deadline: Instant,
-        ) -> Result<(), ResponseError> {
-            for file in files {
+        let files: Vec<_> = self.create.values().collect();
+        run_plan_workers(files.len(), |index, workers| {
+            // Paths sort by service. Interleave them so each worker gets both
+            // vhosts and the smaller PHP pools.
+            for file in files.iter().skip(index).step_by(workers) {
                 check_deadline(deadline)?;
                 file.render(fs)?;
             }
             Ok(())
-        }
-
-        let worker_count = thread::available_parallelism()
-            .map_or(1, |count| count.get())
-            .min(MAX_RENDER_WORKERS)
-            .min(self.create.len().div_ceil(CONFIGS_PER_RENDER_WORKER));
-        if worker_count <= 1 {
-            return render_all(self.create.values(), fs, deadline);
-        }
-
-        // Each render is read-only. The caller holds the configuration locks
-        // until all workers finish, and the workers discard their rendered text.
-        let files: Vec<_> = self.create.values().collect();
-        let batch_size = files.len().div_ceil(worker_count);
-        let (first, rest) = files.split_at(batch_size);
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        let runtime = runtime.as_ref();
-        thread::scope(|scope| {
-            let workers = rest
-                .chunks(batch_size)
-                .map(|batch| {
-                    thread::Builder::new().spawn_scoped(scope, move || {
-                        let _runtime = runtime.map(tokio::runtime::Handle::enter);
-                        render_all(batch.iter().copied(), fs, deadline)
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()
-                .map_err(fs_error)?;
-            let mut result = render_all(first.iter().copied(), fs, deadline);
-            for worker in workers {
-                let rendered = worker.join().unwrap_or_else(|_| {
-                    Err(fs_error(io::Error::other(
-                        "configuration render worker failed",
-                    )))
-                });
-                result = result.and(rendered);
-            }
-            result
-        })
+        })?;
+        Ok(())
     }
 
     fn response(&self) -> Value {

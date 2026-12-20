@@ -1037,19 +1037,61 @@ def doctor() -> None:
         raise typer.Exit(1)
 
 
-SSL_RENEW_REPLY_TIMEOUT_SECONDS = 6 * 60 * 60
+SSL_RENEW_REPLY_TIMEOUT_SECONDS = ssl.RENEWAL_RESPONSE_TIMEOUT
+
+
+def _renew_through_api(path: Path) -> ssl.RenewalBatch | None:
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(SSL_RENEW_REPLY_TIMEOUT_SECONDS)
+        try:
+            connection.connect(os.fspath(path))
+        except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+            return None
+        with connection.makefile("rb") as response:
+            # Allow the agent's 64 MiB payload plus the local response envelope.
+            data = response.read(65 * 1024 * 1024)
+    return ssl.RenewalBatch.model_validate_json(data)
 
 
 @ssl_app.command()
 def renew() -> None:
     """Renew hosted-site certificates due within 30 days."""
+    engine: Engine | None = None
     try:
-        agent = AgentClient(_read_command_settings().agent_socket, timeout=30)
-        result, failed = asyncio.run(
-            ssl.renew_due(agent, response_timeout=SSL_RENEW_REPLY_TIMEOUT_SECONDS)
-        )
+        renew_socket = os.environ.get("LPANEL_SSL_RENEW_SOCKET")
+        batch = _renew_through_api(Path(renew_socket)) if renew_socket else None
+        if batch is None:
+            settings = _read_command_settings()
+            try:
+                _prepare_db_access()
+                engine = db.create_db_engine(settings.db_url)
+            except (OSError, RuntimeError, ValueError, SQLAlchemyError):
+                # The agent performs this scheduled maintenance independently.
+                # Never open SQLite as root if switching to lpanel failed.
+                engine = None
+            agent = AgentClient(settings.agent_socket, timeout=30)
+            batch = asyncio.run(
+                ssl.renew_and_record(
+                    agent,
+                    engine,
+                    source="cli",
+                    response_timeout=SSL_RENEW_REPLY_TIMEOUT_SECONDS,
+                )
+            )
     except (OSError, ValueError, AgentError) as exc:
         raise _fail(f"Certificate renewal failed: {exc}") from None
-    typer.echo(json.dumps(result))
-    if failed:
+    finally:
+        if engine is not None:
+            engine.dispose()
+    if batch.error is not None:
+        raise _fail(f"Certificate renewal failed: {batch.error}")
+    if batch.result is None:
+        raise _fail("Certificate renewal failed: the API returned no result.")
+    typer.echo(json.dumps(batch.result))
+    if batch.persistence_failed:
+        typer.echo(
+            "Could not record certificate renewal results in the panel database.",
+            err=True,
+        )
+    if batch.failed or batch.persistence_failed:
         raise typer.Exit(1)

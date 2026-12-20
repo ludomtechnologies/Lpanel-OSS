@@ -297,6 +297,11 @@ def _send(host: str, port: int, message: EmailMessage) -> None:
         raise SMTPDeliveryError("Could not deliver mail to the SMTP relay.") from None
 
 
+def send_notification(settings: Settings, to: str, subject: str, text: str) -> None:
+    host, sender = validate_relay(settings)
+    _send(host, settings.smtp_port, _message(sender, to, subject, text))
+
+
 def send_test(settings: Settings, to: str) -> None:
     """Send a diagnostic message and report whether the relay accepted it."""
     host, sender = validate_relay(settings)

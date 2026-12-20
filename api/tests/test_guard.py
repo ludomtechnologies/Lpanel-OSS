@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
 from pydantic import BaseModel, ConfigDict
-from pytest import MonkeyPatch, raises
+from pytest import MonkeyPatch, mark, raises
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -18,10 +18,20 @@ from test_client_api import app as client_app
 
 from lpanel.agent import AgentClient, AgentConflictError, AgentInternalError
 from lpanel.db import write_transaction
-from lpanel.models import Account, AuditLog, GuardAlert, Job, OutboxEmail, Setting
+from lpanel.models import (
+    Account,
+    AuditLog,
+    GuardAlert,
+    Job,
+    NotificationDelivery,
+    Setting,
+    User,
+)
 from lpanel.routers import guard as guard_routes
 from lpanel.routers.dependencies import CSRF_HEADER
-from lpanel.services import guard, mailer
+from lpanel.services import guard
+from lpanel.services import notification_worker as worker
+from lpanel.services import notifications as bus
 from lpanel.services.auth import utcnow
 
 app = client_app
@@ -337,9 +347,22 @@ def test_guard_action_keeps_health_responsive_during_both_audit_writes(
     asyncio.run(exercise())
 
 
+@mark.parametrize("queue_full", [False, True])
 def test_guard_scan_job_deduplicates_path_alerts(
-    app: FastAPI, fake_agent: FakeAgent
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: MonkeyPatch, queue_full: bool
 ) -> None:
+    with Session(app.state.db) as db, write_transaction(db):
+        db.get_one(User, 1).email_verified_at = utcnow()
+        if queue_full:
+            monkeypatch.setattr(bus, "MAX_PENDING_PER_CHANNEL", 1)
+            bus.publish(
+                db,
+                bus.EventKind.BACKUP_FAILED,
+                "account:1",
+                "1",
+                "Backup failed.",
+                account=db.get_one(Account, 1),
+            )
     client = TestClient(app, base_url=ORIGIN, headers=headers())
     path = "/api/client/guard/accounts/1/scan"
     first = client.post(path)
@@ -374,9 +397,7 @@ def test_guard_scan_job_deduplicates_path_alerts(
                     }
                 )
                 fake_agent.queue_result(page())
-                result = await guard.run_scan(
-                    app.state.db, agent, "operator@example.test", job
-                )
+                result = await guard.run_scan(app.state.db, agent, job)
                 assert result.error is None
                 assert result.result == {
                     "scanned": 7,
@@ -399,26 +420,33 @@ def test_guard_scan_job_deduplicates_path_alerts(
         job = db.get(Job, int(first.json()["id"]))
         assert job is not None
         job.status = "ok"
-        emails = db.scalars(
-            select(OutboxEmail).where(OutboxEmail.template == "guard_findings")
+        deliveries = db.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.kind == "guard_finding"
+            )
         ).all()
-        assert {email.to for email in emails} == {
-            "alice@example.test",
-            "operator@example.test",
-        }
-        assert len(emails) == 2
+        assert {row.user_id for row in deliveries} == {1, 3}
+        assert {row.channel for row in deliveries} == {"email"}
+        assert len(deliveries) == 2
+        assert all(FINDING_PATH in row.message for row in deliveries)
+        assert {row.status for row in deliveries} == {"queued"}
+        if queue_full:
+            assert all(
+                row.last_error == "Waiting for a delivery queue slot."
+                for row in deliveries
+            )
+            assert all(row.due_at is None and row.attempts == 0 for row in deliveries)
         assert db.get(GuardAlert, FINDING_ID) is not None
-        message = mailer._render(
-            app.state.settings,
-            emails[0],
-            mailer.mailbox_address("test@example.test", "Sender"),
+    if queue_full:
+        attempts = worker.claim(app.state.db, app.state.settings)
+        assert len(attempts) == 2 and all(
+            attempt.kind == bus.EventKind.BACKUP_FAILED for attempt in attempts
         )
-        text = message.get_body(preferencelist=("plain",))
-        html = message.get_body(preferencelist=("html",))
-        assert text is not None and FINDING_PATH in text.get_content()
-        assert (
-            html is not None
-            and "/home/alice/public/inert&lt;&amp;&gt;.php" in html.get_content()
+        for attempt in attempts:
+            worker.finish(app.state.db, attempt, None)
+        promoted = worker.claim(app.state.db, app.state.settings)
+        assert len(promoted) == 2 and all(
+            attempt.kind == bus.EventKind.GUARD_FINDING for attempt in promoted
         )
     assert client.post(path).status_code == 429
 
@@ -451,25 +479,16 @@ def test_guard_scan_time_slice_resumes_same_job_and_reports_later_findings(
             fake_agent.queue_result(
                 {"items": [], "next_before": None, "allow_list": []}
             )
-            first = await guard.run_scan(
-                app.state.db, agent, "operator@example.test", job
-            )
+            first = await guard.run_scan(app.state.db, agent, job)
             assert first.reconcile and first.error is None
             fake_agent.queue_result({**partial, "scanned": 520})
             fake_agent.queue_result(
                 {"items": [], "next_before": None, "allow_list": []}
             )
-            assert (
-                await guard.resume_scan(
-                    app.state.db, agent, "operator@example.test", job
-                )
-                is None
-            )
+            assert await guard.resume_scan(app.state.db, agent, job) is None
             fake_agent.queue_result({**partial, "complete": True, "scanned": 600})
             fake_agent.queue_result(page())
-            final = await guard.resume_scan(
-                app.state.db, agent, "operator@example.test", job
-            )
+            final = await guard.resume_scan(app.state.db, agent, job)
             assert (
                 final is not None and final.error is None and final.result is not None
             )
@@ -548,6 +567,8 @@ def test_guard_schedules_each_due_account_and_saves_policy(app: FastAPI) -> None
 def test_upload_scans_continue_during_a_hanging_alert_lookup(
     app: FastAPI, fake_agent: FakeAgent
 ) -> None:
+    with Session(app.state.db) as db, write_transaction(db):
+        db.get_one(User, 1).email_verified_at = utcnow()
     admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
     assert admin.put(
         "/api/admin/guard/policy",
@@ -599,9 +620,7 @@ def test_upload_scans_continue_during_a_hanging_alert_lookup(
 
             fake_agent.queue_result(alert)
             fake_agent.queue_response(hang_lookup())
-            delivery = asyncio.create_task(
-                guard._upload_alert_turn(engine, agent, "admin@example.test")
-            )
+            delivery = asyncio.create_task(guard._upload_alert_turn(engine, agent))
             await asyncio.wait_for(lookup_started.wait(), 10)
             assert fake_agent.calls[-1]["params"] == {
                 **pending,
@@ -620,16 +639,14 @@ def test_upload_scans_continue_during_a_hanging_alert_lookup(
             fake_agent.queue_result(alert)
             fake_agent.queue_error("internal", "Finding lookup failed")
             with raises(AgentInternalError):
-                await guard._upload_alert_turn(engine, agent, "admin@example.test")
+                await guard._upload_alert_turn(engine, agent)
             assert fake_agent.calls[-1]["op"] == "guard.list"
 
             for _ in range(2):
                 fake_agent.queue_result(alert)
                 fake_agent.queue_result(page())
                 fake_agent.queue_result({"alert": None})
-                assert await guard._upload_alert_turn(
-                    engine, agent, "admin@example.test"
-                )
+                assert await guard._upload_alert_turn(engine, agent)
 
     asyncio.run(exercise())
     assert fake_agent.calls[-1]["params"] == {
@@ -641,7 +658,7 @@ def test_upload_scans_continue_during_a_hanging_alert_lookup(
     }
     with Session(engine) as db:
         assert [row.account_id for row in db.scalars(select(GuardAlert))] == [1]
-        assert len(db.scalars(select(OutboxEmail)).all()) == 2
+        assert len(db.scalars(select(NotificationDelivery)).all()) == 2
         assert (
             len(
                 db.scalars(

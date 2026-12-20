@@ -246,8 +246,9 @@ async fn migration_validates_and_reloads_once_and_bypasses_large_legacy_logs() {
         .path()
         .join(vhost_path(DOMAIN).strip_prefix("/").unwrap());
     let legacy = format!(
-        "# managed-by: lpanel\n# lpanel-account: alice\nserver {{\n    server_name {DOMAIN};\n    access_log {};\n}}\n",
+        "# managed-by: lpanel\n# lpanel-account: alice\nserver {{\n    server_name {DOMAIN};\n    access_log {};\n    error_log {};\n}}\n",
         access_log_path(DOMAIN),
+        crate::templates::legacy_error_log_path(DOMAIN),
     );
     fs::write(&path, &legacy).unwrap();
     let legacy_log = root

@@ -145,6 +145,7 @@ pub(crate) fn enable_logging(config: &mut String, domain: &str, id: &str) -> io:
         r#"{"ip":"$remote_addr","at":"$time_iso8601","method":"$request_method","uri":"$request_uri","status":"$status","bytes":"$body_bytes_sent","referer":"$http_referer","agent":"$http_user_agent","content_type":"$sent_http_content_type"}"#,
     );
     config.insert_str(header_end, &format);
+    site::error_logs::configure(config, domain, id);
     Ok(())
 }
 
@@ -187,7 +188,7 @@ pub(crate) async fn run(ops: Arc<Operations>) {
         };
         if configs
             .iter()
-            .any(|config| live(&config.path) && config.id.is_none())
+            .any(|config| live(&config.path) && !config.error_logging)
             && let Err(error) = migrate(&ops).await
         {
             tracing::warn!(reason = %error.message, "could not enable hosted traffic logging");
@@ -221,9 +222,15 @@ async fn migrate(ops: &Operations) -> Result<(), ResponseError> {
     let txn = spawn_blocking(move || -> Result<_, ResponseError> {
         let mut txn = ConfigTxn::new(fs.clone());
         let mut paths = Vec::new();
-        for TrafficConfig { path, domain, id } in site::traffic_configurations(&fs, deadline)? {
+        for TrafficConfig {
+            path,
+            domain,
+            id,
+            error_logging,
+        } in site::traffic_configurations(&fs, deadline)?
+        {
             if !live(&path)
-                || id.is_some()
+                || error_logging
                 || reservations
                     .check_available(std::iter::once(domain.as_str()))
                     .is_err()
@@ -242,9 +249,18 @@ async fn migrate(ops: &Operations) -> Result<(), ResponseError> {
                 }
                 Ok(config)
             })();
-            let id = new_id()?;
             let config = rendered.and_then(|mut config| {
-                enable_logging(&mut config, &domain, &id)?;
+                if let Some(id) = id {
+                    site::error_logs::configure(&mut config, &domain, &id);
+                    if !site::error_logs::configured(&config, &id) {
+                        return Err(io::Error::other(
+                            "unexpected hosted error log configuration",
+                        ));
+                    }
+                } else {
+                    let id = new_id().map_err(|error| io::Error::other(error.message))?;
+                    enable_logging(&mut config, &domain, &id)?;
+                }
                 Ok(config)
             });
             match config {

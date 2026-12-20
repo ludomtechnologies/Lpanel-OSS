@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from lpanel.agent import AgentClient
 from lpanel.db import write_transaction
 from lpanel.models import Account, MonitorIncident, MonitorTarget, Site, UptimeMonth
+from lpanel.services import notifications
 from lpanel.services.monitoring import probes
 from lpanel.services.monitoring.probes import Outcome, SiteResolver
 
@@ -179,9 +180,53 @@ def record(
     if result.up is False and target.incident_start is None:
         db.add(MonitorIncident(target=key, started_at=at, reason=result.reason))
         target.incident_start = at
+    if result.up is not None:
+        previous = (
+            target.last_confirmed_up
+            if target.last_confirmed_up is not None
+            else target.up
+        )
+        if previous != result.up and (previous is not None or not result.up):
+            _notify_transition(db, key, site_id, at, result)
+        target.last_confirmed_up = result.up
     target.checked_at = at
     target.up = result.up
     target.reason = result.reason
+
+
+def _notify_transition(
+    db: Session, key: str, site_id: int | None, at: int, result: Outcome
+) -> None:
+    if site_id is None:
+        if result.up is False:
+            service = key.removeprefix("service:")
+            notifications.publish(
+                db,
+                notifications.EventKind.SERVICE_DOWN,
+                key,
+                str(at),
+                f"{service} is down. {result.reason}",
+            )
+        return
+    site = db.get(Site, site_id)
+    if site is None:
+        return
+    account = db.get(Account, site.account_id)
+    if account is not None:
+        kind = (
+            notifications.EventKind.SITE_RECOVERED
+            if result.up
+            else notifications.EventKind.SITE_DOWN
+        )
+        status = "is responding again" if result.up else "is down"
+        notifications.publish(
+            db,
+            kind,
+            key,
+            str(at),
+            f"{site.domain} {status}. {result.reason}",
+            account=account,
+        )
 
 
 def _row(

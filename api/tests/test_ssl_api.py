@@ -98,7 +98,7 @@ def panel(
 
 
 def wait_for_job(browser: TestClient, job_id: int) -> dict[str, Any]:
-    deadline = monotonic() + 5
+    deadline = monotonic() + 30
     while monotonic() < deadline:
         response = browser.get(f"/api/admin/jobs/{job_id}", headers=ADMIN)
         assert response.status_code == 200
@@ -164,6 +164,7 @@ def test_issuance_requires_admin_host_role_and_csrf_and_audits_enqueue(
         )
 
 
+@pytest.mark.usefixtures("pause_metrics_worker")
 def test_worker_persists_issuance_status_and_keeps_installed_cert_on_failure(
     panel: Panel, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:

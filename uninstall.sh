@@ -872,13 +872,14 @@ main() {
     panel)
       mount_policy=allow-pma
       timers+=(lpanel-appinstall-cron.timer lpanel-cloudflare-ips.timer lpanel-renew.timer
-        lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer lpanel-phpmyadmin-update.timer)
+        lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer lpanel-phpmyadmin-update.timer
+        lpanel-site-logrotate.timer)
       services+=(lpanel-appinstall-cron.service lpanel-cloudflare-ips.service lpanel-renew.service
         lpanel-phpmyadmin-exchange.socket lpanel-ssh.socket lpanel-ssh-verify.socket lpanel-ssh.slice lpanel-sshverify.slice
         lpanel-api.service lpanel-ftp.service lpanelftp.slice
         lpanel-ftp-reserve-ports.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
-        lpanel-phpmyadmin-update.service)
+        lpanel-phpmyadmin-update.service lpanel-site-logrotate.service)
       # Configured mail services require this unit even after the panel is removed.
       if exists "$ETC/mail-recover-on-start.py"; then
         if [[ "$purge_config" == 1 ]]; then
@@ -919,7 +920,7 @@ main() {
       "$ROOT/run/"lpanel{,-api,-nginx,-pma,-update.live} "$PMA_SOCKET" "$CREDENTIALS"
       "$ROOT/var/log/nginx/"lpanel-{account,author,panel,admin,landing}.{access,error}.log*)
     if [[ "$role" == panel ]]; then
-      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains"
+      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains" "$ROOT/var/lib/lpanel-site-logrotate"
         "$ROOT/run/"lpanel-ssh{,-sessions,-verify} "$ROOT/run/lpanel-terminal")
     else
       node_app_dirs=("$NGINX_DIR/lpanel/apps" "$ROOT/srv/lpanel-apps")

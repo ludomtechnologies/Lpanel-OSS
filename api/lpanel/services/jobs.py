@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, aliased
 
 from lpanel.db import write_transaction
 from lpanel.models import Account, Job
+from lpanel.services import notifications
 from lpanel.services.audit import audit
 
 JobResult = dict[str, object] | None
@@ -172,6 +173,22 @@ def finish_job(engine: Engine, job_id: int, outcome: JobOutcome) -> None:
         job.error = outcome.error
         job.finished_at = datetime.now(UTC).replace(tzinfo=None)
         audit(db, f"job.{job.status}", f"job:{job_id}")
+        if (
+            job.status == "failed"
+            and job.kind == "account.backup"
+            and job.params.get("action") == "create"
+            and job.account_id is not None
+        ):
+            account = db.get(Account, job.account_id)
+            if account is not None:
+                notifications.publish(
+                    db,
+                    notifications.EventKind.BACKUP_FAILED,
+                    f"account:{account.id}",
+                    f"job:{job.id}",
+                    f"Could not create the backup for {account.username}.",
+                    account=account,
+                )
 
 
 def record_recovery_error(engine: Engine, job_id: int, error: str) -> None:

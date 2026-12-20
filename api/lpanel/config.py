@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     agent_socket: Path = Path("/run/lpanel/agent.sock")
     api_listen: str = "127.0.0.1:8090"
     api_proxy_socket: Path | None = None
+    ssl_renew_socket: Path | None = None
     maintenance: bool = False
     smtp_host: str = "127.0.0.1"
     smtp_port: int = 25

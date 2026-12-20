@@ -13,6 +13,7 @@ export const siteTabs = [
   { id: 'security', label: 'Website security', icon: ShieldCheck, legacy: 'waf' },
   { id: 'uptime', label: 'Uptime', icon: Activity, legacy: 'site-uptime' },
   { id: 'traffic', label: 'Traffic', icon: Activity, legacy: 'traffic' },
+  { id: 'error-logs', label: 'Error logs', icon: Activity },
 ] as const
 
 export type SiteTab = typeof siteTabs[number]['id']
@@ -27,5 +28,5 @@ export const siteTabGroups = [
   { label: 'Website', tabs: ['runtime', 'apps', 'files', 'git', 'cron'] },
   { label: 'Backups', tabs: ['backups'] },
   { label: 'Security', tabs: ['security'] },
-  { label: 'Stats', tabs: ['uptime', 'traffic'] },
+  { label: 'Stats', tabs: ['uptime', 'traffic', 'error-logs'] },
 ] as const satisfies readonly { label: string; tabs: readonly SiteTab[] }[]

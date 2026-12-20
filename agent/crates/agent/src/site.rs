@@ -30,6 +30,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod error_logs;
 pub(crate) mod hosting_tools;
 pub(crate) mod ssl;
 pub(crate) mod waf;
@@ -882,6 +883,7 @@ pub(crate) struct TrafficConfig {
     pub(crate) path: PathBuf,
     pub(crate) domain: String,
     pub(crate) id: Option<String>,
+    pub(crate) error_logging: bool,
 }
 
 pub(crate) fn traffic_configurations(
@@ -902,6 +904,7 @@ pub(crate) fn traffic_configurations(
                     path: vhost.path,
                     domain,
                     id: vhost.traffic_id,
+                    error_logging: vhost.error_logging,
                 })
         })
         .collect())
@@ -1051,6 +1054,7 @@ pub(crate) struct Vhost {
     aliases_end: usize,
     create_request: Option<String>,
     traffic_id: Option<String>,
+    error_logging: bool,
 }
 
 impl Vhost {
@@ -1149,6 +1153,7 @@ fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, R
             aliases_end: 0,
             create_request: None,
             traffic_id: None,
+            error_logging: false,
         });
     }
     let mut bytes = Vec::new();
@@ -1237,6 +1242,9 @@ fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
         names,
         aliases_end,
         create_request: create_request_marker(contents).map(str::to_owned),
+        error_logging: traffic_id
+            .as_deref()
+            .is_some_and(|id| error_logs::configured(contents, id)),
         traffic_id,
     }
 }

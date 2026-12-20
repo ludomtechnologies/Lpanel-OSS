@@ -531,6 +531,39 @@ async fn renewal_skips_fresh_and_http_sites_and_continues_after_a_failed_order()
 }
 
 #[tokio::test]
+async fn renewal_reports_a_previously_installed_fresh_certificate() {
+    let mut fixture = Fixture::with_outputs(successful_change().chain(shared_pool_change()));
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    seed_certificate(&fixture, "example.com", OffsetDateTime::now_utc());
+
+    renew_due_with_env(
+        &fixture.ops,
+        &Map::new(),
+        Instant::now() + REQUEST_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    // The caller did not record the first response. The next batch can
+    // recover the committed expiry without making another ACME order.
+    let result = renew_due_with_env(
+        &fixture.ops,
+        &Map::new(),
+        Instant::now() + REQUEST_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["results"], json!([]));
+    assert_eq!(
+        result["installed"],
+        json!({"example.com": {"user": "alice", "expires_at": "2099-06-15T12:34:56Z"}})
+    );
+    assert_eq!(*issuer.orders.lock().unwrap(), [["example.com"]]);
+}
+
+#[tokio::test]
 async fn tls_parked_domains_share_the_certificate_and_survive_alias_only_edits() {
     let mut fixture =
         Fixture::with_outputs(successful_change().chain((0..4).flat_map(|_| shared_pool_change())));

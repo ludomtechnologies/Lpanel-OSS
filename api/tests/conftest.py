@@ -8,6 +8,11 @@ from typing import TypedDict
 
 import pytest
 from pydantic import JsonValue
+from sqlalchemy import Engine
+
+from lpanel.agent import AgentClient
+from lpanel.config import Settings
+from lpanel.services.monitoring import metrics
 
 
 class AgentCall(TypedDict):
@@ -163,3 +168,13 @@ class FakeAgent:
 @pytest.fixture
 def fake_agent(tmp_path: Path) -> FakeAgent:
     return FakeAgent(tmp_path / "agent.sock")
+
+
+@pytest.fixture
+def pause_metrics_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def wait_for_stop(
+        _engine: Engine, _agent: AgentClient, _settings: Settings, stop: asyncio.Event
+    ) -> None:
+        await stop.wait()
+
+    monkeypatch.setattr(metrics, "run", wait_for_stop)

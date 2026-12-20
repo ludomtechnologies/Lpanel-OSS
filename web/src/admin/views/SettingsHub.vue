@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AppWindow, Boxes, Database, Globe, Mail, MonitorCog, Settings2, Shield, Terminal, Upload } from '@lucide/vue'
+import { Bell, AppWindow, Boxes, Database, Globe, Mail, MonitorCog, Settings2, Shield, Terminal, Upload } from '@lucide/vue'
 import { computed, onMounted, onScopeDispose, provide, type Ref } from 'vue'
 import { RouterLink, RouterView, onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 
@@ -26,11 +26,11 @@ onMounted(() => globalThis.addEventListener?.('beforeunload', unload))
 onScopeDispose(() => globalThis.removeEventListener?.('beforeunload', unload))
 
 const groups = [
-  { label: 'Panel', items: ['general', 'landing', 'email'] },
+  { label: 'Panel', items: ['general', 'landing', 'email', 'notifications'] },
   { label: 'Hosting', items: ['quick-apps', 'php', 'app-runtimes', 'ftp'] },
   { label: 'Security & tools', items: ['modsecurity', 'ssh', 'phpmyadmin'] },
 ].map(({ label, items }) => ({ label, items: settingsSections.filter(({ id }) => items.includes(id)) }))
-const icons = { general: Settings2, landing: Globe, email: Mail, 'quick-apps': AppWindow, php: MonitorCog,
+const icons = { general: Settings2, landing: Globe, email: Mail, notifications: Bell, 'quick-apps': AppWindow, php: MonitorCog,
   'app-runtimes': Boxes, ftp: Upload, modsecurity: Shield, ssh: Terminal, phpmyadmin: Database }
 
 async function select(event: globalThis.Event) {

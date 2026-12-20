@@ -25,6 +25,7 @@ const Waf = defineAsyncComponent(() => import('./WafView.vue'))
 const Tools = defineAsyncComponent(() => import('./SiteToolsView.vue'))
 const Uptime = defineAsyncComponent(() => import('./UptimeView.vue'))
 const Traffic = defineAsyncComponent(() => import('../../shared/views/TrafficView.vue'))
+const ErrorLogs = defineAsyncComponent(() => import('../../shared/views/SiteErrorLogs.vue'))
 
 const route = useRoute()
 const api = useClientApi()
@@ -119,6 +120,7 @@ function installerClosed() {
           <Waf v-else-if="tab.id === 'security'" :site-id="site.id" />
           <Uptime v-else-if="tab.id === 'uptime'" :site-id="site.id" />
           <Traffic v-else-if="tab.id === 'traffic'" :site-id="String(site.id)" />
+          <ErrorLogs v-else-if="tab.id === 'error-logs'" :site-id="String(site.id)" />
         </div>
       </template>
       <EmptyState v-else title="Site unavailable" text="This site could not be found in your hosting accounts.">

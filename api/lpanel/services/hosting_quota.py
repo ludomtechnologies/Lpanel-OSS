@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.models import Account, DedicatedIpReservation, OutboxEmail, Plan, User
-from lpanel.services import accounts, resellers
+from lpanel.services import accounts, notifications, resellers
 from lpanel.services.audit import audit
 
 Count = Annotated[int, Field(ge=0, le=2**64 - 1)]
@@ -201,7 +201,7 @@ def save_reading(
                 "bandwidth_month": view.bandwidth_month,
             },
         )
-    if new_alerts:
+    if "bandwidth" in new_alerts:
         recipients = {admin_email}
         if owner is not None and owner.email and owner.email_verified_at is not None:
             recipients.add(owner.email)
@@ -210,16 +210,47 @@ def save_reading(
                 OutboxEmail(
                     to=recipient,
                     template="hosting_quota_reached",
-                    context={
-                        "username": account.username,
-                        "resources": ", ".join(sorted(new_alerts)),
-                    },
+                    context={"username": account.username, "resources": "bandwidth"},
                 )
             )
+    stored_warnings = previous.get("notification_warnings") if previous else None
+    old_warnings = (
+        {item for item in stored_warnings if isinstance(item, str)}
+        if isinstance(stored_warnings, list)
+        else set()
+    )
+    warnings = set()
+    for kind, used, limit in (
+        (
+            notifications.EventKind.DISK_QUOTA,
+            view.file_bytes,
+            view.disk_mb * 2**20 if accounts.valid_disk_quota(view.disk_mb) else None,
+        ),
+        (notifications.EventKind.INODE_QUOTA, view.inodes, view.inode_limit),
+    ):
+        if limit is None:
+            continue
+        if used is None:
+            if kind in old_warnings:
+                warnings.add(kind)
+            continue
+        if used * 10 >= limit * 9:
+            warnings.add(kind)
+            if kind not in old_warnings:
+                notifications.publish(
+                    db,
+                    kind,
+                    f"account:{account.id}",
+                    view.checked_at.isoformat(),
+                    f"{account.username} is using at least 90% of its "
+                    f"{'disk quota' if kind == notifications.EventKind.DISK_QUOTA else 'inode quota'}.",
+                    account=account,
+                )
     old_usage = previous or {}
     account.hosting_quota = {
         **view.model_dump(mode="json"),
         "alerts": sorted(alerts),
+        "notification_warnings": sorted(warnings),
         "verified_file_bytes": (
             view.file_bytes
             if view.file_bytes is not None

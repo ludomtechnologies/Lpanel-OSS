@@ -24,6 +24,7 @@ from lpanel.models import (
     AuditLog,
     Database,
     Job,
+    NotificationDelivery,
     OutboxEmail,
     PendingAccountCreate,
     Plan,
@@ -1115,7 +1116,13 @@ def test_account_hosting_quota_alerts_and_current_month_usage(
         ).all()
         assert {row.to for row in rows} == {"admin@example.test", "client@example.test"}
         assert len(rows) == 2
-        assert {row.context["resources"] for row in rows} == {"bandwidth, inodes"}
+        assert {row.context["resources"] for row in rows} == {"bandwidth"}
+        deliveries = db.scalars(select(NotificationDelivery)).all()
+        assert {(row.kind, row.user_id) for row in deliveries} == {
+            ("inode_quota", 1),
+            ("inode_quota", 2),
+        }
+        assert len(deliveries) == 2
 
 
 def test_concurrent_account_creation_cannot_overcommit_the_reseller(

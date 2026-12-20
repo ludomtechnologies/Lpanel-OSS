@@ -168,6 +168,11 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("traffic.report", |ops, params, deadline| {
         Box::pin(crate::traffic::report(ops, params, deadline))
     }),
+    ("site.error_logs", |ops, params, deadline| {
+        Box::pin(site::error_logs::read(ops, params, deadline, |key| {
+            std::env::var(key)
+        }))
+    }),
     ("account.disk_usage", |ops, params, deadline| {
         Box::pin(crate::files::usage::measure(ops, params, deadline))
     }),

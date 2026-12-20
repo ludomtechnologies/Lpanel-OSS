@@ -504,6 +504,7 @@ def pma_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.mark.parametrize(
     "outcome", ["installed", "rejected", "internal", "unconfirmed"]
 )
+@pytest.mark.usefixtures("pause_metrics_worker")
 def test_phpmyadmin_tools_update_from_feed(
     settings: Settings,
     fake_agent: FakeAgent,

@@ -1495,7 +1495,7 @@ install_packages() {
 
   local pkgs=(
     ca-certificates curl jq tar gzip xz-utils unzip coreutils acl sqlite3 ssl-cert python3 python3-venv git
-    nginx libnginx-mod-http-lua certbot gpgv nftables
+    nginx libnginx-mod-http-lua certbot gpgv nftables logrotate
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix libsasl2-modules
   )

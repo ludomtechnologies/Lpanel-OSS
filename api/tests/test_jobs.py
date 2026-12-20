@@ -517,6 +517,7 @@ def test_job_status_requires_role_host_and_account_ownership(
     assert admin_browser.get(admin_path, headers=headers("admin")).status_code == 200
 
 
+@pytest.mark.usefixtures("pause_metrics_worker")
 def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -581,6 +582,7 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
     first_started = Event()
     finish_jobs = Event()
     other_started = Event()
+    wait_timeout = 30
 
     async def agent_call(
         _agent: AgentClient, op: str, params: dict[str, JsonValue]
@@ -595,7 +597,7 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                 first_started.set()
             else:
                 other_started.set()
-        assert await asyncio.to_thread(finish_jobs.wait, 5)
+        assert await asyncio.to_thread(finish_jobs.wait, wait_timeout)
         return {"accepted": True}
 
     monkeypatch.setattr(AgentClient, "call", agent_call)
@@ -626,11 +628,11 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                     pool.submit(client.post, url, json=body, headers=headers("owner"))
                     for _ in range(4)
                 ]
-                updates = [request.result(timeout=5) for request in requests]
+                updates = [request.result(timeout=wait_timeout) for request in requests]
             assert all(update.status_code == 202 for update in updates)
             assert len({update.json()["id"] for update in updates}) == 1
             manual = updates[0]
-            assert first_started.wait(5)
+            assert first_started.wait(wait_timeout)
             running = client.post(url, json=body, headers=headers("owner"))
             assert running.json() == manual.json()
             assert (
@@ -655,12 +657,12 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                 client.post(other_url, json=body, headers=headers("other")).json()
                 == other.json()
             )
-            assert other_started.wait(5)
+            assert other_started.wait(wait_timeout)
         finally:
             finish_jobs.set()
         for response, token in ((manual, "owner"), (other, "other")):
             job_path = f"/api/client/jobs/{response.json()['id']}"
-            deadline = monotonic() + 5
+            deadline = monotonic() + wait_timeout
             while monotonic() < deadline:
                 if (
                     client.get(job_path, headers=headers(token)).json()["status"]

@@ -56,7 +56,7 @@ from lpanel.models import (
     Setting,
     Site,
 )
-from lpanel.services import accounts, backup_targets
+from lpanel.services import accounts, backup_targets, notifications
 from lpanel.services.audit import audit
 from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 
@@ -1093,6 +1093,17 @@ def _finish_upload(
                 return
             row.remote_retry_at = None
             row.remote_status = status
+            if status == "failed":
+                account = db.get(Account, row.account_id)
+                if account is not None:
+                    notifications.publish(
+                        db,
+                        notifications.EventKind.BACKUP_FAILED,
+                        f"account:{account.id}:remote",
+                        archive_id,
+                        f"Could not deliver the offsite backup for {account.username}.",
+                        account=account,
+                    )
             job = db.get(Job, row.job_id)
             if job is not None and isinstance(job.result, dict):
                 job.result = {**job.result, "remote_status": status}
