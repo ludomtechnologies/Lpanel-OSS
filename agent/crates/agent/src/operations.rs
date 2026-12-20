@@ -407,6 +407,15 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("backup.cpanel_inspect", |ops, params, deadline| {
+        Box::pin(backup::cpanel::inspect(ops, params, deadline))
+    }),
+    ("backup.cpanel_files", |ops, params, deadline| {
+        Box::pin(backup::cpanel::import_files(ops, params, deadline))
+    }),
+    ("backup.cpanel_database", |ops, params, deadline| {
+        Box::pin(backup::cpanel::import_database(ops, params, deadline))
+    }),
     ("backup.create", |ops, params, deadline| {
         Box::pin(backup::dispatch(
             ops,

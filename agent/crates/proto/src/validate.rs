@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::{ErrorCode, ResponseError};
 
+pub mod cpanel;
 pub mod files;
 mod firewall;
 pub mod git;

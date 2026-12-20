@@ -135,12 +135,13 @@ fn missing_rules(domain: &str) -> ResponseError {
     ))
 }
 
-pub(crate) fn rebuild_rules(
+pub(crate) fn rebuild_rules<'a>(
     fs: &FsRoot,
     user: &str,
     domain: &str,
     snapshot: Option<&Rules>,
     expected: &[String],
+    existing: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(Option<Rules>, bool), ResponseError> {
     let local =
         state_at(fs, &account_state(user).join(site_key(user, domain)))?.unwrap_or_default();
@@ -148,7 +149,7 @@ pub(crate) fn rebuild_rules(
     let Some(snapshot) = snapshot else {
         // A legacy database only recorded the expected protected directories.
         // Refuse a rebuild until the API has imported the matching agent state.
-        if local.has_rules() || !expected.is_empty() || vhost_has_rules(fs, user, domain)? {
+        if local.has_rules() || !expected.is_empty() || vhost_has_rules_at(fs, user, existing)? {
             return Err(missing());
         }
         return Ok((None, false));
@@ -157,7 +158,7 @@ pub(crate) fn rebuild_rules(
     if expected
         .iter()
         .any(|path| !snapshot.protection.iter().any(|rule| &rule.path == path))
-        || !snapshot.has_rules() && (local.has_rules() || vhost_has_rules(fs, user, domain)?)
+        || !snapshot.has_rules() && (local.has_rules() || vhost_has_rules_at(fs, user, existing)?)
     {
         return Err(missing());
     }
@@ -166,11 +167,21 @@ pub(crate) fn rebuild_rules(
 }
 
 fn vhost_has_rules(fs: &FsRoot, user: &str, domain: &str) -> Result<bool, ResponseError> {
-    for path in [
-        templates::vhost_path(domain),
-        templates::vhost_path(domain).with_extension("off"),
-    ] {
-        match fs.open_trusted_file(&path, 0o022) {
+    let live = templates::vhost_path(domain);
+    vhost_has_rules_at(
+        fs,
+        user,
+        [live.as_path(), live.with_extension("off").as_path()],
+    )
+}
+
+fn vhost_has_rules_at<'a>(
+    fs: &FsRoot,
+    user: &str,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<bool, ResponseError> {
+    for path in paths {
+        match fs.open_trusted_file(path, 0o022) {
             Ok(file) => {
                 use std::io::{BufRead, BufReader};
                 let mut reader = BufReader::new(file);

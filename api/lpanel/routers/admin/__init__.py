@@ -12,6 +12,7 @@ from lpanel.routers.admin import (
     apps,
     audit_log,
     backups,
+    cpanel_imports,
     databases,
     firewall,
     ftp,
@@ -59,6 +60,7 @@ router.include_router(dns.admin_router)
 router.include_router(apps.router)
 router.include_router(audit_log.router)
 router.include_router(backups.router)
+router.include_router(cpanel_imports.router)
 router.include_router(ftp.router)
 router.include_router(databases.router)
 router.include_router(firewall.router)

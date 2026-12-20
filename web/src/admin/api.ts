@@ -96,6 +96,27 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async mailUsage(site_id: number, local: string, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/mail/{site_id}/usage/{local}', { params: { path: { site_id, local } }, signal }))
     },
+    async cpanelImports(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/cpanel-imports', { signal }))
+    },
+    async uploadCpanelArchive(file: File, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/cpanel-imports/archives', {
+        params: { header: { 'X-Archive-Name': file.name } },
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file.name,
+        bodySerializer: () => file,
+        signal,
+      }))
+    },
+    async localCpanelArchive(filename: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/cpanel-imports/archives/local', { body: { filename }, signal }))
+    },
+    async previewCpanelImport(body: AdminSchema['PreviewRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/cpanel-imports/previews', { body, signal }))
+    },
+    async runCpanelImport(id: string | number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/cpanel-imports/{id}/run', { params: { path: { id } }, signal }))
+    },
     async backupSchedules(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/backups/schedules', { signal }))
     },

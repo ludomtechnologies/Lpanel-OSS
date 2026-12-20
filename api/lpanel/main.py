@@ -14,6 +14,7 @@ from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelApiHeaders, PanelIngress
+from lpanel.models import Job
 from lpanel.routers import (
     admin,
     api_keys,
@@ -32,6 +33,7 @@ from lpanel.services import (
     appinstall,
     backups,
     client_budgets,
+    cpanel_imports,
     database_quota,
     dns,
     dns_cluster,
@@ -58,7 +60,7 @@ from lpanel.services import (
 )
 from lpanel.services.api_keys import SourceLimiter
 from lpanel.services.auth import run_credential_cleanup
-from lpanel.services.jobs import JobHandler, run_worker
+from lpanel.services.jobs import JobHandler, JobOutcome, run_db_operation, run_worker
 from lpanel.services.monitoring import metrics, uptime
 from lpanel.services.nodes import JoinAdmission
 from lpanel.services.phpmyadmin import LaunchLimiter
@@ -91,7 +93,26 @@ def create_app(
         backup_secret,
         licensing,
     )
+
+    async def cpanel_preview(job: Job) -> JobOutcome:
+        return await run_db_operation(
+            cpanel_imports.preview_job, engine, agent, settings, job
+        )
+
+    async def cpanel_import(job: Job) -> JobOutcome:
+        return await run_db_operation(
+            cpanel_imports.import_job,
+            engine,
+            agent,
+            settings,
+            database_path,
+            licensing,
+            job,
+        )
+
     handlers: dict[str, JobHandler] = {
+        cpanel_imports.PREVIEW: cpanel_preview,
+        cpanel_imports.IMPORT: cpanel_import,
         backups.KIND: partial(backups.run_job, *backup_args),
         ssl.ISSUE: partial(ssl.issue, agent, engine),
         orders.PROVISION: partial(
@@ -163,11 +184,15 @@ def create_app(
                     mail.APPLY: 1,
                     mail_spam.CONFIGURE: 1,
                     backups.KIND: 1,
+                    cpanel_imports.PREVIEW: 1,
+                    cpanel_imports.IMPORT: 1,
                     system.NGINX_RESTART: 1,
                     system.NGINX_STOP: 1,
                     system.SERVICE_CONTROL: 1,
                 },
                 recovery_handlers={
+                    cpanel_imports.PREVIEW: cpanel_preview,
+                    cpanel_imports.IMPORT: cpanel_import,
                     dns_setup.KIND: partial(dns_setup.run_job, engine, agent),
                     runtime_jobs.BUILD: partial(
                         runtime_jobs.build, engine, agent, database_path, recover=True

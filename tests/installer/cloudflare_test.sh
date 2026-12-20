@@ -686,6 +686,12 @@ for vhost in admin panel; do
   grep -Fxq '        proxy_request_buffering off;' <<<"$upload_location"
   grep -Fxq '        client_max_body_size 16m;' <<<"$upload_location"
 done
+cpanel_location="$(sed -n '\|^    location = /api/admin/cpanel-imports/archives {|,\|^    }|p' "$NGINX_DIR/lpanel-admin.conf")"
+grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$cpanel_location"
+grep -Fxq '        proxy_request_buffering off;' <<<"$cpanel_location"
+grep -Fxq '        client_max_body_size 2g;' <<<"$cpanel_location"
+grep -Fxq '        proxy_read_timeout 1210s;' <<<"$cpanel_location"
+! grep -Fq '/api/admin/cpanel-imports/archives' "$NGINX_DIR/lpanel-panel.conf"
 git_location="$(sed -n '\|^    location \^~ /api/git/ {|,\|^    }|p' "$NGINX_DIR/lpanel-panel.conf")"
 grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$git_location"
 grep -Fxq '        proxy_request_buffering off;' <<<"$git_location"

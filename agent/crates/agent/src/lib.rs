@@ -261,6 +261,9 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         "postgresql.enable" | "dns.enable" => php_versions::PACKAGE_TIMEOUT,
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
+        "backup.cpanel_inspect" | "backup.cpanel_files" | "backup.cpanel_database" => {
+            backup::cpanel::TIMEOUT
+        }
         "wordpress.manage" => Duration::from_secs(150),
         "runtime.manage"
             if matches!(

@@ -45,6 +45,22 @@ const DEFINER_PRIVILEGES: &[&str] = &[
     "TRIGGER",
 ];
 
+pub(super) async fn schema_privileges(
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+) -> Result<Vec<(String, String)>, ResponseError> {
+    let name_hex = data_encoding::HEXLOWER.encode(exact_grant_name(db).as_bytes());
+    let grantee = format!("'{}'@'localhost'", db.db_user);
+    let grantee_hex = data_encoding::HEXLOWER.encode(grantee.as_bytes());
+    session
+        .names(&format!(
+            "SELECT PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.SCHEMA_PRIVILEGES
+             WHERE BINARY TABLE_SCHEMA = X'{name_hex}' AND BINARY GRANTEE = X'{grantee_hex}'",
+        ))
+        .await
+        .map_err(|error| sql_error("read schema privileges", &error))
+}
+
 fn unix_time() -> Result<u64, ResponseError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -176,16 +192,7 @@ pub(super) async fn create(
         ));
     }
 
-    let name_hex = data_encoding::HEXLOWER.encode(exact_grant_name(db).as_bytes());
-    let grantee = format!("'{}'@'localhost'", db.db_user);
-    let grantee_hex = data_encoding::HEXLOWER.encode(grantee.as_bytes());
-    let rows = session
-        .names(&format!(
-            "SELECT PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.SCHEMA_PRIVILEGES
-             WHERE BINARY TABLE_SCHEMA = X'{name_hex}' AND BINARY GRANTEE = X'{grantee_hex}'",
-        ))
-        .await
-        .map_err(|error| sql_error("read schema privileges", &error))?;
+    let rows = schema_privileges(session, db).await?;
     // Copy only recognized, non-delegable schema privileges. The permanent
     // managed login has no global, role or grant-option privileges.
     if rows.is_empty()

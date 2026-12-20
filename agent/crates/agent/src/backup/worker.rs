@@ -50,6 +50,27 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
             confine([(&home, ACCOUNT_FILE_ACCESS), (&stage, ACCOUNT_FILE_ACCESS)])?;
             files::apply(&home, &stage)
         }
+        ("prepare-cpanel", [limit, timeout]) => {
+            let limit = limit
+                .parse()
+                .map_err(|_| io::Error::other("invalid cPanel entry limit"))?;
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            let input = File::from(rustix::io::dup(io::stdin())?);
+            confine([(&stage, ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym)])?;
+            super::cpanel::prepare_worker(&stage, &input, limit, worker_timeout(timeout)?)
+        }
+        ("check-cpanel" | "publish-cpanel", [timeout]) => {
+            let home = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            let access = ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym;
+            confine([(&home, access), (&stage, access)])?;
+            super::cpanel::publish_worker(
+                &home,
+                &stage,
+                action == "check-cpanel",
+                worker_timeout(timeout)?,
+            )
+        }
         ("copy-wordpress", []) => {
             let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
             let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
@@ -63,16 +84,25 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
                 .lock()
                 .write_all(crate::files::fingerprint_wordpress(&source)?.as_ref())
         }
-        ("stage-database", [provider, socket, schema]) => {
+        ("stage-database" | "stage-cpanel-database", [provider, socket, schema]) => {
             let provider = Provider::from_name(provider)
                 .ok_or_else(|| io::Error::other("invalid MySQL provider"))?;
-            stage_database(provider, socket, schema)
+            stage_database(provider, socket, schema, action == "stage-cpanel-database")
         }
         _ => Err(io::Error::other("invalid backup worker command")),
     }
 }
 
-fn stage_database(provider: Provider, socket: &str, schema: &str) -> io::Result<()> {
+fn worker_timeout(value: &str) -> io::Result<std::time::Duration> {
+    let seconds = value
+        .parse::<u64>()
+        .ok()
+        .filter(|value| (1..=300).contains(value))
+        .ok_or_else(|| io::Error::other("invalid cPanel worker deadline"))?;
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+fn stage_database(provider: Provider, socket: &str, schema: &str, cpanel: bool) -> io::Result<()> {
     let mut password = Zeroizing::new(String::new());
     io::stdin().take(129).read_to_string(&mut password)?;
     let options = database_options(&password)?;
@@ -81,10 +111,12 @@ fn stage_database(provider: Provider, socket: &str, schema: &str) -> io::Result<
     if !sql.metadata()?.is_file() || sql.metadata()?.st_size() == 0 {
         return Err(io::Error::other("database dump is empty"));
     }
-    Err(stage_database_command(provider, socket, schema, &options)
-        .stdin(Stdio::from(sql))
-        .stdout(Stdio::null())
-        .exec())
+    Err(
+        stage_database_command(provider, socket, schema, &options, cpanel)
+            .stdin(Stdio::from(sql))
+            .stdout(Stdio::null())
+            .exec(),
+    )
 }
 
 fn stage_database_command(
@@ -92,6 +124,7 @@ fn stage_database_command(
     socket: &str,
     schema: &str,
     options: &File,
+    cpanel: bool,
 ) -> Command {
     let (client, client_options) = provider.client();
     let mut command = Command::new(client);
@@ -109,8 +142,12 @@ fn stage_database_command(
             "--skip-reconnect",
             "--batch",
             "--default-character-set=utf8mb4",
-            "--init-command=SET SESSION lock_wait_timeout=5, default_storage_engine=InnoDB, sql_mode='NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION'",
         ])
+        .arg(if cpanel {
+            "--init-command=SET SESSION lock_wait_timeout=5, time_zone='+00:00', autocommit=1, innodb_strict_mode=1, default_storage_engine=InnoDB, sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION'"
+        } else {
+            "--init-command=SET SESSION lock_wait_timeout=5, default_storage_engine=InnoDB, sql_mode='NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION'"
+        })
         .arg(format!("--socket={socket}"))
         .arg(format!("--user={schema}"))
         .args(["--", schema]);
@@ -206,6 +243,9 @@ pub(super) fn database_restore_reason(mut input: impl BufRead) -> io::Result<Opt
                         "the dump contains triggers, routines, events, or other SQL requiring a custom delimiter",
                     ));
                 }
+                if byte.eq_ignore_ascii_case(&b'R') && token.eq_ignore_ascii_case(b"EFERENCES") {
+                    return Ok(Some("the dump contains foreign keys"));
+                }
                 if [
                     &b"DIRECTORY"[..],
                     b"TABLESPACE",
@@ -272,6 +312,7 @@ fn restore_clients_use_the_staging_identity_and_disable_local_file_import() {
             crate::database::SOCKET,
             "lpanelr2stage1000",
             &options,
+            false,
         );
         assert_eq!(command.get_program(), expected);
         let args: Vec<_> = command

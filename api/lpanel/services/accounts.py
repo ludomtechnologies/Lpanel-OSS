@@ -386,6 +386,7 @@ def create(
     ip: str | None,
     provision_job_id: int | None = None,
     reserved_account_id: int | None = None,
+    publish_job_account: bool = True,
 ) -> Account:
     if username == "postgres" or re.fullmatch(USERNAME_PATTERN, username) is None:
         raise AccountValidationError("Invalid account username.")
@@ -420,7 +421,8 @@ def create(
                             "The recorded account no longer matches the order."
                         )
                     require_available(account)
-                    job.account_id = account.id
+                    if publish_job_account:
+                        job.account_id = account.id
                     return account
             pending = db.get(PendingAccountCreate, username)
             new_intent = pending is None
@@ -552,7 +554,7 @@ def create(
                 )
             db.add(account)
             db.delete(pending)
-            if job is not None:
+            if job is not None and publish_job_account:
                 db.flush()
                 # Record the account's identity in the same commit that makes it available.
                 job.account_id = account.id

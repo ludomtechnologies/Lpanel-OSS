@@ -32,6 +32,7 @@ export const adminSections = [
 
 export const adminRoutes = [
   ...adminSections,
+  { path: '/backups/cpanel-import', name: 'cpanel-import', meta: { label: 'Import from cPanel', nav: 'backups' }, component: () => import('./views/CpanelImportView.vue') },
   { path: '/customers/new', name: 'new-customer', meta: { label: 'New customer', nav: 'clients' }, component: () => import('./views/NewCustomerView.vue') },
   { path: '/sites/new', name: 'admin-new-website', meta: { label: 'Create website', nav: 'sites' }, props: { websiteOnly: true }, component: () => import('./views/NewCustomerView.vue') },
   {

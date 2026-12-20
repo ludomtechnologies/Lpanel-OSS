@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::*;
-use crate::backup::blocking;
+use crate::backup::{blocking, cpanel::RestoreReceipt};
 
 mod space;
 pub(crate) use space::backup_restore_storage_status;
@@ -21,6 +21,7 @@ pub(crate) async fn restore<F, Fut>(
     password: &str,
     uid: u32,
     (sql_bytes, deadline): (u64, Instant),
+    receipt: Option<RestoreReceipt>,
     import: F,
 ) -> Result<(), ResponseError>
 where
@@ -111,8 +112,13 @@ where
         check_deadline(deadline)?;
         let import_password = timeout_at(deadline, async {
             let password = create_login(&mut admin, &schema).await?;
+            let privileges = if receipt.is_some() {
+                "INSERT, CREATE"
+            } else {
+                "SELECT, INSERT, CREATE, DROP, ALTER, INDEX, REFERENCES"
+            };
             admin.execute(&format!(
-                "GRANT SELECT, INSERT, CREATE, DROP, ALTER, INDEX, REFERENCES ON `{schema}`.* TO {}",
+                "GRANT {privileges} ON `{schema}`.* TO {}",
                 local_user(&schema),
             )).await.map_err(restore_error)?;
             Ok(password)
@@ -124,7 +130,12 @@ where
             drop_login(&mut admin, &schema).await?;
             drain_sessions(&mut admin, &schema).await
         }).await.map_err(|_| timed_out())??;
-        publish(&mut admin, storage, &schema, &db.name, deadline).await
+        publish(&mut admin, storage, &schema, &db.name, deadline, receipt.as_ref().map(|receipt| (&ops.fs, receipt))).await?;
+        if let Some(receipt) = receipt {
+            let fs = ops.fs.clone();
+            blocking(move || receipt.store(&fs, true)).await?;
+        }
+        Ok(())
     }.await;
 
     // Use a fresh connection after any interrupted query. The staged schema
@@ -154,6 +165,7 @@ async fn publish(
     schema: &str,
     live: &str,
     deadline: Instant,
+    receipt: Option<(&FsRoot, &RestoreReceipt)>,
 ) -> Result<(), ResponseError> {
     let provider = admin.provider();
     let (tables, existing) = timeout_at(deadline, async {
@@ -174,6 +186,12 @@ async fn publish(
             .into_iter()
             .map(|(name, _, _, _)| name)
             .collect();
+        if receipt.is_some() && !live_tables.is_empty() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "cPanel imports require an empty destination database",
+            ));
+        }
         let existing = tables
             .iter()
             .filter(|(table, _, _, _)| live_tables.contains(table))
@@ -204,6 +222,15 @@ async fn publish(
         })
         .await?;
         check_deadline(deadline)?;
+        if let Some((fs, receipt)) = receipt {
+            let fs = fs.clone();
+            let receipt = receipt.clone();
+            blocking(move || {
+                check_deadline(deadline)?;
+                receipt.store(&fs, false)
+            })
+            .await?;
+        }
         return timeout_at(deadline, async {
             admin
                 .execute(&format!("RENAME TABLE {}", renames.join(", ")))

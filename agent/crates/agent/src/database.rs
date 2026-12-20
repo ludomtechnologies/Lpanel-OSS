@@ -223,13 +223,18 @@ impl CleanupProgress {
 }
 
 enum Request {
-    Create(Names, Zeroizing<String>, Option<String>, u16),
+    Create(Names, Zeroizing<String>, Option<String>, CreateGrant),
     Delete(Names, Option<String>),
     SetPassword(Names, Zeroizing<String>, Option<u16>),
     List,
     Reconcile(Names, Option<String>),
     TempUserCreate(Names, String, bool),
     SetConnectionLimit(DbConnectionLimitChange),
+}
+
+struct CreateGrant {
+    limit: u16,
+    privileges: Option<Vec<&'static str>>,
 }
 
 #[derive(serde::Serialize)]
@@ -293,6 +298,14 @@ pub(crate) async fn dispatch(
     } else {
         None
     };
+    let privileges = if matches!(action, Action::Create) {
+        params
+            .remove("privileges")
+            .map(validate::cpanel::db_privileges)
+            .transpose()?
+    } else {
+        None
+    };
     let params = &params;
     let request = match action {
         Action::Create => {
@@ -301,7 +314,10 @@ pub(crate) async fn dispatch(
                 db.into(),
                 Zeroizing::new(password.to_owned()),
                 id.map(str::to_owned),
-                connection_limit.unwrap_or(validate::DEFAULT_DB_USER_CONNECTIONS),
+                CreateGrant {
+                    limit: connection_limit.unwrap_or(validate::DEFAULT_DB_USER_CONNECTIONS),
+                    privileges,
+                },
             )
         }
         Action::Delete => {
@@ -493,7 +509,7 @@ async fn run_request(
         Request::List | Request::SetConnectionLimit(_) => (),
     }
     match request {
-        Request::Create(db, password, id, limit) => {
+        Request::Create(db, password, id, grant) => {
             create_database_with_limit(
                 fs,
                 session,
@@ -501,7 +517,7 @@ async fn run_request(
                 &password,
                 id.as_deref(),
                 deadline,
-                limit,
+                grant,
             )
             .await?;
             Ok(json!(db))
@@ -793,7 +809,7 @@ async fn create_database_with_limit(
     password: &str,
     request_id: Option<&str>,
     deadline: Instant,
-    limit: u16,
+    grant: CreateGrant,
 ) -> Result<(), ResponseError> {
     create_database_with_owner(
         fs,
@@ -802,7 +818,7 @@ async fn create_database_with_limit(
         password,
         CreateOwner::Database(request_id),
         deadline,
-        limit,
+        grant,
     )
     .await
 }
@@ -814,8 +830,9 @@ async fn create_database_with_owner(
     password: &str,
     owner: CreateOwner<'_>,
     deadline: Instant,
-    limit: u16,
+    grant: CreateGrant,
 ) -> Result<(), ResponseError> {
+    let CreateGrant { limit, privileges } = grant;
     check_deadline(deadline)?;
     check_effective_grants(session, db).await?;
     let schema = schema_exists(session, db).await?;
@@ -832,6 +849,19 @@ async fn create_database_with_owner(
             && is_paired(session, db).await?
             && session.authenticates(db, password, deadline).await?
         {
+            if let Some(expected) = &privileges {
+                let actual = temporary::schema_privileges(session, db).await?;
+                if actual.len() != expected.len()
+                    || actual.iter().any(|(name, grantable)| {
+                        grantable != "NO" || !expected.contains(&name.as_str())
+                    })
+                {
+                    return Err(ResponseError::new(
+                        ErrorCode::Conflict,
+                        "existing database login privileges differ from the requested grant",
+                    ));
+                }
+            }
             set_connection_limit(session, db.db_user, limit.into()).await?;
             return Ok(());
         }
@@ -907,10 +937,11 @@ async fn create_database_with_owner(
         check_deadline(deadline).map_err(|error| (error, true))?;
         // Database-level grants interpret unescaped underscores as wildcards.
         let grant_name = exact_grant_name(db);
+        let privileges = privileges
+            .as_ref()
+            .map_or_else(|| "ALL PRIVILEGES".to_owned(), |list| list.join(", "));
         session
-            .execute(&format!(
-                "GRANT ALL PRIVILEGES ON `{grant_name}`.* TO {user}"
-            ))
+            .execute(&format!("GRANT {privileges} ON `{grant_name}`.* TO {user}"))
             .await
             .map_err(|error| {
                 (
@@ -1715,7 +1746,10 @@ async fn app_database_with_session(
                 password,
                 CreateOwner::App(install_id),
                 deadline,
-                limit,
+                CreateGrant {
+                    limit,
+                    privileges: None,
+                },
             )
             .await;
         }

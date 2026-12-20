@@ -22,6 +22,7 @@ const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
 const CREATE_DB: &str = "CREATE DATABASE `alice_store`";
 const CREATE_USER: &str = "CREATE USER `alice_app`@'localhost' IDENTIFIED BY 'a test value ; # !' WITH MAX_USER_CONNECTIONS 20 ACCOUNT LOCK";
 const GRANT: &str = "GRANT ALL PRIVILEGES ON `alice\\_store`.* TO `alice_app`@'localhost'";
+const READ_ONLY_GRANT: &str = "GRANT SELECT ON `alice\\_store`.* TO `alice_app`@'localhost'";
 const UNLOCK: &str = "ALTER USER `alice_app`@'localhost' ACCOUNT UNLOCK";
 const LOCK_USER: &str = "ALTER USER IF EXISTS `alice_app`@'localhost' ACCOUNT LOCK";
 const DROP_USER: &str = "DROP USER IF EXISTS `alice_app`@'localhost'";
@@ -50,7 +51,10 @@ async fn create_database(
         password,
         request_id,
         deadline,
-        validate::DEFAULT_DB_USER_CONNECTIONS,
+        CreateGrant {
+            limit: validate::DEFAULT_DB_USER_CONNECTIONS,
+            privileges: None,
+        },
     )
     .await
 }
@@ -208,7 +212,7 @@ impl SqlSession for FakeSession {
                 self.login = true;
                 self.locked = true;
             }
-            GRANT => {
+            GRANT | READ_ONLY_GRANT => {
                 self.grants.insert(("alice_app", "alice\\_store"));
             }
             LOCK_USER => self.locked = self.login,
@@ -1229,6 +1233,32 @@ async fn creates_a_local_user_with_an_exact_database_grant() {
 }
 
 #[tokio::test]
+async fn imported_read_only_login_never_receives_all_privileges() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::default();
+    let grant = || CreateGrant {
+        limit: validate::DEFAULT_DB_USER_CONNECTIONS,
+        privileges: Some(vec!["SELECT"]),
+    };
+    create_database_with_limit(&fs, &mut session, &DB, PASSWORD, None, deadline(), grant())
+        .await
+        .unwrap();
+    assert_eq!(
+        session.statements,
+        [CREATE_DB, CREATE_USER, READ_ONLY_GRANT, UNLOCK]
+    );
+
+    session.statements.clear();
+    session.pma_privileges = vec![("SELECT", "NO"), ("INSERT", "NO")];
+    let error =
+        create_database_with_limit(&fs, &mut session, &DB, PASSWORD, None, deadline(), grant())
+            .await
+            .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(session.statements.is_empty());
+}
+
+#[tokio::test]
 async fn create_refuses_matching_legacy_wildcards_for_another_principal() {
     let (_root, fs) = state_dir();
     let db = DbIdentity {
@@ -1405,7 +1435,10 @@ async fn create_ready_replay_never_unlocks_a_deleting_account() {
                 db.into(),
                 Zeroizing::new(PASSWORD.to_owned()),
                 None,
-                validate::DEFAULT_DB_USER_CONNECTIONS,
+                CreateGrant {
+                    limit: validate::DEFAULT_DB_USER_CONNECTIONS,
+                    privileges: None,
+                },
             ),
             deadline(),
         )
@@ -1590,9 +1623,20 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
 async fn plan_connection_limit_is_in_create_and_reconciles_existing_local_logins() {
     let (_root, fs) = state_dir();
     let mut session = FakeSession::default();
-    create_database_with_limit(&fs, &mut session, &DB, PASSWORD, None, deadline(), 7)
-        .await
-        .unwrap();
+    create_database_with_limit(
+        &fs,
+        &mut session,
+        &DB,
+        PASSWORD,
+        None,
+        deadline(),
+        CreateGrant {
+            limit: 7,
+            privileges: None,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         session.statements[1],
         CREATE_USER.replace("CONNECTIONS 20", "CONNECTIONS 7")

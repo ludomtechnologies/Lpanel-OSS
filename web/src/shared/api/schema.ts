@@ -264,6 +264,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/cpanel-imports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Previews */
+        get: operations["list_previews_api_admin_cpanel_imports_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/cpanel-imports/{id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start */
+        post: operations["start_api_admin_cpanel_imports__id__run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/cpanel-imports/archives": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upload */
+        post: operations["upload_api_admin_cpanel_imports_archives_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/cpanel-imports/archives/local": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Select Local */
+        post: operations["select_local_api_admin_cpanel_imports_archives_local_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/cpanel-imports/previews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview */
+        post: operations["preview_api_admin_cpanel_imports_previews_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/databases": {
         parameters: {
             query?: never;
@@ -4625,6 +4710,11 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** ArchiveReference */
+        ArchiveReference: {
+            /** Archive */
+            archive: string;
+        };
         /** ArchiveView */
         ArchiveView: {
             /** Base Archive */
@@ -5246,6 +5336,19 @@ export interface components {
             /** Phpmyadmin Available */
             phpmyadmin_available: boolean;
         };
+        /** DatabaseMapping */
+        DatabaseMapping: {
+            /** Db User */
+            db_user: string;
+            /** Name */
+            name: string;
+            /** Privileges */
+            privileges?: string[] | null;
+            /** Source */
+            source: string;
+            /** Source User */
+            source_user: string | null;
+        };
         /** DatabasePassword */
         DatabasePassword: {
             /** Password */
@@ -5605,6 +5708,16 @@ export interface components {
             path: string;
             /** Status */
             status: number;
+        };
+        /** ExistingTarget */
+        ExistingTarget: {
+            /** Account Id */
+            account_id: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "existing";
         };
         /** FileAccountView */
         FileAccountView: {
@@ -6255,6 +6368,37 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** ImportPreview */
+        ImportPreview: {
+            /** Conflicts */
+            conflicts: string[];
+            /** Databases */
+            databases: components["schemas"]["DatabaseMapping"][];
+            /** File Bytes */
+            file_bytes: number;
+            /** File Entries */
+            file_entries: number;
+            /** Owner User Id */
+            owner_user_id: number;
+            /** Php Version */
+            php_version: string | null;
+            /** Plan Id */
+            plan_id: number;
+            /** Sites */
+            sites: components["schemas"]["SourceSite"][];
+            /** Skipped Links */
+            skipped_links: number;
+            /** Unsupported */
+            unsupported: string[];
+            /** Username */
+            username: string;
+        };
+        /** ImportView */
+        ImportView: {
+            preview: components["schemas"]["JobView"];
+            report: components["schemas"]["ImportPreview"] | null;
+            run: components["schemas"]["JobView"] | null;
+        };
         /** IncidentPage */
         IncidentPage: {
             /** Items */
@@ -6510,6 +6654,11 @@ export interface components {
             members: components["schemas"]["MemberView"][];
             /** Posts */
             posts: components["schemas"]["PostView"][];
+        };
+        /** LocalArchive */
+        LocalArchive: {
+            /** Filename */
+            filename: string;
         };
         /** LoginEventView */
         LoginEventView: {
@@ -6811,6 +6960,20 @@ export interface components {
         ModerationResult: {
             /** Refused Members */
             refused_members: string[];
+        };
+        /** NewTarget */
+        NewTarget: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "new";
+            /** Owner User Id */
+            owner_user_id: number;
+            /** Plan Id */
+            plan_id: number;
+            /** Username */
+            username: string;
         };
         /** NodeDirectory */
         NodeDirectory: {
@@ -7474,6 +7637,13 @@ export interface components {
             paths_secure: boolean;
             /** Ping */
             ping: boolean;
+        };
+        /** PreviewRequest */
+        PreviewRequest: {
+            /** Archive */
+            archive: string;
+            /** Target */
+            target: components["schemas"]["ExistingTarget"] | components["schemas"]["NewTarget"];
         };
         /** PublicPlanDetailView */
         PublicPlanDetailView: {
@@ -8461,6 +8631,17 @@ export interface components {
             ssl_job?: components["schemas"]["ClientSslJob"] | null;
             /** Ssl Pending */
             readonly ssl_pending: boolean;
+        };
+        /** SourceSite */
+        SourceSite: {
+            /** Aliases */
+            aliases: string[];
+            /** Docroot */
+            docroot: string;
+            /** Domain */
+            domain: string;
+            /** Php */
+            php: string | null;
         };
         /** SpamPolicy */
         SpamPolicy: {
@@ -9622,6 +9803,158 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Page_ClientView_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_previews_api_admin_cpanel_imports_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportView"][];
+                };
+            };
+        };
+    };
+    start_api_admin_cpanel_imports__id__run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_api_admin_cpanel_imports_archives_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Archive-Name": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArchiveReference"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    select_local_api_admin_cpanel_imports_archives_local_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LocalArchive"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArchiveReference"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_api_admin_cpanel_imports_previews_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobView"];
                 };
             };
             /** @description Validation Error */

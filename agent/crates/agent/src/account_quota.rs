@@ -206,14 +206,20 @@ pub(crate) fn vhost_quota(fs: &FsRoot, user: &str) -> Result<Option<VhostQuota>,
     let Some(uid) = account::quota_uid(fs, user)? else {
         return Ok(None);
     };
-    Ok(Some(
-        read_json::<VhostQuota>(fs, &policy_path(user))?
-            .filter(|policy| policy.uid == uid)
-            .unwrap_or(VhostQuota {
-                uid,
-                dedicated_ip: None,
-            }),
-    ))
+    vhost_quota_for_uid(fs, user, uid).map(Some)
+}
+
+pub(crate) fn vhost_quota_for_uid(
+    fs: &FsRoot,
+    user: &str,
+    uid: u32,
+) -> Result<VhostQuota, ResponseError> {
+    Ok(read_json::<VhostQuota>(fs, &policy_path(user))?
+        .filter(|policy| policy.uid == uid)
+        .unwrap_or(VhostQuota {
+            uid,
+            dedicated_ip: None,
+        }))
 }
 
 pub(crate) async fn dispatch(

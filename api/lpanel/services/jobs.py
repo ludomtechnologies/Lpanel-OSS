@@ -299,11 +299,28 @@ async def process_queue(
             engine,
             handlers,
             stop,
-            claim_next_job,
+            partial(run_db_operation, claim_next_job, engine),
             recovery_handlers,
             deque(interrupted),
         )
         return
+
+    claim_lock = asyncio.Lock()
+    dedicated_kinds = tuple(dedicated_workers)
+
+    async def claim_for_lane(include_kind: str | None = None) -> Job | None:
+        # Concurrent polls open one SQLite connection per worker, even for empty
+        # lanes. Serialize claims so these polls leave executor capacity for
+        # job handlers and completions. The handlers still run concurrently.
+        async with claim_lock:
+            if stop.is_set():
+                return None
+            return await run_db_operation(
+                claim_next_job,
+                engine,
+                include_kind=include_kind,
+                exclude_kinds=dedicated_kinds if include_kind is None else (),
+            )
 
     async with asyncio.TaskGroup() as workers:
         workers.create_task(
@@ -311,13 +328,13 @@ async def process_queue(
                 engine,
                 handlers,
                 stop,
-                partial(claim_next_job, exclude_kinds=tuple(dedicated_workers)),
+                claim_for_lane,
                 recovery_handlers,
                 deque(job for job in interrupted if job.kind not in dedicated_workers),
             )
         )
         for kind, count in dedicated_workers.items():
-            claim = partial(claim_next_job, include_kind=kind)
+            claim = partial(claim_for_lane, kind)
             # Give each interrupted job to one worker, just like a newly claimed job.
             lane = [job for job in interrupted if job.kind == kind]
             for slot in range(count):
@@ -337,7 +354,7 @@ async def _process_jobs(
     engine: Engine,
     handlers: Mapping[str, JobHandler],
     stop: asyncio.Event,
-    claim: Callable[[Engine], Job | None],
+    claim: Callable[[], Awaitable[Job | None]],
     recovery_handlers: Mapping[str, RecoveryHandler],
     pending: deque[Job],
 ) -> None:
@@ -384,7 +401,7 @@ async def _process_jobs(
                     continue
                 if stop.is_set():
                     return
-            job = await run_db_operation(claim, engine)
+            job = await claim()
         except SQLAlchemyError as exc:
             logger.error("Job queue database operation failed (%s)", type(exc).__name__)
             if stop.is_set():

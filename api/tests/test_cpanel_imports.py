@@ -1,0 +1,490 @@
+import asyncio
+import os
+import time
+from pathlib import Path
+
+import pytest
+from conftest import FakeAgent
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from test_client_api import ORIGIN, headers
+from test_client_api import app as app  # noqa: PLC0414 - pytest fixture re-export
+
+from lpanel.db import db_path
+from lpanel.models import Account, AuditLog, Database, Job, Site
+from lpanel.routers.admin import cpanel_imports as imports_router
+from lpanel.services import cpanel_imports as imports
+from lpanel.services import cpanel_intake as intake
+from lpanel.services import jobs, phpmyadmin
+
+ADMIN = "https://admin.example.test"
+PREFIX = "/api/admin/cpanel-imports"
+DIGEST = "a" * 64
+RESTORE_READY = {"datadir": "/var/lib/mysql", "reason": None}
+RESTORE_BLOCKED = {
+    **RESTORE_READY,
+    "reason": "an enforced XFS project quota is unavailable",
+}
+RESTORE_BLOCKER = "Bounded database restore is unavailable because an enforced XFS project quota is unavailable."
+
+
+def test_intake_requires_admin_host_csrf_and_confines_local_archive(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spool = tmp_path / "incoming"
+    inbox = tmp_path / "local"
+    inbox.mkdir(mode=0o750)
+    monkeypatch.setattr(intake, "DIRECTORY", spool)
+    monkeypatch.setattr(intake, "INBOX", inbox)
+    monkeypatch.setattr(intake, "_INBOX_OWNER", os.getuid())
+    monkeypatch.setattr(intake, "MAX_ARCHIVE", 20)
+    upload = f"{PREFIX}/archives"
+    write = {
+        "X-Archive-Name": "cpmove-legacy.tar.gz",
+        "Content-Type": "application/octet-stream",
+    }
+    assert (
+        TestClient(app, base_url=ORIGIN, headers=headers())
+        .post(upload, content=b"x", headers=write)
+        .status_code
+        == 403
+    )
+    assert (
+        TestClient(app, base_url=ORIGIN, headers=headers("admin"))
+        .post(upload, content=b"x", headers=write)
+        .status_code
+        == 403
+    )
+    missing_csrf = headers("admin")
+    del missing_csrf["X-CSRF-Token"]
+    assert (
+        TestClient(app, base_url=ADMIN, headers=missing_csrf)
+        .post(upload, content=b"x", headers=write)
+        .status_code
+        == 403
+    )
+    assert not spool.exists()
+    browser = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    assert browser.post(upload, content=b"x" * 21, headers=write).status_code == 409
+    assert not list(spool.glob("*.part"))
+    assert (
+        browser.post(
+            f"{upload}/local", json={"filename": "../cpmove-legacy.tar.gz"}
+        ).status_code
+        == 422
+    )
+    outside = tmp_path / "archive.tar.gz"
+    outside.write_bytes(b"test contents")
+    (inbox / "cpmove-link.tar.gz").symlink_to(outside)
+    assert (
+        browser.post(
+            f"{upload}/local", json={"filename": "cpmove-link.tar.gz"}
+        ).status_code
+        == 409
+    )
+    local = inbox / "backup-legacy.tar.gz"
+    local.write_bytes(b"local archive")
+    local.chmod(0o644)
+    assert (
+        browser.post(f"{upload}/local", json={"filename": local.name}).status_code
+        == 409
+    )
+    local.chmod(0o640)
+    response = browser.post(f"{upload}/local", json={"filename": local.name})
+    assert response.status_code == 201, response.text
+    saved = spool / f"{response.json()['archive']}.tar.gz"
+    assert saved.read_bytes() == b"local archive"
+    assert saved.stat().st_mode & 0o777 == 0o600
+    with Session(app.state.db) as db:
+        event = db.scalar(
+            select(AuditLog).where(AuditLog.action == "cpanel.archive_received")
+        )
+        assert event is not None and event.user_id == 3
+
+
+def test_failed_upload_audits_expiry_and_keeps_leased_archives(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(intake, "DIRECTORY", tmp_path)
+    monkeypatch.setattr(intake, "MAX_ARCHIVE", 20)
+    expired, leased = "a" * 32, "b" * 32
+    for archive in (expired, leased):
+        path = tmp_path / f"{archive}.tar.gz"
+        path.write_bytes(b"backup")
+        old = time.time() - intake.RETENTION - 10
+        os.utime(path, (old, old))
+    browser = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    original_audit = imports_router.audit
+
+    def unavailable(*args, **kwargs) -> None:
+        raise OSError("audit unavailable")
+
+    def upload():
+        return browser.post(
+            f"{PREFIX}/archives",
+            content=b"x" * 21,
+            headers={"X-Archive-Name": "cpmove-legacy.tar.gz"},
+        )
+
+    with intake.lease(leased):
+        monkeypatch.setattr(imports_router, "audit", unavailable)
+        assert upload().status_code == 507
+        assert (tmp_path / f"{expired}.tar.gz").exists()
+        monkeypatch.setattr(imports_router, "audit", original_audit)
+        assert upload().status_code == 409
+    assert not (tmp_path / f"{expired}.tar.gz").exists()
+    assert (tmp_path / f"{leased}.tar.gz").exists()
+    with Session(app.state.db) as db:
+        events = db.scalars(
+            select(AuditLog).where(AuditLog.action.like("cpanel.archive%"))
+        ).all()
+        assert [
+            (event.action, event.target, event.user_id, event.details)
+            for event in events
+        ] == [("cpanel.archive_expiry_requested", f"cpanel:{expired}", 3, {"size": 6})]
+
+
+def test_dry_run_and_resume_after_a_lost_database_restore_reply(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(intake, "DIRECTORY", tmp_path / "incoming")
+    monkeypatch.setattr(phpmyadmin, "installed", lambda: True)
+    browser = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    engine = app.state.db
+    settings = app.state.settings
+    agent = app.state.agent
+    upload = browser.post(
+        f"{PREFIX}/archives",
+        content=b"synthetic fixture",
+        headers={"X-Archive-Name": "cpmove-legacy.tar.gz"},
+    )
+    assert upload.status_code == 201, upload.text
+    archive = upload.json()["archive"]
+    preview_request = {
+        "archive": archive,
+        "target": {
+            "kind": "new",
+            "username": "migrated",
+            "plan_id": 1,
+            "owner_user_id": 1,
+        },
+    }
+    response = browser.post(f"{PREFIX}/previews", json=preview_request)
+    assert response.status_code == 202, response.text
+    preview_id = response.json()["id"]
+    assert browser.post(f"{PREFIX}/{preview_id}/run").status_code == 409
+
+    inspection = imports.Inspection(
+        digest=DIGEST,
+        inventory=imports.Inventory(
+            source_user="legacy",
+            file_bytes=500,
+            file_entries=6,
+            skipped_links=1,
+            sites=[
+                imports.SourceSite(
+                    domain="imported.example.net",
+                    docroot="public_html",
+                    php="8.2",
+                    aliases=[],
+                )
+            ],
+            databases=[
+                imports.SourceDatabase(
+                    source="legacy_shop",
+                    local_grant=imports.SourceGrant(
+                        user="legacy_writer", privileges=["SELECT"]
+                    ),
+                    unsupported=None,
+                ),
+                imports.SourceDatabase(
+                    source="legacy_related",
+                    local_grant=None,
+                    unsupported="the dump contains foreign keys",
+                ),
+            ],
+            unsupported=["Mail settings"],
+        ),
+    ).model_dump(mode="json")
+
+    async def run() -> None:
+        async with fake_agent.serve():
+            fake_agent.queue_result(inspection)
+            fake_agent.queue_result({"php_versions": ["8.3"], "php_default": "8.3"})
+            fake_agent.queue_result(RESTORE_BLOCKED)
+            job = jobs.claim_next_job(engine, include_kind=imports.PREVIEW)
+            assert job is not None and job.id == preview_id
+            outcome = await asyncio.to_thread(
+                imports.preview_job, engine, agent, settings, job
+            )
+            jobs.finish_job(engine, job.id, outcome)
+            rows = (await asyncio.to_thread(browser.get, PREFIX)).json()
+            assert rows[0]["report"]["conflicts"] == [RESTORE_BLOCKER]
+            blocked = await asyncio.to_thread(
+                browser.post, f"{PREFIX}/{preview_id}/run"
+            )
+            assert blocked.status_code == 409
+            next_preview = await asyncio.to_thread(
+                browser.post, f"{PREFIX}/previews", json=preview_request
+            )
+            assert next_preview.status_code == 202
+            ready_id = next_preview.json()["id"]
+            fake_agent.calls.clear()
+
+            fake_agent.queue_result(inspection)
+            fake_agent.queue_result({"php_versions": ["8.3"], "php_default": "8.3"})
+            fake_agent.queue_result(RESTORE_READY)
+            job = jobs.claim_next_job(engine, include_kind=imports.PREVIEW)
+            assert job is not None and job.id == ready_id
+            outcome = await asyncio.to_thread(
+                imports.preview_job, engine, agent, settings, job
+            )
+            jobs.finish_job(engine, job.id, outcome)
+
+            rows = (await asyncio.to_thread(browser.get, PREFIX)).json()
+            report = rows[0]["report"]
+            assert report["conflicts"] == []
+            assert report["php_version"] == "8.3"
+            assert report["databases"][0]["db_user"] == "migrated_writer"
+            assert report["databases"][0]["privileges"] == ["SELECT"]
+            assert len(report["databases"]) == 1
+            assert (
+                "legacy_related — the dump contains foreign keys"
+                in report["unsupported"]
+            )
+            assert [call["op"] for call in fake_agent.calls] == [
+                "backup.cpanel_inspect",
+                "system.info",
+                "backup.database_restore_status",
+            ]
+            resumed = await asyncio.to_thread(browser.post, f"{PREFIX}/{ready_id}/run")
+            assert resumed.status_code == 202, resumed.text
+            job_id = resumed.json()["id"]
+
+            async def step() -> jobs.JobOutcome:
+                claimed = jobs.claim_next_job(engine, include_kind=imports.IMPORT)
+                assert claimed is not None and claimed.id == job_id
+                outcome = await asyncio.to_thread(
+                    imports.import_job,
+                    engine,
+                    agent,
+                    settings,
+                    db_path(settings.db_url),
+                    app.state.license,
+                    claimed,
+                )
+                jobs.finish_job(engine, claimed.id, outcome)
+                return outcome
+
+            for result in (
+                inspection,
+                {"php_versions": ["8.3"], "php_default": "8.3"},
+                RESTORE_BLOCKED,
+            ):
+                fake_agent.queue_result(result)
+            outcome = await step()
+            assert outcome.error == RESTORE_BLOCKER
+            with Session(engine) as db:
+                assert db.get_one(Job, job_id).params.get("started") is not True
+                assert (
+                    db.scalar(select(Account).where(Account.username == "migrated"))
+                    is None
+                )
+            assert {call["op"] for call in fake_agent.calls}.isdisjoint(
+                {"account.create", "db.create", "backup.cpanel_database"}
+            )
+
+            response = await asyncio.to_thread(browser.post, f"{PREFIX}/{ready_id}/run")
+            assert response.status_code == 202 and response.json()["id"] == job_id
+            for result in (
+                inspection,
+                {"php_versions": ["8.3"], "php_default": "8.3"},
+                RESTORE_READY,
+                {"user": "migrated"},
+                {"uid": 1210},
+                {"name": "migrated_shop", "db_user": "migrated_writer"},
+            ):
+                fake_agent.queue_result(result)
+            fake_agent.queue_response(b"")
+            outcome = await step()
+            assert outcome.error == "Agent closed the connection without a response."
+            with Session(engine) as db:
+                assert "restored" not in db.get_one(Job, job_id).params
+                database = db.scalar(
+                    select(Database).where(Database.name == "migrated_shop")
+                )
+                assert database is not None
+                database_id = database.id
+
+            client = TestClient(app, base_url=ORIGIN, headers=headers("alice"))
+            path = f"/api/client/databases/{database_id}"
+            reset = await asyncio.to_thread(client.post, f"{path}/reset-password")
+            assert reset.status_code == 409 and "reserved" in reset.json()["detail"]
+            deleted = await asyncio.to_thread(client.delete, path)
+            assert deleted.status_code == 409 and "reserved" in deleted.json()["detail"]
+            launch = await asyncio.to_thread(client.post, f"{path}/phpmyadmin")
+            assert launch.status_code == 409 and "reserved" in launch.json()["detail"]
+            reconcile = await asyncio.to_thread(
+                browser.post, f"/api/admin/databases/{database_id}/reconcile"
+            )
+            assert (
+                reconcile.status_code == 409
+                and "reserved" in reconcile.json()["detail"]
+            )
+            listed = await asyncio.to_thread(client.get, "/api/client/databases")
+            assert listed.status_code == 200
+            assert database_id not in {database["id"] for database in listed.json()}
+            assert {call["op"] for call in fake_agent.calls}.isdisjoint(
+                {"db.set_password", "db.delete", "db.reconcile"}
+            )
+
+            response = await asyncio.to_thread(browser.post, f"{PREFIX}/{ready_id}/run")
+            assert response.status_code == 202 and response.json()["id"] == job_id
+            fake_agent.queue_result(RESTORE_BLOCKED)
+            outcome = await step()
+            assert outcome.error and "enforced XFS project quota" in outcome.error
+            assert fake_agent.calls[-1]["op"] == "backup.database_restore_status"
+
+            response = await asyncio.to_thread(browser.post, f"{PREFIX}/{ready_id}/run")
+            assert response.status_code == 202 and response.json()["id"] == job_id
+            fake_agent.queue_result(RESTORE_READY)
+            fake_agent.queue_result({"uid": 1211})
+            outcome = await step()
+            assert outcome.error == "The target account's Unix identity changed."
+
+            response = await asyncio.to_thread(browser.post, f"{PREFIX}/{ready_id}/run")
+            assert response.status_code == 202 and response.json()["id"] == job_id
+            for result in (RESTORE_READY, {"uid": 1210}, {}):
+                fake_agent.queue_result(result)
+            fake_agent.queue_error(
+                "command_failed", "The destination files currently conflict."
+            )
+            outcome = await step()
+            assert outcome.error == "The destination files currently conflict."
+            with Session(engine) as db:
+                assert db.get_one(Job, job_id).params["restored"] == ["migrated_shop"]
+
+            listed = await asyncio.to_thread(client.get, "/api/client/databases")
+            assert next(row for row in listed.json() if row["id"] == database_id)[
+                "password_reset_required"
+            ]
+            fake_agent.queue_result(
+                {"name": "migrated_shop", "db_user": "migrated_writer"}
+            )
+            reset = await asyncio.to_thread(client.post, f"{path}/reset-password")
+            assert reset.status_code == 200, reset.text
+            assert fake_agent.calls[-1]["op"] == "db.set_password"
+
+            response = await asyncio.to_thread(browser.post, f"{PREFIX}/{ready_id}/run")
+            assert response.status_code == 202 and response.json()["id"] == job_id
+            for result in (
+                {"uid": 1210},
+                {},
+                {"docroot": "/home/migrated/web/imported.example.net/public_html"},
+            ):
+                fake_agent.queue_result(result)
+            outcome = await step()
+            assert outcome.error is None, outcome.error
+            assert outcome.result and "Import complete" in str(outcome.result)
+            for token in ("alice", "bob"):
+                job_viewer = TestClient(app, base_url=ORIGIN, headers=headers(token))
+                denied = await asyncio.to_thread(
+                    job_viewer.get, f"/api/client/jobs/{job_id}"
+                )
+                assert denied.status_code == 404
+
+            operations = [call["op"] for call in fake_agent.calls]
+            assert (
+                operations.count("account.create") == operations.count("db.create") == 1
+            )
+            assert operations.count("backup.cpanel_database") == 2
+            assert operations.count("db.set_password") == 1
+            create = next(
+                call for call in fake_agent.calls if call["op"] == "db.create"
+            )
+            assert create["params"]["privileges"] == ["SELECT"]
+            restores = [
+                call["params"]
+                for call in fake_agent.calls
+                if call["op"] == "backup.cpanel_database"
+            ]
+            assert restores[0] == restores[1]
+            assert restores[0]["digest"] == DIGEST
+            with Session(engine) as db:
+                account = db.scalar(
+                    select(Account).where(Account.username == "migrated")
+                )
+                assert account
+                assert db.scalar(select(Site).where(Site.account_id == account.id))
+                database = db.scalar(
+                    select(Database).where(Database.account_id == account.id)
+                )
+                assert database is not None and not database.password_reset_required
+                stored = db.get_one(Job, job_id)
+                assert stored.account_id is None
+                assert restores[0]["password"] not in str(stored.params)
+                assert restores[0]["password"] not in str(stored.result)
+
+    asyncio.run(run())
+
+
+def test_preview_checks_existing_account_destinations(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    inspection = imports.Inspection(
+        digest=DIGEST,
+        inventory=imports.Inventory(
+            source_user="legacy",
+            sites=[
+                imports.SourceSite(
+                    domain="blog.example.net",
+                    aliases=[],
+                    docroot="public_html",
+                    php="8.2",
+                )
+            ],
+            databases=[],
+            unsupported=[],
+            file_bytes=100,
+            file_entries=4,
+            skipped_links=0,
+        ),
+    )
+    request = imports.PreviewRequest(
+        archive="a" * 32,
+        target=imports.ExistingTarget(kind="existing", account_id=1),
+    )
+    engine = app.state.db
+    with Session(engine) as db, db.begin():
+        db.add(Site(id=3, account_id=1, domain="alice.example.net", php_version="8.3"))
+
+    def preview() -> imports.ImportPreview:
+        with Session(engine, expire_on_commit=False) as db:
+            return imports._preview(
+                db, app.state.agent, app.state.settings, request, inspection
+            )
+
+    async def run() -> None:
+        async with fake_agent.serve():
+            fake_agent.queue_result(
+                {"php_versions": ["8.2", "8.3"], "php_default": "8.2"}
+            )
+            fake_agent.queue_result({"uid": 1200})
+            fake_agent.queue_error(
+                "command_failed", "The destination contains different files."
+            )
+            report = await asyncio.to_thread(preview)
+            assert report.php_version == "8.3"
+            assert report.conflicts == ["The destination contains different files."]
+            assert fake_agent.calls[-1]["op"] == "backup.cpanel_files"
+            assert fake_agent.calls[-1]["params"] == {
+                "archive": request.archive,
+                "digest": DIGEST,
+                "user": "alice",
+                "account_uid": 1200,
+                "check_only": True,
+            }
+
+    asyncio.run(run())

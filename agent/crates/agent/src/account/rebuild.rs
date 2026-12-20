@@ -15,15 +15,15 @@ use super::{
     STATE_DIR, account_not_found, check_deadline, conflict, decode_account, fs_error, identity,
     login, open_local_db, owned_entry, ready_record, verify_owner,
 };
-use crate::fs_root::FsRoot;
+use crate::fs_root::{FsRoot, Owner};
 
 pub(crate) fn verify_rebuild_accounts(
     fs: &FsRoot,
     accounts: &[RebuildAccount],
     deadline: Instant,
-) -> Result<(), ResponseError> {
+) -> Result<Vec<Owner>, ResponseError> {
     if accounts.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut users = HashSet::with_capacity(accounts.len());
@@ -51,6 +51,7 @@ pub(crate) fn verify_rebuild_accounts(
                 fs_error(error)
             }
         })?;
+    let mut owners = Vec::with_capacity(accounts.len());
     for account in accounts {
         check_deadline(deadline)?;
         let user = account.user.as_str();
@@ -66,8 +67,9 @@ pub(crate) fn verify_rebuild_accounts(
         if suspended != account.suspended {
             return Err(conflict("hosting account suspension state does not match"));
         }
+        owners.push(owner);
     }
-    Ok(())
+    Ok(owners)
 }
 
 fn index_local_db<'a>(

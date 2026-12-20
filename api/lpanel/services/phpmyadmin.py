@@ -583,6 +583,7 @@ def _available_database(
     accounts.require_available(account)
     if account.status != "active" or database.pending_operation is not None:
         raise databases.DatabaseConflict("The database is unavailable for phpMyAdmin.")
+    databases.require_published(db, database)
     return database, account
 
 

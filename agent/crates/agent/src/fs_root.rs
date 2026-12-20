@@ -1036,7 +1036,7 @@ impl FsRoot {
 
     // Some distribution services own their configuration directories.
     // Allow only this specific service UID in addition to the agent UID.
-    fn service_directory(&self, path: &Path, uid: u32) -> io::Result<File> {
+    pub(crate) fn service_directory(&self, path: &Path, uid: u32) -> io::Result<File> {
         let mut directory = self.root.try_clone()?;
         for component in path.components() {
             if let Component::Normal(name) = component {
