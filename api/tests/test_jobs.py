@@ -1,8 +1,8 @@
 import asyncio
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from time import monotonic, sleep
 
 import pytest
 from alembic import command
@@ -37,7 +37,7 @@ def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
         panel_domain="panel.example.test",
     )
     migrate(config.db_url)
-    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.1)
     return config
 
 
@@ -90,7 +90,10 @@ def test_job_outcome_is_retried_during_shutdown(
 
 @pytest.mark.parametrize("failure", ["exception", "cancelled", "self_cancelled"])
 def test_lifespan_runs_persisted_jobs_serially(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch, failure: str
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    wait_for_job_completion: Callable[[int], None],
 ) -> None:
     engine = create_db_engine(settings.db_url)
     with Session(engine, expire_on_commit=False) as db, db.begin():
@@ -101,7 +104,7 @@ def test_lifespan_runs_persisted_jobs_serially(
         unsupported = jobs.enqueue(db, "test.unregistered", {})
         last = jobs.enqueue(db, "test.run", {})
 
-    release_first = Event()
+    release_first = asyncio.Event()
     first_started = Event()
     ran: list[int] = []
     finish_attempts: list[int] = []
@@ -121,7 +124,7 @@ def test_lifespan_runs_persisted_jobs_serially(
         ran.append(job.id)
         if job.id == first.id:
             first_started.set()
-            assert await asyncio.to_thread(release_first.wait, 5)
+            await release_first.wait()
             if failure == "cancelled":
                 raise asyncio.CancelledError(job.params["secret"])
             if failure == "self_cancelled":
@@ -133,25 +136,19 @@ def test_lifespan_runs_persisted_jobs_serially(
             raise ValueError(job.params["secret"])
         return {"processed": job.id}
 
-    with TestClient(create_app(settings, job_handlers={"test.run": run})):
+    with TestClient(create_app(settings, job_handlers={"test.run": run})) as client:
+        assert client.portal is not None
         try:
-            assert first_started.wait(5)
+            assert first_started.wait(30), "The first job did not start."
             assert ran == [first.id]
             with Session(engine) as db:
                 assert db.get(Job, first.id).status == "running"
                 assert db.get(Job, second.id).status == "queued"
                 assert db.get(Job, interrupted.id).status == "failed"
         finally:
-            release_first.set()
+            client.portal.call(release_first.set)
 
-        deadline = monotonic() + 5
-        while monotonic() < deadline:
-            with Session(engine) as db:
-                if db.get(Job, last.id).status == "ok":
-                    break
-            sleep(0.01)
-        else:
-            pytest.fail("The worker did not finish the queue.")
+        wait_for_job_completion(last.id)
 
     assert ran == [first.id, second.id, last.id]
     assert finish_attempts == [first.id, first.id, second.id, unsupported.id, last.id]
@@ -164,6 +161,7 @@ def test_lifespan_runs_persisted_jobs_serially(
         assert stored[second.id].status == "ok"
         assert stored[second.id].result == {"processed": second.id}
         assert stored[unsupported.id].error == "Unsupported job kind."
+        assert stored[last.id].status == "ok"
         assert all(job.finished_at is not None for job in stored.values())
         actions = db.scalars(
             select(AuditLog.action)
@@ -281,7 +279,7 @@ def test_overlapping_lifespans_share_one_worker(
         second_id = jobs.enqueue(db, "test.run", {}).id
 
     first_started = Event()
-    release_first = Event()
+    release_first = asyncio.Event()
     second_worker_blocked = Event()
     flock = jobs.fcntl.flock
 
@@ -297,20 +295,23 @@ def test_overlapping_lifespans_share_one_worker(
     async def run(job: Job) -> jobs.JobResult:
         if job.id == first_id:
             first_started.set()
-            assert await asyncio.to_thread(release_first.wait, 5)
+            await release_first.wait()
         return None
 
     handlers = {"test.run": run}
-    with TestClient(create_app(settings, job_handlers=handlers)):
+    with TestClient(create_app(settings, job_handlers=handlers)) as client:
+        assert client.portal is not None
         try:
-            assert first_started.wait(5)
+            assert first_started.wait(30), "The first worker did not start its job."
             with TestClient(create_app(settings, job_handlers=handlers)):
-                assert second_worker_blocked.wait(5)
+                assert second_worker_blocked.wait(30), (
+                    "The second worker did not try to lock."
+                )
                 with Session(engine) as db:
                     assert db.get(Job, first_id).status == "running"
                     assert db.get(Job, second_id).status == "queued"
         finally:
-            release_first.set()
+            client.portal.call(release_first.set)
 
     # Shutdown waits for the active job and persists its result.
     with Session(engine) as db:
@@ -518,7 +519,9 @@ def test_job_status_requires_role_host_and_account_ownership(
 
 
 def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_for_job_completion: Callable[[int], None],
 ) -> None:
     engine = create_db_engine(settings.db_url)
     with Session(engine) as db, db.begin():
@@ -579,23 +582,23 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
 
     calls = []
     first_started = Event()
-    finish_jobs = Event()
+    finish_jobs = asyncio.Event()
     other_started = Event()
 
     async def agent_call(
-        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+        _agent: AgentClient, op: str, params: dict[str, JsonValue] | None = None
     ) -> JsonValue:
         if op == "guard.audit":
             return {"event": None}
+        assert op == wordpress.MANAGE and params is not None
         calls.append((op, params))
         identity = params["site_id"]
         assert isinstance(identity, dict)
-        if op == wordpress.MANAGE:
-            if identity["user"] == "tenant":
-                first_started.set()
-            else:
-                other_started.set()
-        assert await asyncio.to_thread(finish_jobs.wait, 5)
+        if identity["user"] == "tenant":
+            first_started.set()
+        else:
+            other_started.set()
+        await finish_jobs.wait()
         return {"accepted": True}
 
     monkeypatch.setattr(AgentClient, "call", agent_call)
@@ -611,6 +614,7 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
     body = {"installation_id": "12" * 16, "change": {"action": "update_core"}}
     other_url = f"/api/client/sites/{other_site_id}/wordpress"
     with TestClient(app, base_url=f"https://{settings.panel_domain}") as client:
+        assert client.portal is not None
         assert client.post(url, json=body, headers=headers("other")).status_code == 404
         no_csrf = {"Cookie": headers("owner")["Cookie"]}
         assert client.post(url, json=body, headers=no_csrf).status_code == 403
@@ -626,11 +630,11 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                     pool.submit(client.post, url, json=body, headers=headers("owner"))
                     for _ in range(4)
                 ]
-                updates = [request.result(timeout=5) for request in requests]
+                updates = [request.result(timeout=30) for request in requests]
             assert all(update.status_code == 202 for update in updates)
             assert len({update.json()["id"] for update in updates}) == 1
             manual = updates[0]
-            assert first_started.wait(5)
+            assert first_started.wait(30), "The owner's WordPress job did not start."
             running = client.post(url, json=body, headers=headers("owner"))
             assert running.json() == manual.json()
             assert (
@@ -655,21 +659,16 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                 client.post(other_url, json=body, headers=headers("other")).json()
                 == other.json()
             )
-            assert other_started.wait(5)
+            assert other_started.wait(30), (
+                "The other client's WordPress job did not start."
+            )
         finally:
-            finish_jobs.set()
+            client.portal.call(finish_jobs.set)
         for response, token in ((manual, "owner"), (other, "other")):
-            job_path = f"/api/client/jobs/{response.json()['id']}"
-            deadline = monotonic() + 5
-            while monotonic() < deadline:
-                if (
-                    client.get(job_path, headers=headers(token)).json()["status"]
-                    == "ok"
-                ):
-                    break
-                sleep(0.01)
-            else:
-                pytest.fail("The WordPress job did not finish.")
+            job_id = int(response.json()["id"])
+            wait_for_job_completion(job_id)
+            job = client.get(f"/api/client/jobs/{job_id}", headers=headers(token))
+            assert job.status_code == 200 and job.json()["status"] == "ok"
 
     assert len(calls) == 2
     for (op, params), response, user, domain in zip(
@@ -734,6 +733,7 @@ def test_migration_preserves_jobs_from_before_account_scoping(tmp_path: Path) ->
 
 def test_wordpress_updates_leave_capacity_for_the_general_queue(
     settings: Settings,
+    wait_for_job_completion: Callable[[int], None],
 ) -> None:
     engine = create_db_engine(settings.db_url)
     with Session(engine, expire_on_commit=False) as db, db.begin():
@@ -742,14 +742,14 @@ def test_wordpress_updates_leave_capacity_for_the_general_queue(
         schedule = jobs.enqueue(db, wordpress.SET_SCHEDULE, {})
 
     started = Event()
-    release = Event()
+    release = asyncio.Event()
     running: list[int] = []
 
     async def slow_update(job: Job) -> jobs.JobResult:
         running.append(job.id)
         if len(running) == 4:
             started.set()
-        assert await asyncio.to_thread(release.wait, 5)
+        await release.wait()
         return None
 
     async def immediate(_job: Job) -> jobs.JobResult:
@@ -760,27 +760,24 @@ def test_wordpress_updates_leave_capacity_for_the_general_queue(
         "test.run": immediate,
         wordpress.SET_SCHEDULE: immediate,
     }
-    with TestClient(create_app(settings, job_handlers=handlers)):
+    with TestClient(create_app(settings, job_handlers=handlers)) as client:
+        assert client.portal is not None
         try:
-            assert started.wait(5)
-            deadline = monotonic() + 5
-            while monotonic() < deadline:
-                with Session(engine) as db:
-                    if all(
-                        db.get(Job, job.id).status == "ok"
-                        for job in (generic, schedule)
-                    ):
-                        assert [db.get(Job, job.id).status for job in updates] == [
-                            "running",
-                            "running",
-                            "running",
-                            "running",
-                            "queued",
-                            "queued",
-                        ]
-                        break
-                sleep(0.01)
-            else:
-                pytest.fail("The general queue stalled behind WordPress updates.")
+            assert started.wait(30), "The WordPress update workers did not start."
+            for job in (generic, schedule):
+                wait_for_job_completion(job.id)
+            with Session(engine) as db:
+                assert all(
+                    db.get_one(Job, job.id).status == "ok"
+                    for job in (generic, schedule)
+                )
+                assert [db.get_one(Job, job.id).status for job in updates] == [
+                    "running",
+                    "running",
+                    "running",
+                    "running",
+                    "queued",
+                    "queued",
+                ]
         finally:
-            release.set()
+            client.portal.call(release.set)

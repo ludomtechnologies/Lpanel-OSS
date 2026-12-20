@@ -20,13 +20,13 @@ defineEmits<{ navigate: []; toggle: [label: string]; expand: [label: string] }>(
       <button
         v-if="collapsed && group.items.length > 1"
         type="button"
-        :class="['nav-link', 'rail-group', { 'nav-current': activeGroup === group.label }]"
+        :class="['nav-link', { 'nav-current': activeGroup === group.label }]"
         :title="group.label"
         :aria-label="group.items.some(({ badge }) => badge) ? `${group.label} (has alerts)` : group.label"
         :aria-expanded="false"
         @click="$emit('expand', group.label)"
       >
-        <component :is="group.items[0].icon" :size="20" aria-hidden="true" />
+        <span class="nav-icon"><component :is="group.items[0].icon" :size="20" aria-hidden="true" /></span>
         <span v-if="group.items.some(({ badge }) => badge)" class="nav-group-alert rail-alert" aria-hidden="true">!</span>
       </button>
       <button
@@ -48,11 +48,12 @@ defineEmits<{ navigate: []; toggle: [label: string]; expand: [label: string] }>(
           :key="item.name"
           :to="item.to"
           :class="['nav-link', { 'nav-current': activeName === item.name }]"
+          :aria-current="activeName === item.name ? 'page' : undefined"
           :title="collapsed ? item.label : undefined"
-          :aria-label="collapsed ? item.label : undefined"
+          :aria-label="collapsed ? (item.badge ? `${item.label} (${item.badge})` : item.label) : undefined"
           @click="$emit('navigate')"
         >
-          <component :is="item.icon" :size="18" aria-hidden="true" />
+          <span class="nav-icon"><component :is="item.icon" :size="20" aria-hidden="true" /></span>
           <span class="nav-link-label">{{ item.label }}</span>
           <span v-if="item.badge && !collapsed" class="nav-badge">{{ item.badge }}</span>
           <span v-else-if="item.badge" class="nav-indicator" aria-hidden="true" />

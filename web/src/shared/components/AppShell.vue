@@ -16,10 +16,10 @@ import AppDialog from './AppDialog.vue'
 import BrandMark from './BrandMark.vue'
 import CommandPalette from './CommandPalette.vue'
 import SidebarNav from './SidebarNav.vue'
-import SidebarWorkspace from './SidebarWorkspace.vue'
 import ThemeControl from './ThemeControl.vue'
 import ToastRegion from './ToastRegion.vue'
 import TopBar from './TopBar.vue'
+import UserMenu from './UserMenu.vue'
 
 const props = withDefaults(defineProps<{ title: string; pageLabel?: string; groups?: NavigationGroup[]; actions?: Command[]; extraCommands?: Command[]; loadUpdate?: UpdateLoader; keepTerminalId?: string }>(), {
   groups: () => [],
@@ -149,25 +149,29 @@ async function signOut() {
   <div :class="{ 'app-shell': loggedIn, 'sidebar-collapsed': loggedIn && collapsed }">
     <a v-if="loggedIn" class="skip-link" href="#main-content" @click.prevent="main?.focus()">Skip to content</a>
     <aside v-if="loggedIn" class="sidebar" aria-label="Sidebar">
-      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="customBrandName">
+      <RouterLink class="brand sidebar-brand" :to="{ name: 'home' }" :aria-label="customBrandName">
         <BrandMark :logo="brandLogo" :name="brandName" :compact="collapsed" />
-        <span v-if="!collapsed" class="brand-copy"><strong v-if="customBrandName">{{ customBrandName }}</strong><small>{{ area }}</small></span>
+        <span v-if="!collapsed" class="brand-copy">
+          <strong v-if="customBrandName">{{ customBrandName }}</strong><small class="sidebar-area">{{ area }}</small>
+        </span>
       </RouterLink>
       <SidebarNav :groups="groups" :collapsed="collapsed" :active-name="activeName" :active-group="activeGroup"
         :expanded="expanded" @toggle="setExpanded($event, !expanded($event))" @expand="expandFromRail" />
-      <button
-        class="collapse-trigger ghost"
-        type="button"
-        :aria-label="collapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-        :title="collapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-        :aria-expanded="!collapsed"
-        @click="toggleSidebar"
-      >
-        <PanelLeftOpen v-if="collapsed" :size="18" aria-hidden="true" />
-        <PanelLeftClose v-else :size="18" aria-hidden="true" />
-        <span class="collapse-label">Collapse sidebar</span>
-      </button>
-      <SidebarWorkspace :name="userName" :role="roleLabel" />
+      <div class="sidebar-footer">
+        <UserMenu :name="userName" :role="roleLabel" :collapsed="collapsed"
+          :signing-out="session.signingOut" :sign-out-blocked="session.signOutBlocked" @sign-out="signOut" />
+        <button
+          class="collapse-trigger icon-button"
+          type="button"
+          :aria-label="collapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+          :title="collapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+          :aria-expanded="!collapsed"
+          @click="toggleSidebar"
+        >
+          <PanelLeftOpen v-if="collapsed" :size="20" aria-hidden="true" />
+          <PanelLeftClose v-else :size="20" aria-hidden="true" />
+        </button>
+      </div>
     </aside>
 
     <TopBar
@@ -200,13 +204,18 @@ async function signOut() {
     </main>
 
     <AppDialog v-if="drawerOpen" class="mobile-drawer" label="Panel navigation" close-button @close="drawerOpen = false">
-      <RouterLink class="brand" :to="{ name: 'home' }" :aria-label="customBrandName" @click="drawerOpen = false">
+      <RouterLink class="brand sidebar-brand" :to="{ name: 'home' }" :aria-label="customBrandName" @click="drawerOpen = false">
         <BrandMark :logo="brandLogo" :name="brandName" />
-        <span class="brand-copy"><strong v-if="customBrandName">{{ customBrandName }}</strong><small>{{ area }}</small></span>
+        <span class="brand-copy">
+          <strong v-if="customBrandName">{{ customBrandName }}</strong><small class="sidebar-area">{{ area }}</small>
+        </span>
       </RouterLink>
       <SidebarNav :groups="groups" :active-name="activeName" :active-group="activeGroup" :expanded="expanded"
         @toggle="setExpanded($event, !expanded($event))" @navigate="drawerOpen = false" />
-      <SidebarWorkspace :name="userName" :role="roleLabel" />
+      <div class="sidebar-footer">
+        <UserMenu :name="userName" :role="roleLabel" :signing-out="session.signingOut"
+          :sign-out-blocked="session.signOutBlocked" @sign-out="signOut" />
+      </div>
     </AppDialog>
 
     <CommandPalette v-if="commandOpen" :commands="commands" @select="runCommand" @close="commandOpen = false" />

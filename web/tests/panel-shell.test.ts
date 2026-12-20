@@ -54,6 +54,7 @@ async function mount(branding = { brand_name: 'LUDOM PANEL', logo_url: null as s
     routes: [
       { path: '/', name: 'home', component, meta: { label: 'Dashboard' } },
       { path: '/clients', name: 'clients', component, meta: { label: 'Clients' } },
+      { path: '/clients/new', name: 'new-client', component, meta: { label: 'New client', nav: 'clients' } },
       { path: '/settings', name: 'settings', component, meta: { label: 'Settings' } },
       { path: '/advanced', name: 'advanced', component, meta: { label: 'Advanced' } },
     ],
@@ -230,4 +231,15 @@ test('section groups remember explicit choices and expand when navigating to a p
   expect(group('System').props['aria-expanded']).toBe(true)
   await router.push('/')
   expect(group('System').props['aria-expanded']).toBe(false)
+})
+
+test('the sidebar exposes the selected section as current on related routes', async () => {
+  browser()
+  const { root, router } = await mount()
+  const nav = root.findAll('nav').find(({ props }) => props['aria-label'] === 'Panel')!
+  const current = () => nav.findAll('a').filter(({ props }) => props['aria-current'] === 'page')
+  expect(current().map(({ props }) => props.href)).toEqual(['/'])
+  await router.push('/clients/new')
+  await nextTick()
+  expect(current().map(({ props }) => props.href)).toEqual(['/clients'])
 })

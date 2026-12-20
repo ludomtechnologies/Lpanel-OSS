@@ -1,14 +1,14 @@
 import asyncio
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from time import monotonic, sleep
 from typing import Any
 
 import pytest
 from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import select, update
+from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -28,6 +28,7 @@ ADMIN = {
 }
 
 type Panel = tuple[FastAPI, TestClient, str, int, int]
+type WaitForJob = Callable[[TestClient, int], dict[str, Any]]
 
 
 @pytest.fixture
@@ -43,7 +44,7 @@ def panel(
         license_token_file=tmp_path / "license.token",
     )
     migrate(settings.db_url)
-    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.1)
     app = create_app(settings)
     with Session(app.state.db) as db, db.begin():
         admin = User(username="admin", password_hash="unused", role="admin", name="A")
@@ -97,16 +98,15 @@ def panel(
     )
 
 
-def wait_for_job(browser: TestClient, job_id: int) -> dict[str, Any]:
-    deadline = monotonic() + 5
-    while monotonic() < deadline:
+@pytest.fixture
+def wait_for_job(wait_for_job_completion: Callable[[int], None]) -> WaitForJob:
+    def read_job(browser: TestClient, job_id: int) -> dict[str, Any]:
+        wait_for_job_completion(job_id)
         response = browser.get(f"/api/admin/jobs/{job_id}", headers=ADMIN)
         assert response.status_code == 200
-        job = response.json()
-        if job["status"] in {"ok", "failed"}:
-            return job
-        sleep(0.01)
-    pytest.fail("Issuance job did not finish.")
+        return response.json()
+
+    return read_job
 
 
 def test_restricted_license_blocks_ssl_issuance(panel: Panel) -> None:
@@ -165,7 +165,10 @@ def test_issuance_requires_admin_host_role_and_csrf_and_audits_enqueue(
 
 
 def test_worker_persists_issuance_status_and_keeps_installed_cert_on_failure(
-    panel: Panel, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+    panel: Panel,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_for_job: WaitForJob,
 ) -> None:
     app, browser, site_path, _, site_id = panel
     issue_path = f"{site_path}/ssl"
@@ -251,7 +254,7 @@ def test_worker_persists_issuance_status_and_keeps_installed_cert_on_failure(
 
 
 def test_queued_issuance_does_not_run_against_a_changed_site(
-    panel: Panel, fake_agent: FakeAgent
+    panel: Panel, fake_agent: FakeAgent, wait_for_job: WaitForJob
 ) -> None:
     app, browser, site_path, _, site_id = panel
     job_id = browser.post(f"{site_path}/ssl", headers=ADMIN).json()["id"]
@@ -268,7 +271,7 @@ def test_queued_issuance_does_not_run_against_a_changed_site(
 
 
 def test_suspended_account_cannot_request_or_receive_issuance(
-    panel: Panel, fake_agent: FakeAgent
+    panel: Panel, fake_agent: FakeAgent, wait_for_job: WaitForJob
 ) -> None:
     app, browser, site_path, _, site_id = panel
     client = TestClient(app, base_url="https://panel.example.test")
@@ -289,7 +292,7 @@ def test_suspended_account_cannot_request_or_receive_issuance(
 
 
 def test_lost_preparation_reply_fails_job_and_allows_another_request(
-    panel: Panel, fake_agent: FakeAgent
+    panel: Panel, fake_agent: FakeAgent, wait_for_job: WaitForJob
 ) -> None:
     _, browser, site_path, _, _ = panel
     issue_path = f"{site_path}/ssl"
@@ -329,24 +332,27 @@ def test_lost_preparation_reply_fails_job_and_allows_another_request(
 
 
 def test_shutdown_cancels_slow_issuance_and_restart_recovers_the_same_attempt(
-    panel: Panel, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+    panel: Panel,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_for_job: WaitForJob,
 ) -> None:
     app, browser, site_path, _, _ = panel
     issue_path = f"{site_path}/ssl"
     job_id = browser.post(issue_path, headers=ADMIN).json()["id"]
     monkeypatch.setattr(main, "JOB_SHUTDOWN_GRACE", 0.05)
-    monkeypatch.setattr(ssl, "ISSUE_RESPONSE_TIMEOUT", 60.0)
-    fake_agent.queue_result(None)
-    fake_agent.queue_response(None)
 
     async def stop_during_issue() -> None:
-        async with (
-            asyncio.timeout(10),
-            fake_agent.serve(),
-            app.router.lifespan_context(app),
-        ):
-            while len(fake_agent.calls) < 2:
-                await asyncio.sleep(0.01)
+        issued = asyncio.Event()
+
+        async def hold_reply() -> None:
+            issued.set()
+            await asyncio.Event().wait()
+
+        fake_agent.queue_result(None)
+        fake_agent.queue_response(hold_reply())
+        async with fake_agent.serve(), app.router.lifespan_context(app):
+            await asyncio.wait_for(issued.wait(), timeout=30)
 
     asyncio.run(stop_during_issue())
     pending = browser.post(issue_path, headers=ADMIN).json()
@@ -371,7 +377,7 @@ def test_shutdown_cancels_slow_issuance_and_restart_recovers_the_same_attempt(
 
 
 def test_restart_recovers_installed_certificate_without_reissuing(
-    panel: Panel, fake_agent: FakeAgent
+    panel: Panel, fake_agent: FakeAgent, wait_for_job: WaitForJob
 ) -> None:
     app, browser, site_path, _, site_id = panel
     job_id = browser.post(f"{site_path}/ssl", headers=ADMIN).json()["id"]
@@ -421,35 +427,61 @@ def test_restart_recovers_installed_certificate_without_reissuing(
 
 @pytest.mark.parametrize("installed", [False, True])
 def test_lost_issuance_reply_stays_deduplicated_until_agent_confirms(
-    panel: Panel, fake_agent: FakeAgent, installed: bool
+    panel: Panel,
+    fake_agent: FakeAgent,
+    installed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_for_job: WaitForJob,
 ) -> None:
     app, browser, site_path, _, _ = panel
+    probed = asyncio.Event()
+    confirmed = asyncio.Event()
+    recover = ssl.recover
+
+    async def recover_after_confirmation(
+        agent: AgentClient, engine: Engine, job: Job
+    ) -> jobs.JobOutcome | None:
+        if probed.is_set():
+            await confirmed.wait()
+            return await recover(agent, engine, job)
+        outcome = await recover(agent, engine, job)
+        assert outcome is None
+        probed.set()
+        return outcome
+
+    monkeypatch.setattr(ssl, "recover", recover_after_confirmation)
     fake_agent.queue_result(None)
     fake_agent.queue_response(b"")
     fake_agent.queue_error("conflict", "order still in progress")
+    fake_agent.queue_result(
+        {"expires_at": "2099-06-15T12:34:56Z" if installed else None}
+    )
     with browser:
         assert browser.portal is not None
         with browser.portal.wrap_async_context_manager(fake_agent.serve()):
-            job_id = browser.post(f"{site_path}/ssl", headers=ADMIN).json()["id"]
-            deadline = monotonic() + 5
-            while len(fake_agent.calls) < 3 and monotonic() < deadline:
-                sleep(0.01)
-            assert len(fake_agent.calls) >= 3
-            pending = browser.post(f"{site_path}/ssl", headers=ADMIN).json()
-            assert pending["id"] == job_id
-            assert pending["status"] == "running"
-            assert browser.get(site_path, headers=ADMIN).json()["certificate"] is None
-            fake_agent.queue_result(
-                {"expires_at": "2099-06-15T12:34:56Z" if installed else None}
-            )
+            try:
+                job_id = browser.post(f"{site_path}/ssl", headers=ADMIN).json()["id"]
+                browser.portal.call(asyncio.wait_for, probed.wait(), 30)
+                pending = browser.post(f"{site_path}/ssl", headers=ADMIN).json()
+                assert pending["id"] == job_id
+                assert pending["status"] == "running"
+                assert (
+                    browser.get(site_path, headers=ADMIN).json()["certificate"] is None
+                )
+            finally:
+                browser.portal.call(confirmed.set)
             result = wait_for_job(browser, job_id)
             assert result["status"] == ("ok" if installed else "failed")
             assert result["error"] == (
                 None if installed else "Could not reach the agent."
             )
 
-    assert [call["op"] for call in fake_agent.calls[:2]] == [ssl.PREPARE, ssl.ISSUE]
-    assert all(call["op"] == ssl.RECOVER for call in fake_agent.calls[2:])
+    assert [call["op"] for call in fake_agent.calls] == [
+        ssl.PREPARE,
+        ssl.ISSUE,
+        ssl.RECOVER,
+        ssl.RECOVER,
+    ]
     with Session(app.state.db) as db:
         assert db.scalars(select(Job.id)).all() == [job_id]
 
@@ -462,7 +494,7 @@ def test_lost_issuance_reply_stays_deduplicated_until_agent_confirms(
     ],
 )
 def test_definitive_recovery_rejection_fails_job_and_allows_another_request(
-    panel: Panel, fake_agent: FakeAgent, code: str, error: str
+    panel: Panel, fake_agent: FakeAgent, code: str, error: str, wait_for_job: WaitForJob
 ) -> None:
     app, browser, site_path, _, _ = panel
     issue_path = f"{site_path}/ssl"
@@ -504,7 +536,11 @@ def test_definitive_recovery_rejection_fails_job_and_allows_another_request(
     [("2025-01-02T00:00:00Z", "ok"), ("2024-12-31T00:00:00Z", "failed")],
 )
 def test_restart_checks_certificate_age_for_a_job_without_an_attempt_id(
-    panel: Panel, fake_agent: FakeAgent, installed_at: str, status: str
+    panel: Panel,
+    fake_agent: FakeAgent,
+    installed_at: str,
+    status: str,
+    wait_for_job: WaitForJob,
 ) -> None:
     app, browser, site_path, _, site_id = panel
     with Session(app.state.db) as db, db.begin():

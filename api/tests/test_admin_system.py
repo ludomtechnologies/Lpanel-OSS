@@ -41,6 +41,7 @@ from lpanel.services import jobs as job_service
 from lpanel.services.auth import token_hash, utcnow
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from conftest import FakeAgent
@@ -510,6 +511,7 @@ def test_phpmyadmin_tools_update_from_feed(
     pma_current: Path,
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
+    wait_for_job_completion: Callable[[int], None],
 ) -> None:
     feed_checks = 0
 
@@ -519,25 +521,32 @@ def test_phpmyadmin_tools_update_from_feed(
         return ["6.0.0", "5.2.10"]
 
     monkeypatch.setattr(phpmyadmin, "fetch_versions", feed)
-    monkeypatch.setattr(job_service, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(job_service, "POLL_INTERVAL", 0.1)
     call = AgentClient.call
     started = asyncio.Event()
     finish = asyncio.Event()
-    now_ns = phpmyadmin.monotonic_ns
-    dispatch_expired = False
+    now_ns = 1_000_000_000
 
-    async def install(self, op, params=None, *, response_timeout=None):
-        nonlocal dispatch_expired
+    async def install(
+        self: AgentClient,
+        op: str,
+        params: dict[str, JsonValue] | None = None,
+        *,
+        response_timeout: float | None = None,
+    ) -> JsonValue:
+        nonlocal now_ns
         if op != phpmyadmin.INSTALL:
             return await call(self, op, params, response_timeout=response_timeout)
-        assert response_timeout > 180
-        assert params["dispatch_deadline_ns"] > now_ns()
+        assert response_timeout is not None and response_timeout > 180
+        assert params is not None
+        deadline_ns = params["dispatch_deadline_ns"]
+        assert isinstance(deadline_ns, int) and deadline_ns > now_ns
         started.set()
         await finish.wait()
         try:
             result = await call(self, op, params, response_timeout=response_timeout)
         finally:
-            dispatch_expired = True
+            now_ns = deadline_ns
         if outcome == "installed":
             release = pma_current.parent / params["version"]
             release.mkdir()
@@ -547,11 +556,7 @@ def test_phpmyadmin_tools_update_from_feed(
         return result
 
     monkeypatch.setattr(AgentClient, "call", install)
-    monkeypatch.setattr(
-        phpmyadmin,
-        "monotonic_ns",
-        lambda: now_ns() + 60_000_000_000 * dispatch_expired,
-    )
+    monkeypatch.setattr(phpmyadmin, "monotonic_ns", lambda: now_ns)
     if outcome == "installed":
         fake_agent.queue_result({"installed": True, "version": "6.0.0"})
     elif outcome == "rejected":
@@ -597,13 +602,12 @@ def test_phpmyadmin_tools_update_from_feed(
                 assert updated.status_code == code
 
             try:
-                async with asyncio.timeout(3):
-                    accepted = await api.post(
-                        f"{PHPMYADMIN}/update", json={"version": "6.0.0"}
-                    )
-                    assert accepted.status_code == 202
-                    job_id = accepted.json()["job_id"]
-                    await started.wait()
+                accepted = await api.post(
+                    f"{PHPMYADMIN}/update", json={"version": "6.0.0"}
+                )
+                assert accepted.status_code == 202
+                job_id = accepted.json()["job_id"]
+                await asyncio.wait_for(started.wait(), timeout=30)
                 assert (await api.get(PHPMYADMIN)).json()["pending_job_id"] == job_id
                 assert (await api.get(f"jobs/{job_id}")).json()["status"] == "running"
                 duplicate = await api.post(
@@ -623,12 +627,8 @@ def test_phpmyadmin_tools_update_from_feed(
             finally:
                 finish.set()
 
-            async with asyncio.timeout(3):
-                while True:
-                    job = (await api.get(f"jobs/{job_id}")).json()
-                    if job["status"] in {"ok", "failed"}:
-                        break
-                    await asyncio.sleep(0.01)
+            await asyncio.to_thread(wait_for_job_completion, int(job_id))
+            job = (await api.get(f"jobs/{job_id}")).json()
             status = (await api.get(PHPMYADMIN)).json()
             assert status["pending_job_id"] is None
             assert status["update_available"] == (outcome != "installed")

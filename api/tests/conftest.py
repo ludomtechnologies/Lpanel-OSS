@@ -1,13 +1,64 @@
 import asyncio
 import json
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Condition
+from types import SimpleNamespace
 from typing import TypedDict
 
 import pytest
 from pydantic import JsonValue
+from sqlalchemy import Engine
+
+from lpanel import main
+from lpanel.services import jobs
+
+
+@pytest.fixture
+def lifespan_polling() -> bool:
+    """Override to exercise metrics, uptime and login history through the lifespan."""
+    return False
+
+
+@pytest.fixture(autouse=True)
+def isolate_lifespan_polling(
+    monkeypatch: pytest.MonkeyPatch, lifespan_polling: bool
+) -> None:
+    if lifespan_polling:
+        return
+
+    async def skip_polling(*_args: object) -> None:
+        pass
+
+    # Replace only the lifespan's references so direct worker tests run normally.
+    for name in ("metrics", "uptime", "login_events"):
+        monkeypatch.setattr(main, name, SimpleNamespace(run=skip_polling))
+
+
+@pytest.fixture
+def wait_for_job_completion(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    finished: set[int] = set()
+    committed = Condition()
+    finish_job = jobs.finish_job
+
+    def record_completion(
+        engine: Engine, job_id: int, outcome: jobs.JobOutcome
+    ) -> None:
+        finish_job(engine, job_id, outcome)
+        with committed:
+            finished.add(job_id)
+            committed.notify_all()
+
+    def wait(job_id: int) -> None:
+        with committed:
+            assert committed.wait_for(lambda: job_id in finished, timeout=30), (
+                f"Job {job_id} did not finish."
+            )
+
+    monkeypatch.setattr(jobs, "finish_job", record_completion)
+    return wait
 
 
 class AgentCall(TypedDict):
