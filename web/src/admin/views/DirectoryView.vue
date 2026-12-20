@@ -13,21 +13,29 @@ import { useAdminApi } from '../api'
 import { useConfirmation } from '../../shared/confirmation'
 import { formatDate, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
+import Button from '../../shared/components/AppButton.vue'
+import { useToasts } from '../../shared/toasts'
 
 type DirectoryRow = {
   id: string | number
   cells: (string | number | null)[]
   dedicatedIp?: string | null
   dedicatedIpPending?: boolean
+  twoFactorEnabled?: boolean
 }
 
 const props = defineProps<{ section: 'clients' | 'accounts' | 'jobs' }>()
 const api = useAdminApi()
+const toast = useToasts()
 const route = useRoute()
 const selectedAccount = computed(() => props.section === 'accounts' && typeof route?.query.account === 'string' ? route.query.account : '')
 
 const { busy: savingIp, run } = useAction()
 const { busy: deletingUser, run: runDelete } = useAction()
+const { busy: resettingFactor, run: runReset } = useAction()
+const factorReset = ref<{ id: number; name: string }>()
+const factorPassword = ref('')
+const factorCode = ref('')
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const phpEdit = ref<{ id: string; username: string }>()
 const ipEdit = ref<{ id: number; username: string; address: string }>()
@@ -66,6 +74,7 @@ const { data, pending, error, refresh } = useResource<{ next: string | null; row
         next: page.next_before_id,
         rows: page.items.map((item) => ({
           id: item.id,
+          twoFactorEnabled: item.two_factor_enabled,
           cells: [item.name, item.id, item.reseller_id, item.email, formatDate(item.email_verified_at), item.status, formatDate(item.created_at)],
         })),
       }
@@ -115,9 +124,31 @@ watch(() => props.section, () => {
   closeConfirmation()
   ipEdit.value = undefined
   phpEdit.value = undefined
+  closeFactorReset()
   pages.value = [undefined]
   void refresh()
 })
+
+function closeFactorReset() {
+  factorReset.value = undefined
+  factorPassword.value = ''
+  factorCode.value = ''
+}
+
+function resetTwoFactor() {
+  const target = factorReset.value
+  if (!target) return
+  void runReset(async (signal) => {
+    const credentials = { password: factorPassword.value, code: factorCode.value.trim() }
+    factorPassword.value = ''
+    factorCode.value = ''
+    await api.resetClientTwoFactor(target.id, credentials, signal)
+    if (signal.aborted) return
+    closeFactorReset()
+    toast.show('Client two-factor sign-in reset.')
+    await refresh()
+  }, 'Could not reset the client’s two-factor sign-in.')
+}
 
 function confirmDeleteUser(id: number, name: string) {
   confirmation.value = {
@@ -193,6 +224,8 @@ function goTo(next: string | null) {
                 @click="phpEdit = { id: String(row.id), username: String(row.cells[0]) }">CLI PHP</button>
             </td>
             <td v-if="section === 'clients'" role="cell" data-label="Actions">
+              <button v-if="row.twoFactorEnabled" type="button" :disabled="pending || resettingFactor"
+                @click="factorReset = { id: Number(row.id), name: String(row.cells[0]) }">Reset 2FA</button>
               <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(Number(row.id), String(row.cells[0]))">Delete</button>
             </td>
           </tr>
@@ -209,6 +242,22 @@ function goTo(next: string | null) {
       <p><strong>{{ phpEdit.username }}</strong></p>
       <PhpCliPicker :key="phpEdit.id" :load="signal => api.cliPhp(phpEdit!.id, signal)"
         :save="(version, signal) => api.setCliPhp(phpEdit!.id, version, signal)" />
+    </AppDialog>
+    <AppDialog v-if="factorReset" :label="`Reset two-factor sign-in for ${factorReset.name}`" @close="closeFactorReset">
+      <h3>Reset two-factor sign-in for {{ factorReset.name }}?</h3>
+      <p>This revokes the client’s sessions, API keys, recovery codes and remembered browsers.</p>
+      <form method="post" @submit.prevent="resetTwoFactor">
+        <label class="field">Your administrator password
+          <input v-model="factorPassword" type="password" autocomplete="current-password" required maxlength="1024">
+        </label>
+        <label class="field">Your authenticator code
+          <input v-model="factorCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+        </label>
+        <div class="actions">
+          <Button variant="danger" type="submit" :loading="resettingFactor">Reset two-factor sign-in</Button>
+          <Button type="button" :disabled="resettingFactor" @click="closeFactorReset">Cancel</Button>
+        </div>
+      </form>
     </AppDialog>
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
   </section>

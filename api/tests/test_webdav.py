@@ -1,9 +1,11 @@
 import asyncio
 from base64 import b64encode
 from collections.abc import AsyncIterator
+from datetime import UTC, timedelta
 from pathlib import Path
 from threading import BoundedSemaphore, Event
 
+import pyotp
 import pytest
 import test_client_api
 from argon2 import PasswordHasher
@@ -22,7 +24,7 @@ from lpanel.models import Account, AuditLog, Site, User, WebdavLogin
 from lpanel.routers import webdav as dav_router
 from lpanel.routers.dependencies import CSRF_HEADER
 from lpanel.routers.webdav import WRITE, XML_LIMIT
-from lpanel.services import auth, client_budgets, webdav, webdav_auth
+from lpanel.services import auth, client_budgets, two_factor_policy, webdav, webdav_auth
 
 app = test_client_api.app
 PANEL = "/api/client/accounts/2/webdav"
@@ -84,6 +86,59 @@ def test_webdav_management_checks_ownership_csrf_and_tls(
     unprotected = TestClient(app, base_url=ORIGIN, headers=no_csrf)
     assert unprotected.post(PANEL, json=CREATE).status_code == 403
     assert not fake_agent.calls
+
+
+def test_webdav_native_credentials_respect_required_enrollment(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: MonkeyPatch
+) -> None:
+    set_up(app)
+    now = auth.utcnow()
+    deadline = now + timedelta(minutes=1)
+    monkeypatch.setattr(auth, "utcnow", lambda: now)
+    panel_password = "separate-panel-password"
+    with Session(app.state.db) as db, db.begin():
+        owner = db.get(User, 2)
+        assert owner is not None
+        owner.password_hash = auth.password_hasher.hash(panel_password)
+        two_factor_policy.save_policy(
+            db,
+            two_factor_policy.PolicyInput(
+                require_admins=False, require_clients=True, grace_days=1
+            ),
+            deadline - timedelta(days=1),
+        )
+
+    async def scenario() -> None:
+        nonlocal now
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=ORIGIN,
+                headers=headers("bob"),
+            ) as panel,
+            AsyncClient(transport=ingress(app), base_url=HOST) as dav,
+        ):
+            fake_agent.queue_result({"enabled": True})
+            fake_agent.queue_result({})
+            assert (await panel.post(PANEL, json=CREATE)).status_code == 201
+            assert (await dav.options(PATH, headers=credentials())).status_code == 200
+
+            now = deadline
+            assert (await panel.get(PANEL)).status_code == 401
+            assert (await dav.options(PATH, headers=credentials())).status_code == 401
+
+            factor = "/api/auth/two-factor"
+            setup = await panel.post(
+                f"{factor}/setup", json={"password": panel_password}
+            )
+            assert setup.status_code == 200, setup.text
+            code = pyotp.TOTP(setup.json()["secret"]).at(now.replace(tzinfo=UTC))
+            confirmed = await panel.post(f"{factor}/confirm", json={"code": code})
+            assert confirmed.status_code == 200, confirmed.text
+            assert (await dav.options(PATH, headers=credentials())).status_code == 200
+
+    asyncio.run(scenario())
 
 
 def test_webdav_login_lifecycle_and_audit(app: FastAPI, fake_agent: FakeAgent) -> None:

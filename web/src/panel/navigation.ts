@@ -28,6 +28,7 @@ const icons = {
   backups: Database,
   profile: UserRound,
   'login-logs': ShieldCheck,
+  'two-factor': ShieldCheck,
   'api-keys': KeyRound,
   upgrade: ArrowUpCircle,
 }
@@ -44,7 +45,7 @@ export const groups = [
   group('Overview', ['home']),
   group('Hosting', ['sites', 'mail', 'databases', 'files', 'ftp', 'webdav', 'backups', 'cron-jobs']),
   group('Usage', ['resource-usage', 'disk-usage']),
-  group('Security', ['guard', 'login-logs']),
+  group('Security', ['guard', 'two-factor', 'login-logs']),
   group('Advanced', ['ssh', 'terminal', 'git']),
   group('Account', ['profile', 'api-keys', 'upgrade']),
 ]

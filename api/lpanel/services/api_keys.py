@@ -23,6 +23,7 @@ from lpanel.services.api_key_scopes import (
 )
 from lpanel.services.audit import audit, audit_key_history
 from lpanel.services.auth import Role, ip_bucket, token_hash, utcnow
+from lpanel.services.two_factor_policy import enrollment_required
 
 TOKEN_PATTERN = re.compile(r"lpk_[A-Za-z0-9_-]{43}", re.ASCII)
 MAX_KEYS = 20
@@ -163,19 +164,22 @@ def create_key(
     with write_transaction(db):
         now = utcnow()
         # Password changes revoke keys and other sessions under the same write lock.
-        user_id = db.scalar(
-            select(LoginSession.user_id)
+        user = db.scalar(
+            select(User)
+            .select_from(LoginSession)
             .join(User, User.id == LoginSession.user_id)
             .where(
                 LoginSession.id == session.id,
                 LoginSession.token_hash == session.token_hash,
                 LoginSession.expires_at > now,
+                LoginSession.two_factor_pending.is_(None),
                 User.role == role,
                 User.status == "active",
             )
         )
-        if user_id is None:
+        if user is None or enrollment_required(db, user, now):
             raise InvalidSession
+        user_id = user.id
         if expiry <= now:
             raise InvalidKeySettings("Set an expiry time in the future.")
         # Keep personal key inventory bounded, including expired records.
@@ -246,6 +250,8 @@ def authenticate(
         ):
             raise InvalidKey
         key, user = row
+        if enrollment_required(db, user, now):
+            raise PermissionDenied
         access = key.scopes.get(area)
         if not permits(access, method):
             raise PermissionDenied

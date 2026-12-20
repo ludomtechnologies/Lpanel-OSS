@@ -25,6 +25,8 @@ export function createPanelRouter(
     routes: [
       ...sections,
       { path: '/login', name: 'login', component: login },
+      { path: '/two-factor/verify', name: 'two-factor-verify', component: () => import('./views/TwoFactorVerify.vue') },
+      { path: '/two-factor/enroll', name: 'two-factor-enroll', component: () => import('./views/TwoFactorView.vue'), props: { forced: true } },
       {
         path: '/jobs/:id(\\d+)',
         name: 'job',
@@ -37,7 +39,14 @@ export function createPanelRouter(
 
   router.beforeEach(async (to) => {
     if (to.name === 'login' || to.meta.public === true) return true
-    if (!await session.restore(api)) return { name: 'login', query: { next: to.fullPath }, replace: true }
+    const challenge = to.name === 'two-factor-verify' || to.name === 'two-factor-enroll'
+    if (!await session.restore(api)) {
+      const step = session.twoFactorStep
+      const destination = step ? `two-factor-${step}` : 'login'
+      if (to.name === destination) return true
+      return { name: destination, query: { next: challenge ? to.query.next : to.fullPath }, replace: true }
+    }
+    if (challenge) return loginDestination(router, to.query.next)
     if (session.user?.role === 'reseller' && to.meta.reseller !== true) {
       return { name: 'reseller-clients', replace: true }
     }
@@ -53,7 +62,9 @@ export function createPanelRouter(
 export function loginDestination(router: Router, next: unknown) {
   if (typeof next === 'string' && /^\/(?![/\\])/.test(next)) {
     const { name, params, query, hash } = router.resolve(next)
-    if (name && name !== 'login') return { name, params, query, hash }
+    if (name && !['login', 'two-factor-verify', 'two-factor-enroll'].includes(String(name))) {
+      return { name, params, query, hash }
+    }
   }
   return { name: 'home' }
 }

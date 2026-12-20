@@ -17,14 +17,14 @@ from lpanel.db import db_path
 from lpanel.license.service import LicenseService
 from lpanel.models import Session as LoginSession
 from lpanel.models import User
-from lpanel.services import api_keys
+from lpanel.services import api_keys, auth
 from lpanel.services.api_key_scopes import (
     READ_METHODS,
     Access,
     scope_for_route,
 )
 from lpanel.services.audit import api_key_actor
-from lpanel.services.auth import Role, find_session
+from lpanel.services.auth import Role
 
 SESSION_COOKIE = "__Host-lpanel-session"
 CSRF_COOKIE = "__Host-lpanel-csrf"
@@ -120,15 +120,37 @@ def require_csrf(request: Request) -> None:
     check_csrf(request)
 
 
+def require_no_pending_session(db: Session, role: Role, token: str | None) -> None:
+    if token:
+        with db.begin():
+            current = auth.find_session_in_transaction(
+                db, role, token, include_reseller=True, allow_pending=True
+            )
+            if current and not auth.full_session(db, *current, auth.utcnow()):
+                raise HTTPException(401, "Complete two-factor sign-in first.")
+
+
 def resolve_session(request: Request, db: Db) -> tuple[LoginSession, User] | None:
-    if "authorization" in request.headers:
-        return None
     role = require_auth_host(request)
-    current = find_session(
-        db, role, request.cookies.get(SESSION_COOKIE), include_reseller=True
-    )
-    if current is None:
+    token = request.cookies.get(SESSION_COOKIE)
+    if "authorization" in request.headers:
+        require_no_pending_session(db, role, token)
+        return None
+    if not token:
         raise HTTPException(401, "Authentication required.")
+    with db.begin():
+        current = auth.find_session_in_transaction(
+            db, role, token, include_reseller=True, allow_pending=True
+        )
+        if current is None:
+            raise HTTPException(401, "Authentication required.")
+        step = auth.session_two_factor_step(db, *current, auth.utcnow())
+        if step:
+            raise HTTPException(
+                401,
+                "Complete two-factor sign-in first.",
+                headers={"X-Panel-Two-Factor-Step": step},
+            )
     if request.method not in READ_METHODS:
         check_csrf(request, current[0].csrf_token)
     return current

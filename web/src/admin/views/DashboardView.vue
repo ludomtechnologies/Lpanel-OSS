@@ -183,6 +183,7 @@ const expiring = computed(() => sites.data.value?.filter(({ certificate }) =>
   certificate?.expires_at && panelDate(certificate.expires_at).getTime() <= Date.now() + 14 * 86_400_000,
 ))
 const checklist = computed(() => adminChecklist({
+  twoFactor: session.user?.two_factor_enabled,
   runtimes: runtimes.data.value ? !missingRuntimes.value.length && (runtimes.data.value.node_enabled || runtimes.data.value.python_enabled || runtimes.data.value.redis_enabled) : undefined,
   email: emailConfigured.value,
   plan: plans.data.value ? plans.data.value.plans.length > 0 : undefined,

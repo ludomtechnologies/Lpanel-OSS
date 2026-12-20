@@ -34,6 +34,7 @@ const icons = {
   license: KeyRound,
   settings: Settings,
   'api-keys': KeyRound,
+  'two-factor': ShieldCheck,
   'audit-log': Activity,
   'login-logs': ShieldCheck,
   jobs: ListChecks,
@@ -57,7 +58,7 @@ export const groups = [
   group('Overview', ['home']),
   group('Customers', ['clients', 'resellers', 'accounts', 'orders', 'plans']),
   group('Hosting', ['sites', 'files', 'dns', 'databases', 'mail', 'backups']),
-  group('Security', ['guard', 'firewall', 'settings-modsecurity', 'settings-ssh', 'login-logs', 'api-keys']),
+  group('Security', ['guard', 'firewall', 'settings-modsecurity', 'settings-ssh', 'two-factor', 'login-logs', 'api-keys']),
   group('Server', ['servers', 'monitoring', 'services', 'traffic', 'settings-php', 'settings-app-runtimes', 'disk-usage', 'jobs']),
   group('System', ['settings', 'updates', 'license', 'audit-log']),
 ]

@@ -55,6 +55,7 @@ from lpanel.services import (
     ssl,
     system,
     terminal,
+    two_factor,
 )
 from lpanel.services import doctor as diagnostics
 from lpanel.services.admin import create_admin, reset_password
@@ -681,6 +682,14 @@ def user_delete(user_id: ResourceId) -> None:
     with _panel_session() as panel:
         admin.delete_user(panel.session, user_id)
     typer.echo(f"User {user_id} deleted.")
+
+
+@user_app.command("2fa-reset")
+def user_two_factor_reset(user_id: RecordId) -> None:
+    """Reset a user's two-factor sign-in and revoke their panel credentials."""
+    with _panel_session() as panel, db.write_transaction(panel.session):
+        two_factor.reset(panel.session, user_id)
+    typer.echo(f"Two-factor sign-in reset for user {user_id}.")
 
 
 @order_app.command("list")

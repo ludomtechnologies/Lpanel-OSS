@@ -33,9 +33,11 @@ async function signIn() {
 
   submitting.value = true
   try {
-    await session.signIn(api, data)
+    const step = await session.signIn(api, data)
     password.value = ''
-    await router.replace(loginDestination(router, route.query.next))
+    await router.replace(step
+      ? { name: `two-factor-${step}`, query: { next: route.query.next } }
+      : loginDestination(router, route.query.next))
     if (session.user) toast.show('Signed in.')
   } catch (error) {
     errorMessage.value = apiErrorMessage(error, 'Could not sign in. Please try again.')

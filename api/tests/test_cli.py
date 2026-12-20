@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0072"
+HEAD_REVISION = "0073"
 runner = CliRunner()
 
 
@@ -137,6 +137,7 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "alembic_version",
             "users",
             "sessions",
+            "remembered_devices",
             "api_keys",
             "resellers",
             "account_invitations",

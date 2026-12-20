@@ -23,6 +23,7 @@ from lpanel.services import (
     files,
     hosted_config,
     sites,
+    two_factor_policy,
     webdav_auth,
 )
 from lpanel.services.audit import audit
@@ -278,9 +279,9 @@ def record(
 
 
 def lookup(db: Session, host: str, name: str) -> tuple[WebdavLogin, Account] | None:
-    return (
+    current = (
         db.execute(
-            select(WebdavLogin, Account)
+            select(WebdavLogin, Account, User)
             .join(Site, WebdavLogin.site_id == Site.id)
             .join(Account, WebdavLogin.account_id == Account.id)
             .join(User, Account.owner_user_id == User.id)
@@ -300,6 +301,12 @@ def lookup(db: Session, host: str, name: str) -> tuple[WebdavLogin, Account] | N
         .tuples()
         .one_or_none()
     )
+    if current is None:
+        return None
+    login, account, owner = current
+    if two_factor_policy.enrollment_required(db, owner, auth.utcnow()):
+        return None
+    return login, account
 
 
 class AccessDenied(Exception):

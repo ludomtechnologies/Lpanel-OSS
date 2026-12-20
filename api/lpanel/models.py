@@ -25,6 +25,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column, relat
 
 from lpanel.site_names import namespace_entries, pending_names
 
+TwoFactorResult = Literal["verified", "recovery", "remembered", "enrolled", "invalid"]
+
 
 class Base(DeclarativeBase):
     pass
@@ -165,6 +167,10 @@ class User(Base):
     name: Mapped[str]
     email_verified_at: Mapped[datetime | None]
     totp_secret: Mapped[str | None]
+    totp_last_step: Mapped[int | None]
+    recovery_code_hashes: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     reseller_id: Mapped[int | None] = mapped_column(
         ForeignKey("resellers.user_id", name="fk_users_reseller"), index=True
     )
@@ -176,6 +182,10 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+    @property
+    def two_factor_enabled(self) -> bool:
+        return self.totp_secret is not None
 
 
 class Reseller(Base):
@@ -224,6 +234,22 @@ class Session(Base):
     csrf_token: Mapped[str]
     ip: Mapped[str]
     user_agent: Mapped[str]
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+    two_factor_pending: Mapped[Literal["verify", "enroll"] | None] = mapped_column(
+        String
+    )
+    totp_setup_secret: Mapped[str | None]
+    totp_setup_expires_at: Mapped[datetime | None]
+
+
+class RememberedDevice(Base):
+    __tablename__ = "remembered_devices"
+
+    token_hash: Mapped[str] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
     expires_at: Mapped[datetime] = mapped_column(index=True)
 
 
@@ -328,6 +354,7 @@ class LoginEvent(Base):
     ip: Mapped[str | None]
     success: Mapped[bool]
     two_factor_used: Mapped[bool | None]
+    two_factor_result: Mapped[TwoFactorResult | None] = mapped_column(String)
     journal_cursor: Mapped[str | None] = mapped_column(unique=True)
     throttle_bucket: Mapped[str | None]
     throttle_scope: Mapped[Literal["ip", "pair"] | None] = mapped_column(String)

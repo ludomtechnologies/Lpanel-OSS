@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, Globe, LockKeyhole, RefreshCw, Search, ShieldAlert } from '@lucide/vue'
 import { ref, shallowRef } from 'vue'
+import { twoFactorLabel } from '../../shared/api/activity'
 
 import type { paths } from '../../shared/api/schema'
 import DataTable from '../../shared/components/DataTable.vue'
@@ -108,7 +109,7 @@ function clear() {
                   'User agent': event.user_agent, 'First seen': formatDate(event.first_seen_at ?? event.occurred_at),
                   'Last seen': formatDate(event.occurred_at), 'Attempts': event.attempt_count,
                   'Throttle': event.throttle_scope === 'pair' ? 'IP and sign-in name' : event.throttle_scope === 'ip' ? 'Source IP' : undefined,
-                  'Two-factor authentication': event.two_factor_used == null ? 'Unknown' : event.two_factor_used ? 'Used' : 'Not used',
+                  'Two-factor authentication': twoFactorLabel(event),
                 }" />
               </td></tr>
             </template>
