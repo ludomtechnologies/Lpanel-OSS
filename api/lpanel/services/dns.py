@@ -445,11 +445,15 @@ def change_zone(
     *,
     settings: Settings,
     authorize_add: Callable[[], None],
+    actor_id: int | None = None,
+    expected_account: int | None = None,
 ) -> DnsZoneView:
     records = record_json(data.records)
     with write_transaction(db):
         zone = get_zone(db, domain, owner_id)
-        if zone.revision != data.revision:
+        if zone.revision != data.revision or (
+            expected_account is not None and zone.account_id != expected_account
+        ):
             raise ZoneConflict("The zone changed. Reload it before saving.")
         require_authority(db, zone, settings)
         site = db.get(Site, zone.site_id)
@@ -472,7 +476,13 @@ def change_zone(
         if records != zone.records:
             zone.records = records
             enqueue(zone)
-        audit(db, "dns.change", f"dns:{domain}", user_id=owner_id, ip=ip)
+        audit(
+            db,
+            "dns.change",
+            f"dns:{domain}",
+            user_id=owner_id if actor_id is None else actor_id,
+            ip=ip,
+        )
         return zone_view(zone, settings)
 
 

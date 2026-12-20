@@ -7,20 +7,23 @@ use std::{
 };
 
 use nix::{
-    fcntl::{OFlag, openat},
+    dir::Dir,
+    fcntl::AtFlags,
     libc,
     sys::{
-        stat::{Mode, mkdirat},
+        stat::{Mode, fstatat, mkdirat},
         statfs::{EXT4_SUPER_MAGIC, FsType, fstatfs},
         statvfs::{fstatvfs, statvfs},
     },
     unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat},
 };
+use rustix::fs::{RenameFlags, renameat_with};
+use tokio::time::Instant;
 
 use super::{
     Domains, HOME, MAX_STATE_BYTES, ResponseError, VMAIL, account, conflict, local_ids, read_file,
 };
-use crate::fs_root::{FsRoot, directory_path};
+use crate::fs_root::{FsRoot, Owner, directory_path};
 
 const MIB: u64 = 1024 * 1024;
 const INODES_PER_MIB: u64 = 64;
@@ -30,6 +33,7 @@ const PROJECT_QUOTA_ENFORCED: u16 = 1 << 5;
 const FS_XFLAG_PROJINHERIT: u32 = 1 << 9;
 // Linux magic.h defines the XFS identifier for both glibc and musl builds.
 const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
+pub(super) const CPANEL_WORKSPACE: &str = ".cpanel-import";
 
 // Linux fs_quota_statv v1 and fsxattr UAPI layouts.
 #[repr(C, align(8))]
@@ -51,8 +55,9 @@ struct ProjectAttrs {
     padding: [u8; 8],
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Capacity {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Capacity {
     bytes: u64,
     inodes: u64,
 }
@@ -69,6 +74,13 @@ impl Capacity {
         Self {
             bytes: self.bytes.saturating_add(other.bytes),
             inodes: self.inodes.saturating_add(other.inodes),
+        }
+    }
+
+    fn max(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.max(other.bytes),
+            inodes: self.inodes.max(other.inodes),
         }
     }
 
@@ -98,6 +110,23 @@ pub(super) fn prepare(
     domains: &mut Domains,
     allocating_for: Option<&str>,
 ) -> Result<(), ResponseError> {
+    prepare_projects(fs, domains, allocating_for, None)
+}
+
+pub(super) fn prepare_import(
+    fs: &FsRoot,
+    domains: &mut Domains,
+    user: &str,
+) -> Result<(), ResponseError> {
+    prepare_projects(fs, domains, Some(user), Some(user))
+}
+
+fn prepare_projects(
+    fs: &FsRoot,
+    domains: &mut Domains,
+    allocating_for: Option<&str>,
+    import_user: Option<&str>,
+) -> Result<(), ResponseError> {
     let published_projects = domains
         .values()
         .filter_map(|entry| entry.project)
@@ -105,6 +134,7 @@ pub(super) fn prepare(
     let mut accounts = BTreeMap::new();
     for entry in domains
         .values_mut()
+        .filter(|entry| import_user.is_none_or(|user| entry.settings.user == user))
         .filter(|entry| !entry.settings.mailboxes.is_empty() || !entry.retired.is_empty())
     {
         let (project, account_disk) = account::mail_allocation(fs, &entry.settings.user)?;
@@ -162,17 +192,39 @@ pub(super) fn prepare(
             .to_str()
             .ok_or_else(|| conflict("invalid mail storage directory"))?;
         let dir = open_project(&store, user).map_err(storage_error)?;
+        if import_user != Some(user)
+            && let Some(previous) = super::cpanel::reservation(fs, user)?
+        {
+            // Another request owns this project's reservation until its
+            // journal is resolved. Count its current capacity and leave it alone.
+            requested.remove(user);
+            let project = attrs(&dir).map_err(storage_error)?.project;
+            if project == 0 {
+                // An interruption may have left an empty directory before
+                // attaching its project ID. The recovery worker removes it.
+                continue;
+            }
+            let (limits, used) = get_quota(&store, project).map_err(storage_error)?;
+            reserved = reserved.plus(limits.max(previous));
+            charged = charged.plus(used);
+            continue;
+        }
         if !requested.contains_key(user)
             && std::fs::read_dir(directory_path(&dir))
                 .map_err(storage_error)?
                 .next()
                 .is_none()
         {
-            unlinkat(&store, name.as_os_str(), UnlinkatFlags::RemoveDir)
-                .map_err(io::Error::from)
-                .map_err(storage_error)?;
-            store.sync_all().map_err(storage_error)?;
-            continue;
+            if import_user.is_none() {
+                unlinkat(&store, name.as_os_str(), UnlinkatFlags::RemoveDir)
+                    .map_err(io::Error::from)
+                    .map_err(storage_error)?;
+                store.sync_all().map_err(storage_error)?;
+                continue;
+            }
+            if attrs(&dir).map_err(storage_error)?.project == 0 {
+                continue;
+            }
         }
         let (project, next_limit) = if let Some((project, expected)) = requested.remove(user) {
             // An interruption can leave an empty root-owned directory after
@@ -193,7 +245,11 @@ pub(super) fn prepare(
         if next_limit != limits {
             quota_changes.push((project, limits, next_limit));
         }
-        reserved = reserved.plus(next_limit);
+        reserved = reserved.plus(if import_user == Some(user) {
+            next_limit.max(limits)
+        } else {
+            next_limit
+        });
         charged = charged.plus(used);
     }
     for (_, limits) in requested.values() {
@@ -244,6 +300,7 @@ pub(super) fn prepare(
     }
     for entry in domains
         .values()
+        .filter(|entry| import_user.is_none_or(|user| entry.settings.user == user))
         .filter(|entry| !entry.settings.mailboxes.is_empty())
     {
         let project = entry
@@ -276,6 +333,382 @@ pub(super) fn check(fs: &FsRoot) -> Result<(), ResponseError> {
     let passwd = read_file(fs, "/etc/passwd", MAX_STATE_BYTES).map_err(super::file_error)?;
     let (_, gid) = local_ids(&passwd, VMAIL)?;
     open_store(fs, gid)?;
+    Ok(())
+}
+
+pub(super) struct ImportProject {
+    pub(super) owner: Owner,
+    pub(super) directory: File,
+    pub(super) mail_owner: Owner,
+}
+
+impl ImportProject {
+    pub(super) fn workspace(&self) -> io::Result<File> {
+        match mkdirat(&self.directory, CPANEL_WORKSPACE, Mode::S_IRWXU) {
+            Ok(()) => self.directory.sync_all()?,
+            Err(nix::errno::Errno::EEXIST) => (),
+            Err(error) => return Err(error.into()),
+        }
+        let workspace = open_dir(&self.directory, CPANEL_WORKSPACE)?;
+        let meta = workspace.metadata()?;
+        if meta.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::other("unexpected cPanel workspace permissions"));
+        }
+        if meta.uid() != self.owner.uid || meta.gid() != self.owner.gid {
+            if meta.uid() != super::root_owner().uid
+                || std::fs::read_dir(directory_path(&workspace))?
+                    .next()
+                    .is_some()
+            {
+                return Err(io::Error::other("unexpected cPanel workspace owner"));
+            }
+            fchown(
+                &workspace,
+                Some(Uid::from_raw(self.owner.uid)),
+                Some(Gid::from_raw(self.owner.gid)),
+            )?;
+        }
+        workspace.sync_all()?;
+        Ok(workspace)
+    }
+
+    pub(super) fn prepare_handoff(
+        &self,
+        workspace: &File,
+        ids: &[String],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        // The account worker has published complete mailbox trees inside the
+        // private workspace. Install them under the mail service's identity
+        // before any delivery configuration can refer to their IDs.
+        for id in ids {
+            let mailbox = open_dir(workspace, id)?;
+            change_tree_owner(&mailbox, self.mail_owner, Some(self.owner), deadline, 0)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn handoff(
+        &self,
+        workspace: &File,
+        ids: &[String],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        for id in ids {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            renameat_with(
+                workspace,
+                id.as_str(),
+                &self.directory,
+                id.as_str(),
+                RenameFlags::NOREPLACE,
+            )?;
+        }
+        workspace.sync_all()?;
+        // Keep the workspace available for rollback even if the quota is full.
+        self.directory.sync_all()
+    }
+
+    pub(super) fn reclaim(&self, ids: &[String], deadline: Instant) -> io::Result<Option<File>> {
+        let names = ids
+            .iter()
+            .flat_map(|id| [id.clone(), crate::backup::cpanel::mail_stage_name(id)]);
+        let mut workspace = match open_dir(&self.directory, CPANEL_WORKSPACE) {
+            Ok(_) => Some(self.workspace()?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        for name in names.clone() {
+            match open_dir(&self.directory, &name) {
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+            if workspace.is_none() {
+                workspace = Some(self.workspace()?);
+            }
+            if let Some(workspace) = &workspace {
+                // Direct staging names can remain from older import workers.
+                renameat_with(
+                    &self.directory,
+                    name.as_str(),
+                    workspace,
+                    name.as_str(),
+                    RenameFlags::NOREPLACE,
+                )?;
+            }
+        }
+        if let Some(workspace) = &workspace {
+            self.directory.sync_all()?;
+            for name in names {
+                match open_dir(workspace, &name) {
+                    Ok(mailbox) => change_tree_owner(&mailbox, self.owner, None, deadline, 0)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            workspace.sync_all()?;
+        }
+        Ok(workspace)
+    }
+
+    pub(super) fn remove_workspace(&self) -> io::Result<()> {
+        match unlinkat(&self.directory, CPANEL_WORKSPACE, UnlinkatFlags::RemoveDir) {
+            Ok(()) | Err(nix::errno::Errno::ENOENT) => (),
+            Err(error) => return Err(error.into()),
+        }
+        self.directory.sync_all()
+    }
+}
+
+// For handoff, change ownership only on worker-created private directories
+// and regular files with one link. For rollback, account ownership of the
+// directories is enough for the worker to remove their contents.
+fn change_tree_owner(
+    directory: &File,
+    owner: Owner,
+    source: Option<Owner>,
+    deadline: Instant,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > 8 {
+        return Err(io::Error::other("unexpected cPanel Maildir depth"));
+    }
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let meta = directory.metadata()?;
+    let uid = Some(Uid::from_raw(owner.uid));
+    let gid = Some(Gid::from_raw(owner.gid));
+    if source.is_some_and(|expected| {
+        meta.uid() != expected.uid || meta.gid() != expected.gid || meta.mode() & 0o7777 != 0o700
+    }) {
+        return Err(io::Error::other(
+            "unexpected cPanel Maildir directory ownership or permissions",
+        ));
+    }
+    for entry in Dir::openat(
+        directory,
+        ".",
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+        Mode::empty(),
+    )? {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let stat = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        let kind =
+            nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode) & nix::sys::stat::SFlag::S_IFMT;
+        if kind == nix::sys::stat::SFlag::S_IFDIR {
+            let child = open_dir(directory, name)?;
+            change_tree_owner(&child, owner, source, deadline, depth + 1)?;
+        } else if let Some(expected) = source {
+            if kind != nix::sys::stat::SFlag::S_IFREG {
+                return Err(io::Error::other("unexpected cPanel Maildir entry type"));
+            }
+            let file = open_import_entry(directory, name, rustix::fs::OFlags::NONBLOCK)?;
+            let meta = file.metadata()?;
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.uid() != expected.uid
+                || meta.gid() != expected.gid
+                || meta.mode() & 0o7777 != 0o600
+            {
+                return Err(io::Error::other(
+                    "unexpected cPanel Maildir file ownership or permissions",
+                ));
+            }
+            fchown(&file, uid, gid)?;
+            file.sync_all()?;
+        }
+    }
+    fchown(directory, uid, gid)?;
+    directory.sync_all()
+}
+
+fn open_import_entry(
+    parent: &File,
+    name: impl rustix::path::Arg,
+    flags: rustix::fs::OFlags,
+) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    Ok(File::from(openat2(
+        parent,
+        name,
+        flags | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?))
+}
+
+pub(super) fn import_project(
+    fs: &FsRoot,
+    user: &str,
+    expected: u32,
+) -> Result<ImportProject, ResponseError> {
+    let (mail_owner, store) = import_store(fs)?;
+    let directory = open_project(&store, user).map_err(storage_error)?;
+    verify_import_directory(&directory, expected, mail_owner)?;
+    import_identity(fs, user, expected, directory, mail_owner)
+}
+
+fn import_identity(
+    fs: &FsRoot,
+    user: &str,
+    project: u32,
+    directory: File,
+    mail_owner: Owner,
+) -> Result<ImportProject, ResponseError> {
+    let (owner, _) = account::ready_account(fs, user)?;
+    if owner.uid != project {
+        return Err(conflict(
+            "hosting account identity changed during mail import",
+        ));
+    }
+    Ok(ImportProject {
+        owner,
+        directory,
+        mail_owner,
+    })
+}
+
+pub(super) fn before_import(
+    fs: &FsRoot,
+    user: &str,
+    project: u32,
+    names: impl IntoIterator<Item = String>,
+) -> Result<Option<Capacity>, ResponseError> {
+    let (owner, store) = import_store(fs)?;
+    let Some(directory) = optional_project(&store, user)? else {
+        // Do not arm a rollback that could clear a different directory's
+        // quota, even if it would subsequently be rejected by admission.
+        for item in std::fs::read_dir(directory_path(&store)).map_err(storage_error)? {
+            let name = item.map_err(storage_error)?.file_name();
+            if name == "lost+found" {
+                continue;
+            }
+            let name = name
+                .to_str()
+                .ok_or_else(|| conflict("invalid mail storage directory"))?;
+            let other = open_project(&store, name).map_err(storage_error)?;
+            if attrs(&other).map_err(storage_error)?.project == project {
+                return Err(conflict("mail storage project is already in use"));
+            }
+        }
+        require_unused_quota(&store, project).map_err(storage_error)?;
+        return Ok(None);
+    };
+    for name in names.into_iter().chain([CPANEL_WORKSPACE.to_owned()]) {
+        match fstatat(&directory, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Err(nix::errno::Errno::ENOENT) => (),
+            Err(error) => return Err(storage_error(error.into())),
+            Ok(_) => return Err(conflict("cPanel mailbox storage already exists")),
+        }
+    }
+    verify_import_directory(&directory, project, owner)?;
+    Ok(Some(get_quota(&store, project).map_err(storage_error)?.0))
+}
+
+pub(super) fn rollback_directory(
+    fs: &FsRoot,
+    user: &str,
+    project: u32,
+    previous: Option<Capacity>,
+) -> Result<Option<ImportProject>, ResponseError> {
+    let (mail_owner, store) = import_store(fs)?;
+    let Some(directory) = optional_project(&store, user)? else {
+        return Ok(None);
+    };
+    if previous.is_none() && empty_root_project(&directory, project).map_err(storage_error)? {
+        return Ok(None);
+    }
+    verify_import_directory(&directory, project, mail_owner)?;
+    import_identity(fs, user, project, directory, mail_owner).map(Some)
+}
+
+pub(super) fn rollback_quota(
+    fs: &FsRoot,
+    user: &str,
+    project: u32,
+    previous: Option<Capacity>,
+) -> Result<File, ResponseError> {
+    let (owner, store) = import_store(fs)?;
+    if let Some(limits) = previous {
+        let directory = open_project(&store, user).map_err(storage_error)?;
+        verify_import_directory(&directory, project, owner)?;
+        set_quota(&store, project, limits).map_err(storage_error)?;
+        return Ok(store);
+    }
+    if let Some(directory) = optional_project(&store, user)? {
+        if !empty_root_project(&directory, project).map_err(storage_error)? {
+            verify_import_directory(&directory, project, owner)?;
+        }
+        unlinkat(&store, user, UnlinkatFlags::RemoveDir)
+            .map_err(io::Error::from)
+            .map_err(storage_error)?;
+        store.sync_all().map_err(storage_error)?;
+    }
+    clear_quota(&store, project).map_err(storage_error)?;
+    Ok(store)
+}
+
+pub(super) async fn sync_quota(directory: File) -> Result<File, ResponseError> {
+    tokio::task::spawn_blocking(move || {
+        nix::unistd::syncfs(&directory)
+            .map_err(io::Error::from)
+            .map_err(storage_error)?;
+        Ok(directory)
+    })
+    .await
+    .map_err(|_| conflict("mail quota sync worker failed"))?
+}
+
+fn import_store(fs: &FsRoot) -> Result<(Owner, File), ResponseError> {
+    let passwd = read_file(fs, "/etc/passwd", MAX_STATE_BYTES).map_err(super::file_error)?;
+    let (uid, gid) = local_ids(&passwd, VMAIL)?;
+    Ok((Owner { uid, gid }, open_store(fs, gid)?))
+}
+
+fn optional_project(store: &File, user: &str) -> Result<Option<File>, ResponseError> {
+    match open_project(store, user) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error(error)),
+    }
+}
+
+fn empty_root_project(directory: &File, project: u32) -> io::Result<bool> {
+    Ok(directory.metadata()?.uid() == super::root_owner().uid
+        && [0, project].contains(&attrs(directory)?.project)
+        && std::fs::read_dir(directory_path(directory))?
+            .next()
+            .is_none())
+}
+
+fn verify_import_directory(
+    directory: &File,
+    project: u32,
+    owner: Owner,
+) -> Result<(), ResponseError> {
+    let actual = attrs(directory).map_err(storage_error)?;
+    let meta = directory.metadata().map_err(storage_error)?;
+    if actual.project != project
+        || actual.flags & FS_XFLAG_PROJINHERIT == 0
+        || meta.uid() != owner.uid
+        || meta.gid() != owner.gid
+        || meta.mode() & 0o777 != 0o700
+    {
+        return Err(conflict(
+            "mail import requires the account's enforced quota project",
+        ));
+    }
     Ok(())
 }
 
@@ -329,15 +762,8 @@ fn storage_error(error: io::Error) -> ResponseError {
     conflict("could not verify enforced mailbox filesystem quotas")
 }
 
-fn open_dir(parent: &File, name: &str) -> io::Result<File> {
-    openat(
-        parent,
-        name,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
+fn open_dir(parent: &File, name: impl rustix::path::Arg) -> io::Result<File> {
+    open_import_entry(parent, name, rustix::fs::OFlags::DIRECTORY)
 }
 
 fn open_project(root: &File, user: &str) -> io::Result<File> {
@@ -412,11 +838,14 @@ fn enforced(store: &File) -> io::Result<bool> {
 }
 
 fn get_quota(store: &File, project: u32) -> io::Result<(Capacity, Capacity)> {
+    decode_quota(raw_quota(store, project)?)
+}
+
+fn raw_quota(store: &File, project: u32) -> io::Result<libc::dqblk> {
     let mut usage = std::mem::MaybeUninit::<libc::dqblk>::zeroed();
     quota_call(store, libc::Q_GETQUOTA as u32, project, usage.as_mut_ptr())?;
     // SAFETY: the successful Q_GETQUOTA syscall filled the zeroed dqblk.
-    let usage = unsafe { usage.assume_init() };
-    decode_quota(usage)
+    Ok(unsafe { usage.assume_init() })
 }
 
 fn decode_quota(usage: libc::dqblk) -> io::Result<(Capacity, Capacity)> {
@@ -450,6 +879,42 @@ fn set_quota(store: &File, project: u32, limits: Capacity) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn require_unused_quota(store: &File, project: u32) -> io::Result<()> {
+    let fields = libc::QIF_SPACE | libc::QIF_INODES;
+    match raw_quota(store, project) {
+        Ok(actual)
+            if actual.dqb_valid & fields == fields
+                && actual.dqb_curspace == 0
+                && actual.dqb_curinodes == 0 =>
+        {
+            Ok(())
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other("mail project still has charged storage")),
+    }
+}
+
+fn clear_quota(store: &File, project: u32) -> io::Result<()> {
+    require_unused_quota(store, project)?;
+    let mut quota = encode_quota(Capacity::default());
+    quota_call(store, libc::Q_SETQUOTA as u32, project, &mut quota)?;
+    match raw_quota(store, project) {
+        Ok(actual)
+            if actual.dqb_valid & quota.dqb_valid == quota.dqb_valid
+                && actual.dqb_bhardlimit == 0
+                && actual.dqb_ihardlimit == 0 =>
+        {
+            Ok(())
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other(
+            "could not confirm release of mail project quota",
+        )),
+    }
 }
 
 fn encode_quota(limits: Capacity) -> libc::dqblk {

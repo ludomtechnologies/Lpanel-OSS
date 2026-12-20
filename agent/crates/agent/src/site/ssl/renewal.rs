@@ -210,5 +210,12 @@ async fn renew_site(
 }
 
 fn is_due(fs: &FsRoot, domain: &str, cutoff: OffsetDateTime) -> Result<bool, ResponseError> {
-    Ok(installed_expiry(fs, domain)?.is_some_and(|expiry| expiry <= cutoff))
+    let marker = super::certificate_dir(domain).join(super::CUSTOM_CERTIFICATE);
+    match fs.open_trusted_file(&marker, 0o077) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(installed_expiry(fs, domain)?.is_some_and(|expiry| expiry <= cutoff))
+        }
+        Err(error) => Err(fs_error(error)),
+    }
 }

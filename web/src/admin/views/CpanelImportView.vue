@@ -94,7 +94,7 @@ function size(bytes: number) {
 
 <template>
   <section>
-    <PageHeader title="Import from cPanel" description="Preview a full cPanel backup before importing its websites, files, and MySQL databases." />
+    <PageHeader title="Import from cPanel" description="Review websites, databases, mail, DNS, scheduled jobs, and certificates before importing a full backup." />
     <section class="admin-surface">
       <h2>Archive and destination</h2>
       <form method="post" @submit.prevent="preview">
@@ -201,6 +201,52 @@ function size(bytes: number) {
           </tbody>
         </DataTable>
         <p v-if="report.databases.length">Set new passwords in Databases after the import and update application connection settings.</p>
+        <template v-if="report.services?.mail?.length">
+          <h3>Mail</h3>
+          <p v-if="!report.mail_enabled">Mail hosting is disabled on this server.</p>
+          <div v-for="domain in report.services.mail" :key="domain.domain">
+            <h4>{{ domain.domain }}</h4>
+            <DataTable v-if="domain.mailboxes.length" :label="`Mailboxes for ${domain.domain}`" compact>
+              <thead><tr><th>Mailbox</th><th>Messages</th><th>Quota</th><th>Password</th></tr></thead>
+              <tbody>
+                <tr v-for="box in domain.mailboxes" :key="box.local">
+                  <td>{{ box.local }}</td><td>{{ box.messages }}</td><td>{{ box.quota_mb }} MiB</td>
+                  <td>{{ box.reset_password ? 'Reset required' : 'Retained' }}</td>
+                </tr>
+              </tbody>
+            </DataTable>
+            <ul v-if="domain.forwarders.length || domain.catch_all">
+              <li v-for="rule in domain.forwarders" :key="rule.local">{{ rule.local }} → {{ rule.destination }}</li>
+              <li v-if="domain.catch_all">Catch-all → {{ domain.catch_all }}</li>
+            </ul>
+          </div>
+        </template>
+        <template v-if="report.services?.dns?.length">
+          <h3>DNS</h3>
+          <p v-if="!report.dns_enabled">Hosted DNS is disabled. Review these records for manual migration.</p>
+          <div v-for="zone in report.services.dns" :key="zone.domain">
+            <h4>{{ zone.domain }}</h4>
+            <p v-if="zone.manual_review !== false">Review the source zone before manual publication.</p>
+            <DataTable v-if="zone.records.length" :label="`DNS records for ${zone.domain}`" compact>
+              <thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Value</th></tr></thead>
+              <tbody>
+                <tr v-for="record in zone.records" :key="`${record.name}:${record.type}:${record.value}`">
+                  <td>{{ record.name }}</td><td>{{ record.type }}</td><td>{{ record.ttl }}</td><td>{{ record.value }}</td>
+                </tr>
+              </tbody>
+            </DataTable>
+          </div>
+        </template>
+        <template v-if="report.services?.cron?.length">
+          <h3>Scheduled jobs</h3>
+          <ul>
+            <li v-for="job in report.services.cron" :key="job.line"><code>{{ job.schedule }} {{ job.php ? 'php ' : '' }}{{ job.path }}</code></li>
+          </ul>
+        </template>
+        <template v-if="report.services?.certificates?.length">
+          <h3>Custom TLS certificates</h3>
+          <ul><li v-for="domain in report.services.certificates" :key="domain">{{ domain }}</li></ul>
+        </template>
         <template v-if="report.conflicts.length">
           <h3>Conflicts to resolve</h3>
           <ul><li v-for="conflict in report.conflicts" :key="conflict">{{ conflict }}</li></ul>
@@ -216,6 +262,17 @@ function size(bytes: number) {
           {{ selected.run ? 'Resume import' : 'Start import' }}
         </button>
         <p v-if="selected.run?.error" role="alert">{{ selected.run.error }}</p>
+        <template v-if="selected.final_report">
+          <h3>{{ selected.run?.status === 'ok' ? 'Final report' : 'Import results so far' }}</h3>
+          <ul v-if="selected.final_report.applied.length">
+            <li v-for="item in selected.final_report.applied" :key="item">{{ item }}</li>
+          </ul>
+          <template v-if="selected.final_report.skipped.length">
+            <h4>Skipped or changed</h4>
+            <ul><li v-for="item in selected.final_report.skipped" :key="item">{{ item }}</li></ul>
+          </template>
+          <p v-else>No skipped items.</p>
+        </template>
       </template>
     </section>
   </section>

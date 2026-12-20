@@ -440,7 +440,7 @@ fn decode<T: DeserializeOwned>(params: &Map<String, Value>) -> Result<T, Respons
         .map_err(|_| invalid("invalid mail parameters"))
 }
 
-fn local_part(value: &str, external: bool) -> Result<(), ResponseError> {
+pub fn local_part(value: &str, external: bool) -> Result<(), ResponseError> {
     if !value.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
         || value.len() > 64
         || value.ends_with('.')
@@ -457,7 +457,7 @@ fn local_part(value: &str, external: bool) -> Result<(), ResponseError> {
     Ok(())
 }
 
-fn destination(value: &str) -> Result<String, ResponseError> {
+pub fn destination(value: &str) -> Result<String, ResponseError> {
     let (local, domain) = value
         .split_once('@')
         .ok_or_else(|| invalid("invalid destination address"))?;
@@ -469,7 +469,7 @@ fn destination(value: &str) -> Result<String, ResponseError> {
     Ok(format!("{local}@{domain}"))
 }
 
-fn argon2id_hash(value: &str) -> bool {
+pub fn argon2id_hash(value: &str) -> bool {
     let Some(encoded) = value.strip_prefix("$argon2id$v=19$m=65536,t=3,p=1$") else {
         return false;
     };

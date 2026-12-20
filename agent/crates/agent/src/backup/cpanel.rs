@@ -1,6 +1,11 @@
 mod archive;
 mod dump;
 mod files;
+pub(crate) mod services;
+pub(crate) use services::mail::stage_name as mail_stage_name;
+pub(super) use services::mail::{
+    cleanup as clean_mail_worker, copy as copy_mail_worker, publish as publish_mail_worker,
+};
 
 use std::{
     fs::File,
@@ -21,6 +26,7 @@ use super::{
 };
 use crate::{
     account,
+    command::Command,
     fs_root::{FsRoot, Owner},
     operations::Operations,
 };
@@ -187,6 +193,222 @@ pub(crate) async fn inspect(
         let inventory = archive::inspect(&file, deadline.into_std(), true).map_err(import_error)?;
         Ok(json!({"digest": digest, "inventory": inventory}))
     })
+    .await
+}
+
+pub(crate) async fn import_certificate(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    use zeroize::Zeroizing;
+
+    let input = validate::service(params, &ops.fs.system_path("/etc/passwd"))?;
+    let fs = ops.fs.clone();
+    let paths = services::tls::paths(&input.domain);
+    let archive = input.archive.clone();
+    let domain = input.domain.clone();
+    let expected = input.digest.clone();
+    let bundle = blocking(move || {
+        let source = verify(&fs, &archive, &expected, deadline)?;
+        let mut files = std::collections::BTreeMap::new();
+        archive::walk(
+            &source,
+            deadline.into_std(),
+            |path, kind, size, _, _, data| {
+                if paths.iter().any(|selected| selected == path) {
+                    if !kind.is_file() || size > 256 * 1024 || files.contains_key(path) {
+                        return Err(archive::invalid("invalid cPanel certificate entry"));
+                    }
+                    let mut contents = Zeroizing::new(String::new());
+                    data.read_to_string(&mut contents)?;
+                    if contents.len() as u64 != size {
+                        return Err(archive::invalid("truncated cPanel certificate entry"));
+                    }
+                    files.insert(path.to_owned(), contents);
+                }
+                Ok(())
+            },
+        )
+        .map_err(import_error)?;
+        services::tls::bundle(&files, &domain).ok_or_else(|| {
+            ResponseError::new(ErrorCode::NotFound, "cPanel certificate bundle is missing")
+        })
+    })
+    .await?;
+    let ops = ops.clone();
+    tokio::spawn(async move {
+        crate::site::ssl::install_cpanel(&ops, &input, bundle, deadline, |key| std::env::var(key))
+            .await
+    })
+    .await
+    .map_err(|error| storage_error(error.into()))?
+}
+
+pub(crate) struct MailSource {
+    pub file: File,
+    pub digest: String,
+}
+
+pub(crate) async fn mail_source(
+    fs: &FsRoot,
+    input: validate::Service,
+    catch_all: Option<String>,
+    deadline: Instant,
+) -> Result<MailSource, ResponseError> {
+    let fs = fs.clone();
+    blocking(move || {
+        let (owner, suspended) = account::ready_account(&fs, &input.user)?;
+        verify_uid(owner, input.account_uid)?;
+        if suspended {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "hosting account is suspended",
+            ));
+        }
+        let file = verify(&fs, &input.archive, &input.digest, deadline)?;
+        if let Some(catch_all) = catch_all {
+            let inventory = archive::inspect_with_services(&file, deadline.into_std(), false, true)
+                .map_err(import_error)?;
+            let matches = inventory
+                .services
+                .catch_all(&input.domain)
+                .is_some_and(|source| {
+                    source == catch_all
+                        || source.ends_with(&format!("@{}", input.domain))
+                            && source.eq_ignore_ascii_case(&catch_all)
+                });
+            if !matches {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "review the source recipient rules before applying a catch-all",
+                ));
+            }
+        }
+        Ok(MailSource {
+            file,
+            digest: input.digest,
+        })
+    })
+    .await
+}
+
+pub(crate) async fn mail_hashes(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    use lpanel_proto::validate::{argon2id_hash, local_part};
+
+    let input = validate::service(params, &ops.fs.system_path("/etc/passwd"))?;
+    crate::site::require_site_owner(&ops.fs, &input.user, &input.domain, deadline)?;
+    let member = Path::new("homedir/etc").join(&input.domain).join("shadow");
+    let source = mail_source(&ops.fs, input, None, deadline).await?;
+    blocking(move || {
+        let mut hashes = Map::new();
+        let mut seen = false;
+        archive::walk(
+            &source.file,
+            deadline.into_std(),
+            |path, kind, size, _, _, data| {
+                if path == member && kind.is_file() && size <= 256 * 1024 {
+                    if seen {
+                        return Err(archive::invalid("duplicate cPanel mailbox credentials"));
+                    }
+                    seen = true;
+                    let mut contents = zeroize::Zeroizing::new(String::new());
+                    data.read_to_string(&mut contents)?;
+                    for line in contents.lines() {
+                        if let Some((local, fields)) = line.split_once(':') {
+                            let hash = fields.split(':').next().unwrap_or_default();
+                            let hash = hash.strip_prefix("{ARGON2ID}").unwrap_or(hash);
+                            if local_part(local, false).is_ok() && argon2id_hash(hash) {
+                                hashes.insert(local.to_owned(), json!(hash));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(import_error)?;
+        Ok(Value::Object(hashes))
+    })
+    .await
+}
+
+pub(crate) async fn stage_mail(
+    ops: &Operations,
+    owner: Owner,
+    directory: File,
+    settings: &lpanel_proto::validate::MailDomain,
+    source: MailSource,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let targets: Vec<_> = settings
+        .mailboxes
+        .iter()
+        .map(|mailbox| services::mail::Target {
+            local: mailbox.local.clone(),
+            id: mailbox.id.clone(),
+            quota_mb: mailbox.quota_mb,
+        })
+        .collect();
+    let targets = serde_json::to_string(&targets).map_err(|error| storage_error(error.into()))?;
+    let command = mail_worker("copy-cpanel-mail", owner, deadline)?
+        .args([
+            &settings.domain,
+            &source.digest,
+            &targets,
+            &time_left(deadline)?.as_secs().max(1).to_string(),
+        ])
+        .with_input_file(source.file)
+        .with_output_file(directory);
+    run(
+        ops,
+        &command,
+        deadline,
+        "could not copy cPanel messages within the mailbox quotas",
+    )
+    .await
+}
+
+fn mail_worker(action: &str, owner: Owner, deadline: Instant) -> Result<Command, ResponseError> {
+    Ok(Command::new(
+        std::env::current_exe().map_err(storage_error)?,
+        time_left(deadline)?,
+    )
+    .args(["backup-worker", action])
+    .args([owner.uid.to_string(), owner.gid.to_string()]))
+}
+
+pub(crate) enum MailStageAction<'a> {
+    Publish(&'a str),
+    Cleanup,
+}
+
+pub(crate) async fn apply_mail_stage(
+    ops: &Operations,
+    owner: Owner,
+    directory: File,
+    ids: &[String],
+    action: MailStageAction<'_>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let ids = serde_json::to_string(ids).map_err(|error| storage_error(error.into()))?;
+    let command = match action {
+        MailStageAction::Publish(digest) => {
+            mail_worker("publish-cpanel-mail", owner, deadline)?.args([&ids, digest])
+        }
+        MailStageAction::Cleanup => mail_worker("clean-cpanel-mail", owner, deadline)?
+            .args([&ids, &time_left(deadline)?.as_secs().max(1).to_string()]),
+    };
+    run(
+        ops,
+        &command.with_output_file(directory),
+        deadline,
+        "could not update cPanel Maildir staging",
+    )
     .await
 }
 

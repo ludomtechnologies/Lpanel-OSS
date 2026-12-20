@@ -20,7 +20,9 @@ from lpanel.services import (
     accounts,
     backups,
     cpanel_intake,
+    cpanel_services,
     databases,
+    dns_settings,
     jobs,
     php_policy,
     sites,
@@ -87,6 +89,9 @@ class Inventory(BaseModel):
     file_bytes: int
     file_entries: int
     skipped_links: int
+    services: cpanel_services.Inventory = Field(
+        default_factory=cpanel_services.Inventory
+    )
 
 
 class Inspection(BaseModel):
@@ -114,12 +119,23 @@ class ImportPreview(BaseModel):
     skipped_links: int
     conflicts: list[str]
     unsupported: list[str]
+    services: cpanel_services.Inventory = Field(
+        default_factory=cpanel_services.Inventory
+    )
+    dns_enabled: bool = False
+    mail_enabled: bool = False
+
+
+class FinalReport(BaseModel):
+    applied: list[str]
+    skipped: list[str]
 
 
 class ImportView(BaseModel):
     preview: JobView
     report: ImportPreview | None
     run: JobView | None
+    final_report: FinalReport | None = None
 
 
 def request_preview(db: Session, data: PreviewRequest, user: int, ip: str) -> Job:
@@ -147,10 +163,12 @@ def view(db: Session, preview: Job) -> ImportView:
         else None
     )
     run = db.scalar(_run_query(preview.id))
+    final = (run.result or {}).get("final_report") if run else None
     return ImportView(
         preview=JobView.model_validate(preview),
         report=ImportPreview.model_validate(report) if report is not None else None,
         run=JobView.model_validate(run) if run is not None else None,
+        final_report=FinalReport.model_validate(final) if final is not None else None,
     )
 
 
@@ -424,6 +442,18 @@ def _preview(
         unsupported.append(
             "Some source PHP versions differ from the selected account-wide version."
         )
+    dns_enabled = (
+        dns_settings.live(settings).dns_enabled if inventory.services.dns else False
+    )
+    if inventory.services.dns and not dns_enabled:
+        unsupported.append(
+            "Hosted DNS is disabled. Source records are available in this preview."
+        )
+    mail_enabled = settings.mail_hosting if inventory.services.mail else False
+    if inventory.services.mail and not mail_enabled:
+        unsupported.append(
+            "Mail hosting is disabled. Mail domains and messages will be skipped."
+        )
     return ImportPreview(
         username=username,
         plan_id=plan.id,
@@ -436,6 +466,9 @@ def _preview(
         skipped_links=inventory.skipped_links,
         conflicts=conflicts,
         unsupported=unsupported,
+        services=inventory.services,
+        dns_enabled=dns_enabled,
+        mail_enabled=mail_enabled,
     )
 
 
@@ -522,7 +555,15 @@ def _import(
         report = ImportPreview.model_validate(preview.result["report"])
         digest = str(preview.result["digest"])
     with cpanel_intake.lease(request.archive):
-        if job.params.get("started") is not True:
+        started = job.params.get("started") is True
+        recheck_services = (
+            started
+            and job.params.get("services_reviewed") is not True
+            and bool(
+                report.services.mail or report.services.dns or report.services.cron
+            )
+        )
+        if not started or recheck_services:
             _log(engine, job.id, lines, "Verifying the archive and dry-run report")
             inspection = Inspection.model_validate(
                 asyncio.run(
@@ -535,15 +576,25 @@ def _import(
             )
             if inspection.digest != digest:
                 raise ImportConflict("The cPanel archive changed after preview.")
-            refreshed = _preview(db, agent, settings, request, inspection)
-            if refreshed.conflicts:
-                raise ImportConflict(" ".join(refreshed.conflicts))
-            if refreshed != report:
-                raise ImportConflict(
-                    "The destination changed. Review a new preview before importing."
+            if started:
+                # Earlier service previews can predate the catch-all, cron and
+                # DNSSEC checks. Keep the verified file and database mappings.
+                report.services = inspection.inventory.services
+                _checkpoint(
+                    db,
+                    job.id,
+                    skipped_after_recheck=[*inspection.inventory.unsupported],
                 )
-            _checkpoint(db, job.id, started=True)
-        else:
+            else:
+                refreshed = _preview(db, agent, settings, request, inspection)
+                if refreshed.conflicts:
+                    raise ImportConflict(" ".join(refreshed.conflicts))
+                if refreshed != report:
+                    raise ImportConflict(
+                        "The destination changed. Review a new preview before importing."
+                    )
+                _checkpoint(db, job.id, started=True, services_reviewed=True)
+        if started:
             _log(engine, job.id, lines, "Resuming from the last completed step")
             done = job.params.get("restored")
             if (
@@ -706,7 +757,22 @@ def _apply(
                 )
             )
             _checkpoint(db, job.id, files_published=True)
+    saved_sites = job.params.get("site_ids")
+    site_ids: dict[str, int] = {}
     for site in report.sites:
+        retained = (
+            saved_sites.get(site.domain) if isinstance(saved_sites, dict) else None
+        )
+        if type(retained) is int:
+            with db.begin():
+                previous = db.get(Site, retained, populate_existing=True)
+                if previous is None or (previous.domain, previous.account_id) != (
+                    site.domain,
+                    account_id,
+                ):
+                    raise ImportConflict(
+                        f"{site.domain}: the imported site was replaced."
+                    )
         licensing.require_active()
         _log(
             engine,
@@ -714,7 +780,7 @@ def _apply(
             lines,
             f"Configuring {site.domain} with PHP {report.php_version}",
         )
-        sites.create(
+        created = sites.create(
             db,
             agent,
             database_path=database_path,
@@ -727,10 +793,152 @@ def _apply(
             ip=ip,
             provision_plan_id=report.plan_id,
         )
+        if retained is not None and retained != created.id:
+            raise ImportConflict(f"{site.domain}: the imported site was replaced.")
+        site_ids[site.domain] = created.id
+        _checkpoint(
+            db,
+            job.id,
+            site_ids={
+                **(saved_sites if isinstance(saved_sites, dict) else {}),
+                **site_ids,
+            },
+        )
+    _apply_services(
+        db,
+        engine,
+        agent,
+        settings,
+        database_path,
+        licensing,
+        job,
+        lines,
+        request,
+        report,
+        digest,
+        account_id,
+        uid,
+        site_ids,
+    )
     message = "Import complete."
     if report.databases:
         message += " Set database passwords and update application connections."
     _log(engine, job.id, lines, message)
+
+
+def _apply_services(
+    db: Session,
+    engine: Engine,
+    agent: AgentClient,
+    settings: Settings,
+    database_path: Path,
+    licensing: LicenseService,
+    job: Job,
+    lines: list[dict[str, str]],
+    request: PreviewRequest,
+    report: ImportPreview,
+    digest: str,
+    account_id: int,
+    uid: int,
+    site_ids: dict[str, int],
+) -> None:
+    saved = job.params.get("service_outcomes")
+    done = (
+        {
+            key: cpanel_services.ServiceOutcome.model_validate(value)
+            for key, value in saved.items()
+        }
+        if isinstance(saved, dict)
+        else {}
+    )
+
+    def record(key: str, outcome: cpanel_services.ServiceOutcome) -> None:
+        done[key] = outcome
+        _checkpoint(
+            db,
+            job.id,
+            service_outcomes={
+                name: item.model_dump(mode="json") for name, item in done.items()
+            },
+        )
+        for message in [*outcome.applied, *outcome.skipped]:
+            _log(engine, job.id, lines, message)
+
+    assert report.php_version is not None
+    cpanel_services.Import(
+        db=db,
+        engine=engine,
+        agent=agent,
+        settings=settings,
+        database_path=database_path,
+        job_id=job.id,
+        account_id=account_id,
+        owner_id=report.owner_user_id,
+        actor_id=int(str(job.params["user_id"])),
+        ip=str(job.params["ip"]),
+        username=report.username,
+        account_uid=uid,
+        archive=request.archive,
+        digest=digest,
+        site_ids=site_ids,
+        require_license=licensing.require_active,
+    ).apply(
+        report.services,
+        report.php_version,
+        done,
+        record,
+        lambda message: _log(engine, job.id, lines, message),
+    )
+
+
+def _result(
+    engine: Engine, job_id: int, lines: list[dict[str, str]]
+) -> dict[str, object]:
+    with Session(engine) as db:
+        job = db.get_one(Job, job_id)
+        preview = db.get_one(Job, int(str(job.params["preview_id"])))
+        report = ImportPreview.model_validate((preview.result or {}).get("report"))
+        saved = job.params.get("service_outcomes")
+        restored = job.params.get("restored")
+        created = job.params.get("site_ids")
+        rechecked = job.params.get("skipped_after_recheck")
+        applied = (
+            ["Home files and document roots published."]
+            if job.params.get("files_published") is True
+            else []
+        )
+        if isinstance(restored, list):
+            applied.extend(f"{name}: database restored." for name in restored)
+        if isinstance(created, dict):
+            applied.extend(f"{domain}: site configured." for domain in created)
+        outcomes = (
+            [
+                cpanel_services.ServiceOutcome.model_validate(value)
+                for value in saved.values()
+            ]
+            if isinstance(saved, dict)
+            else []
+        )
+    skipped = list(report.unsupported)
+    if isinstance(rechecked, list):
+        skipped.extend(
+            item for item in rechecked if isinstance(item, str) and item not in skipped
+        )
+    if report.skipped_links:
+        skipped.append(f"{report.skipped_links} unsupported file links.")
+    return {
+        "lines": lines,
+        "final_report": FinalReport(
+            applied=[
+                *applied,
+                *(message for item in outcomes for message in item.applied),
+            ],
+            skipped=[
+                *skipped,
+                *(message for item in outcomes for message in item.skipped),
+            ],
+        ).model_dump(mode="json"),
+    }
 
 
 def import_job(
@@ -755,9 +963,10 @@ def import_job(
         with Session(engine, expire_on_commit=False) as db:
             _import(db, engine, agent, settings, database_path, licensing, job, lines)
     except AgentError as exc:
-        return jobs.JobOutcome({"lines": lines}, error=exc.message)
+        return jobs.JobOutcome(_result(engine, job.id, lines), error=exc.message)
     except (
         ImportConflict,
+        cpanel_services.ServiceConflict,
         cpanel_intake.IntakeError,
         LicenseRestricted,
         accounts.AccountConflict,
@@ -769,9 +978,9 @@ def import_job(
         sites.SiteValidationError,
         sites.SiteNotFound,
     ) as exc:
-        return jobs.JobOutcome({"lines": lines}, error=str(exc))
+        return jobs.JobOutcome(_result(engine, job.id, lines), error=str(exc))
     except (ValidationError, KeyError, ValueError):
         return jobs.JobOutcome(
             {"lines": lines}, error="The cPanel import state could not be read."
         )
-    return jobs.JobOutcome({"lines": lines})
+    return jobs.JobOutcome(_result(engine, job.id, lines))

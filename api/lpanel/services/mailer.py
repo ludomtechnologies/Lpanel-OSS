@@ -58,6 +58,7 @@ SUBJECTS = {
     "disk_quota_recovered": "{brand} account back within disk quota",
     "guard_findings": "{brand} Guard found files that need review",
     "monitoring_threshold": "{brand} server resource alert",
+    "cpanel_mail_reset": "Set passwords for your imported {brand} mailboxes",
 }
 AUTH_PATHS = {"verify_email": "verify-email", "password_reset": "reset-password"}
 SIGNUP_QUEUE_LIMIT = 100

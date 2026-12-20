@@ -1,23 +1,35 @@
 import asyncio
 import os
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
 from test_client_api import app as app  # noqa: PLC0414 - pytest fixture re-export
 
 from lpanel.db import db_path
-from lpanel.models import Account, AuditLog, Database, Job, Site
+from lpanel.models import (
+    Account,
+    AuditLog,
+    Database,
+    DnsZone,
+    Job,
+    MailSettings,
+    OutboxEmail,
+    Site,
+    User,
+)
 from lpanel.routers.admin import cpanel_imports as imports_router
 from lpanel.services import cpanel_imports as imports
 from lpanel.services import cpanel_intake as intake
-from lpanel.services import jobs, phpmyadmin
+from lpanel.services import cpanel_services, jobs, mail, phpmyadmin
 
 ADMIN = "https://admin.example.test"
 PREFIX = "/api/admin/cpanel-imports"
@@ -206,6 +218,24 @@ def test_dry_run_and_resume_after_a_lost_database_restore_reply(
                 ),
             ],
             unsupported=["Mail settings"],
+            services=cpanel_services.Inventory(
+                dns=[
+                    cpanel_services.Zone.model_validate(
+                        {
+                            "domain": "imported.example.net",
+                            "manual_review": False,
+                            "records": [
+                                {
+                                    "name": "@",
+                                    "type": "A",
+                                    "ttl": 300,
+                                    "value": "192.0.2.10",
+                                }
+                            ],
+                        }
+                    )
+                ],
+            ),
         ),
     ).model_dump(mode="json")
 
@@ -247,6 +277,8 @@ def test_dry_run_and_resume_after_a_lost_database_restore_reply(
             report = rows[0]["report"]
             assert report["conflicts"] == []
             assert report["php_version"] == "8.3"
+            assert report["dns_enabled"] is False
+            assert report["services"]["dns"][0]["records"][0]["value"] == "192.0.2.10"
             assert report["databases"][0]["db_user"] == "migrated_writer"
             assert report["databases"][0]["privileges"] == ["SELECT"]
             assert len(report["databases"]) == 1
@@ -377,9 +409,24 @@ def test_dry_run_and_resume_after_a_lost_database_restore_reply(
             assert reset.status_code == 200, reset.text
             assert fake_agent.calls[-1]["op"] == "db.set_password"
 
+            # Simulate a run started with an older service preview. Resuming
+            # must recheck the same archive before it trusts queued services.
+            with Session(engine) as db, db.begin():
+                old = db.get_one(Job, job_id)
+                old.params = {
+                    key: value
+                    for key, value in old.params.items()
+                    if key != "services_reviewed"
+                }
+            rechecked = imports.Inspection.model_validate(inspection)
+            rechecked.inventory.unsupported.append(
+                "imported.example.net: DNSSEC key material requires manual review before DNS cutover"
+            )
+            rechecked.inventory.services.dns[0].manual_review = True
             response = await asyncio.to_thread(browser.post, f"{PREFIX}/{ready_id}/run")
             assert response.status_code == 202 and response.json()["id"] == job_id
             for result in (
+                rechecked.model_dump(mode="json"),
                 {"uid": 1210},
                 {},
                 {"docroot": "/home/migrated/web/imported.example.net/public_html"},
@@ -388,6 +435,15 @@ def test_dry_run_and_resume_after_a_lost_database_restore_reply(
             outcome = await step()
             assert outcome.error is None, outcome.error
             assert outcome.result and "Import complete" in str(outcome.result)
+            rows = (await asyncio.to_thread(browser.get, PREFIX)).json()
+            assert any(
+                "hosted DNS is disabled" in line
+                for line in rows[0]["final_report"]["skipped"]
+            )
+            assert any(
+                "DNSSEC key material" in line
+                for line in rows[0]["final_report"]["skipped"]
+            )
             for token in ("alice", "bob"):
                 job_viewer = TestClient(app, base_url=ORIGIN, headers=headers(token))
                 denied = await asyncio.to_thread(
@@ -428,6 +484,285 @@ def test_dry_run_and_resume_after_a_lost_database_restore_reply(
                 assert restores[0]["password"] not in str(stored.result)
 
     asyncio.run(run())
+
+
+def test_cpanel_service_import_reuses_owned_service_paths(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = app.state.db
+    settings = app.state.settings
+    settings.mail_hosting = True
+    settings.dns_enabled = True
+    settings.dns_nameservers = "ns.example.org"
+    monkeypatch.setattr(cpanel_services.dns_settings, "live", lambda config: config)
+    domain = "imported.example.net"
+    with Session(engine) as db, db.begin():
+        db.get_one(User, 1).email_verified_at = datetime.now(UTC).replace(tzinfo=None)
+        db.add(Site(id=1, account_id=1, domain=domain, php_version="8.3"))
+    cpanel_services.dns.reconcile_inventory(engine, settings)
+    saved_hash = mail._hash.hash("fixture mailbox password")
+    source_mail = cpanel_services.MailDomain.model_validate(
+        {
+            "domain": domain,
+            "mailboxes": [
+                {
+                    "local": "support",
+                    "quota_mb": 20,
+                    "messages": 2,
+                    "bytes": 120,
+                    "vacation": "Away",
+                    "reset_password": False,
+                },
+                {
+                    "local": "billing",
+                    "quota_mb": 20,
+                    "messages": 0,
+                    "bytes": 0,
+                    "reset_password": True,
+                },
+            ],
+            "forwarders": [{"local": "hello", "destination": f"support@{domain}"}],
+            "catch_all": None,
+        }
+    )
+    zone = cpanel_services.Zone.model_validate(
+        {
+            "domain": domain,
+            "records": [{"name": "@", "type": "A", "ttl": 300, "value": "192.0.2.10"}],
+            "manual_review": False,
+        }
+    )
+    cron = cpanel_services.Cron(
+        line=10,
+        schedule="* * * * *",
+        php=True,
+        path=f"web/{domain}/public_html/task.php",
+        args=[],
+    )
+    empty_cron = {
+        "revision": 0,
+        "jobs": [],
+        "stats": {},
+        "legacy_jobs": 0,
+        "php_versions": ["8.3"],
+    }
+
+    async def scenario() -> None:
+        async with fake_agent.serve():
+            with Session(engine, expire_on_commit=False) as db:
+                importer = cpanel_services.Import(
+                    db=db,
+                    engine=engine,
+                    agent=app.state.agent,
+                    settings=settings,
+                    database_path=db_path(settings.db_url),
+                    job_id=100,
+                    account_id=1,
+                    owner_id=1,
+                    actor_id=3,
+                    ip="192.0.2.3",
+                    username="alice",
+                    account_uid=1210,
+                    archive="a" * 32,
+                    digest=DIGEST,
+                    site_ids={domain: 1},
+                    require_license=app.state.license.require_active,
+                )
+                for held in [
+                    zone.model_copy(update={"manual_review": True}),
+                    cpanel_services.Zone(domain=domain, records=zone.records),
+                ]:
+                    manual = await asyncio.to_thread(importer.zone, held, settings)
+                    assert not manual.applied
+                    assert "manual publication" in manual.skipped[0]
+                    assert not fake_agent.calls
+                fake_agent.queue_result({"expires_at": "2027-12-01T00:00:00Z"})
+                cert = await asyncio.to_thread(importer.certificate, domain)
+                assert "installed" in cert.applied[0]
+                assert fake_agent.calls[-1]["params"]["account_uid"] == 1210
+
+                fake_agent.queue_result({"support": saved_hash})
+                task = asyncio.create_task(
+                    asyncio.to_thread(importer.mail, source_mail)
+                )
+                deadline = time.monotonic() + 10
+                child = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+                while child is None and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                    child = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+                assert child is not None
+                jobs.finish_job(
+                    engine, child.id, jobs.JobOutcome(error="Maildir copy failed.")
+                )
+                with pytest.raises(
+                    cpanel_services.ServiceConflict, match="Maildir copy failed"
+                ):
+                    await task
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+                ) as panel:
+                    response = await panel.get("/api/client/mail")
+                    draft = next(
+                        item
+                        for item in response.json()["domains"]
+                        if item["site_id"] == 1
+                    )
+                    assert draft["state"] == "failed"
+                    assert draft["mailboxes"] == draft["forwarders"] == []
+                    save = await panel.put(
+                        "/api/client/mail/1",
+                        json={
+                            "revision": 1,
+                            "mailboxes": [{"local": "support", "quota_mb": 20}],
+                            "forwarders": [],
+                            "catch_all": None,
+                        },
+                    )
+                    assert save.status_code == 409, save.text
+                    assert "Resume the mail import" in save.text
+                async with AsyncClient(
+                    transport=ASGITransport(app=app),
+                    base_url=ADMIN,
+                    headers=headers("admin"),
+                ) as admin:
+                    relay = await admin.put(
+                        "/api/admin/mail/1/split-delivery",
+                        json={"revision": 1, "host": "relay.example.org"},
+                    )
+                    assert relay.status_code == 409, relay.text
+                    assert "Resume the mail import" in relay.text
+                with Session(engine) as verify:
+                    current = verify.get_one(MailSettings, 1)
+                    assert current.job_id == child.id and current.revision == 1
+                    assert current.applied_config == {}
+                    assert verify.get_one(Job, child.id).status == "failed"
+
+                retry = asyncio.create_task(
+                    asyncio.to_thread(importer.mail, source_mail)
+                )
+                deadline = time.monotonic() + 10
+                claimed = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+                while claimed is None and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                    claimed = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+                assert claimed is not None and claimed.id == child.id
+                fake_agent.queue_result({"revision": 1})
+                outcome = await mail.apply(
+                    engine, app.state.agent, importer.require_license, claimed
+                )
+                assert outcome.error is None
+                jobs.finish_job(engine, claimed.id, outcome)
+                result = await retry
+                assert "2 messages" in result.applied[0]
+                assert result.skipped == [
+                    f"billing@{domain}: set a new mailbox password in the client panel."
+                ]
+                assert fake_agent.calls[-1]["op"] == "backup.cpanel_mail_apply"
+                assert saved_hash not in repr(child.params)
+                assert await asyncio.to_thread(importer.mail, source_mail) == result
+                alien = source_mail.model_copy(update={"domain": "bob.example.test"})
+                assert (await asyncio.to_thread(importer.mail, alien)).skipped
+
+                for reply in (empty_cron, empty_cron, {**empty_cron, "revision": 1}):
+                    fake_agent.queue_result(reply)
+                legacy_cron = cron.model_copy(
+                    update={"line": 9, "args": ["--token=fixture-secret"]}
+                )
+                timed = await asyncio.to_thread(
+                    importer.cron, [legacy_cron, cron], "8.3"
+                )
+                assert timed.applied
+                assert timed.skipped == [
+                    "Cron line 9: command arguments require manual migration."
+                ]
+                call = next(
+                    call
+                    for call in fake_agent.calls
+                    if call["op"] == "account.set_cron_jobs"
+                )
+                assert call["params"]["jobs"][0]["kind"]["script"] == cron.path
+                assert len(call["params"]["jobs"]) == 1
+                assert call["params"]["jobs"][0]["args"] == []
+
+                fake_agent.queue_result({})
+                names = await asyncio.to_thread(importer.zone, zone, settings)
+                assert "queued for publication" in names.applied[0]
+                foreign = zone.model_copy(update={"domain": "bob.example.test"})
+                assert (
+                    await asyncio.to_thread(importer.zone, foreign, settings)
+                ).skipped
+
+            with Session(engine) as db:
+                assert db.get_one(Site, 1).ssl_enabled
+                assert not db.get_one(Site, 2).ssl_enabled
+                assert db.get(MailSettings, 2) is None
+                record = db.get_one(MailSettings, 1)
+                assert (
+                    record.applied_config["mailboxes"][0]["password_hash"] == saved_hash
+                )
+                notice = db.scalars(
+                    select(OutboxEmail).where(
+                        OutboxEmail.template == "cpanel_mail_reset"
+                    )
+                ).one()
+                assert notice.context == {"mailboxes": [f"billing@{domain}"]}
+                assert db.get_one(DnsZone, domain).records[0]["value"] == "192.0.2.10"
+                events = db.scalars(
+                    select(AuditLog).where(
+                        AuditLog.action.in_(
+                            [
+                                "cpanel.ssl",
+                                "mail.authorize",
+                                "account.cron_jobs.update",
+                                "dns.change",
+                            ],
+                        )
+                    )
+                ).all()
+                assert len(events) >= 4 and all(event.user_id == 3 for event in events)
+
+    asyncio.run(scenario())
+
+
+def test_admin_clear_explicitly_abandons_failed_mail_import(app: FastAPI) -> None:
+    engine = app.state.db
+    settings = app.state.settings
+    settings.mail_hosting = True
+    domain = "abandon.example.net"
+    with Session(engine) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain=domain, php_version="8.3"))
+    with Session(engine) as db:
+        child_id = mail.queue_cpanel_import(
+            db,
+            1,
+            mail.MailEdit(
+                revision=0,
+                mailboxes=[mail.MailboxEdit(local="support", quota_mb=20)],
+                forwarders=[],
+                catch_all=None,
+            ),
+            {},
+            {"domain": domain, "archive": "a" * 32, "digest": DIGEST},
+            settings=settings,
+            import_id=100,
+            account_id=1,
+            actor_id=3,
+            ip="192.0.2.3",
+        )
+    child = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+    assert child is not None and child.id == child_id
+    jobs.finish_job(engine, child.id, jobs.JobOutcome(error="Maildir copy failed."))
+    admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    cleared = admin.post(
+        "/api/admin/mail/1/clear", json={"revision": 1, "confirm_delete_messages": True}
+    )
+    assert cleared.status_code == 202, cleared.text
+    with Session(engine) as db:
+        record = db.get_one(MailSettings, 1)
+        assert record.revision == 2
+        assert record.job_id != child_id
+        assert not mail.MailConfig.model_validate(record.config).has_entries()
+        assert "cpanel" not in db.get_one(Job, record.job_id).params
 
 
 def test_preview_checks_existing_account_destinations(

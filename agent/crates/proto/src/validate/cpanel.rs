@@ -62,6 +62,29 @@ pub struct Files {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Service {
+    pub archive: String,
+    pub digest: String,
+    pub user: String,
+    pub account_uid: u32,
+    pub domain: String,
+}
+
+pub fn service(params: &Map<String, Value>, passwd: &Path) -> Result<Service, ResponseError> {
+    let mut input: Service = decode(params)?;
+    target(
+        &input.archive,
+        &input.digest,
+        &input.user,
+        input.account_uid,
+        passwd,
+    )?;
+    input.domain = super::domain_with_env(&input.domain, |key| std::env::var(key))?;
+    Ok(input)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Database {
     pub archive: String,
     pub digest: String,
@@ -127,15 +150,17 @@ fn target(
     passwd: &Path,
 ) -> Result<(), ResponseError> {
     backup_key(1, archive)?;
-    if uid < 1000
-        || digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if uid < 1000 || !valid_digest(digest) {
         return Err(invalid("invalid cPanel import identity"));
     }
     username_at(user, passwd)
+}
+
+pub fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn decode<'a, T: Deserialize<'a>>(params: &'a Map<String, Value>) -> Result<T, ResponseError> {

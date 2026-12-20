@@ -8,6 +8,96 @@ use std::{
 use nix::unistd::{Gid, Uid, chown, getegid, geteuid};
 
 #[test]
+fn cpanel_mail_worker_uses_account_ids_and_a_private_workspace() {
+    if !geteuid().is_root() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let foreign = root.path().join("foreign");
+    let owner = Uid::from_raw(21001);
+    let group = Gid::from_raw(21002);
+    fs::create_dir(&workspace).unwrap();
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+    chown(&workspace, Some(owner), Some(group)).unwrap();
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("message"), "existing mail").unwrap();
+
+    let source = tempfile::tempfile().unwrap();
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        &source,
+        flate2::Compression::default(),
+    ));
+    let message = b"Subject: migrated\n\nfixture message";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(message.len() as u64);
+    header.set_mode(0o600);
+    tar.append_data(
+        &mut header,
+        "cpmove-legacy/homedir/mail/example.test/user/.Sent/cur/message",
+        &message[..],
+    )
+    .unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+
+    let id = "1".repeat(32);
+    let digest = "a".repeat(64);
+    let targets = serde_json::json!([{"local": "user", "id": id, "quota_mb": 1}]).to_string();
+    let ids = serde_json::json!([id]).to_string();
+    let run = |action, directory: &Path, gid: Gid, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lpanel-agent"))
+            .env_clear()
+            .args([
+                "backup-worker",
+                action,
+                &owner.to_string(),
+                &gid.to_string(),
+            ])
+            .args(args)
+            .stdin(Stdio::from(source.try_clone().unwrap()))
+            .stdout(Stdio::from(File::open(directory).unwrap()))
+            .output()
+            .unwrap()
+    };
+    let copy = ["example.test", &digest, &targets, "10"];
+    assert!(
+        !run("copy-cpanel-mail", &workspace, Gid::from_raw(21003), &copy)
+            .status
+            .success()
+    );
+    assert!(
+        !run("copy-cpanel-mail", &foreign, group, &copy)
+            .status
+            .success()
+    );
+    let assert_ok = |result: std::process::Output| {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    assert_ok(run("copy-cpanel-mail", &workspace, group, &copy));
+    assert_ok(run(
+        "publish-cpanel-mail",
+        &workspace,
+        group,
+        &[&ids, &digest],
+    ));
+    let stored = fs::read_dir(workspace.join(&id).join("Maildir/.Sent/cur"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let meta = stored.metadata().unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (owner.as_raw(), group.as_raw()));
+    assert_eq!(fs::read(stored.path()).unwrap(), message);
+    assert_ok(run("clean-cpanel-mail", &workspace, group, &[&ids, "10"]));
+    assert!(fs::read_dir(&workspace).unwrap().next().is_none());
+    assert_eq!(fs::read(foreign.join("message")).unwrap(), b"existing mail");
+}
+
+#[test]
 fn cpanel_worker_publishes_as_account_and_preserves_foreign_and_existing_files() {
     let root = tempfile::tempdir().unwrap();
     let live = root.path().join("live");

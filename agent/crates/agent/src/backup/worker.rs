@@ -10,8 +10,11 @@ use std::{
 
 use lpanel_proto::validate;
 use nix::{
-    sys::prctl,
-    unistd::{geteuid, getuid},
+    sys::{
+        prctl,
+        stat::{Mode, umask},
+    },
+    unistd::{Gid, Uid, getegid, geteuid, getuid, setgroups, setresgid, setresuid},
 };
 use rustix::fs::{MemfdFlags, memfd_create};
 use zeroize::Zeroizing;
@@ -24,6 +27,18 @@ use crate::{
 };
 
 pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
+    let args = if matches!(
+        action,
+        "copy-cpanel-mail" | "publish-cpanel-mail" | "clean-cpanel-mail"
+    ) {
+        let ([uid, gid], args) = args
+            .split_first_chunk()
+            .ok_or_else(|| io::Error::other("missing cPanel mail worker identity"))?;
+        drop_mail_privileges(uid, gid)?;
+        args
+    } else {
+        args
+    };
     if geteuid().is_root() || geteuid() != getuid() {
         return Err(io::Error::other(
             "backup worker requires an unprivileged account",
@@ -71,6 +86,32 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
                 worker_timeout(timeout)?,
             )
         }
+        ("copy-cpanel-mail", [domain, digest, targets, timeout]) => {
+            let targets = serde_json::from_str::<Vec<_>>(targets)
+                .map_err(|_| io::Error::other("invalid cPanel mailbox targets"))?;
+            let project = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            let source = File::from(rustix::io::dup(io::stdin())?);
+            confine([(&project, ACCOUNT_FILE_ACCESS)])?;
+            super::cpanel::copy_mail_worker(
+                &source,
+                &project,
+                domain,
+                digest,
+                &targets,
+                worker_timeout(timeout)?,
+            )
+        }
+        ("publish-cpanel-mail" | "clean-cpanel-mail", [ids, detail]) => {
+            let ids = serde_json::from_str::<Vec<String>>(ids)
+                .map_err(|_| io::Error::other("invalid cPanel mailbox IDs"))?;
+            let project = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            confine([(&project, ACCOUNT_FILE_ACCESS)])?;
+            if action == "publish-cpanel-mail" {
+                super::cpanel::publish_mail_worker(&project, detail, &ids)
+            } else {
+                super::cpanel::clean_mail_worker(&project, &ids, worker_timeout(detail)?)
+            }
+        }
         ("copy-wordpress", []) => {
             let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
             let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
@@ -91,6 +132,38 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
         }
         _ => Err(io::Error::other("invalid backup worker command")),
     }
+}
+
+fn drop_mail_privileges(uid: &str, gid: &str) -> io::Result<()> {
+    let worker_id = |value: &str| {
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|id| *id >= 1000 && !matches!(*id, 65534 | 65535 | u32::MAX))
+            .ok_or_else(|| io::Error::other("invalid cPanel mail worker identity"))
+    };
+    let uid = Uid::from_raw(worker_id(uid)?);
+    let gid = Gid::from_raw(worker_id(gid)?);
+    if !geteuid().is_root() {
+        return Err(io::Error::other(
+            "cPanel mail worker must be started by the agent",
+        ));
+    }
+    // Drop IDs in this process so the archive and workspace descriptors
+    // never pass through an exec under a tenant identity.
+    prctl::set_dumpable(false)?;
+    setgroups(&[])?;
+    setresgid(gid, gid, gid)?;
+    setresuid(uid, uid, uid)?;
+    prctl::set_dumpable(false)?;
+    prctl::set_no_new_privs()?;
+    umask(Mode::from_bits_truncate(0o077));
+    let workspace = File::from(rustix::io::dup(io::stdout())?);
+    let workspace = files::check_home(workspace)?;
+    if workspace.metadata()?.st_gid() != getegid().as_raw() {
+        return Err(io::Error::other("unexpected cPanel mail workspace group"));
+    }
+    Ok(())
 }
 
 fn worker_timeout(value: &str) -> io::Result<std::time::Duration> {

@@ -212,7 +212,10 @@ def save_cron_settings(
     data: CronSettings,
     ip: str,
     require_license: Callable[[], None],
+    *,
+    actor_id: int | None = None,
 ) -> CronSettingsView:
+    actor = user.id if actor_id is None else actor_id
     with (
         hosted_config.lock(db, database_path),
         accounts.lock_existing(db, database_path, account_id, owner_user_id=user.id),
@@ -270,7 +273,7 @@ def save_cron_settings(
                 db,
                 action,
                 target,
-                user_id=user.id,
+                user_id=actor,
                 ip=ip,
                 details=details,
                 dispatch=True,
@@ -282,9 +285,9 @@ def save_cron_settings(
             "recipient": recipient,
         }
         result = _apply(db, agent, "account.set_cron_jobs", params, AgentCronSettings)
-        if actor_key_id(user.id) is not None and result.revision != current.revision:
+        if actor_key_id(actor) is not None and result.revision != current.revision:
             with write_transaction(db):
-                audit(db, action, target, user_id=user.id, ip=ip, details=details)
+                audit(db, action, target, user_id=actor, ip=ip, details=details)
         with db.begin():
             plan = db.get_one(Plan, account.plan_id)
             result.php_versions = php_policy.for_plan(db, plan, result.php_versions)

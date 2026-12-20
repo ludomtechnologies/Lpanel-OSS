@@ -250,10 +250,11 @@ pub(super) struct Inventory {
     pub file_bytes: u64,
     pub file_entries: usize,
     pub skipped_links: usize,
+    pub services: super::services::Inventory,
     #[serde(skip)]
     pub members: BTreeMap<PathBuf, tar::EntryType>,
     #[serde(skip)]
-    home_prefix: String,
+    pub(super) home_prefix: String,
 }
 
 fn field<'a>(metadata: &'a str, prefix: &str) -> Option<&'a str> {
@@ -485,6 +486,15 @@ fn local_grants(
 }
 
 pub(super) fn inspect(file: &File, deadline: Instant, check_sql: bool) -> io::Result<Inventory> {
+    inspect_with_services(file, deadline, check_sql, check_sql)
+}
+
+pub(super) fn inspect_with_services(
+    file: &File,
+    deadline: Instant,
+    check_sql: bool,
+    check_services: bool,
+) -> io::Result<Inventory> {
     let mut members = BTreeMap::new();
     let mut metadata = BTreeMap::new();
     let mut dumps = BTreeMap::new();
@@ -492,7 +502,8 @@ pub(super) fn inspect(file: &File, deadline: Instant, check_sql: bool) -> io::Re
     let mut links = BTreeMap::new();
     let mut sections = BTreeSet::new();
     let mut file_sizes = BTreeMap::new();
-    walk(file, deadline, |path, kind, size, _, link, data| {
+    let mut service_files = super::services::ArchiveFiles::default();
+    walk(file, deadline, |path, kind, size, mode, link, data| {
         if members.insert(path.to_owned(), kind).is_some() {
             return Err(invalid("duplicate cPanel archive member"));
         }
@@ -500,6 +511,22 @@ pub(super) fn inspect(file: &File, deadline: Instant, check_sql: bool) -> io::Re
         let section = parts.next().unwrap_or_default();
         let name = parts.next();
         let direct = parts.next().is_none();
+        if check_services && super::services::section(path) {
+            service_files.read(path, kind, size, data, &mut sections)?;
+            return Ok(());
+        }
+        if check_services
+            && path.starts_with("homedir")
+            && kind.is_file()
+            && mode & 0o100 != 0
+            && size >= 4
+        {
+            let mut magic = [0; 4];
+            data.read_exact(&mut magic)?;
+            if magic == *b"\x7fELF" {
+                service_files.executable.insert(path.to_owned());
+            }
+        }
         match section {
             "homedir" => {
                 if kind.is_symlink() || kind.is_hard_link() {
@@ -715,9 +742,16 @@ pub(super) fn inspect(file: &File, deadline: Instant, check_sql: bool) -> io::Re
         file_bytes: 0,
         file_entries: 0,
         skipped_links: 0,
+        services: super::services::Inventory::default(),
         members,
         home_prefix,
     };
+    if check_services {
+        inventory.services = service_files.inventory(&inventory);
+        inventory
+            .unsupported
+            .append(&mut inventory.services.skipped);
+    }
     let mut destinations = BTreeSet::new();
     for site in &inventory.sites {
         count_destination(
@@ -778,7 +812,7 @@ impl Inventory {
         let first = relative.iter().next()?.to_str()?;
         if matches!(
             first,
-            "mail" | "etc" | "ssl" | ".cpanel" | ".ssh" | ".lpanel"
+            "mail" | "etc" | "ssl" | ".autorespond" | ".cpanel" | ".ssh" | ".lpanel"
         ) {
             return None;
         }
@@ -920,6 +954,304 @@ mod tests {
         }
         tar.into_inner().unwrap().finish().unwrap();
         file
+    }
+
+    fn service_fixture(entries: &[(&str, u32, &[u8])]) -> Inventory {
+        let source = tempfile::tempfile().unwrap();
+        let mut tar = tar::Builder::new(GzEncoder::new(&source, Compression::default()));
+        for &(path, mode, data) in [
+            ("cp/legacy", 0o600, &b"DNS=primary.example.test\n"[..]),
+            (
+                "userdata/addon.example.test",
+                0o600,
+                &b"documentroot: /home/legacy/addon\n"[..],
+            ),
+        ]
+        .iter()
+        .chain(entries)
+        {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(mode);
+            tar.append_data(&mut header, path, data).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        inspect(
+            &source,
+            Instant::now() + std::time::Duration::from_secs(10),
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cron_preview_skips_arguments_and_scheduler_reserved_names_individually() {
+        let inventory = service_fixture(&[
+            ("homedir/public_html/task.php", 0o600, b"<?php"),
+            ("homedir/public_html/bash", 0o700, b"\x7fELF"),
+            ("homedir/public_html/worker", 0o700, b"\x7fELF"),
+            (
+                "cron/legacy",
+                0o600,
+                concat!(
+                    "* * * * * php /home/legacy/public_html/task.php --token=fixture-secret\n",
+                    "* * * * * /home/legacy/public_html/worker opaque-fixture-secret\n",
+                    "* * * * * /home/legacy/public_html/bash\n",
+                    "*/5 * * * * /home/legacy/public_html/worker\n",
+                    "* * * * * php /home/legacy/public_html/task.php >/dev/null 2>&1\n",
+                )
+                .as_bytes(),
+            ),
+        ]);
+        let summary = serde_json::to_value(&inventory).unwrap();
+        let cron = summary["services"]["cron"].as_array().unwrap();
+        assert_eq!(cron.len(), 2);
+        assert_eq!(cron[0]["line"], 4);
+        assert_eq!(cron[1]["line"], 5);
+        for line in [1, 2] {
+            assert!(inventory.unsupported.contains(&format!(
+                "Cron line {line}: command arguments require manual migration"
+            )));
+        }
+        assert!(
+            inventory
+                .unsupported
+                .contains("Cron line 3: file is not supported by the scheduler")
+        );
+        assert!(!summary.to_string().contains("fixture-secret"));
+    }
+
+    #[test]
+    fn catch_all_requires_complete_recipient_rules() {
+        let catch_all = "*@primary.example.test: external@example.org\n";
+        for alias in [
+            "discard@primary.example.test: :blackhole:\n",
+            "unknown@primary.example.test: :fail: unavailable\n",
+            "pipe@primary.example.test: |/bin/example\n",
+            "malformed entry\n",
+        ] {
+            let data = format!("{catch_all}{alias}hello@primary.example.test: hello@example.org\n");
+            let inventory = service_fixture(&[("va/primary.example.test", 0o600, data.as_bytes())]);
+            let summary = serde_json::to_value(&inventory).unwrap();
+            let mail = &summary["services"]["mail"][0];
+            assert_eq!(mail["catch_all"], serde_json::Value::Null);
+            assert_eq!(mail["forwarders"].as_array().unwrap().len(), 1);
+            assert!(
+                inventory
+                    .unsupported
+                    .iter()
+                    .any(|item| item.contains("catch-all withheld"))
+            );
+        }
+        let inventory =
+            service_fixture(&[("va/primary.example.test", 0o600, catch_all.as_bytes())]);
+        assert_eq!(
+            inventory.services.catch_all("primary.example.test"),
+            Some("external@example.org")
+        );
+    }
+
+    #[test]
+    fn dnssec_keys_hold_only_the_matching_zone_for_review() {
+        let zone = &b"$TTL 300\n@ IN A 192.0.2.10\n"[..];
+        let inventory = service_fixture(&[
+            ("dnszones/primary.example.test.db", 0o600, zone),
+            ("dnszones/addon.example.test.db", 0o600, zone),
+            (
+                "dnssec_keys/primary.example.test/1234_ksk.key",
+                0o600,
+                b"PRIVATE DNSSEC KEY",
+            ),
+        ]);
+        let summary = serde_json::to_value(&inventory).unwrap();
+        let zones = summary["services"]["dns"].as_array().unwrap();
+        assert_eq!(zones.len(), 2);
+        assert_eq!(zones[0]["domain"], "addon.example.test");
+        assert_eq!(zones[0]["manual_review"], false);
+        assert_eq!(zones[1]["domain"], "primary.example.test");
+        assert_eq!(zones[1]["manual_review"], true);
+        assert_eq!(zones[1]["records"], zones[0]["records"]);
+        assert!(
+            inventory
+                .unsupported
+                .iter()
+                .any(|item| item.contains("DNSSEC key material"))
+        );
+        assert!(!summary.to_string().contains("PRIVATE DNSSEC KEY"));
+    }
+
+    #[test]
+    fn previews_service_sections_and_keeps_credentials_private() {
+        let source = tempfile::tempfile().unwrap();
+        let mut tar = tar::Builder::new(GzEncoder::new(&source, Compression::default()));
+        let domain = "primary.example.test";
+        let cert = rcgen::generate_simple_self_signed(vec![domain.into()]).unwrap();
+        let bundle = format!("{}{}", cert.cert.pem(), cert.signing_key.serialize_pem());
+        let hash = format!(
+            "$argon2id$v=19$m=65536,t=3,p=1${}${}",
+            "a".repeat(22),
+            "b".repeat(43)
+        );
+        for (path, data) in [
+            ("cp/legacy", format!("DNS={domain}\n")),
+            ("homedir/public_html/task.php", String::from("<?php")),
+            (
+                "homedir/etc/primary.example.test/shadow",
+                format!("support:{hash}:0\nother:incompatible:0\n"),
+            ),
+            (
+                "homedir/etc/primary.example.test/quota",
+                String::from("support:2097152\n"),
+            ),
+            (
+                "homedir/.autorespond/support@primary.example.test",
+                String::from("Subject: Away\nContent-Type: text/plain\n\nBack tomorrow."),
+            ),
+            (
+                "homedir/mail/primary.example.test/support/.Sent/cur/123:2,S",
+                String::from("Subject: test\n\nBody"),
+            ),
+            (
+                "homedir/mail/other.example.test/support/new/456",
+                String::from("other tenant"),
+            ),
+            (
+                "va/primary.example.test",
+                format!("hello@{domain}: support@{domain}\npipe@{domain}: |/bin/example\n"),
+            ),
+            (
+                "dnszones/primary.example.test.db",
+                String::from(concat!(
+                    "$TTL 1h\n@ IN SOA ns.example.test. host.example.test. (\n1 2 3 4 5 )\n",
+                    "@ IN A 192.0.2.10\n IN MX 10 mail\nmail IN A 192.0.2.11\n",
+                    "_dmarc IN TXT ( \"v=DMARC1; \"\n \"p=none\" )\n",
+                    "foreign.example.test. IN A 192.0.2.12\n$INCLUDE /etc/shadow\n",
+                )),
+            ),
+            (
+                "cron/legacy",
+                String::from(
+                    "*/5 * * * * /usr/local/bin/php /home/legacy/public_html/task.php\n* * * * * /bin/sh /home/legacy/public_html/task.php\n",
+                ),
+            ),
+            ("apache_tls/primary.example.test/combined", bundle.clone()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            tar.append_data(&mut header, path, data.as_bytes()).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        let inventory = inspect(
+            &source,
+            Instant::now() + std::time::Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        let summary = serde_json::to_value(&inventory).unwrap();
+        let services = &summary["services"];
+        let mail = &services["mail"][0];
+        assert_eq!(mail["mailboxes"][1]["messages"], 1);
+        assert_eq!(mail["mailboxes"][1]["quota_mb"], 2);
+        assert_eq!(mail["mailboxes"][1]["vacation"], "Back tomorrow.");
+        assert_eq!(mail["mailboxes"][0]["reset_password"], true);
+        assert_eq!(mail["mailboxes"][1]["reset_password"], false);
+        assert_eq!(
+            mail["forwarders"][0]["destination"],
+            format!("support@{domain}")
+        );
+        assert_eq!(services["dns"][0]["records"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            services["dns"][0]["records"][1]["value"],
+            format!("10 mail.{domain}.")
+        );
+        assert_eq!(
+            services["dns"][0]["records"][3]["value"],
+            "v=DMARC1; p=none"
+        );
+        assert_eq!(services["cron"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            services["cron"][0]["path"],
+            format!("web/{domain}/public_html/task.php")
+        );
+        assert_eq!(services["certificates"][0], domain);
+        let rendered = summary.to_string();
+        for secret in [
+            hash.as_str(),
+            "incompatible",
+            "PRIVATE KEY",
+            "/etc/shadow",
+            "/bin/example",
+        ] {
+            assert!(!rendered.contains(secret), "{secret}");
+        }
+        assert!(
+            inventory
+                .unsupported
+                .iter()
+                .any(|item| item.contains("Cron line 2"))
+        );
+        assert!(
+            inventory
+                .unsupported
+                .iter()
+                .any(|item| item.contains("1 Maildir messages"))
+        );
+        assert!(
+            inventory
+                .unsupported
+                .iter()
+                .any(|item| item.contains("unsupported zone directive"))
+        );
+
+        use super::super::services::mail::{Target, cleanup, copy, publish, stage_name};
+        let project = tempfile::tempdir().unwrap();
+        let fd = File::open(project.path()).unwrap();
+        let id = "a".repeat(32);
+        let target = [Target {
+            local: "support".into(),
+            id: id.clone(),
+            quota_mb: 2,
+        }];
+        let digest = "c".repeat(64);
+        let timeout = std::time::Duration::from_secs(10);
+        let foreign = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(foreign.path(), project.path().join(&id)).unwrap();
+        copy(&source, &fd, domain, &digest, &target, timeout).unwrap();
+        assert!(publish(&fd, &digest, std::slice::from_ref(&id)).is_err());
+        assert!(cleanup(&fd, std::slice::from_ref(&id), timeout).is_err());
+        assert!(foreign.path().read_dir().unwrap().next().is_none());
+        std::fs::remove_file(project.path().join(&id)).unwrap();
+        let folder = project.path().join(&id).join("Maildir/.Sent/cur");
+        for _ in 0..2 {
+            copy(&source, &fd, domain, &digest, &target, timeout).unwrap();
+            assert!(!folder.exists());
+            assert!(project.path().join(stage_name(&id)).exists());
+            publish(&fd, &digest, std::slice::from_ref(&id)).unwrap();
+            let messages = folder
+                .read_dir()
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(messages[0].path()).unwrap(),
+                "Subject: test\n\nBody"
+            );
+            cleanup(&fd, std::slice::from_ref(&id), timeout).unwrap();
+            assert!(!project.path().join(&id).exists());
+        }
+        let mismatched = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        assert!(
+            super::super::services::tls::validate(
+                &format!("{}{mismatched}", cert.cert.pem()),
+                [&domain.to_owned()]
+            )
+            .is_err()
+        );
+        assert!(
+            super::super::services::tls::validate(&bundle, [&"other.example.test".into()]).is_err()
+        );
     }
 
     #[test]

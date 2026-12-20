@@ -105,6 +105,8 @@ pub async fn serve_with_recovery(
     let workers = ops.clone();
     let workers = tokio::spawn(async move { appinstall::restore_workers(&workers).await });
     let schedules = tokio::spawn(cron::run(ops.clone()));
+    let mail = ops.clone();
+    let imports = tokio::spawn(async move { mail::cpanel::retry_pending(&mail).await });
     let hosted = ops.clone();
     let hosted = tokio::spawn(async move { hosted_runtime::restore(&hosted, None).await });
     let firewall = ops.clone();
@@ -126,6 +128,7 @@ pub async fn serve_with_recovery(
     installs.abort();
     workers.abort();
     schedules.abort();
+    imports.abort();
     hosted.abort();
     firewall.abort();
     ftp.abort();
@@ -261,9 +264,12 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         "postgresql.enable" | "dns.enable" => php_versions::PACKAGE_TIMEOUT,
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
-        "backup.cpanel_inspect" | "backup.cpanel_files" | "backup.cpanel_database" => {
-            backup::cpanel::TIMEOUT
-        }
+        "backup.cpanel_inspect"
+        | "backup.cpanel_files"
+        | "backup.cpanel_database"
+        | "backup.cpanel_certificate"
+        | "backup.cpanel_mail_hashes"
+        | "backup.cpanel_mail_apply" => backup::cpanel::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
         "runtime.manage"
             if matches!(

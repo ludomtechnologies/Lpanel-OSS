@@ -5157,6 +5157,19 @@ export interface components {
             /** Recovery Pending */
             recovery_pending: boolean;
         };
+        /** Cron */
+        Cron: {
+            /** Args */
+            args: string[];
+            /** Line */
+            line: number;
+            /** Path */
+            path: string;
+            /** Php */
+            php: boolean;
+            /** Schedule */
+            schedule: string;
+        };
         /** CronJob */
         CronJob: {
             /** Args */
@@ -5833,6 +5846,13 @@ export interface components {
             /** Path */
             path: string;
         };
+        /** FinalReport */
+        FinalReport: {
+            /** Applied */
+            applied: string[];
+            /** Skipped */
+            skipped: string[];
+        };
         /** FirewallBan */
         FirewallBan: {
             /** Expires At */
@@ -6374,16 +6394,27 @@ export interface components {
             conflicts: string[];
             /** Databases */
             databases: components["schemas"]["DatabaseMapping"][];
+            /**
+             * Dns Enabled
+             * @default false
+             */
+            dns_enabled?: boolean;
             /** File Bytes */
             file_bytes: number;
             /** File Entries */
             file_entries: number;
+            /**
+             * Mail Enabled
+             * @default false
+             */
+            mail_enabled?: boolean;
             /** Owner User Id */
             owner_user_id: number;
             /** Php Version */
             php_version: string | null;
             /** Plan Id */
             plan_id: number;
+            services?: components["schemas"]["Inventory"];
             /** Sites */
             sites: components["schemas"]["SourceSite"][];
             /** Skipped Links */
@@ -6395,6 +6426,7 @@ export interface components {
         };
         /** ImportView */
         ImportView: {
+            final_report?: components["schemas"]["FinalReport"] | null;
             preview: components["schemas"]["JobView"];
             report: components["schemas"]["ImportPreview"] | null;
             run: components["schemas"]["JobView"] | null;
@@ -6496,6 +6528,17 @@ export interface components {
             site_id: number;
             /** Ssl Enabled */
             ssl_enabled: boolean;
+        };
+        /** Inventory */
+        Inventory: {
+            /** Certificates */
+            certificates?: string[];
+            /** Cron */
+            cron?: components["schemas"]["Cron"][];
+            /** Dns */
+            dns?: components["schemas"]["Zone"][];
+            /** Mail */
+            mail?: components["schemas"]["MailDomain"][];
         };
         /** Invitation */
         Invitation: {
@@ -6763,6 +6806,17 @@ export interface components {
             move_to_junk: boolean;
             /** Threshold */
             threshold: number;
+        };
+        /** MailDomain */
+        MailDomain: {
+            /** Catch All */
+            catch_all: string | null;
+            /** Domain */
+            domain: string;
+            /** Forwarders */
+            forwarders: components["schemas"]["Forwarder"][];
+            /** Mailboxes */
+            mailboxes: components["schemas"]["SourceMailbox"][];
         };
         /** MailEdit */
         MailEdit: {
@@ -8632,6 +8686,24 @@ export interface components {
             /** Ssl Pending */
             readonly ssl_pending: boolean;
         };
+        /** SourceMailbox */
+        SourceMailbox: {
+            /** Bytes */
+            bytes: number;
+            /** Filters */
+            filters?: components["schemas"]["MailFilter"][];
+            /** Local */
+            local: string;
+            /** Messages */
+            messages: number;
+            /** Quota Mb */
+            quota_mb: number;
+            /** Reset Password */
+            reset_password: boolean;
+            spam?: components["schemas"]["MailboxSpam"] | null;
+            /** Vacation */
+            vacation?: string | null;
+        };
         /** SourceSite */
         SourceSite: {
             /** Aliases */
@@ -9220,6 +9292,18 @@ export interface components {
         WordPressTarget: {
             /** Installation Id */
             installation_id: string;
+        };
+        /** Zone */
+        Zone: {
+            /** Domain */
+            domain: string;
+            /**
+             * Manual Review
+             * @default true
+             */
+            manual_review?: boolean;
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
         };
     };
     responses: never;

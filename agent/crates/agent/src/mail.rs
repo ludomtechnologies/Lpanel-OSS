@@ -25,6 +25,7 @@ use crate::{
     site,
 };
 
+pub(crate) mod cpanel;
 pub(crate) mod queue;
 pub(crate) mod relay;
 mod render;
@@ -71,9 +72,9 @@ struct PublishedDomain {
 
 type Domains = BTreeMap<String, PublishedDomain>;
 
-fn read_file(fs: &FsRoot, path: &str, limit: u64) -> io::Result<String> {
+fn read_file(fs: &FsRoot, path: impl AsRef<Path>, limit: u64) -> io::Result<String> {
     let mut body = String::new();
-    fs.open_trusted_file(Path::new(path), 0o022)?
+    fs.open_trusted_file(path.as_ref(), 0o022)?
         .take(limit + 1)
         .read_to_string(&mut body)?;
     if body.len() as u64 > limit {
@@ -109,6 +110,9 @@ pub(crate) fn require_empty(
     user: &str,
     domain: Option<&str>,
 ) -> Result<(), ResponseError> {
+    if cpanel::pending(fs, user, domain)? {
+        return Err(conflict("finish recovering the cPanel mail import first"));
+    }
     if read_state(fs)?.values().any(|entry| {
         entry.settings.user == user
             && domain.is_none_or(|domain| entry.settings.domain == domain)
@@ -158,6 +162,39 @@ pub(crate) async fn apply(
     deadline: Instant,
     replay_only: bool,
 ) -> Result<Value, ResponseError> {
+    apply_with_source(ops, params, deadline, replay_only, None).await
+}
+
+pub(crate) async fn apply_cpanel(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let mut params = params.clone();
+    let Some(Value::Object(source)) = params.remove("cpanel") else {
+        return Err(ResponseError::new(
+            ErrorCode::Validation,
+            "missing cPanel mail source",
+        ));
+    };
+    let input = validate::cpanel::service(&source, &ops.fs.system_path("/etc/passwd"))?;
+    if params.get("user").and_then(Value::as_str) != Some(&input.user)
+        || params.get("domain").and_then(Value::as_str) != Some(&input.domain)
+    {
+        return Err(conflict(
+            "cPanel mail source does not match the destination account",
+        ));
+    }
+    apply_with_source(ops, &params, deadline, false, Some(input)).await
+}
+
+async fn apply_with_source(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    replay_only: bool,
+    source: Option<validate::cpanel::Service>,
+) -> Result<Value, ResponseError> {
     let input = validate::mail_apply_params(params, &ops.fs.system_path("/etc/passwd"), |key| {
         env::var(key)
     })?;
@@ -169,13 +206,19 @@ pub(crate) async fn apply(
         .and_then(|host| validate::normalize_domain(&host).ok());
     let ops = ops.clone();
     tokio::spawn(async move {
-        publish(
+        let _lock = ops.lock_account_database(&input.user, deadline).await?;
+        cpanel::recover(&ops, &input.user, deadline).await?;
+        if let Some(source) = source {
+            return cpanel::apply(&ops, input, host.as_deref(), source, deadline).await;
+        }
+        publish_with_import(
             &ops,
             input,
             host.as_deref(),
             deadline,
             replay_only,
             storage::prepare,
+            None,
         )
         .await
     })
@@ -183,13 +226,35 @@ pub(crate) async fn apply(
     .map_err(|_| internal("mail configuration worker failed"))?
 }
 
+#[cfg(test)]
 async fn publish(
+    ops: &Operations,
+    input: MailDomain,
+    host: Option<&str>,
+    deadline: Instant,
+    replay_only: bool,
+    prepare_storage: impl FnOnce(&FsRoot, &mut Domains, Option<&str>) -> Result<(), ResponseError>,
+) -> Result<Value, ResponseError> {
+    publish_with_import(
+        ops,
+        input,
+        host,
+        deadline,
+        replay_only,
+        prepare_storage,
+        None,
+    )
+    .await
+}
+
+async fn publish_with_import(
     ops: &Operations,
     mut input: MailDomain,
     host: Option<&str>,
     deadline: Instant,
     replay_only: bool,
     prepare_storage: impl FnOnce(&FsRoot, &mut Domains, Option<&str>) -> Result<(), ResponseError>,
+    import: Option<cpanel::Import>,
 ) -> Result<Value, ResponseError> {
     let fs = &ops.fs;
     let guard = Box::pin(ConfigGuard::acquire(
@@ -214,6 +279,13 @@ async fn publish(
     let revision = input.revision;
     let ownership_generation = input.ownership_generation.take();
     let previous_generation = tracking::published_generation(fs, &domain)?;
+    if let Some(stage) = import.as_ref().and_then(|import| import.stage.as_ref())
+        && !stage.destination_matches(domains.get(&domain), previous_generation)
+    {
+        return Err(conflict(
+            "the destination mail revision changed during import",
+        ));
+    }
     let generation_matches = previous_generation.is_none_or(|id| Some(id) == ownership_generation);
     let same_owner = generation_matches
         && domains.get(&domain).is_some_and(|current| {
@@ -280,6 +352,13 @@ async fn publish(
     finish_cleanup(ops, &mut domains, deadline).await?;
     let host = host.ok_or_else(|| conflict("the mail server hostname is not configured"))?;
     let current = domains.get(&domain);
+    if import.is_some()
+        && current.is_some_and(|entry| {
+            !entry.settings.is_empty() && !same_revision(&entry.settings, &input)
+        })
+    {
+        return Err(conflict("the destination already has mail settings"));
+    }
     let adds_storage =
         input.mailboxes.iter().any(|mailbox| {
             current.is_none_or(|entry| {
@@ -315,14 +394,7 @@ async fn publish(
     {
         return Err(conflict("mailbox identity does not match its address"));
     }
-    if let Some(limit) = input.mail_quota_mb {
-        for entry in domains
-            .values_mut()
-            .filter(|entry| entry.settings.user == input.user)
-        {
-            entry.settings.mail_quota_mb = Some(limit);
-        }
-    }
+    update_account_limit(&mut domains, &input);
     let edited_account = input.user.clone();
     let has_mailboxes = !input.mailboxes.is_empty();
     domains.insert(
@@ -336,11 +408,27 @@ async fn publish(
         },
     );
     check_deadline(deadline)?;
-    prepare_storage(
-        fs,
-        &mut domains,
-        adds_storage.then_some(edited_account.as_str()),
-    )?;
+    let staging = if let Some(import) = import.filter(|_| has_mailboxes) {
+        let stage = import
+            .stage
+            .ok_or_else(|| conflict("cPanel Maildir staging is missing"))?;
+        let entry = domains
+            .get_mut(&domain)
+            .ok_or_else(|| internal("mail import domain is missing"))?;
+        let (project, _) = account::mail_allocation(fs, &edited_account)?;
+        if project != stage.project || entry.project.is_some_and(|id| id != project) {
+            return Err(conflict("mail storage project changed during import"));
+        }
+        entry.project = Some(project);
+        Some(stage)
+    } else {
+        prepare_storage(
+            fs,
+            &mut domains,
+            adds_storage.then_some(edited_account.as_str()),
+        )?;
+        None
+    };
     let version = dovecot_version(ops, deadline).await?;
     let schemes = run_checked(ops, DOVEADM, ["pw", "-l"], deadline).await?;
     if !schemes
@@ -359,6 +447,9 @@ async fn publish(
     let postfix = postfix_unit(ops, deadline).await?;
     let tracking = tracking::prepare(fs, &domain, ownership_generation, has_mailboxes)?;
     let (txn, sieve) = prepare(fs, &domains, version, host, tracking)?;
+    if let Some(stage) = staging {
+        stage.publish(deadline).await?;
+    }
     Box::pin(txn.apply_mail_locked(
         &guard,
         sieve,
@@ -382,6 +473,17 @@ async fn publish(
     })?;
     finish_cleanup(ops, &mut domains, deadline).await?;
     Ok(json!({"revision": revision}))
+}
+
+fn update_account_limit(domains: &mut Domains, input: &MailDomain) {
+    if let Some(limit) = input.mail_quota_mb {
+        for entry in domains
+            .values_mut()
+            .filter(|entry| entry.settings.user == input.user)
+        {
+            entry.settings.mail_quota_mb = Some(limit);
+        }
+    }
 }
 
 fn same_revision(previous: &MailDomain, next: &MailDomain) -> bool {
