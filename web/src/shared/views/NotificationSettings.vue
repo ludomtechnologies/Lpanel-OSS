@@ -160,7 +160,7 @@ onScopeDispose(() => controller.abort())
           </label>
           <fieldset>
             <legend>Telegram</legend>
-            <p v-if="preferences.telegram_configured">Telegram is configured. Enter both fields to replace the saved credentials.</p>
+            <p v-if="preferences.telegram_configured">Telegram is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending Telegram deliveries.</p>
             <label class="field">
               Bot token
               <input v-model.trim="botToken" type="password" autocomplete="new-password" maxlength="128" :required="!!chatId && !removeTelegram" :disabled="removeTelegram">
@@ -175,7 +175,7 @@ onScopeDispose(() => controller.abort())
           </fieldset>
           <fieldset>
             <legend>Webhook</legend>
-            <p v-if="preferences.webhook_configured">A webhook is configured. Enter both fields to replace it.</p>
+            <p v-if="preferences.webhook_configured">A webhook is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending webhook deliveries.</p>
             <label class="field">
               HTTPS URL
               <input v-model.trim="webhookUrl" type="url" autocomplete="off" maxlength="2048" :required="!!webhookSecret && !removeWebhook" :disabled="removeWebhook">
@@ -183,7 +183,7 @@ onScopeDispose(() => controller.abort())
             <label class="field">
               Signing secret
               <input v-model="webhookSecret" type="password" autocomplete="new-password" minlength="16" maxlength="256" :required="!!webhookUrl && !removeWebhook" :disabled="removeWebhook">
-              <small>Use at least 16 characters. The signature header contains <code>sha256=</code> followed by the hex HMAC-SHA256 of the raw JSON body.</small>
+              <small>Use at least 16 characters. The <code>X-Lpanel-Signature</code> header contains <code>sha256=</code> followed by the hex HMAC-SHA256 of the raw JSON body.</small>
             </label>
             <label v-if="preferences.webhook_configured">
               <input v-model="removeWebhook" type="checkbox"> Remove webhook credentials

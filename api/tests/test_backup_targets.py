@@ -28,9 +28,11 @@ from lpanel.models import (
     AccountBackupSchedule,
     AuditLog,
     Job,
+    NotificationDelivery,
     Plan,
     RemoteBackupCopy,
     Setting,
+    User,
 )
 from lpanel.services import backup_targets, backups
 
@@ -220,6 +222,7 @@ def test_explicit_plan_byte_cap_prunes_local_copies_and_audits_lost_first_attemp
     mib = 1024**2
     with Session(engine) as db, write_transaction(db):
         account = db.get_one(Account, 1)
+        db.get_one(User, account.owner_user_id).email_verified_at = backups.now()
         limit = (
             backups.retention_budget(account, db.get_one(Plan, account.plan_id)) // mib
         )
@@ -253,6 +256,12 @@ def test_explicit_plan_byte_cap_prunes_local_copies_and_audits_lost_first_attemp
             "reason": "local_retention",
             "attempted": False,
         }
+        alerts = db.scalars(select(NotificationDelivery)).all()
+        assert {alert.user_id for alert in alerts} == {1, 3}
+        assert all(
+            alert.kind == "backup_failed" and alert.event_key == CHILD
+            for alert in alerts
+        )
     admin = TestClient(
         app, base_url="https://admin.example.test", headers=headers("admin")
     )

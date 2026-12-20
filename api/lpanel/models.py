@@ -52,7 +52,25 @@ class NotificationPreference(Base):
 class NotificationDelivery(Base):
     __tablename__ = "notification_deliveries"
     __table_args__ = (
-        UniqueConstraint("user_id", "channel", "kind", "subject", "event_key"),
+        Index(
+            "ix_notification_delivery_event",
+            "user_id",
+            "channel",
+            "kind",
+            "subject",
+            "event_key",
+            unique=True,
+            sqlite_where=text(
+                "kind != 'update_available' OR status NOT IN ('failed', 'cancelled')"
+            ),
+        ),
+        Index(
+            "ix_notification_delivery_subject",
+            "user_id",
+            "channel",
+            "kind",
+            "subject",
+        ),
         Index("ix_notification_delivery_user", "user_id", "id"),
         Index("ix_notification_delivery_due", "due_at", "id"),
         Index("ix_notification_delivery_age", "created_at"),

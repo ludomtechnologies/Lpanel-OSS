@@ -1060,6 +1060,17 @@ def _read_upload_base(
         return account_id, base.id, base.size_bytes
 
 
+def _notify_offsite_failure(db: Session, account: Account, archive_id: str) -> None:
+    notifications.publish(
+        db,
+        notifications.EventKind.BACKUP_FAILED,
+        f"account:{account.id}:remote",
+        archive_id,
+        f"Could not deliver the offsite backup for {account.username}.",
+        account=account,
+    )
+
+
 def _finish_upload(
     engine: Engine,
     target: RemoteConfiguration | None,
@@ -1096,14 +1107,7 @@ def _finish_upload(
             if status == "failed":
                 account = db.get(Account, row.account_id)
                 if account is not None:
-                    notifications.publish(
-                        db,
-                        notifications.EventKind.BACKUP_FAILED,
-                        f"account:{account.id}:remote",
-                        archive_id,
-                        f"Could not deliver the offsite backup for {account.username}.",
-                        account=account,
-                    )
+                    _notify_offsite_failure(db, account, archive_id)
             job = db.get(Job, row.job_id)
             if job is not None and isinstance(job.result, dict):
                 job.result = {**job.result, "remote_status": status}
@@ -1686,11 +1690,8 @@ def _finish_prune(engine: Engine, archive_id: str) -> None:
         if backup is not None and backup.removing:
             job = db.get(Job, backup.job_id)
             if job is not None and _pending_offsite(backup, job):
-                reason = (
-                    "account_deleted"
-                    if db.get(Account, backup.account_id) is None
-                    else "local_retention"
-                )
+                account = db.get(Account, backup.account_id)
+                reason = "account_deleted" if account is None else "local_retention"
                 job.result = {
                     **(job.result if isinstance(job.result, dict) else {}),
                     "remote_status": "failed",
@@ -1706,6 +1707,8 @@ def _finish_prune(engine: Engine, archive_id: str) -> None:
                         "attempted": backup.remote_attempted,
                     },
                 )
+                if account is not None:
+                    _notify_offsite_failure(db, account, archive_id)
             db.delete(backup)
             audit(
                 db,

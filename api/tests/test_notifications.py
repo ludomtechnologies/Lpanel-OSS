@@ -55,6 +55,10 @@ def test_preferences_scope_validation_and_log(app: FastAPI) -> None:
     bob = TestClient(app, base_url=ORIGIN, headers=headers("bob"))
     admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
     assert alice.get(ADMIN_ROUTE).status_code == 403
+    assert (
+        admin.get(ADMIN_ROUTE, headers={"Host": "panel.example.test"}).status_code
+        == 403
+    )
     assert admin.get(CLIENT_ROUTE).status_code == 403
     assert alice.get(CLIENT_ROUTE).headers["cache-control"] == "no-store"
     assert (
@@ -150,6 +154,138 @@ def test_preferences_scope_validation_and_log(app: FastAPI) -> None:
     } == {"cancelled"}
 
 
+def test_replacement_cancels_webhook_retries_and_preserves_other_channels(
+    app: FastAPI,
+) -> None:
+    alice = TestClient(app, base_url=ORIGIN, headers=headers())
+    engine = app.state.db
+    settings = app.state.settings
+    prefs = {
+        "email": False,
+        "events": {},
+        "telegram": {"token": TOKEN, "chat_id": "-123"},
+        "webhook": {"url": WEBHOOK, "secret": SECRET},
+    }
+    assert alice.put(CLIENT_ROUTE, json=prefs).status_code == 200
+    with Session(engine) as db, write_transaction(db):
+        user = db.get_one(User, 1)
+        bus.publish(
+            db,
+            bus.EventKind.BACKUP_FAILED,
+            "account:1",
+            "old",
+            "Backup failed.",
+            user=user,
+        )
+    telegram, webhook = worker.claim(engine, settings)
+    worker.finish(engine, telegram, None)
+    worker.finish(engine, webhook, transport.DeliveryError("Temporary failure."))
+
+    response = alice.put(
+        CLIENT_ROUTE,
+        json={
+            "email": False,
+            "events": {},
+            "webhook": {"url": "https://other.example.test/", "secret": SECRET},
+        },
+    )
+    assert response.status_code == 200
+    with Session(engine) as db:
+        rows = {row.channel: row for row in db.scalars(select(NotificationDelivery))}
+        assert rows["telegram"].status == "sent"
+        assert rows["webhook"].status == "cancelled"
+        assert rows["webhook"].due_at is None
+        assert rows["webhook"].last_error == (
+            "The channel credentials changed. Temporary failure."
+        )
+    with Session(engine) as db, write_transaction(db):
+        user = db.get_one(User, 1)
+        bus.publish(
+            db,
+            bus.EventKind.BACKUP_FAILED,
+            "account:1:remote",
+            "new",
+            "Another backup failed.",
+            user=user,
+        )
+    assert [attempt.channel for attempt in worker.claim(engine, settings)] == [
+        "telegram",
+        "webhook",
+    ]
+
+
+@pytest.mark.parametrize("dispatch_first", [False, True])
+def test_webhook_rotation_coordinates_with_dispatch(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, dispatch_first: bool
+) -> None:
+    alice = TestClient(app, base_url=ORIGIN, headers=headers())
+    engine = app.state.db
+    settings = app.state.settings
+    current = bus.now()
+    monkeypatch.setattr(bus, "now", lambda: current)
+
+    def save_webhook(url: str) -> int:
+        return alice.put(
+            CLIENT_ROUTE,
+            json={
+                "email": False,
+                "events": {},
+                "webhook": {"url": url, "secret": SECRET},
+            },
+        ).status_code
+
+    replacement = "https://other.example.test/"
+    assert save_webhook(WEBHOOK) == 200
+    with Session(engine) as db, write_transaction(db):
+        bus.publish(
+            db,
+            bus.EventKind.BACKUP_FAILED,
+            "backup:1",
+            "old",
+            "Backup failed.",
+            user=db.get_one(User, 1),
+        )
+    [attempt] = worker.claim(engine, settings)
+
+    async def post(
+        endpoint: transport.Endpoint, *_args: object, **_kwargs: object
+    ) -> None:
+        nonlocal current
+        assert endpoint == transport.webhook_endpoint(WEBHOOK)
+        assert await asyncio.to_thread(save_webhook, replacement) == 409
+        current += worker.LEASE + timedelta(seconds=1)
+        assert await asyncio.to_thread(worker.claim, engine, settings) == []
+
+    send = AsyncMock(side_effect=post)
+    monkeypatch.setattr(transport, "post", send)
+
+    async def dispatch() -> None:
+        resolver = PublicResolver(1)
+        try:
+            await worker._perform(
+                engine, settings, attempt, resolver, ssl.create_default_context()
+            )
+        finally:
+            resolver.close()
+
+    if dispatch_first:
+        asyncio.run(dispatch())
+        send.assert_awaited_once()
+        assert save_webhook(replacement) == 200
+    else:
+        assert save_webhook(replacement) == 200
+        asyncio.run(dispatch())
+        send.assert_not_awaited()
+
+    with Session(engine) as db:
+        row = db.get_one(NotificationDelivery, attempt.id)
+        assert row.status == ("sent" if dispatch_first else "cancelled")
+        assert row.last_error == (
+            None if dispatch_first else "The channel credentials changed."
+        )
+        assert row.finished_at is not None and row.due_at is None
+
+
 def test_event_dedup_throttle_and_retry(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -184,6 +320,7 @@ def test_service_alert_is_queued_when_tenant_deliveries_are_full(
 ) -> None:
     monkeypatch.setattr(bus, "MAX_PENDING_PER_CHANNEL", 2)
     monkeypatch.setattr(bus, "MAX_PENDING_PANEL_PER_CHANNEL", 1)
+    monkeypatch.setattr(worker, "SLOTS", 2)
     with Session(app.state.db) as db, write_transaction(db):
         account = db.get_one(Account, 1)
         for subject in ("site:10", "site:11", "site:12"):
@@ -206,14 +343,13 @@ def test_service_alert_is_queued_when_tenant_deliveries_are_full(
 
     attempts = worker.claim(app.state.db, app.state.settings)
     assert [attempt.kind for attempt in attempts] == [
-        bus.EventKind.SITE_DOWN,
-        bus.EventKind.SITE_DOWN,
         bus.EventKind.SERVICE_DOWN,
+        bus.EventKind.SITE_DOWN,
     ]
     assert all(
         attempt.user_id == 3 and attempt.channel == "email" for attempt in attempts
     )
-    assert attempts[-1].message == "nginx is down. Service is inactive."
+    assert attempts[0].message == "nginx is down. Service is inactive."
     with Session(app.state.db) as db:
         assert db.get_one(MonitorTarget, "service:nginx").last_confirmed_up is False
         assert db.get_one(MonitorTarget, "site:2").last_confirmed_up is False
@@ -237,9 +373,13 @@ def test_service_alert_is_queued_when_tenant_deliveries_are_full(
         )
     for attempt in attempts:
         worker.finish(app.state.db, attempt, None)
-    [*pending, update] = worker.claim(app.state.db, app.state.settings)
-    assert any("bob.example.test is down" in attempt.message for attempt in pending)
+    update, tenant = worker.claim(app.state.db, app.state.settings)
     assert update.kind == bus.EventKind.UPDATE_AVAILABLE
+    assert tenant.kind == bus.EventKind.SITE_DOWN
+    worker.finish(app.state.db, tenant, None)
+    pending = worker.claim(app.state.db, app.state.settings)
+    assert [attempt.kind for attempt in pending] == [bus.EventKind.SITE_DOWN] * 2
+    assert any("bob.example.test is down" in attempt.message for attempt in pending)
 
 
 def test_renewal_socket_dispatches_when_database_rejects_audit(
@@ -369,6 +509,7 @@ def test_renewal_socket_recovers_installed_certificate_after_restart(
 def test_uptime_backup_quota_ssl_and_update_producers(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(worker, "release_version", lambda: "0.1.0")
     monkeypatch.setattr(
         system,
         "read_update_status",
@@ -476,6 +617,121 @@ def test_uptime_backup_quota_ssl_and_update_producers(
         assert cert.last_error is None and cert.expires_at.isoformat() + "Z" == expires
 
 
+def test_update_producer_ignores_stale_status_and_retains_the_latest_receipt(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = app.state.db
+    current = bus.now()
+    status = system.UpdateStatus(
+        state="available",
+        message="",
+        current="0.1.0",
+        latest="0.2.0",
+        channel="stable",
+        auto_update=False,
+        checked_at="",
+    )
+    monkeypatch.setattr(bus, "now", lambda: current)
+    monkeypatch.setattr(system, "read_update_status", lambda *_args, **_kwargs: status)
+    monkeypatch.setattr(worker, "release_version", lambda: "0.3.0")
+    worker._poll_update(engine)
+    assert worker.claim(engine, app.state.settings) == []
+
+    monkeypatch.setattr(worker, "release_version", lambda: status.current)
+    worker._poll_update(engine)
+    [previous] = worker.claim(engine, app.state.settings)
+    worker.finish(engine, previous, None)
+
+    current += bus.COOLDOWN + timedelta(seconds=1)
+    status.latest = "0.3.0"
+    worker._poll_update(engine)
+    [latest] = worker.claim(engine, app.state.settings)
+    worker.finish(engine, latest, None)
+
+    current += bus.COOLDOWN + timedelta(seconds=1)
+    status.latest = "0.4.0"
+    worker._poll_update(engine)
+    [failed] = worker.claim(engine, app.state.settings)
+    worker.finish(engine, failed, transport.DeliveryError("Unavailable.", retry=False))
+
+    current += worker.RETENTION + timedelta(seconds=1)
+    worker._prune(engine)
+    status.latest = "0.3.0"
+    worker._poll_update(engine)
+    assert worker.claim(engine, app.state.settings) == []
+    with Session(engine) as db:
+        assert list(db.scalars(select(NotificationDelivery.id))) == [latest.id]
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_unsuccessful_update_alert_requeues_after_cooldown(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    engine = app.state.db
+    settings = app.state.settings
+    admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    current = bus.now()
+    monkeypatch.setattr(bus, "now", lambda: current)
+
+    def save_webhook(url: str) -> None:
+        response = admin.put(
+            ADMIN_ROUTE,
+            json={
+                "email": True,
+                "events": {},
+                "webhook": {"url": url, "secret": SECRET},
+            },
+        )
+        assert response.status_code == 200
+
+    def publish() -> None:
+        with Session(engine) as db, write_transaction(db):
+            bus.publish(
+                db,
+                bus.EventKind.UPDATE_AVAILABLE,
+                "panel",
+                "0.2.0",
+                "Update available.",
+            )
+
+    save_webhook(WEBHOOK)
+    publish()
+    email, webhook = worker.claim(engine, settings)
+    worker.finish(engine, email, None)
+
+    if cancelled:
+        save_webhook("https://other.example.test/")
+    else:
+        error = transport.DeliveryError("Unavailable.")
+        worker.finish(engine, webhook, error)
+        for delay in worker.RETRIES:
+            current += timedelta(seconds=delay)
+            publish()  # An outstanding retry still suppresses another update alert.
+            [retry] = worker.claim(engine, settings)
+            assert retry.id == webhook.id
+            worker.finish(engine, retry, error)
+
+    publish()
+    assert worker.claim(engine, settings) == []
+    current += bus.COOLDOWN + timedelta(seconds=1)
+    publish()
+    publish()
+    [new] = worker.claim(engine, settings)
+    assert new.channel == "webhook" and new.id != webhook.id and new.number == 1
+    worker.finish(engine, new, None)
+    with Session(engine) as db:
+        assert db.get_one(NotificationDelivery, webhook.id).status == (
+            "cancelled" if cancelled else "failed"
+        )
+
+    current += worker.RETENTION + timedelta(seconds=1)
+    worker._prune(engine)
+    publish()
+    assert worker.claim(engine, settings) == []
+    with Session(engine) as db:
+        assert set(db.scalars(select(NotificationDelivery.id))) == {email.id, new.id}
+
+
 def test_user_opt_in_controls_new_ip_events(app: FastAPI) -> None:
     with Session(app.state.db) as db, write_transaction(db):
         user = db.get_one(User, 1)
@@ -522,7 +778,9 @@ def test_https_pins_dns_keeps_tls_identity_and_ignores_redirects(
 ) -> None:
     async def exercise() -> None:
         resolver = PublicResolver(1)
-        resolve = AsyncMock(side_effect=[["8.8.8.8", "127.0.0.1"], ["8.8.8.8"]])
+        resolve = AsyncMock(
+            side_effect=[["8.8.8.8", "127.0.0.1"], ["8.8.8.8"], ["8.8.8.8"]]
+        )
         monkeypatch.setattr(resolver, "resolve", resolve)
         reader = asyncio.StreamReader()
         reader.feed_data(
@@ -536,6 +794,16 @@ def test_https_pins_dns_keeps_tls_identity_and_ignores_redirects(
         try:
             with pytest.raises(transport.DeliveryError, match="public addresses"):
                 await transport.post(endpoint, resolver, tls, 1, b"{}", [])
+            with pytest.raises(transport.DeliveryError, match="public addresses"):
+                await transport.post(
+                    endpoint,
+                    resolver,
+                    tls,
+                    1,
+                    b"{}",
+                    [],
+                    local_addresses=frozenset({"8.8.8.8"}),
+                )
             connection.assert_not_called()
             with pytest.raises(transport.DeliveryError, match="HTTP 302") as error:
                 await transport.post(endpoint, resolver, tls, 1, b"{}", [])
@@ -598,7 +866,7 @@ def test_channel_deliveries_use_smtp_and_signed_https_fakes(
         tls = ssl.create_default_context()
         try:
             for attempt in attempts:
-                await worker.deliver(settings, attempt, resolver, tls)
+                await worker._perform(app.state.db, settings, attempt, resolver, tls)
         finally:
             resolver.close()
 

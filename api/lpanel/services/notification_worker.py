@@ -2,19 +2,19 @@ import asyncio
 import json
 import logging
 import ssl
-from contextlib import suppress
-from dataclasses import dataclass, field
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 
 from cryptography.fernet import InvalidToken
 from pydantic import ValidationError
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
-from lpanel.db import write_transaction
+from lpanel.db import db_path, write_transaction
 from lpanel.license import release_version
 from lpanel.models import Account, NotificationDelivery, NotificationPreference, User
 from lpanel.services import (
@@ -49,7 +49,6 @@ class Attempt:
     kind: bus.EventKind
     message: str
     created_at: datetime
-    destination: str = field(repr=False)
 
 
 def _destination(
@@ -91,8 +90,33 @@ def claim(engine: Engine, settings: Settings) -> list[Attempt]:
         if db.scalar(due.with_only_columns(NotificationDelivery.id).limit(1)) is None:
             return []
     attempts = []
-    with Session(engine) as db, write_transaction(db):
-        for row in db.scalars(due):
+    with ExitStack() as recovery_locks, Session(engine) as db, write_transaction(db):
+        # Reserve a slot for panel alerts even when earlier tenant deliveries
+        # or retries fill the rest of the batch.
+        panel_alert = db.scalar(due.where(bus.queue_kinds(True)).limit(1))
+        if panel_alert is None:
+            batch = list(db.scalars(due))
+        else:
+            batch = [
+                panel_alert,
+                *db.scalars(
+                    due.where(NotificationDelivery.id != panel_alert.id).limit(
+                        SLOTS - 1
+                    )
+                ),
+            ]
+        for row in batch:
+            if row.status == "sending" and row.channel != "email":
+                # Only recover an expired lease after the original dispatch releases
+                # its lock. Never wait for a channel while holding SQLite's write lock.
+                try:
+                    recovery_locks.enter_context(
+                        bus.channel_lock(
+                            db_path(settings.db_url), row.user_id, row.channel
+                        )
+                    )
+                except bus.ChannelBusy:
+                    continue
             destination = _destination(db, row, settings)
             if row.attempts >= MAX_ATTEMPTS:
                 row.status = "failed"
@@ -113,7 +137,6 @@ def claim(engine: Engine, settings: Settings) -> list[Attempt]:
                         bus.EventKind(row.kind),
                         row.message,
                         row.created_at,
-                        destination,
                     )
                 )
                 continue
@@ -143,12 +166,37 @@ def _promote_waiting(
         waiting.last_error = None
 
 
+def _claimed_row(db: Session, attempt: Attempt) -> NotificationDelivery | None:
+    row = db.get(NotificationDelivery, attempt.id)
+    if row is None or row.status != "sending" or row.attempts != attempt.number:
+        return None
+    return row
+
+
+def _dispatch_destination(
+    engine: Engine, settings: Settings, attempt: Attempt
+) -> str | None:
+    with Session(engine) as db, write_transaction(db):
+        row = _claimed_row(db, attempt)
+        if row is None:
+            return None
+        destination = _destination(db, row, settings)
+        if destination is None:
+            current = bus.now()
+            row.status = "cancelled"
+            row.last_error = "The recipient or channel is no longer available."
+            row.due_at = None
+            row.finished_at = current
+            _promote_waiting(db, row, current)
+        return destination
+
+
 def finish(
     engine: Engine, attempt: Attempt, error: transport.DeliveryError | None
 ) -> None:
     with Session(engine) as db, write_transaction(db):
-        row = db.get(NotificationDelivery, attempt.id)
-        if row is None or row.status != "sending" or row.attempts != attempt.number:
+        row = _claimed_row(db, attempt)
+        if row is None:
             return
         current = bus.now()
         row.last_error = str(error) if error else None
@@ -178,6 +226,7 @@ def _local_addresses(settings: Settings) -> frozenset[str]:
 async def deliver(
     settings: Settings,
     attempt: Attempt,
+    destination: str,
     resolver: PublicResolver,
     tls: ssl.SSLContext,
 ) -> None:
@@ -186,7 +235,7 @@ async def deliver(
             await asyncio.to_thread(
                 mailer.send_notification,
                 settings,
-                attempt.destination,
+                destination,
                 bus.EVENT_LABELS[attempt.kind],
                 attempt.message,
             )
@@ -202,7 +251,7 @@ async def deliver(
         bus.credential_purpose(attempt.user_id, attempt.channel),
     )
     try:
-        config = blobs.decrypt(attempt.destination.encode("ascii"))
+        config = blobs.decrypt(destination.encode("ascii"))
         if attempt.channel == "telegram":
             telegram = bus.TelegramCredential.model_validate_json(config)
             webhook = None
@@ -270,19 +319,41 @@ async def _perform(
     resolver: PublicResolver,
     tls: ssl.SSLContext,
 ) -> None:
-    error: transport.DeliveryError | None
-    try:
-        await deliver(settings, attempt, resolver, tls)
-    except transport.DeliveryError as exc:
-        error = exc
-    except Exception as exc:  # noqa: BLE001 - Keep unexpected provider errors secret.
-        logger.warning(
-            "Unexpected notification delivery error (%s)", type(exc).__name__
+    with ExitStack() as locks:
+        if attempt.channel != "email":
+            try:
+                locks.enter_context(
+                    bus.channel_lock(
+                        db_path(settings.db_url),
+                        attempt.user_id,
+                        attempt.channel,
+                        dispatch=True,
+                    )
+                )
+            except bus.ChannelBusy:
+                # A successful credential update cancels this claim. Otherwise
+                # the lease makes it recoverable.
+                return
+        # Check the claim under the same lock held through the network operation
+        # and the outcome write. A revocation can neither overtake nor relabel it.
+        destination = await run_db_operation(
+            _dispatch_destination, engine, settings, attempt
         )
-        error = transport.DeliveryError("An unexpected delivery error occurred.")
-    else:
-        error = None
-    await run_db_operation(finish, engine, attempt, error)
+        if destination is None:
+            return
+        error: transport.DeliveryError | None
+        try:
+            await deliver(settings, attempt, destination, resolver, tls)
+        except transport.DeliveryError as exc:
+            error = exc
+        except Exception as exc:  # noqa: BLE001 - Keep unexpected provider errors secret.
+            logger.warning(
+                "Unexpected notification delivery error (%s)", type(exc).__name__
+            )
+            error = transport.DeliveryError("An unexpected delivery error occurred.")
+        else:
+            error = None
+        await run_db_operation(finish, engine, attempt, error)
 
 
 def _poll_update(engine: Engine) -> None:
@@ -291,7 +362,8 @@ def _poll_update(engine: Engine) -> None:
     )
     if status is None or status.state != "available" or not status.latest:
         return
-    if status.latest == release_version():
+    current = release_version()
+    if status.current != current or status.latest == current:
         return
     with Session(engine) as db, write_transaction(db):
         bus.publish(
@@ -304,11 +376,25 @@ def _poll_update(engine: Engine) -> None:
 
 
 def _prune(engine: Engine) -> None:
+    # Availability is polled repeatedly even if a release remains pending for
+    # longer than the log retention window. Keep the latest success per channel.
+    latest_updates = (
+        select(func.max(NotificationDelivery.id))
+        .where(
+            NotificationDelivery.kind == bus.EventKind.UPDATE_AVAILABLE,
+            NotificationDelivery.status == "sent",
+        )
+        .group_by(NotificationDelivery.user_id, NotificationDelivery.channel)
+    )
     with Session(engine) as db, write_transaction(db):
         db.execute(
             delete(NotificationDelivery).where(
                 NotificationDelivery.created_at < bus.now() - RETENTION,
                 NotificationDelivery.finished_at.is_not(None),
+                or_(
+                    NotificationDelivery.kind != bus.EventKind.UPDATE_AVAILABLE,
+                    NotificationDelivery.id.not_in(latest_updates),
+                ),
             )
         )
 

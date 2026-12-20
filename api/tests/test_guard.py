@@ -772,6 +772,9 @@ def test_quarantine_audit_drains_another_account_after_a_busy_receipt(
 ) -> None:
     fake_agent.script_guard_audit = True
     engine = app.state.db
+    with Session(engine) as db, write_transaction(db):
+        db.get_one(User, 1).email_verified_at = utcnow()
+        db.get_one(User, 2).email_verified_at = utcnow()
     agent = AgentClient(fake_agent.socket_path)
     alice = {
         "id": FINDING_ID,
@@ -813,3 +816,15 @@ def test_quarantine_audit_drains_another_account_after_a_busy_receipt(
             f"guard:{bob['id']}": 2,
         }
         assert len(rows) == 2
+        deliveries = db.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.kind == bus.EventKind.GUARD_QUARANTINE
+            )
+        ).all()
+        assert {(row.account_id, row.user_id) for row in deliveries} == {
+            (1, 1),
+            (1, 3),
+            (2, 2),
+            (2, 3),
+        }
+        assert len(deliveries) == 4

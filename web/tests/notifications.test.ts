@@ -57,6 +57,8 @@ test('client saves personal settings and opens older delivery entries', async ()
   expect(root.content).not.toContain('Service down')
   expect(root.content).toContain('Retry after')
   expect(root.content).toContain('HTTP 503')
+  expect(root.content).toContain('cancels pending webhook deliveries')
+  expect(root.content).toContain('X-Lpanel-Signature')
 
   const removeWebhook = root.findAll('label').find((label) => label.content.includes('Remove webhook credentials'))
   const checkbox = removeWebhook?.findAll('input')[0]

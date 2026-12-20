@@ -1,7 +1,15 @@
+from contextlib import ExitStack
+
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from lpanel.db import write_transaction
-from lpanel.routers.dependencies import Authenticated, Db, client_ip, get_settings
+from lpanel.routers.dependencies import (
+    Authenticated,
+    DatabasePath,
+    Db,
+    client_ip,
+    get_settings,
+)
 from lpanel.services import notifications as bus
 
 router = APIRouter(prefix="/notifications")
@@ -19,6 +27,7 @@ def preferences(
 def change_preferences(
     value: bus.PreferencesEdit,
     db: Db,
+    database_path: DatabasePath,
     current: Authenticated,
     request: Request,
     response: Response,
@@ -26,14 +35,24 @@ def change_preferences(
     settings = get_settings(request)
     user = current[1]
     try:
-        with write_transaction(db):
-            bus.save_preferences(
-                db,
-                user,
-                value,
-                settings.secret_key.get_secret_value(),
-                client_ip(request),
-            )
+        with ExitStack() as locks:
+            for channel in ("telegram", "webhook"):
+                if channel in value.model_fields_set:
+                    locks.enter_context(
+                        bus.channel_lock(database_path, user.id, channel)
+                    )
+            with write_transaction(db):
+                bus.save_preferences(
+                    db,
+                    user,
+                    value,
+                    settings.secret_key.get_secret_value(),
+                    client_ip(request),
+                )
+    except bus.ChannelBusy:
+        raise HTTPException(
+            409, "A notification delivery is in progress. Retry shortly."
+        ) from None
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
     response.headers["Cache-Control"] = "no-store"

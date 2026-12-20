@@ -1,10 +1,15 @@
+import fcntl
+import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
-from sqlalchemy import or_, select
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -201,6 +206,59 @@ def credential_purpose(user_id: int, channel: str) -> bytes:
     return f"lpanel.notification.{user_id}.{channel}".encode()
 
 
+class ChannelBusy(Exception):
+    pass
+
+
+@contextmanager
+def channel_lock(
+    database_path: Path, user_id: int, channel: str, *, dispatch: bool = False
+) -> Iterator[None]:
+    database_path = database_path.resolve()
+    path = database_path.with_name(
+        f"{database_path.name}.notification-{user_id}-{channel}.lock"
+    )
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            mode = fcntl.LOCK_SH if dispatch else fcntl.LOCK_EX
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ChannelBusy from None
+        # Keep the inode in place so API processes share the lock.
+        yield
+    finally:
+        os.close(fd)
+
+
+def _cancel_channel(db: Session, user_id: int, channel: Channel) -> None:
+    reason = "The channel credentials changed."
+    db.execute(
+        update(NotificationDelivery)
+        .where(
+            NotificationDelivery.user_id == user_id,
+            NotificationDelivery.channel == channel,
+            NotificationDelivery.finished_at.is_(None),
+        )
+        .values(
+            status="cancelled",
+            due_at=None,
+            finished_at=now(),
+            last_error=case(
+                (
+                    and_(
+                        NotificationDelivery.status == "queued",
+                        NotificationDelivery.attempts > 0,
+                        NotificationDelivery.last_error.is_not(None),
+                    ),
+                    reason + " " + NotificationDelivery.last_error,
+                ),
+                else_=reason,
+            ),
+        )
+    )
+
+
 def save_preferences(
     db: Session, user: User, value: PreferencesEdit, key: str, ip: str
 ) -> None:
@@ -214,6 +272,8 @@ def save_preferences(
     saved.events = {kind.value: enabled for kind, enabled in value.events.items()}
     if "telegram" in value.model_fields_set:
         telegram = value.telegram
+        if saved.telegram is not None:
+            _cancel_channel(db, user.id, "telegram")
         saved.telegram = (
             cipher(key, credential_purpose(user.id, "telegram"))
             .encrypt(
@@ -229,6 +289,8 @@ def save_preferences(
         )
     if "webhook" in value.model_fields_set:
         webhook = value.webhook
+        if saved.webhook is not None:
+            _cancel_channel(db, user.id, "webhook")
         saved.webhook = (
             cipher(key, credential_purpose(user.id, "webhook"))
             .encrypt(
@@ -321,15 +383,23 @@ def publish(
                 NotificationDelivery.user_id == recipient.id,
                 NotificationDelivery.channel == channel,
             )
+            same_event = NotificationDelivery.event_key == event_key
+            cooldown = current - COOLDOWN
+            if kind == EventKind.UPDATE_AVAILABLE:
+                same_event = and_(
+                    same_event,
+                    or_(
+                        NotificationDelivery.status == "sent",
+                        NotificationDelivery.finished_at.is_(None),
+                        NotificationDelivery.finished_at >= cooldown,
+                    ),
+                )
             if (
                 db.scalar(
                     deliveries.where(
                         NotificationDelivery.kind == kind,
                         NotificationDelivery.subject == subject,
-                        or_(
-                            NotificationDelivery.event_key == event_key,
-                            NotificationDelivery.created_at >= current - COOLDOWN,
-                        ),
+                        or_(same_event, NotificationDelivery.created_at >= cooldown),
                     ).limit(1)
                 )
                 is not None

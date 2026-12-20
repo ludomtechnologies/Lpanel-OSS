@@ -25,6 +25,7 @@ const technicalPanelNames = [
   /\blpanel\.(?:theme|table-density|nginx-restart-job|service-operations|(?:terminal-jobs|sidebar|navigation)\.)/g,
   /\blpanel:(?:admin|client)-setup:/g,
   /\blpanel-terminal-v1\b/g,
+  /\bX-Lpanel-Signature\b/g,
   /("code",null,)"lpanel"(?=\))/g, // Git's literal username in a code element.
 ]
 const brandAssets = [
