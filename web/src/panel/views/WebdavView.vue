@@ -123,7 +123,7 @@ function remove() {
             </section>
             <form v-if="editor" class="client-surface client-form" @submit.prevent="save">
               <h3>{{ editing ? 'Edit WebDAV account' : 'Add WebDAV account' }}</h3>
-              <fieldset :disabled="busy" class="form-grid">
+              <fieldset :disabled="busy" class="form-grid form-scroll-area">
                 <label class="field">Username
                   <input v-model="editor.name" :readonly="editing" required maxlength="24" pattern="[a-z][a-z0-9\-]{0,23}">
                 </label>
@@ -143,7 +143,7 @@ function remove() {
                   <small>Use 16–128 printable ASCII characters without spaces.</small>
                 </label>
               </fieldset>
-              <div class="actions">
+              <div class="actions form-action-bar">
                 <button class="primary" type="submit" :disabled="busy">Save WebDAV account</button>
                 <button type="button" :disabled="busy" @click="editor = undefined">Cancel</button>
               </div>

@@ -125,7 +125,7 @@ function remove() {
             </section>
             <form v-if="editor && active" class="client-surface client-form" @submit.prevent="save">
               <h3>{{ editing ? 'Edit FTP account' : 'Add FTP account' }}</h3>
-              <fieldset :disabled="busy" class="form-grid">
+              <fieldset :disabled="busy" class="form-grid form-scroll-area">
                 <label class="field">Login name<input v-model="name" :readonly="editing" required maxlength="24" pattern="[a-z][a-z0-9\-]{0,23}"></label>
                 <label class="field">Site staging directory
                   <select v-model="editor.site_id" required>
@@ -139,7 +139,7 @@ function remove() {
                 <label class="field">File quota<input v-model.number="editor.quota_files" type="number" required min="1" max="100000"></label>
                 <label class="field">Concurrent sessions<input v-model.number="editor.sessions" type="number" required min="1" max="4"></label>
               </fieldset>
-              <div class="actions">
+              <div class="actions form-action-bar">
                 <button class="primary" type="submit" :disabled="busy">Save FTP account</button>
                 <button type="button" :disabled="busy" @click="closeEditor">Cancel</button>
               </div>

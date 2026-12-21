@@ -229,28 +229,30 @@ function submit() {
         <PanelCard v-else-if="editor && editor.action !== 'delete'" class="file-editor">
           <form @submit.prevent="submit">
             <h3>{{ title }}</h3>
-            <label v-if="editorNeedsName" class="field">Name
-              <input v-model="target" required maxlength="255" :disabled="busy">
-            </label>
-            <label v-if="editorNeedsDestination" class="field">Destination relative to the account home
-              <input v-model="target" required maxlength="2048" :disabled="busy">
-            </label>
-            <label v-if="editor.action === 'compress' || editor.action === 'extract'" class="field">Archive format
-              <select :value="format" :disabled="busy" @change="archiveFormatChanged(($event.target as HTMLSelectElement).value as ArchiveFormat)">
-                <option value="zip">ZIP</option>
-                <option value="tar_gz">tar.gz</option>
-              </select>
-            </label>
-            <label v-if="editor.action === 'chmod'" class="field">Permissions (octal)
-              <input v-model="mode" required pattern="[0-7][0145]{2}" maxlength="3" :disabled="busy">
-            </label>
-            <label v-if="editor.action === 'write_text'" class="field">Contents of {{ editor.entry.name }}
-              <textarea v-model="text" rows="12" maxlength="65536" :disabled="busy" spellcheck="false" />
-            </label>
-            <label v-if="editor.action === 'upload'" class="field">File (up to 16 MiB)
-              <input type="file" required :disabled="busy" @change="upload = ($event.target as HTMLInputElement).files?.[0]">
-            </label>
-            <div class="actions">
+            <div class="form-scroll-area">
+              <label v-if="editorNeedsName" class="field">Name
+                <input v-model="target" required maxlength="255" :disabled="busy">
+              </label>
+              <label v-if="editorNeedsDestination" class="field">Destination relative to the account home
+                <input v-model="target" required maxlength="2048" :disabled="busy">
+              </label>
+              <label v-if="editor.action === 'compress' || editor.action === 'extract'" class="field">Archive format
+                <select :value="format" :disabled="busy" @change="archiveFormatChanged(($event.target as HTMLSelectElement).value as ArchiveFormat)">
+                  <option value="zip">ZIP</option>
+                  <option value="tar_gz">tar.gz</option>
+                </select>
+              </label>
+              <label v-if="editor.action === 'chmod'" class="field">Permissions (octal)
+                <input v-model="mode" required pattern="[0-7][0145]{2}" maxlength="3" :disabled="busy">
+              </label>
+              <label v-if="editor.action === 'write_text'" class="field">Contents of {{ editor.entry.name }}
+                <textarea v-model="text" rows="12" maxlength="65536" :disabled="busy" spellcheck="false" />
+              </label>
+              <label v-if="editor.action === 'upload'" class="field">File (up to 16 MiB)
+                <input type="file" required :disabled="busy" @change="upload = ($event.target as HTMLInputElement).files?.[0]">
+              </label>
+            </div>
+            <div class="actions form-action-bar">
               <AppButton type="submit" variant="primary" :loading="busy">
                 Apply
               </AppButton>
@@ -260,16 +262,16 @@ function submit() {
         </PanelCard>
 
         <DataTable v-if="entries.length" label="Files" :rows="entries" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
-          <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Mode</th><th scope="col">Actions</th></tr></thead>
-          <tbody>
-            <tr v-for="entry in displayed" :key="entry.name">
-              <th scope="row">
+          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Size</th><th role="columnheader" scope="col">Mode</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+          <tbody role="rowgroup">
+            <tr role="row" v-for="entry in displayed" :key="entry.name">
+              <th role="rowheader" scope="row">
                 <button v-if="entry.kind === 'directory'" class="file-folder" type="button" :disabled="busy" @click="navigate(folderPath(entry.name))">{{ entry.name }}/</button>
                 <span v-else>{{ entry.name }}<span v-if="entry.kind === 'symlink'"> (link)</span></span>
               </th>
-              <td>{{ entry.kind === 'file' ? `${entry.size.toLocaleString()} B` : '—' }}</td>
-              <td><code>{{ entry.mode.toString(8).padStart(3, '0') }}</code></td>
-              <td>
+              <td role="cell" data-label="Size">{{ entry.kind === 'file' ? `${entry.size.toLocaleString()} B` : '—' }}</td>
+              <td role="cell" data-label="Mode"><code>{{ entry.mode.toString(8).padStart(3, '0') }}</code></td>
+              <td role="cell" data-label="Actions">
                 <details>
                   <summary :aria-label="`Actions for ${entry.name}`">Actions</summary>
                   <div class="actions file-actions">
@@ -305,6 +307,7 @@ function submit() {
 .file-controls { display: grid; gap: .75rem; }
 .file-location { display: flex; gap: .75rem; align-items: baseline; overflow-wrap: anywhere; }
 .file-editor form { display: grid; gap: .75rem; }
+.file-editor .form-scroll-area { gap: .75rem; }
 .file-editor textarea { width: 100%; font-family: monospace; resize: vertical; }
 .file-folder { color: var(--link); padding: 0; text-align: start; background: none; border: 0; }
 .file-actions { margin-block: .5rem; }

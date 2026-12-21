@@ -163,18 +163,18 @@ function copy() {
           <DataTable v-if="section.items.length" :label="section.title">
             <thead role="rowgroup">
               <tr role="row">
-                <th scope="col">Name</th><th scope="col">Status</th><th scope="col">Version</th>
-                <th scope="col">LUDOM PANEL automatic updates</th>
-                <th scope="col">Actions</th>
+                <th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Version</th>
+                <th role="columnheader" scope="col">LUDOM PANEL automatic updates</th>
+                <th role="columnheader" scope="col">Actions</th>
               </tr>
             </thead>
             <tbody role="rowgroup">
               <tr v-for="item in section.items" :key="item.name" role="row">
-                <th scope="row">{{ item.name }}</th>
-                <td data-label="Status">{{ item.status }}</td>
-                <td data-label="Version">{{ item.version || 'Unknown' }}</td>
-                <td data-label="Automatic updates">{{ item.scheduled ? 'Enabled' : 'Disabled' }}</td>
-                <td data-label="Actions">
+                <th role="rowheader" scope="row">{{ item.name }}</th>
+                <td role="cell" data-label="Status">{{ item.status }}</td>
+                <td role="cell" data-label="Version">{{ item.version || 'Unknown' }}</td>
+                <td role="cell" data-label="Automatic updates">{{ item.scheduled ? 'Enabled' : 'Disabled' }}</td>
+                <td role="cell" data-label="Actions">
                   <RowActions :label="`Actions for ${item.name}`">
                     <button
                       v-if="item.status === 'inactive' || (section.kind === 'theme' && item.status === 'parent')"

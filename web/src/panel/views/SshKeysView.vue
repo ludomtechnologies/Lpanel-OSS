@@ -83,24 +83,28 @@ function revoke(key: ClientSchema['SshKeyView']) {
           <p v-else-if="!account.enabled">Your hosting plan does not include SSH access.</p>
           <p v-else>Connect with <code>ssh -p {{ data.port }} {{ account.username }}@{{ data.host }}</code></p>
           <DataTable v-if="account.keys.length" :label="`SSH keys for ${account.username}`" :rows="account.keys" :search-text="key => key.label" :sort-text="key => key.label" v-slot="{ rows }">
-            <thead><tr><th scope="col">Label</th><th scope="col">Fingerprint</th><th scope="col">Actions</th></tr></thead>
-            <tbody>
-              <tr v-for="key in rows" :key="key.id">
-                <td data-label="Label">{{ key.label }}</td>
-                <td data-label="Fingerprint"><code>{{ key.fingerprint }}</code></td>
-                <td data-label="Actions"><button class="danger" type="button" :disabled="busy" @click="revoke(key)">Revoke</button></td>
+            <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Label</th><th role="columnheader" scope="col">Fingerprint</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+            <tbody role="rowgroup">
+              <tr role="row" v-for="key in rows" :key="key.id">
+                <td role="cell" data-label="Label">{{ key.label }}</td>
+                <td role="cell" data-label="Fingerprint"><code>{{ key.fingerprint }}</code></td>
+                <td role="cell" data-label="Actions"><button class="danger" type="button" :disabled="busy" @click="revoke(key)">Revoke</button></td>
               </tr>
             </tbody>
           </DataTable>
           <p v-else>No SSH keys registered.</p>
           <form v-if="account.enabled && account.available" class="ssh-key-form" @submit.prevent="add">
-            <label class="field">Key label
-              <input v-model="label" required maxlength="80" :disabled="busy">
-            </label>
-            <label class="field">OpenSSH Ed25519 public key
-              <textarea v-model="publicKey" rows="3" maxlength="512" required spellcheck="false" :disabled="busy" />
-            </label>
-            <button class="primary" type="submit" :disabled="busy">Add key</button>
+            <div class="form-scroll-area">
+              <label class="field">Key label
+                <input v-model="label" required maxlength="80" :disabled="busy">
+              </label>
+              <label class="field">OpenSSH Ed25519 public key
+                <textarea v-model="publicKey" rows="3" maxlength="512" required spellcheck="false" :disabled="busy" />
+              </label>
+            </div>
+            <div class="actions form-action-bar">
+              <button class="primary" type="submit" :disabled="busy">Add key</button>
+            </div>
           </form>
         </template>
       </div>
@@ -119,6 +123,7 @@ function revoke(key: ClientSchema['SshKeyView']) {
 
 <style scoped>
 .ssh-keys, .ssh-key-form { display: grid; gap: 1rem; }
+.ssh-key-form .form-scroll-area { gap: 1rem; }
 .ssh-keys { padding: 1rem; }
 .ssh-keys code { overflow-wrap: anywhere; }
 .ssh-key-form button { justify-self: start; }

@@ -82,27 +82,31 @@ function submit() {
           <p v-else-if="account">The provisioned disk allowance is unknown. Upgrade orders are unavailable.</p>
           <p v-if="pendingOrder != null" role="status">{{ replacement ? 'Hosting' : 'Upgrade' }} order #{{ pendingOrder }} submitted for review.</p>
           <template v-else-if="plans.length">
-            <label v-if="replacement" class="field">Primary domain
-              <input v-model.trim="domain" required maxlength="253">
-            </label>
-            <label class="field">New plan
-              <select v-model="planSlug" required>
-                <option value="" disabled>Select a plan</option>
-                <option v-for="item in plans" :key="item.slug" :value="item.slug">{{ item.name }}</option>
-              </select>
-            </label>
-            <dl v-if="plan" class="client-details">
-              <dt>Price</dt><dd>{{ plan.currency }} {{ (plan.price_cents / 100).toFixed(2) }} / {{ plan.period === 'monthly' ? 'month' : 'year' }}</dd>
-              <dt>Sites</dt><dd>{{ plan.max_sites }}</dd>
-              <dt>Databases</dt><dd>{{ plan.max_databases }}</dd>
-              <template v-if="replacement"><dt>Disk allowance</dt><dd>{{ plan.disk_mb }} MB</dd></template>
-              <dt>Bandwidth allowance</dt><dd>{{ plan.bandwidth_gb }} GB</dd>
-              <dt>Inode limit</dt><dd>{{ plan.inode_limit ?? 'Unlimited' }}</dd>
-              <dt>Dedicated IPs</dt><dd>{{ plan.dedicated_ips ?? 0 }}</dd>
-            </dl>
-            <button class="primary" type="submit" :disabled="!plan || (!!replacement && !domain)">
-              {{ replacement ? 'Submit replacement order' : 'Submit upgrade order' }}
-            </button>
+            <div class="form-scroll-area">
+              <label v-if="replacement" class="field">Primary domain
+                <input v-model.trim="domain" required maxlength="253">
+              </label>
+              <label class="field">New plan
+                <select v-model="planSlug" required>
+                  <option value="" disabled>Select a plan</option>
+                  <option v-for="item in plans" :key="item.slug" :value="item.slug">{{ item.name }}</option>
+                </select>
+              </label>
+              <dl v-if="plan" class="client-details">
+                <dt>Price</dt><dd>{{ plan.currency }} {{ (plan.price_cents / 100).toFixed(2) }} / {{ plan.period === 'monthly' ? 'month' : 'year' }}</dd>
+                <dt>Sites</dt><dd>{{ plan.max_sites }}</dd>
+                <dt>Databases</dt><dd>{{ plan.max_databases }}</dd>
+                <template v-if="replacement"><dt>Disk allowance</dt><dd>{{ plan.disk_mb }} MB</dd></template>
+                <dt>Bandwidth allowance</dt><dd>{{ plan.bandwidth_gb }} GB</dd>
+                <dt>Inode limit</dt><dd>{{ plan.inode_limit ?? 'Unlimited' }}</dd>
+                <dt>Dedicated IPs</dt><dd>{{ plan.dedicated_ips ?? 0 }}</dd>
+              </dl>
+            </div>
+            <div class="actions form-action-bar">
+              <button class="primary" type="submit" :disabled="!plan || (!!replacement && !domain)">
+                {{ replacement ? 'Submit replacement order' : 'Submit upgrade order' }}
+              </button>
+            </div>
           </template>
           <p v-else-if="account">No upgrades are available for this account.</p>
           <p v-else-if="replacement">No plans are available for a replacement order.</p>

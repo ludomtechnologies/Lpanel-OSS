@@ -22,13 +22,13 @@ function cpu(value: number | null) {
   <template v-else>
     <p>Memory and tasks are current. CPU time and disk I/O accumulate over each cgroup’s lifetime.</p>
     <DataTable label="Account resource usage">
-      <thead><tr><th scope="col">Workload</th><th scope="col">CPU time</th><th scope="col">Memory</th><th scope="col">Disk reads</th><th scope="col">Disk writes</th><th scope="col">Tasks</th></tr></thead>
-      <tbody>
-        <tr v-for="group in usage.groups" :key="group.label">
-          <th scope="row">{{ group.label }}</th>
-          <td>{{ cpu(group.cpu_usec) }}</td><td>{{ bytes(group.memory_bytes) }}</td>
-          <td>{{ bytes(group.read_bytes) }}</td><td>{{ bytes(group.write_bytes) }}</td>
-          <td>{{ group.tasks?.toLocaleString() ?? '—' }}</td>
+      <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Workload</th><th role="columnheader" scope="col">CPU time</th><th role="columnheader" scope="col">Memory</th><th role="columnheader" scope="col">Disk reads</th><th role="columnheader" scope="col">Disk writes</th><th role="columnheader" scope="col">Tasks</th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row" v-for="group in usage.groups" :key="group.label">
+          <th role="rowheader" scope="row">{{ group.label }}</th>
+          <td role="cell" data-label="CPU time">{{ cpu(group.cpu_usec) }}</td><td role="cell" data-label="Memory">{{ bytes(group.memory_bytes) }}</td>
+          <td role="cell" data-label="Disk reads">{{ bytes(group.read_bytes) }}</td><td role="cell" data-label="Disk writes">{{ bytes(group.write_bytes) }}</td>
+          <td role="cell" data-label="Tasks">{{ group.tasks?.toLocaleString() ?? '—' }}</td>
         </tr>
       </tbody>
     </DataTable>

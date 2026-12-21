@@ -110,24 +110,32 @@ function savePassword() {
             <template v-if="profile.user.username"><dt>Username</dt><dd>{{ profile.user.username }}</dd></template>
           </dl>
           <fieldset :disabled="busy">
-            <label class="field">Name<input v-model.trim="name" required autocomplete="name"></label>
-            <button class="primary" type="submit" :disabled="name === profile.user.name">Save profile</button>
+            <div class="form-scroll-area">
+              <label class="field">Name<input v-model.trim="name" required autocomplete="name"></label>
+            </div>
+            <div class="actions form-action-bar">
+              <button class="primary" type="submit" :disabled="name === profile.user.name">Save profile</button>
+            </div>
           </fieldset>
         </form>
         <form class="client-surface" method="post" @submit.prevent="savePassword">
           <h3 id="change-password" tabindex="-1">Change password</h3>
           <fieldset :disabled="busy">
-            <label class="field">Current password
-              <input id="current-password" v-model="currentPassword" type="password" required autocomplete="current-password">
-            </label>
-            <label class="field">New password
-              <input id="new-password" v-model="newPassword" type="password" required autocomplete="new-password">
-            </label>
-            <label class="field">Confirm new password
-              <input id="confirm-password" v-model="confirmation" type="password" required autocomplete="new-password">
-            </label>
+            <div class="form-scroll-area">
+              <label class="field">Current password
+                <input id="current-password" v-model="currentPassword" type="password" required autocomplete="current-password">
+              </label>
+              <label class="field">New password
+                <input id="new-password" v-model="newPassword" type="password" required autocomplete="new-password">
+              </label>
+              <label class="field">Confirm new password
+                <input id="confirm-password" v-model="confirmation" type="password" required autocomplete="new-password">
+              </label>
+            </div>
             <p v-if="passwordError" class="error" role="alert">{{ passwordError }}</p>
-            <button class="primary" type="submit">Change password</button>
+            <div class="actions form-action-bar">
+              <button class="primary" type="submit">Change password</button>
+            </div>
           </fieldset>
         </form>
       </div>

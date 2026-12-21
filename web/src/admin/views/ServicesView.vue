@@ -151,14 +151,14 @@ function impact(service: string, action: Action) {
     <p v-for="[service, result] in results" :key="service" :role="result.error ? 'alert' : 'status'">{{ result.text }}</p>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <DataTable v-if="data?.services.length" label="Managed services">
-        <thead><tr><th scope="col">Service</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
-        <tbody>
-          <tr v-for="service in data.services" :key="service.service">
-            <th scope="row">{{ service.service }}</th>
-            <td><StatusPill :tone="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : undefined">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Service</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="service in data.services" :key="service.service">
+            <th role="rowheader" scope="row">{{ service.service }}</th>
+            <td role="cell" data-label="Status"><StatusPill :tone="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : undefined">
               {{ service.status ?? 'Unavailable' }}
             </StatusPill></td>
-            <td><div class="actions">
+            <td role="cell" data-label="Actions"><div class="actions">
               <button v-for="action in (['start', 'stop', 'restart'] as const)" :key="action" type="button"
                 :aria-label="`${labels[action]} ${service.service}`" :disabled="busy || pending || !!selection || !service.status || operations.has(service.service)"
                 @click="request(service, action)">{{ labels[action] }}</button>

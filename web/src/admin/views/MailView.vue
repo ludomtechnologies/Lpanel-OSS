@@ -151,11 +151,11 @@ function checkUsage(site: number, local: string, address: string) {
         </tbody>
       </DataTable>
       <DataTable v-if="mailAccounts.size" label="Accounts with mail">
-        <thead><tr><th scope="col">Account</th><th scope="col">Actions</th></tr></thead>
-        <tbody>
-          <tr v-for="[id, account] in mailAccounts" :key="id">
-            <th scope="row">{{ account.name }}</th>
-            <td><button class="danger" type="button" :disabled="action.busy.value || account.pending"
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="[id, account] in mailAccounts" :key="id">
+            <th role="rowheader" scope="row">{{ account.name }}</th>
+            <td role="cell" data-label="Actions"><button class="danger" type="button" :disabled="action.busy.value || account.pending"
               @click="clearAccount(id, account.name)">Clear account mail</button></td>
           </tr>
         </tbody>

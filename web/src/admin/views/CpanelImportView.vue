@@ -189,13 +189,13 @@ function size(bytes: number) {
       <h2>Recent imports</h2>
       <ResourceState :pending="history.pending.value && !history.data.value" :error="history.error.value" @retry="history.refresh">
         <DataTable v-if="history.data.value?.length" label="cPanel imports" compact :rows="history.data.value" v-slot="{ rows }">
-          <thead><tr><th>Requested</th><th>Account</th><th>Status</th><th>Actions</th></tr></thead>
-          <tbody>
-            <tr v-for="row in rows" :key="row.preview.id">
-              <td>{{ formatDate(row.preview.created_at) }}</td>
-              <td>{{ row.report?.username ?? '—' }}</td>
-              <td>{{ row.run?.status ?? (row.report?.conflicts.length ? 'Conflicts' : row.preview.status === 'ok' ? 'Ready for review' : row.preview.status) }}</td>
-              <td>
+          <thead role="rowgroup"><tr role="row"><th role="columnheader">Requested</th><th role="columnheader">Account</th><th role="columnheader">Status</th><th role="columnheader">Actions</th></tr></thead>
+          <tbody role="rowgroup">
+            <tr role="row" v-for="row in rows" :key="row.preview.id">
+              <td role="cell" data-label="Requested">{{ formatDate(row.preview.created_at) }}</td>
+              <td role="cell" data-label="Account">{{ row.report?.username ?? '—' }}</td>
+              <td role="cell" data-label="Status">{{ row.run?.status ?? (row.report?.conflicts.length ? 'Conflicts' : row.preview.status === 'ok' ? 'Ready for review' : row.preview.status) }}</td>
+              <td role="cell" data-label="Actions">
                 <button type="button" :aria-pressed="selectedId === row.preview.id" @click="selectedId = row.preview.id">Review</button>
                 <button v-if="row.run" type="button" @click="showJob(row.run)">View progress</button>
               </td>
@@ -214,12 +214,12 @@ function size(bytes: number) {
         <p>{{ report.username }} · {{ report.file_entries }} home entries · {{ size(report.file_bytes) }} · PHP {{ report.php_version ?? 'unavailable' }}</p>
         <p>Files outside website document roots are placed in <code>cpanel-home/</code> within the account.</p>
         <DataTable v-if="report.sites.length" label="Website mapping" compact>
-          <thead><tr><th>Website</th><th>Archive document root</th><th>Source PHP</th><th>Apache access</th></tr></thead>
-          <tbody>
-            <tr v-for="site in report.sites" :key="site.domain">
-              <td>{{ site.domain }}<small v-if="site.aliases.length"> · {{ site.aliases.join(', ') }}</small></td>
-              <td>{{ site.docroot }}</td><td>{{ site.php ?? 'Default' }}</td>
-              <td>
+          <thead role="rowgroup"><tr role="row"><th role="columnheader">Website</th><th role="columnheader">Archive document root</th><th role="columnheader">Source PHP</th><th role="columnheader">Apache access</th></tr></thead>
+          <tbody role="rowgroup">
+            <tr role="row" v-for="site in report.sites" :key="site.domain">
+              <td role="cell" data-label="Website">{{ site.domain }}<small v-if="site.aliases.length"> · {{ site.aliases.join(', ') }}</small></td>
+              <td role="cell" data-label="Archive document root">{{ site.docroot }}</td><td role="cell" data-label="Source PHP">{{ site.php ?? 'Default' }}</td>
+              <td role="cell" data-label="Apache access">
                 <p v-if="site.access?.denied?.length">Deny access to {{ site.access.denied.join(', ') }}</p>
                 <p v-if="site.access?.basic?.length">Require a password for {{ site.access.basic.join(', ') }}</p>
                 <template v-if="site.access?.manual_review">
@@ -235,12 +235,12 @@ function size(bytes: number) {
           </tbody>
         </DataTable>
         <DataTable v-if="report.databases.length" label="MySQL mapping" compact>
-          <thead><tr><th>Source database</th><th>Target database</th><th>Local login</th><th>Privileges</th></tr></thead>
-          <tbody>
-            <tr v-for="database in report.databases" :key="database.source">
-              <td>{{ database.source }}<small v-if="database.source_user"> · {{ database.source_user }}</small></td>
-              <td>{{ database.name }}</td><td>{{ database.db_user }}</td>
-              <td>{{ database.privileges?.join(', ') ?? 'New preview required' }}</td>
+          <thead role="rowgroup"><tr role="row"><th role="columnheader">Source database</th><th role="columnheader">Target database</th><th role="columnheader">Local login</th><th role="columnheader">Privileges</th></tr></thead>
+          <tbody role="rowgroup">
+            <tr role="row" v-for="database in report.databases" :key="database.source">
+              <td role="cell" data-label="Source database">{{ database.source }}<small v-if="database.source_user"> · {{ database.source_user }}</small></td>
+              <td role="cell" data-label="Target database">{{ database.name }}</td><td role="cell" data-label="Local login">{{ database.db_user }}</td>
+              <td role="cell" data-label="Privileges">{{ database.privileges?.join(', ') ?? 'New preview required' }}</td>
             </tr>
           </tbody>
         </DataTable>
@@ -251,12 +251,12 @@ function size(bytes: number) {
           <div v-for="domain in report.services.mail" :key="domain.domain">
             <h4>{{ domain.domain }}</h4>
             <DataTable v-if="domain.mailboxes.length" :label="`Mailboxes for ${domain.domain}`" compact>
-              <thead><tr><th>Mailbox</th><th>Messages</th><th>Quota</th><th>Password</th><th>Autoresponder</th></tr></thead>
-              <tbody>
-                <tr v-for="box in domain.mailboxes" :key="box.local">
-                  <td>{{ box.local }}</td><td>{{ box.messages }}</td><td>{{ box.quota_mb }} MiB</td>
-                  <td>{{ box.reset_password ? 'Reset required' : 'Retained' }}</td>
-                  <td>
+              <thead role="rowgroup"><tr role="row"><th role="columnheader">Mailbox</th><th role="columnheader">Messages</th><th role="columnheader">Quota</th><th role="columnheader">Password</th><th role="columnheader">Autoresponder</th></tr></thead>
+              <tbody role="rowgroup">
+                <tr role="row" v-for="box in domain.mailboxes" :key="box.local">
+                  <td role="cell" data-label="Mailbox">{{ box.local }}</td><td role="cell" data-label="Messages">{{ box.messages }}</td><td role="cell" data-label="Quota">{{ box.quota_mb }} MiB</td>
+                  <td role="cell" data-label="Password">{{ box.reset_password ? 'Reset required' : 'Retained' }}</td>
+                  <td role="cell" data-label="Autoresponder">
                     {{ autoresponderStatus(box) }}
                     <small v-if="box.autoresponder?.schedule_known">
                       {{ scheduleBound(box.autoresponder.start, 'Immediate') }} to {{ scheduleBound(box.autoresponder.stop, 'No end') }}
@@ -279,10 +279,10 @@ function size(bytes: number) {
             <h4>{{ zone.domain }}</h4>
             <p v-if="zone.manual_review !== false && (selected.run?.status !== 'ok' || selected.dns_holds?.[zone.domain])">Publication is held until an administrator reviews the source zone and supplies the destination records.</p>
             <DataTable v-if="zone.records.length" :label="`DNS records for ${zone.domain}`" compact>
-              <thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Value</th></tr></thead>
-              <tbody>
-                <tr v-for="record in zone.records" :key="`${record.name}:${record.type}:${record.value}`">
-                  <td>{{ record.name }}</td><td>{{ record.type }}</td><td>{{ record.ttl }}</td><td>{{ record.value }}</td>
+              <thead role="rowgroup"><tr role="row"><th role="columnheader">Name</th><th role="columnheader">Type</th><th role="columnheader">TTL</th><th role="columnheader">Value</th></tr></thead>
+              <tbody role="rowgroup">
+                <tr role="row" v-for="record in zone.records" :key="`${record.name}:${record.type}:${record.value}`">
+                  <td role="cell" data-label="Name">{{ record.name }}</td><td role="cell" data-label="Type">{{ record.type }}</td><td role="cell" data-label="TTL">{{ record.ttl }}</td><td role="cell" data-label="Value">{{ record.value }}</td>
                 </tr>
               </tbody>
             </DataTable>

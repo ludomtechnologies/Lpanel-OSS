@@ -493,10 +493,10 @@ const activityName = (action: string) => ({
 }
 @media (max-width: 899.98px) {
   .chart-heading { min-height: 44px; }
+  .dashboard-select select, .tile-condition { min-block-size: 44px; }
 }
 @media (max-width: 620px) {
   .dashboard-tiles, .dashboard-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tile-condition { min-height: 44px; }
   .owner-alerts li { grid-template-columns: auto minmax(0, 1fr); }
   .owner-alerts li a { grid-column: 2; justify-self: start; }
 }

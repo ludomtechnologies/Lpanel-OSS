@@ -186,9 +186,10 @@ test.each([{ ctrlKey: true }, { metaKey: true }])('command palette supports the 
   search.value = 'smtp'
   search.dispatchEvent(new Event('input'))
   await nextTick()
-  expect(reopened.findAll('button')).toHaveLength(1)
-  expect(reopened.findAll('button')[0].props['aria-selected']).toBe(true)
-  expect(reopened.findAll('button')[0].content.trim()).toBe('Configure SMTP')
+  const options = reopened.findAll('button').filter(({ props }) => props.role === 'option')
+  expect(options).toHaveLength(1)
+  expect(options[0].props['aria-selected']).toBe(true)
+  expect(options[0].content.trim()).toBe('Configure SMTP')
   const cancel = new Event('cancel', { cancelable: true })
   const dismiss = reopened.props.onCancel as (event: Event) => void
   dismiss(cancel)

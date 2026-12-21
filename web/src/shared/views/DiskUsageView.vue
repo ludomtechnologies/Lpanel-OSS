@@ -90,12 +90,12 @@ function formatBytes(bytes: number) {
               </p>
               <DataTable v-if="rows.length" label="Directory usage" :rows="rows" :search-text="row => row.name"
                 :sort-text="row => row.name" v-slot="{ rows: displayed }">
-                  <thead><tr><th scope="col">Directory</th><th scope="col">Storage</th><th scope="col">Inodes</th></tr></thead>
-                  <tbody>
-                    <tr v-for="row in displayed" :key="row.index">
-                      <th scope="row"><button type="button" @click="folder = row.index">{{ row.name }}</button></th>
-                      <td data-label="Storage">{{ formatBytes(row.usage.bytes) }}</td>
-                      <td data-label="Inodes">{{ count.format(row.usage.inodes) }}</td>
+                  <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Directory</th><th role="columnheader" scope="col">Storage</th><th role="columnheader" scope="col">Inodes</th></tr></thead>
+                  <tbody role="rowgroup">
+                    <tr role="row" v-for="row in displayed" :key="row.index">
+                      <th role="rowheader" scope="row"><button type="button" @click="folder = row.index">{{ row.name }}</button></th>
+                      <td role="cell" data-label="Storage">{{ formatBytes(row.usage.bytes) }}</td>
+                      <td role="cell" data-label="Inodes">{{ count.format(row.usage.inodes) }}</td>
                     </tr>
                   </tbody>
               </DataTable>

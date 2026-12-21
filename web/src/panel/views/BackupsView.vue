@@ -112,18 +112,20 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
     <form method="post" @submit.prevent="confirmingRestore = true">
       <h2>Restore {{ restoring.account.username }}</h2>
       <p>From the backup created {{ formatDate(restoring.archive.created_at) }}.</p>
-      <label class="field">Restore contents
-        <select v-model="database" :disabled="busy" @change="password = ''">
-          <option value="">Files in this hosting account</option>
-          <option v-for="item in restoreOptions(restoring.archive, databaseRestoreAvailable)" :key="item.id" :value="item.id"
-            :disabled="item.disabled">{{ item.name }}</option>
-        </select>
-      </label>
-      <label v-if="database" class="field">Current database password
-        <input v-model="password" type="password" autocomplete="off" minlength="16" maxlength="128" required :disabled="busy">
-      </label>
-      <p>To recover files and a database, restore each from the same date. File restores cover the hosting account.</p>
-      <div class="actions">
+      <div class="form-scroll-area">
+        <label class="field">Restore contents
+          <select v-model="database" :disabled="busy" @change="password = ''">
+            <option value="">Files in this hosting account</option>
+            <option v-for="item in restoreOptions(restoring.archive, databaseRestoreAvailable)" :key="item.id" :value="item.id"
+              :disabled="item.disabled">{{ item.name }}</option>
+          </select>
+        </label>
+        <label v-if="database" class="field">Current database password
+          <input v-model="password" type="password" autocomplete="off" minlength="16" maxlength="128" required :disabled="busy">
+        </label>
+        <p>To recover files and a database, restore each from the same date. File restores cover the hosting account.</p>
+      </div>
+      <div class="actions form-action-bar">
         <button class="primary" type="submit" :disabled="busy || (!!database && !databaseRestoreAvailable)">Restore {{ database ? 'database' : 'files' }}</button>
         <button type="button" :disabled="busy" @click="closeRestore">Cancel</button>
       </div>
@@ -143,11 +145,11 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
             :disabled="busy || !account.available || account.backups.some(isPending)" @click="create(account)">Create backup</button>
         </div>
         <DataTable v-if="account.backups.length" :label="`Backups for ${account.username}`">
-          <thead><tr><th scope="col">Created</th><th scope="col">Status</th><th scope="col">Type</th><th scope="col">Size</th><th scope="col">Remote copy</th><th scope="col">Actions</th></tr></thead>
-          <tbody>
-            <tr v-for="archive in account.backups" :key="archive.id">
-              <td>{{ formatDate(archive.created_at) }}</td>
-              <td>
+          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Created</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Size</th><th role="columnheader" scope="col">Remote copy</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+          <tbody role="rowgroup">
+            <tr role="row" v-for="archive in account.backups" :key="archive.id">
+              <td role="cell" data-label="Created">{{ formatDate(archive.created_at) }}</td>
+              <td role="cell" data-label="Status">
                 <RouterLink :to="{ name: 'job', params: { id: archive.job_id } }">{{ labels[archive.status] }}</RouterLink>
                 <ul v-if="archive.databases.some((item) => item.restore_unsupported_reason || item.restore_storage_warning)">
                   <template v-for="item in archive.databases" :key="item.id">
@@ -156,10 +158,10 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
                   </template>
                 </ul>
               </td>
-              <td>{{ archive.size_bytes ? (archive.base_archive ? 'Incremental' : 'Full') : '—' }}</td>
-              <td>{{ archive.size_bytes ? size(archive.size_bytes) : '—' }}</td>
-              <td>{{ remoteLabels[archive.remote_status] }}</td>
-              <td>
+              <td role="cell" data-label="Type">{{ archive.size_bytes ? (archive.base_archive ? 'Incremental' : 'Full') : '—' }}</td>
+              <td role="cell" data-label="Size">{{ archive.size_bytes ? size(archive.size_bytes) : '—' }}</td>
+              <td role="cell" data-label="Remote copy">{{ remoteLabels[archive.remote_status] }}</td>
+              <td role="cell" data-label="Actions">
                 <div v-if="archive.size_bytes" class="actions">
                   <a :href="`/api/client/backups/${account.id}/${archive.id}/download`">Download</a>
                   <a v-if="archive.base_archive" :href="`/api/client/backups/${account.id}/${archive.base_archive}/download`">Download required full backup</a>
@@ -178,7 +180,16 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
 
 <style scoped>
 .backup-account, .backup-form { margin-block: 1rem; }
-.backup-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-block-end: 1rem; }
+.backup-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; margin-block-end: 1rem; }
 .backup-heading h2 { margin: 0; }
 .backup-form .field { max-width: 24rem; }
+@media (max-width: 800px) {
+  .backup-heading {
+    position: sticky;
+    z-index: 1;
+    inset-block-start: var(--top-bar-height);
+    padding-block: var(--space-2);
+    background: var(--surface);
+  }
+}
 </style>

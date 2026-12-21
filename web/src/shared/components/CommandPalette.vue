@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowUpRight, Search } from '@lucide/vue'
+import { ArrowUpRight, Search, X } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 
 import type { Command } from '../navigation'
@@ -33,7 +33,7 @@ function navigate(event: globalThis.KeyboardEvent) {
 
 <template>
   <AppDialog label="Command palette" class="command-dialog" @close="$emit('close')">
-    <label class="command-search">
+    <div class="command-search">
       <Search :size="20" aria-hidden="true" />
       <input
         v-model="query"
@@ -48,7 +48,10 @@ function navigate(event: globalThis.KeyboardEvent) {
         @keydown="navigate"
       >
       <kbd aria-hidden="true">Esc</kbd>
-    </label>
+      <button class="command-dismiss icon-button ghost" type="button" aria-label="Close search" @click="$emit('close')">
+        <X :size="18" aria-hidden="true" />
+      </button>
+    </div>
     <div id="command-results" class="command-results" role="listbox" aria-label="Pages and actions">
       <button
         v-for="(command, index) in results"
@@ -70,3 +73,10 @@ function navigate(event: globalThis.KeyboardEvent) {
     <footer class="command-footer"><span><kbd>↑</kbd> <kbd>↓</kbd> to move</span><span><kbd>↵</kbd> to open</span></footer>
   </AppDialog>
 </template>
+
+<style scoped>
+.command-dismiss { display: none; }
+@media (max-width: 899.98px) {
+  .command-dismiss { display: inline-flex; }
+}
+</style>

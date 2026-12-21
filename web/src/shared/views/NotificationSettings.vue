@@ -147,63 +147,67 @@ onScopeDispose(() => controller.abort())
     <ResourceState :pending="pending" :error="error" @retry="loadPreferences">
       <form v-if="preferences" :class="surface" @submit.prevent="savePreferences">
         <h3>My preferences</h3>
-        <fieldset :disabled="saving">
-          <legend>Channels</legend>
-          <label class="field">
-            Email
-            <select v-model="email">
-              <option value="default">Use default ({{ preferences.email_default ? 'on' : 'off' }})</option>
-              <option value="enabled">On</option>
-              <option value="disabled">Off</option>
-            </select>
-            <small>{{ preferences.email_address ?? 'A verified email address is needed for email delivery.' }}</small>
-          </label>
-          <fieldset>
-            <legend>Telegram</legend>
-            <p v-if="preferences.telegram_configured">Telegram is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending Telegram deliveries.</p>
+        <div class="notification-fields form-scroll-area" role="region" aria-label="Notification preferences" tabindex="0">
+          <fieldset :disabled="saving">
+            <legend>Channels</legend>
             <label class="field">
-              Bot token
-              <input v-model.trim="botToken" type="password" autocomplete="new-password" maxlength="128" :required="!!chatId && !removeTelegram" :disabled="removeTelegram">
+              Email
+              <select v-model="email">
+                <option value="default">Use default ({{ preferences.email_default ? 'on' : 'off' }})</option>
+                <option value="enabled">On</option>
+                <option value="disabled">Off</option>
+              </select>
+              <small>{{ preferences.email_address ?? 'A verified email address is needed for email delivery.' }}</small>
             </label>
-            <label class="field">
-              Chat ID
-              <input v-model.trim="chatId" type="text" pattern="-?[1-9][0-9]{0,18}" maxlength="20" autocomplete="off" :required="!!botToken && !removeTelegram" :disabled="removeTelegram">
-            </label>
-            <label v-if="preferences.telegram_configured">
-              <input v-model="removeTelegram" type="checkbox"> Remove Telegram credentials
+            <fieldset>
+              <legend>Telegram</legend>
+              <p v-if="preferences.telegram_configured">Telegram is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending Telegram deliveries.</p>
+              <label class="field">
+                Bot token
+                <input v-model.trim="botToken" type="password" autocomplete="new-password" maxlength="128" :required="!!chatId && !removeTelegram" :disabled="removeTelegram">
+              </label>
+              <label class="field">
+                Chat ID
+                <input v-model.trim="chatId" type="text" pattern="-?[1-9][0-9]{0,18}" maxlength="20" autocomplete="off" :required="!!botToken && !removeTelegram" :disabled="removeTelegram">
+              </label>
+              <label v-if="preferences.telegram_configured">
+                <input v-model="removeTelegram" type="checkbox"> Remove Telegram credentials
+              </label>
+            </fieldset>
+            <fieldset>
+              <legend>Webhook</legend>
+              <p v-if="preferences.webhook_configured">A webhook is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending webhook deliveries.</p>
+              <label class="field">
+                HTTPS URL
+                <input v-model.trim="webhookUrl" type="url" autocomplete="off" maxlength="2048" :required="!!webhookSecret && !removeWebhook" :disabled="removeWebhook">
+              </label>
+              <label class="field">
+                Signing secret
+                <input v-model="webhookSecret" type="password" autocomplete="new-password" minlength="16" maxlength="256" :required="!!webhookUrl && !removeWebhook" :disabled="removeWebhook">
+                <small>Use at least 16 characters. The <code>X-Lpanel-Signature</code> header contains <code>sha256=</code> followed by the hex HMAC-SHA256 of the raw JSON body.</small>
+              </label>
+              <label v-if="preferences.webhook_configured">
+                <input v-model="removeWebhook" type="checkbox"> Remove webhook credentials
+              </label>
+            </fieldset>
+          </fieldset>
+          <fieldset :disabled="saving">
+            <legend>Events</legend>
+            <label v-for="event in preferences.events" :key="event.kind" class="field">
+              {{ event.label }}
+              <select v-model="eventChoices[event.kind]">
+                <option value="default">Use default ({{ event.default ? 'on' : 'off' }})</option>
+                <option value="enabled">On</option>
+                <option value="disabled">Off</option>
+              </select>
             </label>
           </fieldset>
-          <fieldset>
-            <legend>Webhook</legend>
-            <p v-if="preferences.webhook_configured">A webhook is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending webhook deliveries.</p>
-            <label class="field">
-              HTTPS URL
-              <input v-model.trim="webhookUrl" type="url" autocomplete="off" maxlength="2048" :required="!!webhookSecret && !removeWebhook" :disabled="removeWebhook">
-            </label>
-            <label class="field">
-              Signing secret
-              <input v-model="webhookSecret" type="password" autocomplete="new-password" minlength="16" maxlength="256" :required="!!webhookUrl && !removeWebhook" :disabled="removeWebhook">
-              <small>Use at least 16 characters. The <code>X-Lpanel-Signature</code> header contains <code>sha256=</code> followed by the hex HMAC-SHA256 of the raw JSON body.</small>
-            </label>
-            <label v-if="preferences.webhook_configured">
-              <input v-model="removeWebhook" type="checkbox"> Remove webhook credentials
-            </label>
-          </fieldset>
-        </fieldset>
-        <fieldset :disabled="saving">
-          <legend>Events</legend>
-          <label v-for="event in preferences.events" :key="event.kind" class="field">
-            {{ event.label }}
-            <select v-model="eventChoices[event.kind]">
-              <option value="default">Use default ({{ event.default ? 'on' : 'off' }})</option>
-              <option value="enabled">On</option>
-              <option value="disabled">Off</option>
-            </select>
-          </label>
-        </fieldset>
+        </div>
         <p v-if="saveError" class="error" role="alert">{{ saveError }}</p>
         <p v-if="saved" role="status">{{ saved }}</p>
-        <button class="primary" type="submit" :disabled="saving">Save preferences</button>
+        <div class="actions form-action-bar">
+          <button class="primary" type="submit" :disabled="saving">Save preferences</button>
+        </div>
       </form>
       <form v-if="admin && preferences && defaults" :class="surface" @submit.prevent="saveDefaults">
         <h3>Panel defaults</h3>
@@ -229,20 +233,20 @@ onScopeDispose(() => controller.abort())
         <template v-if="deliveries">
           <p v-if="!deliveries.items.length">No deliveries on this page.</p>
           <DataTable v-else v-slot="{ rows }" label="Notification deliveries" :rows="deliveries.items" server-page compact>
-            <thead>
-              <tr><th scope="col">Event</th><th scope="col">Channel</th><th scope="col">Status</th><th scope="col">Attempts</th><th scope="col">Queued</th></tr>
+            <thead role="rowgroup">
+              <tr role="row"><th role="columnheader" scope="col">Event</th><th role="columnheader" scope="col">Channel</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Attempts</th><th role="columnheader" scope="col">Queued</th></tr>
             </thead>
-            <tbody>
-              <tr v-for="row in rows" :key="row.id">
-                <td>{{ row.message }}</td>
-                <td>{{ row.channel }}</td>
-                <td>
+            <tbody role="rowgroup">
+              <tr role="row" v-for="row in rows" :key="row.id">
+                <td role="cell" data-label="Event">{{ row.message }}</td>
+                <td role="cell" data-label="Channel">{{ row.channel }}</td>
+                <td role="cell" data-label="Status">
                   {{ row.status }}
                   <small v-if="row.last_error">{{ row.last_error }}</small>
                   <small v-if="row.retry_at && row.attempts">Retry after {{ dateTime(row.retry_at) }}</small>
                 </td>
-                <td>{{ row.attempts }}</td>
-                <td>{{ dateTime(row.created_at) }}</td>
+                <td role="cell" data-label="Attempts">{{ row.attempts }}</td>
+                <td role="cell" data-label="Queued">{{ dateTime(row.created_at) }}</td>
               </tr>
             </tbody>
           </DataTable>
@@ -260,6 +264,7 @@ onScopeDispose(() => controller.abort())
 <style scoped>
 .notification-settings, form, fieldset { display: grid; gap: 1rem; }
 form, fieldset { justify-items: start; }
+.notification-fields { display: grid; gap: 1rem; width: 100%; }
 fieldset { width: 100%; min-width: 0; border: 0; margin: 0; padding: 0; }
 fieldset fieldset { padding-block-start: .5rem; }
 legend { font-weight: 600; margin-block-end: .5rem; }

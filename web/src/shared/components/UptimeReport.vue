@@ -61,23 +61,23 @@ function duration(seconds: number) {
       <div v-for="section in sections" :key="section.label">
         <h3>{{ section.label }}</h3>
         <DataTable :label="`${section.label} uptime`">
-          <thead>
-            <tr>
-              <th scope="col">Target</th><th scope="col">Current status</th><th scope="col">Uptime</th>
-              <th scope="col">Observed</th><th scope="col">Downtime</th><th scope="col">Incidents</th>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">Target</th><th role="columnheader" scope="col">Current status</th><th role="columnheader" scope="col">Uptime</th>
+              <th role="columnheader" scope="col">Observed</th><th role="columnheader" scope="col">Downtime</th><th role="columnheader" scope="col">Incidents</th>
             </tr>
           </thead>
-          <tbody>
-            <tr v-for="row in section.rows" :key="row.key">
-              <th scope="row">{{ row.label }}</th>
-              <td data-label="Current status">
+          <tbody role="rowgroup">
+            <tr role="row" v-for="row in section.rows" :key="row.key">
+              <th role="rowheader" scope="row">{{ row.label }}</th>
+              <td role="cell" data-label="Current status">
                 {{ { up: 'Up', down: 'Down', unknown: 'Unknown' }[row.status] }}
                 <small v-if="row.status !== 'up' && row.reason"> · {{ row.reason }}</small>
               </td>
-              <td data-label="Uptime">{{ row.uptime_percent === null ? '—' : `${row.uptime_percent.toFixed(2)}%` }}</td>
-              <td data-label="Observed">{{ duration(row.observed_seconds) }}</td>
-              <td data-label="Downtime">{{ duration(row.downtime_seconds) }}</td>
-              <td data-label="Incidents">
+              <td role="cell" data-label="Uptime">{{ row.uptime_percent === null ? '—' : `${row.uptime_percent.toFixed(2)}%` }}</td>
+              <td role="cell" data-label="Observed">{{ duration(row.observed_seconds) }}</td>
+              <td role="cell" data-label="Downtime">{{ duration(row.downtime_seconds) }}</td>
+              <td role="cell" data-label="Incidents">
                 <button type="button" :aria-label="`Incidents for ${row.label}`" @click="selected = row">View incidents</button>
               </td>
             </tr>

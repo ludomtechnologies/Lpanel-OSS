@@ -184,79 +184,81 @@ function submit() {
       <WizardCard v-else :steps="labels" :step="step" :error="message">
         <form v-if="!complete" method="post" @submit.prevent="next">
           <fieldset :disabled="busy">
-            <template v-if="step === 0">
-              <label v-if="showExisting" class="field">Where should WordPress go?
-                <select v-model="useExisting">
-                  <option :value="true">On an existing website</option>
-                  <option :value="false" :disabled="!available.length">On a new website</option>
-                </select>
-              </label>
-              <label v-if="selectingExisting" class="field">Website
-                <select v-model="existingId" required>
-                  <option v-for="site in eligibleSites" :key="site.id" :value="site.id">{{ site.domain }}</option>
-                </select>
-                <small>Choose a website with an empty web folder.</small>
-              </label>
+            <div class="form-scroll-area">
+              <template v-if="step === 0">
+                <label v-if="showExisting" class="field">Where should WordPress go?
+                  <select v-model="useExisting">
+                    <option :value="true">On an existing website</option>
+                    <option :value="false" :disabled="!available.length">On a new website</option>
+                  </select>
+                </label>
+                <label v-if="selectingExisting" class="field">Website
+                  <select v-model="existingId" required>
+                    <option v-for="site in eligibleSites" :key="site.id" :value="site.id">{{ site.domain }}</option>
+                  </select>
+                  <small>Choose a website with an empty web folder.</small>
+                </label>
+                <template v-else>
+                  <label class="field">{{ parent ? 'Subdomain name' : 'Website address' }}
+                    <input v-model.trim="domain" required maxlength="253" autocomplete="off" spellcheck="false" :placeholder="parent ? 'blog' : 'mybusiness.com'">
+                    <small>{{ parent ? `Enter the part before .${parent.domain}.` : 'Enter the domain you own, such as mybusiness.com. Your provider may need to approve it first.' }}</small>
+                  </label>
+                  <details class="easy-advanced">
+                    <summary>Advanced options</summary>
+                    <label class="field">Hosting account
+                      <select v-model="accountId" @change="parentId = undefined">
+                        <option v-for="account in available" :key="account.id" :value="account.id">{{ account.username }}</option>
+                      </select>
+                    </label>
+                    <label v-if="parentOptions.length" class="field">Create a subdomain of
+                      <select v-model="parentId">
+                        <option :value="undefined">Use the full address</option>
+                        <option v-for="item in parentOptions" :key="item.id" :value="item.id">{{ item.domain }}</option>
+                      </select>
+                    </label>
+                    <label class="check-row"><input v-model="secure" type="checkbox"> Request a free security certificate</label>
+                    <small v-if="parentOptions.length">This site will use PHP {{ parentOptions[0].php_version }}, shared by websites on this account.</small>
+                    <label v-else-if="php.data.value?.versions.length" class="field">PHP version
+                      <select v-model="phpVersion" :disabled="php.pending.value">
+                        <option value="">Plan default{{ php.data.value.default_version ? ` (PHP ${php.data.value.default_version})` : '' }}</option>
+                        <option v-for="version in php.data.value.versions" :key="version" :value="version">PHP {{ version }}</option>
+                      </select>
+                    </label>
+                  </details>
+                </template>
+              </template>
+              <template v-else-if="step === 1">
+                <label class="field">Website starter
+                  <select v-model="app">
+                    <option v-if="!selectingExisting" value="">Empty website</option>
+                    <option v-for="(label, key) in appLabels" :key="key" :value="key"
+                      :disabled="!catalog.data.value?.some(({ app, default_version }) => app === key && default_version)">
+                      {{ label }}
+                    </option>
+                  </select>
+                  <small>WordPress is a popular choice for a blog or business site. Choose an empty website if you already have files to upload.</small>
+                </label>
+                <p v-if="catalog.error.value" role="status">{{ catalog.error.value }} <button type="button" @click="catalog.refresh">Try again</button></p>
+                <template v-if="app && app !== 'laravel'">
+                  <label class="field">Website administrator email
+                    <input v-model.trim="email" type="email" maxlength="254" required>
+                    <small>Use this address to recover access to the website.</small>
+                  </label>
+                  <details class="easy-advanced">
+                    <summary>Advanced options</summary>
+                    <label class="field">Administrator username
+                      <input v-model.trim="adminUser" maxlength="60" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,59}" required>
+                    </label>
+                  </details>
+                </template>
+              </template>
               <template v-else>
-                <label class="field">{{ parent ? 'Subdomain name' : 'Website address' }}
-                  <input v-model.trim="domain" required maxlength="253" autocomplete="off" spellcheck="false" :placeholder="parent ? 'blog' : 'mybusiness.com'">
-                  <small>{{ parent ? `Enter the part before .${parent.domain}.` : 'Enter the domain you own, such as mybusiness.com. Your provider may need to approve it first.' }}</small>
-                </label>
-                <details class="easy-advanced">
-                  <summary>Advanced options</summary>
-                  <label class="field">Hosting account
-                    <select v-model="accountId" @change="parentId = undefined">
-                      <option v-for="account in available" :key="account.id" :value="account.id">{{ account.username }}</option>
-                    </select>
-                  </label>
-                  <label v-if="parentOptions.length" class="field">Create a subdomain of
-                    <select v-model="parentId">
-                      <option :value="undefined">Use the full address</option>
-                      <option v-for="item in parentOptions" :key="item.id" :value="item.id">{{ item.domain }}</option>
-                    </select>
-                  </label>
-                  <label class="check-row"><input v-model="secure" type="checkbox"> Request a free security certificate</label>
-                  <small v-if="parentOptions.length">This site will use PHP {{ parentOptions[0].php_version }}, shared by websites on this account.</small>
-                  <label v-else-if="php.data.value?.versions.length" class="field">PHP version
-                    <select v-model="phpVersion" :disabled="php.pending.value">
-                      <option value="">Plan default{{ php.data.value.default_version ? ` (PHP ${php.data.value.default_version})` : '' }}</option>
-                      <option v-for="version in php.data.value.versions" :key="version" :value="version">PHP {{ version }}</option>
-                    </select>
-                  </label>
-                </details>
+                <dl class="guided-summary"><div v-for="row in summary" :key="row.label"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></div></dl>
+                <p v-if="app">The app uses one database from your hosting plan.</p>
+                <p v-if="!selectingExisting && secure">Your website address must point here before the certificate can be issued.</p>
               </template>
-            </template>
-            <template v-else-if="step === 1">
-              <label class="field">Website starter
-                <select v-model="app">
-                  <option v-if="!selectingExisting" value="">Empty website</option>
-                  <option v-for="(label, key) in appLabels" :key="key" :value="key"
-                    :disabled="!catalog.data.value?.some(({ app, default_version }) => app === key && default_version)">
-                    {{ label }}
-                  </option>
-                </select>
-                <small>WordPress is a popular choice for a blog or business site. Choose an empty website if you already have files to upload.</small>
-              </label>
-              <p v-if="catalog.error.value" role="status">{{ catalog.error.value }} <button type="button" @click="catalog.refresh">Try again</button></p>
-              <template v-if="app && app !== 'laravel'">
-                <label class="field">Website administrator email
-                  <input v-model.trim="email" type="email" maxlength="254" required>
-                  <small>Use this address to recover access to the website.</small>
-                </label>
-                <details class="easy-advanced">
-                  <summary>Advanced options</summary>
-                  <label class="field">Administrator username
-                    <input v-model.trim="adminUser" maxlength="60" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,59}" required>
-                  </label>
-                </details>
-              </template>
-            </template>
-            <template v-else>
-              <dl class="guided-summary"><div v-for="row in summary" :key="row.label"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></div></dl>
-              <p v-if="app">The app uses one database from your hosting plan.</p>
-              <p v-if="!selectingExisting && secure">Your website address must point here before the certificate can be issued.</p>
-            </template>
-            <div class="actions">
+            </div>
+            <div class="actions form-action-bar">
               <button class="primary" type="submit">{{ busy ? 'Setting up…' : step < 2 ? 'Continue' : selectingExisting ? 'Start installation' : 'Create website' }}</button>
               <button v-if="step > 0" type="button" @click="back">Back</button>
               <RouterLink v-else :to="{ name: 'home' }">Cancel</RouterLink>

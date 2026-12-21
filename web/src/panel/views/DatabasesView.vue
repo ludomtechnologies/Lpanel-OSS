@@ -133,7 +133,7 @@ watchPostEffect(() => {
 <template>
   <section aria-labelledby="databases-title">
     <PageHeader title="Databases" description="Create and manage databases for your hosting accounts." heading-id="databases-title">
-      <button class="primary" type="button" :disabled="pending || locked" @click="refreshDatabases">Refresh</button>
+      <button type="button" :disabled="pending || locked" @click="refreshDatabases">Refresh</button>
     </PageHeader>
     <p v-if="postgresql.data.value?.enabled">
       PostgreSQL uses Unix socket directory <code>{{ postgresql.data.value.socket }}</code>, port
@@ -145,24 +145,28 @@ watchPostEffect(() => {
       <form v-if="available.length" id="add-database" class="client-surface client-form" tabindex="-1" @submit.prevent="create">
         <h3>Add a database</h3>
         <fieldset :disabled="locked">
-          <label class="field">Account
-            <select v-model="accountId" required>
-              <option value="" disabled>Select an account</option>
-              <option v-for="item in available" :key="item.id" :value="item.id">{{ item.username }}</option>
-            </select>
-          </label>
-          <label v-if="postgresql.data.value?.enabled" class="field">Engine
-            <select v-model="engine">
-              <option value="mariadb">MySQL / MariaDB</option>
-              <option value="postgresql">PostgreSQL</option>
-            </select>
-          </label>
-          <p v-if="account">Names start with <code>{{ account.username }}_</code>.</p>
-          <div class="client-grid">
-            <label class="field">Database suffix<input v-model.trim="suffix" required pattern="[a-z0-9]{1,16}" maxlength="16"></label>
-            <label class="field">Database user suffix<input v-model.trim="userSuffix" required pattern="[a-z0-9]{1,16}" maxlength="16"></label>
+          <div class="form-scroll-area">
+            <label class="field">Account
+              <select v-model="accountId" required>
+                <option value="" disabled>Select an account</option>
+                <option v-for="item in available" :key="item.id" :value="item.id">{{ item.username }}</option>
+              </select>
+            </label>
+            <label v-if="postgresql.data.value?.enabled" class="field">Engine
+              <select v-model="engine">
+                <option value="mariadb">MySQL / MariaDB</option>
+                <option value="postgresql">PostgreSQL</option>
+              </select>
+            </label>
+            <p v-if="account">Names start with <code>{{ account.username }}_</code>.</p>
+            <div class="client-grid">
+              <label class="field">Database suffix<input v-model.trim="suffix" required pattern="[a-z0-9]{1,16}" maxlength="16"></label>
+              <label class="field">Database user suffix<input v-model.trim="userSuffix" required pattern="[a-z0-9]{1,16}" maxlength="16"></label>
+            </div>
           </div>
-          <button class="primary" type="submit" :disabled="!account">Create database</button>
+          <div class="actions form-action-bar">
+            <button class="primary" type="submit" :disabled="!account">Create database</button>
+          </div>
         </fieldset>
       </form>
       <EmptyState v-else title="No active account has room for another database." />

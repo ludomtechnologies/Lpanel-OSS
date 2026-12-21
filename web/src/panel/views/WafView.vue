@@ -94,24 +94,28 @@ function save() {
             <p v-if="!site.editable">Changes require an active hosting account.</p>
             <fieldset :disabled="busy || !site.editable">
               <legend>Firewall settings</legend>
-              <label class="field">Mode
-                <select v-model="form.mode">
-                  <option value="off">Off</option>
-                  <option value="detection_only">Detection only</option>
-                  <option value="on">On</option>
-                </select>
-              </label>
-              <label class="field">Paranoia level
-                <select v-model="form.paranoia_level">
-                  <option v-for="level in 4" :key="level" :value="level">{{ level }}</option>
-                </select>
-              </label>
-              <label class="field">Excluded rule IDs
-                <textarea v-model="excludedRules" maxlength="500" aria-describedby="waf-exclusion-help" />
-              </label>
-              <p id="waf-exclusion-help">Separate CRS rule IDs with commas or spaces.</p>
+              <div class="form-scroll-area">
+                <label class="field">Mode
+                  <select v-model="form.mode">
+                    <option value="off">Off</option>
+                    <option value="detection_only">Detection only</option>
+                    <option value="on">On</option>
+                  </select>
+                </label>
+                <label class="field">Paranoia level
+                  <select v-model="form.paranoia_level">
+                    <option v-for="level in 4" :key="level" :value="level">{{ level }}</option>
+                  </select>
+                </label>
+                <label class="field">Excluded rule IDs
+                  <textarea v-model="excludedRules" maxlength="500" aria-describedby="waf-exclusion-help" />
+                </label>
+                <p id="waf-exclusion-help">Separate CRS rule IDs with commas or spaces.</p>
+              </div>
               <p v-if="formError" role="alert" class="error">{{ formError }}</p>
-              <button class="primary" type="submit">Save firewall settings</button>
+              <div class="actions form-action-bar">
+                <button class="primary" type="submit">Save firewall settings</button>
+              </div>
             </fieldset>
           </form>
         </ResourceState>
@@ -121,12 +125,12 @@ function save() {
           <ResourceState :pending="audit.pending.value" :error="audit.error.value" @retry="audit.refresh">
             <DataTable v-if="entries?.length" label="Firewall audit events" :rows="entries"
               :search-text="entry => [entry.client_ip, entry.path, ...entry.rule_ids].join(' ')" v-slot="{ rows }">
-                <thead><tr><th scope="col">Time</th><th scope="col">Client IP</th><th scope="col">Request</th><th scope="col">Status</th><th scope="col">Rule IDs</th></tr></thead>
-                <tbody>
-                  <tr v-for="(entry, index) in rows" :key="index">
-                    <td data-label="Time">{{ entry.time }}</td><td data-label="Client IP">{{ entry.client_ip ?? '—' }}</td>
-                    <td data-label="Request">{{ entry.method }} {{ entry.path }}</td><td data-label="Status">{{ entry.status ?? '—' }}</td>
-                    <td data-label="Rule IDs">{{ entry.rule_ids.join(', ') || '—' }}</td>
+                <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Time</th><th role="columnheader" scope="col">Client IP</th><th role="columnheader" scope="col">Request</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Rule IDs</th></tr></thead>
+                <tbody role="rowgroup">
+                  <tr role="row" v-for="(entry, index) in rows" :key="index">
+                    <td role="cell" data-label="Time">{{ entry.time }}</td><td role="cell" data-label="Client IP">{{ entry.client_ip ?? '—' }}</td>
+                    <td role="cell" data-label="Request">{{ entry.method }} {{ entry.path }}</td><td role="cell" data-label="Status">{{ entry.status ?? '—' }}</td>
+                    <td role="cell" data-label="Rule IDs">{{ entry.rule_ids.join(', ') || '—' }}</td>
                   </tr>
                 </tbody>
             </DataTable>

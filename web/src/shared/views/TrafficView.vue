@@ -138,11 +138,11 @@ const rankings = computed(() => report.value && [
             <details>
               <summary>Daily totals</summary>
               <DataTable label="Daily traffic">
-                <thead><tr><th scope="col">Day (UTC)</th><th v-for="name in metrics" :key="name" scope="col">{{ name }}</th></tr></thead>
-                <tbody>
-                  <tr v-for="{ day, counts } in days" :key="day">
-                    <th scope="row">{{ day }}</th>
-                    <td v-for="(name, key) in metrics" :key="key" :data-label="name">{{ format(key, counts?.[key] ?? 0) }}</td>
+                <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Day (UTC)</th><th role="columnheader" v-for="name in metrics" :key="name" scope="col">{{ name }}</th></tr></thead>
+                <tbody role="rowgroup">
+                  <tr role="row" v-for="{ day, counts } in days" :key="day">
+                    <th role="rowheader" scope="row">{{ day }}</th>
+                    <td role="cell" v-for="(name, key) in metrics" :key="key" :data-label="name">{{ format(key, counts?.[key] ?? 0) }}</td>
                   </tr>
                 </tbody>
               </DataTable>
@@ -151,11 +151,11 @@ const rankings = computed(() => report.value && [
               <section v-for="ranking in rankings" :key="ranking.title">
                 <h3>{{ ranking.title }}</h3>
                 <DataTable v-if="ranking.items.length" :label="ranking.title">
-                  <thead><tr><th scope="col">{{ ranking.heading }}</th><th scope="col">{{ ranking.count }}</th></tr></thead>
-                  <tbody>
-                    <tr v-for="{ label, count } in ranking.items" :key="label">
-                      <th scope="row" class="traffic-label">{{ label }}</th>
-                      <td :data-label="ranking.count">{{ numbers.format(count) }}</td>
+                  <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ ranking.heading }}</th><th role="columnheader" scope="col">{{ ranking.count }}</th></tr></thead>
+                  <tbody role="rowgroup">
+                    <tr role="row" v-for="{ label, count } in ranking.items" :key="label">
+                      <th role="rowheader" scope="row" class="traffic-label">{{ label }}</th>
+                      <td role="cell" :data-label="ranking.count">{{ numbers.format(count) }}</td>
                     </tr>
                   </tbody>
                 </DataTable>

@@ -819,6 +819,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 
 ## Follow-ups
 
+- R21.1 review (P3) — Keep Save mail settings visible on mobile when mailbox, forwarder and mailing-list editors are populated.
+- R21.1 review (P3) — Keep Save visible in populated mobile editors such as Scheduled tasks, and verify its initial position before scrolling it into view in the browser audit.
+- R21.1 review (P3) — Include ordinary links in the mobile touch-target audit and give the reset-password Back to sign-in link a 44 px target.
 - R13.1 review (P3) — Check administrator phpMyAdmin launch tokens and grants independently of pending client sign-in cookies.
 - R13.1 review (P3) — Record failed and completed forced enrollment in login history when the policy deadline passes during an existing session.
 - R13.1 review (P3) — Invalidate pending enrollment challenges when removing the requirement so affected users return to sign-in.
@@ -1417,7 +1420,7 @@ Rules for every MR3 task: do not run docker/podman containers, nginx, PHP, Maria
 
 Phase 2 (after the phase-1 lanes are merged, because they touch every page):
 - [ ] **R20.1 Settings search in the command palette**: the existing command palette indexes every admin and client page, settings sub-page and key setting (labels, synonyms like "php", "ssl", "2fa", "dns"), role-aware (only what the user can open), keyboard-first, highlights the target field on arrival. Done when: index/role tests, web tests, fullcheck passes.
-- [ ] **R21.1 Mobile-friendly client and admin panels**: audit every client page at 390 px and 768 px (tables become stacked cards, sticky primary actions, touch targets >= 44 px, no horizontal page scroll, modals full-screen on phones), admin pages usable on tablets; screenshot set for review. Done when: responsive component tests for tables/modals, screenshots of all client pages at 390 px, fullcheck passes.
+- [x] **R21.1 Mobile-friendly client and admin panels**: audit every client page at 390 px and 768 px (tables become stacked cards, sticky primary actions, touch targets >= 44 px, no horizontal page scroll, modals full-screen on phones), admin pages usable on tablets; screenshot set for review. Done when: responsive component tests for tables/modals, screenshots of all client pages at 390 px, fullcheck passes.
 - [ ] **R18.1 Panel translations (i18n)**: vue-i18n framework, all visible strings in admin, client, login and landing extracted to message catalogs (English source), language picker per user + admin default, locale-aware dates/numbers, English + Filipino + Spanish shipped, test that no hard-coded user-facing strings remain in components (lint rule). Done when: extraction lint passes, catalogs complete for the 3 languages, web tests, fullcheck passes.
 - (from R13.1 review) **P3 — Manual schema downgrade invalidates issued recovery codes.** Downgrading to `0072` drops the hashes and retains the enrolled TOTP secret. Re-upgrading leaves those accounts enrolled with none of their issued recovery codes usable. The release activator uses database snapshot restoration for a schema-changing rollback. [migration](/root/LPanel/lanes/p131/Lpanel-OSS/api/lpanel/migrations/versions/0073_r13_1_two_factor.py:36), [release activator](/root/LPanel/lanes/p131/Lpanel-OSS/scripts/lpanel-activate:1664)
 - (from R5.3 review) **P3 — The search field accepts input the API rejects.** The browser limits characters, while the API caps UTF-8 bytes. A search under the displayed limit can return HTTP 422 when it contains multibyte characters. [SiteErrorLogs.vue:57](/root/LPanel/lanes/p52/Lpanel-OSS/web/src/shared/views/SiteErrorLogs.vue:57) · [site_error_logs.py:28](/root/LPanel/lanes/p52/Lpanel-OSS/api/lpanel/routers/site_error_logs.py:28)

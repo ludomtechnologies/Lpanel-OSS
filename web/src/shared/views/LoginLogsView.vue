@@ -42,31 +42,31 @@ function latest() {
     </PageHeader>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <DataTable v-if="data?.items.length" label="Login events" :rows="data.items" :search-text="item => [item.principal, item.ip, sources[item.source]].join(' ')" server-page v-slot="{ rows: displayed }">
-        <thead>
-          <tr>
-            <th scope="col">Time</th><th scope="col">Service</th><th scope="col">Sign-in name</th>
-            <th scope="col">IP address</th><th scope="col">Result</th><th scope="col">2FA</th>
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col">Time</th><th role="columnheader" scope="col">Service</th><th role="columnheader" scope="col">Sign-in name</th>
+            <th role="columnheader" scope="col">IP address</th><th role="columnheader" scope="col">Result</th><th role="columnheader" scope="col">2FA</th>
           </tr>
         </thead>
-        <tbody>
-          <tr v-for="event in displayed" :key="event.id">
-            <td>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="event in displayed" :key="event.id">
+            <td role="cell" data-label="Time">
               <template v-if="event.first_seen_at">
                 <div>First seen {{ formatDate(event.first_seen_at) }}</div>
                 <div>Last seen {{ formatDate(event.occurred_at) }}</div>
               </template>
               <template v-else>{{ formatDate(event.occurred_at) }}</template>
             </td>
-            <td>{{ sources[event.source] }}</td>
-            <td>{{ event.principal ?? 'Unknown' }}</td>
-            <td class="mono">{{ event.ip ?? '—' }}</td>
-            <td>
+            <td role="cell" data-label="Service">{{ sources[event.source] }}</td>
+            <td role="cell" data-label="Sign-in name">{{ event.principal ?? 'Unknown' }}</td>
+            <td role="cell" data-label="IP address" class="mono">{{ event.ip ?? '—' }}</td>
+            <td role="cell" data-label="Result">
               <StatusPill :tone="event.success ? 'success' : 'danger'">
                 {{ event.throttle_scope ? throttleLabels[event.throttle_scope] : event.success ? 'Succeeded' : 'Failed' }}
               </StatusPill>
               <div v-if="event.first_seen_at">{{ event.attempt_count }} {{ event.attempt_count === 1 ? 'attempt' : 'attempts' }}</div>
             </td>
-            <td>{{ twoFactorLabel(event) }}</td>
+            <td role="cell" data-label="2FA">{{ twoFactorLabel(event) }}</td>
           </tr>
         </tbody>
       </DataTable>

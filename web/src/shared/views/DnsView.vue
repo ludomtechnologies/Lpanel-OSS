@@ -142,11 +142,11 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
       <template v-if="zones.data.value?.items.length">
         <DataTable label="DNS zones" :rows="zones.data.value.items" :search-text="zone => zone.domain" :sort-text="zone => zone.domain"
           :server-page="Boolean(admin)" v-slot="{ rows }">
-          <thead><tr><th scope="col">Domain</th><th scope="col">Status</th></tr></thead>
-          <tbody>
-            <tr v-for="zone in rows" :key="zone.domain">
-              <td><button type="button" :disabled="busy" :aria-pressed="selection?.type === 'zone' && selection.domain === zone.domain" @click="select({ type: 'zone', domain: zone.domain })">{{ zone.domain }}</button></td>
-              <td><StatusPill :tone="zoneStatuses[zone.status].tone">{{ zoneStatuses[zone.status].label }}</StatusPill></td>
+          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Status</th></tr></thead>
+          <tbody role="rowgroup">
+            <tr role="row" v-for="zone in rows" :key="zone.domain">
+              <td role="cell" data-label="Domain"><button type="button" :disabled="busy" :aria-pressed="selection?.type === 'zone' && selection.domain === zone.domain" @click="select({ type: 'zone', domain: zone.domain })">{{ zone.domain }}</button></td>
+              <td role="cell" data-label="Status"><StatusPill :tone="zoneStatuses[zone.status].tone">{{ zoneStatuses[zone.status].label }}</StatusPill></td>
             </tr>
           </tbody>
         </DataTable>

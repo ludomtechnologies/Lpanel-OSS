@@ -32,18 +32,18 @@ function date(at: number) {
     </div>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <DataTable v-if="data?.items.length" :label="`Incidents for ${target.label}`">
-        <thead><tr><th scope="col">Started</th><th scope="col">Ended</th><th scope="col">Reason</th></tr></thead>
-        <tbody>
-          <tr v-for="incident in data.items" :key="incident.started_at">
-            <td data-label="Started">{{ date(incident.started_at) }}</td>
-            <td data-label="Ended">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Started</th><th role="columnheader" scope="col">Ended</th><th role="columnheader" scope="col">Reason</th></tr></thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="incident in data.items" :key="incident.started_at">
+            <td role="cell" data-label="Started">{{ date(incident.started_at) }}</td>
+            <td role="cell" data-label="Ended">
               <template v-if="incident.ended_at !== null">
                 {{ date(incident.ended_at) }}
                 <span v-if="incident.recovery_observed === false">(last observed)</span>
               </template>
               <template v-else>{{ target.status === 'unknown' ? 'Current state unknown' : 'Open' }}</template>
             </td>
-            <td data-label="Reason">{{ incident.reason }}</td>
+            <td role="cell" data-label="Reason">{{ incident.reason }}</td>
           </tr>
         </tbody>
       </DataTable>

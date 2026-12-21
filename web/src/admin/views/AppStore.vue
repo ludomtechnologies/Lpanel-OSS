@@ -91,16 +91,16 @@ function readSetup(row: Entry) {
       </section>
       <DataTable label="Catalog apps" :rows="data.entries" compact>
         <template #default="{ rows }">
-          <thead>
-            <tr><th scope="col">App</th><th scope="col">Deployment</th><th scope="col">Actions</th></tr>
+          <thead role="rowgroup">
+            <tr role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Deployment</th><th role="columnheader" scope="col">Actions</th></tr>
           </thead>
-          <tbody>
-            <tr v-for="row in rows" :key="row.app">
-              <th scope="row">
+          <tbody role="rowgroup">
+            <tr role="row" v-for="row in rows" :key="row.app">
+              <th role="rowheader" scope="row">
                 {{ row.name }} <span class="muted">{{ row.version }}</span>
                 <details><summary>Catalog image</summary><code class="app-store-image">{{ row.image }}</code></details>
               </th>
-              <td>
+              <td role="cell" data-label="Deployment">
                 <template v-if="row.installed">
                   <a :href="appUrl(row.installed.domain)" target="_blank" rel="noopener noreferrer">{{ row.installed.domain }}</a>
                   <StatusPill :tone="row.installed.active ? 'success' : undefined">
@@ -112,7 +112,7 @@ function readSetup(row: Entry) {
                 <span v-else>Available</span>
                 <div v-if="row.backup" class="muted">Volume backup saved</div>
               </td>
-              <td>
+              <td role="cell" data-label="Actions">
                 <div v-if="row.installed" class="actions app-store-actions">
                   <button v-if="row.installed.running" type="button" :disabled="busy || tracking" @click="change({ action: 'stop', app: row.app }, `Stop ${row.name}`)">Stop</button>
                   <button v-if="!row.installed.active" type="button" :disabled="busy || tracking" @click="change({ action: 'start', app: row.app }, `Start ${row.name}`)">Start</button>

@@ -171,15 +171,16 @@ function describeScopes(key: Key) {
           </thead>
           <tbody role="rowgroup">
             <tr v-for="key in displayed" :key="key.id" role="row">
-              <td role="cell">{{ key.name }}</td>
-              <td role="cell">{{ describeScopes(key) }}</td>
-              <td role="cell">{{ key.allowed_ips.join(', ') || 'Any IP' }}</td>
-              <td role="cell">
-                {{ formatDate(key.expires_at) }}
-                <StatusPill v-if="new Date(key.expires_at).getTime() <= Date.now()" tone="warning">Expired</StatusPill>
+              <th role="rowheader" scope="row">{{ key.name }}</th>
+              <td role="cell" data-label="Permissions">{{ describeScopes(key) }}</td>
+              <td role="cell" data-label="Allowed IPs">{{ key.allowed_ips.join(', ') || 'Any IP' }}</td>
+              <td role="cell" data-label="Expires">
+                <span>{{ formatDate(key.expires_at) }}
+                  <StatusPill v-if="new Date(key.expires_at).getTime() <= Date.now()" tone="warning">Expired</StatusPill>
+                </span>
               </td>
-              <td role="cell">{{ key.last_used_at ? formatDate(key.last_used_at) : 'Never' }}</td>
-              <td role="cell">
+              <td role="cell" data-label="Last used">{{ key.last_used_at ? formatDate(key.last_used_at) : 'Never' }}</td>
+              <td role="cell" data-label="Actions">
                 <button type="button" class="danger" :disabled="busy" :aria-label="`Revoke ${key.name}`" @click="revoke(key)">Revoke</button>
               </td>
             </tr>

@@ -122,17 +122,17 @@ function remove(plan: Plan) {
         </form>
       </Card>
       <DataTable v-if="data.plans.length" label="Plans" :rows="data.plans" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
-        <thead><tr><th scope="col">Plan</th><th scope="col">Disk</th><th scope="col">Bandwidth</th><th scope="col">Inodes</th><th scope="col">Dedicated IPs</th><th scope="col">Sites</th><th scope="col">Databases</th><th v-if="data.privileges.can_manage_plans" scope="col">Actions</th></tr></thead>
-        <tbody>
-          <tr v-for="plan in displayed" :key="plan.id">
-            <th scope="row">{{ plan.name }}</th>
-            <td data-label="Disk">{{ plan.disk_mb }} MiB</td>
-            <td data-label="Bandwidth">{{ plan.bandwidth_gb }} GB</td>
-            <td data-label="Inodes">{{ plan.inode_limit ?? 'Unlimited' }}</td>
-            <td data-label="Dedicated IPs">{{ plan.dedicated_ips }}</td>
-            <td data-label="Sites">{{ plan.max_sites }}</td>
-            <td data-label="Databases">{{ plan.max_databases }}</td>
-            <td v-if="data.privileges.can_manage_plans" data-label="Actions">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Plan</th><th role="columnheader" scope="col">Disk</th><th role="columnheader" scope="col">Bandwidth</th><th role="columnheader" scope="col">Inodes</th><th role="columnheader" scope="col">Dedicated IPs</th><th role="columnheader" scope="col">Sites</th><th role="columnheader" scope="col">Databases</th><th role="columnheader" v-if="data.privileges.can_manage_plans" scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="plan in displayed" :key="plan.id">
+            <th role="rowheader" scope="row">{{ plan.name }}</th>
+            <td role="cell" data-label="Disk">{{ plan.disk_mb }} MiB</td>
+            <td role="cell" data-label="Bandwidth">{{ plan.bandwidth_gb }} GB</td>
+            <td role="cell" data-label="Inodes">{{ plan.inode_limit ?? 'Unlimited' }}</td>
+            <td role="cell" data-label="Dedicated IPs">{{ plan.dedicated_ips }}</td>
+            <td role="cell" data-label="Sites">{{ plan.max_sites }}</td>
+            <td role="cell" data-label="Databases">{{ plan.max_databases }}</td>
+            <td role="cell" v-if="data.privileges.can_manage_plans" data-label="Actions">
               <div class="actions">
                 <Button :disabled="busy || Boolean(form)" @click="edit(plan)">Edit</Button>
                 <Button variant="danger" :disabled="busy || Boolean(form)" @click="remove(plan)">Delete</Button>

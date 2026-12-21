@@ -97,41 +97,43 @@ function save() {
             <p v-if="legacyJobs" role="status">{{ legacyJobs }} legacy job(s) are disabled. Recreate them as PHP jobs or native executables. Saving removes the legacy entries.</p>
             <p v-if="account.status !== 'active'">Changes require an active account.</p>
             <fieldset :disabled="busy || account.status !== 'active'">
-              <fieldset v-for="(job, index) in form.jobs" :key="job.id" class="form-grid">
-                <legend>Job {{ index + 1 }}</legend>
-                <SchedulePicker v-model="job.schedule" />
-                <p>Last run: {{ formatRun(stats[job.id]?.last_run) }} · Missed runs: {{ stats[job.id]?.missed_runs ?? 0 }}</p>
-                <label class="field">Job type
-                  <select :value="job.kind.type" @change="changeKind(job, ($event.target as HTMLSelectElement).value)">
-                    <option value="php" :disabled="!phpVersions.length">PHP</option>
-                    <option value="script">Native executable</option>
-                  </select>
-                </label>
-                <template v-if="job.kind.type === 'php'">
-                  <label class="field">PHP version
-                    <select v-model="job.kind.php_version" required>
-                      <option v-if="!phpVersions.includes(job.kind.php_version)" :value="job.kind.php_version">{{ job.kind.php_version }} (unavailable)</option>
-                      <option v-for="version in phpVersions" :key="version" :value="version">{{ version }}</option>
+              <div class="form-scroll-area">
+                <fieldset v-for="(job, index) in form.jobs" :key="job.id" class="form-grid">
+                  <legend>Job {{ index + 1 }}</legend>
+                  <SchedulePicker v-model="job.schedule" />
+                  <p>Last run: {{ formatRun(stats[job.id]?.last_run) }} · Missed runs: {{ stats[job.id]?.missed_runs ?? 0 }}</p>
+                  <label class="field">Job type
+                    <select :value="job.kind.type" @change="changeKind(job, ($event.target as HTMLSelectElement).value)">
+                      <option value="php" :disabled="!phpVersions.length">PHP</option>
+                      <option value="script">Native executable</option>
                     </select>
                   </label>
-                  <label class="field">PHP file relative to home
-                    <input v-model="job.kind.script" required maxlength="512" placeholder="jobs/task.php">
+                  <template v-if="job.kind.type === 'php'">
+                    <label class="field">PHP version
+                      <select v-model="job.kind.php_version" required>
+                        <option v-if="!phpVersions.includes(job.kind.php_version)" :value="job.kind.php_version">{{ job.kind.php_version }} (unavailable)</option>
+                        <option v-for="version in phpVersions" :key="version" :value="version">{{ version }}</option>
+                      </select>
+                    </label>
+                    <label class="field">PHP file relative to home
+                      <input v-model="job.kind.script" required maxlength="512" placeholder="jobs/task.php">
+                    </label>
+                  </template>
+                  <label v-else class="field">Executable file relative to home
+                    <input v-model="job.kind.path" required maxlength="512" placeholder="bin/backup">
                   </label>
-                </template>
-                <label v-else class="field">Executable file relative to home
-                  <input v-model="job.kind.path" required maxlength="512" placeholder="bin/backup">
-                </label>
-                <label v-for="(_, argument) in job.args" :key="argument" class="field">Argument {{ argument + 1 }}
-                  <input v-model="job.args[argument]" maxlength="512">
-                  <button type="button" @click="job.args.splice(argument, 1)">Remove argument {{ argument + 1 }}</button>
-                </label>
-                <label class="check-row"><input v-model="job.mail_output" type="checkbox"> Email output to my verified address</label>
-                <div class="actions">
-                  <button type="button" :disabled="job.args.length >= 15" @click="job.args.push('')">Add argument</button>
-                  <button type="button" @click="form.jobs.splice(index, 1)">Remove job {{ index + 1 }}</button>
-                </div>
-              </fieldset>
-              <div class="actions">
+                  <label v-for="(_, argument) in job.args" :key="argument" class="field">Argument {{ argument + 1 }}
+                    <input v-model="job.args[argument]" maxlength="512">
+                    <button type="button" @click="job.args.splice(argument, 1)">Remove argument {{ argument + 1 }}</button>
+                  </label>
+                  <label class="check-row"><input v-model="job.mail_output" type="checkbox"> Email output to my verified address</label>
+                  <div class="actions">
+                    <button type="button" :disabled="job.args.length >= 15" @click="job.args.push('')">Add argument</button>
+                    <button type="button" @click="form.jobs.splice(index, 1)">Remove job {{ index + 1 }}</button>
+                  </div>
+                </fieldset>
+              </div>
+              <div class="actions form-action-bar">
                 <button type="button" :disabled="form.jobs.length >= limit" @click="addJob">Add scheduled task</button>
                 <button class="primary" type="submit">Save scheduled tasks</button>
                 <button type="button" @click="refresh">Reload</button>

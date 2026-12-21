@@ -76,12 +76,12 @@ function save() {
         </form>
       </Card>
       <DataTable v-if="data.clients.length" label="Clients" :rows="data.clients" :search-text="item => [item.name, item.email, item.status].join(' ')" :sort-text="item => item.name" v-slot="{ rows: displayed }">
-        <thead><tr><th scope="col">Client</th><th scope="col">Status</th><th v-if="data.privileges.can_manage_clients" scope="col">Actions</th></tr></thead>
-        <tbody>
-          <tr v-for="client in displayed" :key="client.id">
-            <th scope="row">{{ client.name }} <small>{{ client.email }}</small></th>
-            <td data-label="Status">{{ client.status === 'disabled' ? 'Disabled' : 'Active' }}</td>
-            <td v-if="data.privileges.can_manage_clients" data-label="Actions"><Button :disabled="busy || Boolean(form)" @click="edit(client)">Edit</Button></td>
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Client</th><th role="columnheader" scope="col">Status</th><th role="columnheader" v-if="data.privileges.can_manage_clients" scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="client in displayed" :key="client.id">
+            <th role="rowheader" scope="row">{{ client.name }} <small>{{ client.email }}</small></th>
+            <td role="cell" data-label="Status">{{ client.status === 'disabled' ? 'Disabled' : 'Active' }}</td>
+            <td role="cell" v-if="data.privileges.can_manage_clients" data-label="Actions"><Button :disabled="busy || Boolean(form)" @click="edit(client)">Edit</Button></td>
           </tr>
         </tbody>
       </DataTable>

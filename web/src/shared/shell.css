@@ -384,21 +384,60 @@ a.breadcrumb-home:hover { text-decoration: underline; }
   .app-shell { grid-template-columns: minmax(0, 1fr); transition: none; }
   .sidebar, .app-shell::before { display: none; }
   .mobile-toggle { display: inline-flex; }
-  .top-bar :is(button, .icon-button, .user-trigger),
-  .mobile-drawer :is(.nav-link, .nav-group-toggle, .icon-button, .user-trigger),
-  .app-shell .page :is(button, .button-link, select, input[type="submit"]),
-  .app-dialog :is(button, .button-link) {
+  :is(.page, .auth-page, .app-dialog, .top-bar, .terminal-chips, .toast)
+    :is(button, .button-link, summary, select, input:not([type='hidden'], [type='checkbox'], [type='radio']), textarea),
+  :is(.page, .auth-page, .app-dialog) .actions > a,
+  .data-table :is(th, td) > a,
+  :is(.settings-nav, .site-tabs) a,
+  .top-bar a.breadcrumb-home,
+  .mobile-drawer :is(.nav-link, .sidebar-brand) {
     min-block-size: 44px;
     min-inline-size: 44px;
+  }
+  :is(.page, .auth-page, .app-dialog) .actions > a,
+  .data-table :is(th, td) > a,
+  .top-bar a.breadcrumb-home { display: inline-flex; align-items: center; }
+  :is(.page, .auth-page, .app-dialog) label:has(:is(input[type='checkbox'], input[type='radio'])) {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+  :is(.page, .auth-page, .app-dialog) label:is(:not([class]), .checkbox, .check-row):has(> :is(input[type='checkbox'], input[type='radio'])) {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+}
+
+@media (max-width: 800px) {
+  .breadcrumbs:has(.breadcrumb-home ~ .breadcrumb-home) > .breadcrumb-home:first-child,
+  .breadcrumbs:has(.breadcrumb-home ~ .breadcrumb-home) > .breadcrumb-home:first-child + .breadcrumb-separator {
+    display: none;
   }
 }
 
 @media (max-width: 580px) {
-  .breadcrumb-home, .breadcrumb-separator, .search-trigger kbd { display: none; }
+  .top-bar .breadcrumbs :is(.breadcrumb-home, .breadcrumb-separator), .search-trigger kbd { display: none; }
   .search-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .search-trigger { min-width: 0; width: 2.375rem; justify-content: center; padding: 0; }
   .top-bar-actions { gap: var(--space-1); }
   .page { padding-top: var(--space-5); }
+  dialog.app-dialog[open]:modal {
+    inset: 0;
+    width: 100%;
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    overscroll-behavior: contain;
+  }
+  .app-dialog .dialog-body:has(> .dialog-close) > h2:first-of-type { padding-inline-end: 44px; }
+  .command-dialog .dialog-body { display: flex; flex-direction: column; height: 100%; }
+  .command-results { flex: 1; min-height: 0; max-height: none; }
+  .command-search > input { min-width: 0; }
+  .command-search > kbd, .command-footer { display: none; }
+  .command-search > button { flex: none; }
 }
 
 .auth-theme { position: absolute; top: var(--space-4); right: var(--space-4); }

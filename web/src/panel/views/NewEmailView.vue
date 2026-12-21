@@ -87,34 +87,36 @@ function next() {
       <WizardCard v-else :step="step" :steps="labels" :error="message">
         <form v-if="!ready" method="post" @submit.prevent="next">
           <fieldset :disabled="busy">
-            <template v-if="step === 0">
-              <label class="field">Name before the @ sign
-                <input v-model.trim="local" required maxlength="64" placeholder="hello" autocomplete="off" spellcheck="false">
-              </label>
-              <label class="field">Domain
-                <select v-model="id" required><option v-for="row in domains" :key="row.site_id" :value="row.site_id">{{ row.domain }}</option></select>
-                <small>Choose the website name that goes after the @ sign.</small>
-              </label>
-            </template>
-            <template v-else>
-              <dl class="guided-summary">
-                <div><dt>Email address</dt><dd>{{ address }}</dd></div>
-                <div><dt>Inbox storage</dt><dd>{{ mailboxStorage }} MiB</dd></div>
-              </dl>
-              <label class="field">Mail app password
-                <input v-model="password" :type="reveal ? 'text' : 'password'" autocomplete="new-password" minlength="12" maxlength="128" required>
-                <small>Save this password in your password manager before creating the address.</small>
-              </label>
-              <div class="actions">
-                <button type="button" @click="password = generatedPassword(); reveal = true">Generate password</button>
-                <button type="button" @click="reveal = !reveal">{{ reveal ? 'Hide password' : 'Show password' }}</button>
-                <CopyText v-if="password && reveal" :text="password" label="Copy password" />
-              </div>
-              <span v-if="password" role="status">Password strength · {{ passwordStrength(password).label }}
-                <meter min="0" max="3" :value="passwordStrength(password).value" aria-label="Password strength" />
-              </span>
-            </template>
-            <div class="actions">
+            <div class="form-scroll-area">
+              <template v-if="step === 0">
+                <label class="field">Name before the @ sign
+                  <input v-model.trim="local" required maxlength="64" placeholder="hello" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">Domain
+                  <select v-model="id" required><option v-for="row in domains" :key="row.site_id" :value="row.site_id">{{ row.domain }}</option></select>
+                  <small>Choose the website name that goes after the @ sign.</small>
+                </label>
+              </template>
+              <template v-else>
+                <dl class="guided-summary">
+                  <div><dt>Email address</dt><dd>{{ address }}</dd></div>
+                  <div><dt>Inbox storage</dt><dd>{{ mailboxStorage }} MiB</dd></div>
+                </dl>
+                <label class="field">Mail app password
+                  <input v-model="password" :type="reveal ? 'text' : 'password'" autocomplete="new-password" minlength="12" maxlength="128" required>
+                  <small>Save this password in your password manager before creating the address.</small>
+                </label>
+                <div class="actions">
+                  <button type="button" @click="password = generatedPassword(); reveal = true">Generate password</button>
+                  <button type="button" @click="reveal = !reveal">{{ reveal ? 'Hide password' : 'Show password' }}</button>
+                  <CopyText v-if="password && reveal" :text="password" label="Copy password" />
+                </div>
+                <span v-if="password" role="status">Password strength · {{ passwordStrength(password).label }}
+                  <meter min="0" max="3" :value="passwordStrength(password).value" aria-label="Password strength" />
+                </span>
+              </template>
+            </div>
+            <div class="actions form-action-bar">
               <button class="primary" type="submit">{{ busy ? 'Creating…' : step === 0 ? 'Continue' : 'Create email address' }}</button>
               <button v-if="step === 1" type="button" @click="step = 0; message = ''">Back</button>
             </div>
