@@ -20,6 +20,7 @@ pub(super) struct Inventory {
     dns: Vec<dns::Zone>,
     cron: Vec<Cron>,
     certificates: Vec<String>,
+    needs_certificate: Vec<String>,
     #[serde(skip)]
     pub skipped: BTreeSet<String>,
 }
@@ -48,6 +49,8 @@ pub(super) struct ArchiveFiles {
     text: BTreeMap<PathBuf, Zeroizing<String>>,
     messages: BTreeMap<(String, String), (u64, usize)>,
     unread_mail: BTreeSet<PathBuf>,
+    unread_dns: BTreeSet<String>,
+    unread_tls: BTreeSet<PathBuf>,
     dnssec_domains: BTreeSet<String>,
     unknown_dnssec_domain: bool,
     pub executable: BTreeSet<PathBuf>,
@@ -101,7 +104,7 @@ impl ArchiveFiles {
             return Ok(());
         }
         if kind.is_dir() {
-            self.unread_mail_metadata(path);
+            self.unread_metadata(path);
             return Ok(());
         }
         if path.starts_with("homedir/mail") {
@@ -124,7 +127,7 @@ impl ArchiveFiles {
             || self.bytes + size > 8 * 1024 * 1024
             || self.text.len() >= 512
         {
-            self.unread_mail_metadata(path);
+            self.unread_metadata(path);
             skipped.insert(
                 "Service metadata with an unsupported type or outside the size or entry limit"
                     .into(),
@@ -141,13 +144,27 @@ impl ArchiveFiles {
             self.text
                 .insert(path.to_owned(), Zeroizing::new(contents.to_owned()));
         } else {
-            self.unread_mail_metadata(path);
+            self.unread_metadata(path);
             skipped.insert("Service metadata with unsupported text encoding".into());
         }
         Ok(())
     }
 
-    fn unread_mail_metadata(&mut self, path: &Path) {
+    fn unread_metadata(&mut self, path: &Path) {
+        if path.parent() == Some(Path::new("dnszones"))
+            && let Some(zone) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".db"))
+        {
+            self.unread_dns.insert(zone.to_owned());
+        }
+        if ["apache_tls", "sslkeys", "sslcerts"]
+            .iter()
+            .any(|section| path.starts_with(section))
+        {
+            self.unread_tls.insert(path.to_owned());
+        }
         if path.starts_with("va") && path.iter().count() > 1
             || path.starts_with("homedir/etc")
                 && path
@@ -158,7 +175,11 @@ impl ArchiveFiles {
         }
     }
 
-    pub(super) fn inventory(mut self, archive: &archive::Inventory) -> Inventory {
+    pub(super) fn inventory(
+        mut self,
+        archive: &archive::Inventory,
+        roots: &rustls::RootCertStore,
+    ) -> Inventory {
         let mut inventory = Inventory::default();
         let domains: BTreeSet<_> = archive
             .sites
@@ -172,6 +193,7 @@ impl ArchiveFiles {
             std::mem::take(&mut self.messages),
             &domains,
             &self.unread_mail,
+            &archive.home_prefix,
             &mut inventory.skipped,
         );
         for (path, text) in &self.text {
@@ -182,14 +204,9 @@ impl ArchiveFiles {
                         .strip_suffix(".db")
                         .filter(|name| domains.contains(name))
                     {
-                        let mut zone = dns::parse(domain, text, &mut inventory.skipped);
-                        if self.unknown_dnssec_domain || self.dnssec_domains.contains(domain) {
-                            zone.manual_review = true;
-                            inventory.skipped.insert(format!(
-                                "{domain}: DNSSEC key material requires manual review before DNS cutover"
-                            ));
-                        }
-                        inventory.dns.push(zone);
+                        inventory
+                            .dns
+                            .push(dns::parse(domain, text, &mut inventory.skipped));
                     } else {
                         inventory
                             .skipped
@@ -197,13 +214,29 @@ impl ArchiveFiles {
                     }
                 }
                 ["cron", user] if *user == archive.source_user => {
+                    let mut source_environment = false;
                     for (index, source) in text.lines().enumerate() {
                         let source = source.trim();
                         if source.is_empty() || source.starts_with('#') {
                             continue;
                         }
                         let line = index + 1;
-                        match self.cron(archive, line, source) {
+                        let assignment = source.split_once('=').is_some_and(|(name, _)| {
+                            let name = name.trim_end();
+                            !name.is_empty()
+                                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        });
+                        source_environment |= assignment;
+                        let parsed = if assignment {
+                            Err("environment assignment requires manual migration")
+                        } else if source_environment {
+                            Err(
+                                "job depends on the source crontab environment and requires manual migration",
+                            )
+                        } else {
+                            self.cron(archive, line, source)
+                        };
+                        match parsed {
                             Ok(job) if inventory.cron.len() < 20 => inventory.cron.push(job),
                             result if inventory.skipped.len() < 100 => {
                                 let reason = result.err().unwrap_or("job limit reached");
@@ -239,32 +272,63 @@ impl ArchiveFiles {
                 _ => {}
             }
         }
+        for domain in &domains {
+            let dnssec = self.unknown_dnssec_domain || self.dnssec_domains.contains(*domain);
+            if dnssec {
+                inventory.skipped.insert(format!(
+                    "{domain}: DNSSEC key material requires manual review before DNS cutover"
+                ));
+            }
+            if self.unread_dns.contains(*domain) {
+                inventory
+                    .skipped
+                    .insert(format!("{domain}: the archived DNS zone could not be read"));
+            }
+            if dnssec || self.unread_dns.contains(*domain) {
+                if let Some(zone) = inventory.dns.iter_mut().find(|zone| zone.domain == *domain) {
+                    zone.manual_review = true;
+                } else {
+                    inventory.dns.push(dns::Zone {
+                        domain: (*domain).to_owned(),
+                        records: vec![],
+                        manual_review: true,
+                    });
+                }
+            }
+        }
+        inventory
+            .dns
+            .sort_by(|left, right| left.domain.cmp(&right.domain));
+        let has_tls = |domain: &String| {
+            tls::paths(domain)
+                .iter()
+                .any(|path| self.text.contains_key(path) || self.unread_tls.contains(path))
+        };
         for site in &archive.sites {
             if let Some(bundle) = tls::bundle(&self.text, &site.domain) {
-                if tls::validate(&bundle, std::iter::once(&site.domain).chain(&site.aliases))
-                    .is_ok()
+                if tls::validate(
+                    &bundle,
+                    std::iter::once(&site.domain).chain(&site.aliases),
+                    roots,
+                )
+                .is_ok()
                 {
                     inventory.certificates.push(site.domain.clone());
                 } else {
+                    inventory.needs_certificate.push(site.domain.clone());
                     inventory.skipped.insert(format!(
-                        "{}: TLS certificate, key, validity or hostname coverage is unsupported",
+                        "{}: Needs certificate. The archived key, names, validity or chain to a system trust root could not be verified.",
                         site.domain
                     ));
                 }
-            } else if tls::paths(&site.domain)
-                .iter()
-                .any(|path| self.text.contains_key(path))
-            {
+            } else if has_tls(&site.domain) || site.aliases.iter().any(&has_tls) {
+                inventory.needs_certificate.push(site.domain.clone());
                 inventory.skipped.insert(format!(
-                    "{}: incomplete TLS certificate or key",
+                    "{}: Needs certificate. The archived TLS certificate or key is incomplete.",
                     site.domain
                 ));
             }
-            if site.aliases.iter().any(|domain| {
-                tls::paths(domain)
-                    .iter()
-                    .any(|path| self.text.contains_key(path))
-            }) {
+            if site.aliases.iter().any(&has_tls) {
                 inventory.skipped.insert(format!(
                     "{}: separate TLS bundles for site aliases",
                     site.domain

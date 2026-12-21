@@ -3,6 +3,7 @@ import json
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic_ns
 from uuid import uuid4
@@ -522,6 +523,84 @@ def _call(
         raise
 
 
+@dataclass(frozen=True)
+class ImportedSite:
+    domain: str
+    aliases: list[str]
+    tools: dict[str, JsonValue] | None
+    protected_paths: list[str] | None
+    hold_dns: bool
+
+
+def reserve_cpanel_sites(
+    db: Session,
+    settings: Settings,
+    account_id: int,
+    import_id: int,
+    php: str,
+    entries: list[ImportedSite],
+    actor_id: int,
+    ip: str,
+) -> None:
+    """Reserve hosted names before publishing any files into their document roots."""
+    with write_transaction(db):
+        account = accounts.get(db, account_id)
+        accounts.require_available(account)
+        _require_plan_php(db, account, php)
+        if account.status != "active":
+            raise SiteConflict("Reactivate the account before importing sites.")
+        entries_by_domain = {entry.domain: entry for entry in entries}
+        current = list(db.scalars(select(Site).where(Site.account_id == account_id)))
+        for site in current:
+            if site.php_version != php:
+                raise SiteConflict("Sites on this account share a PHP version.")
+            if site.cpanel_import_id == import_id:
+                entries_by_domain.pop(site.domain, None)
+            elif site.pending_operation is not None:
+                raise SiteConflict("Reconcile pending site changes before importing.")
+        if not entries_by_domain:
+            return
+        plan = db.get_one(Plan, account.plan_id)
+        if len(current) + len(entries_by_domain) > plan.max_sites:
+            raise SiteConflict("The plan's site limit has been reached.")
+        for entry in entries_by_domain.values():
+            _check_names(
+                db,
+                account.owner_user_id,
+                entry.domain,
+                entry.aliases,
+                settings,
+                account_id=account.id,
+            )
+            db.add(
+                Site(
+                    id=_next_id(db),
+                    account_id=account.id,
+                    domain=entry.domain,
+                    aliases=entry.aliases,
+                    php_version=php,
+                    cpanel_import_id=import_id,
+                    dns_import_hold=sorted(
+                        {stored_name(name) for name in (entry.domain, *entry.aliases)}
+                    )
+                    if entry.hold_dns
+                    else None,
+                    site_tools=entry.tools,
+                    protected_paths=entry.protected_paths,
+                    pending_operation={"action": "create", "request_id": uuid4().hex},
+                )
+            )
+            db.flush()
+        audit(
+            db,
+            "cpanel.sites_reserved",
+            f"job:{import_id}",
+            user_id=actor_id,
+            ip=ip,
+            details={"domains": list(entries_by_domain)},
+        )
+
+
 def create(
     db: Session,
     agent: AgentClient,
@@ -538,6 +617,7 @@ def create(
     provision_plan_id: int | None = None,
     authorize_creation: Callable[[], None] | None = None,
     parent_site_id: int | None = None,
+    cpanel_import_id: int | None = None,
 ) -> Site:
     domain = _domain(domain)
     aliases = [_domain(alias) for alias in aliases]
@@ -632,6 +712,7 @@ def create(
                     )
                     return retained
         reserved = False
+        initial_tools = None
         if php_version is None:
             php_version, reserved = _php_for_account(
                 db, agent, account_id, owner_user_id, domain
@@ -653,6 +734,12 @@ def create(
                 and site.aliases == aliases
                 and site.php_version == php_version
             )
+            if (
+                cpanel_import_id is not None
+                and site is not None
+                and site.cpanel_import_id != cpanel_import_id
+            ):
+                raise SiteConflict("A different site already uses the imported domain.")
             pending = site.pending_operation if site is not None else None
             retrying = (
                 matching_site
@@ -685,7 +772,18 @@ def create(
                 assert site is not None and pending is not None
                 request_id = pending["request_id"]
                 site_id = site.id
+                if (
+                    site.cpanel_import_id is not None
+                    and cpanel_import_id != site.cpanel_import_id
+                ):
+                    raise SiteConflict("Resume creation from the cPanel import.")
+                if cpanel_import_id is not None:
+                    initial_tools = site.site_tools
             else:
+                if cpanel_import_id is not None:
+                    raise SiteConflict(
+                        "The reserved cPanel site changed during import."
+                    )
                 _require_no_pending(db, account_id)
                 if account.status == "suspended":
                     raise SiteConflict("Reactivate the account before creating a site.")
@@ -747,6 +845,8 @@ def create(
             "php": php_version,
             "request_id": request_id,
         }
+        if initial_tools is not None:
+            params["initial_tools"] = initial_tools
         if owner_user_id is not None:
             params["graceful_php"] = True
         result = _call(
@@ -1165,6 +1265,10 @@ def reconcile(
                 ip=ip,
                 details={**params, "action": action, "applied": applied},
             )
+            if action == "create" and not applied and site.cpanel_import_id is not None:
+                raise SiteConflict(
+                    "Resume the cPanel import to complete site creation."
+                )
             if (action == "create" and not applied) or (action == "delete" and applied):
                 _delete_site(db, site)
                 return None

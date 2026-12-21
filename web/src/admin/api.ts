@@ -114,8 +114,15 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async previewCpanelImport(body: AdminSchema['PreviewRequest'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/cpanel-imports/previews', { body, signal }))
     },
-    async runCpanelImport(id: string | number, signal: AbortSignal) {
-      return responseData(await api.POST('/api/admin/cpanel-imports/{id}/run', { params: { path: { id } }, signal }))
+    async runCpanelImport(id: string | number, acknowledgeApache: string[], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/cpanel-imports/{id}/run', {
+        params: { path: { id } }, body: { acknowledge_apache: acknowledgeApache }, signal,
+      }))
+    },
+    async resolveCpanelDns(domain: string, body: AdminSchema['ImportReview'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/dns/zones/{domain}/import-review', {
+        params: { path: { domain } }, body, signal,
+      }))
     },
     async backupSchedules(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/backups/schedules', { signal }))

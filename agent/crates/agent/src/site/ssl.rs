@@ -511,30 +511,37 @@ pub(crate) async fn install_cpanel(
     let directory = certificate_dir(domain);
     let marker = directory.join(CUSTOM_CERTIFICATE);
     let identity = format!("{}:{}", input.account_uid, input.digest);
-    match ops.fs.open_trusted_file(&marker, 0o077) {
+    let recovered = match ops.fs.open_trusted_file(&marker, 0o077) {
         Ok(file) => {
             let mut receipt = String::new();
             file.take(128)
                 .read_to_string(&mut receipt)
                 .map_err(fs_error)?;
-            if receipt == identity {
-                return recovered_certificate(&ops.fs, user, domain, None);
+            if receipt != identity {
+                return Err(conflict("the site already has a custom certificate"));
             }
-            return Err(conflict("the site already has a custom certificate"));
+            true
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(fs_error(error)),
-    }
-    if has_tls(&ops.fs, &directory).map_err(fs_error)? {
+    };
+    if !recovered && has_tls(&ops.fs, &directory).map_err(fs_error)? {
         return Err(conflict("the site already has a certificate"));
     }
-    let material =
-        crate::backup::cpanel::services::tls::validate(&bundle, &site.names).map_err(|()| {
-            ResponseError::new(
-                ErrorCode::Validation,
-                "cPanel certificate or key is invalid for this site",
-            )
-        })?;
+    let material = crate::backup::cpanel::services::tls::validate(
+        &bundle,
+        &site.names,
+        &crate::backup::cpanel::services::tls::system_roots(&ops.fs),
+    )
+    .map_err(|()| {
+        ResponseError::new(
+            ErrorCode::Validation,
+            "cPanel certificate, key or chain to a system trust root is invalid for this site",
+        )
+    })?;
+    if recovered {
+        return recovered_certificate(&ops.fs, user, domain, None);
+    }
     let staged = ops
         .fs
         .stage_acme_certificate(

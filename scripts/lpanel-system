@@ -17,7 +17,6 @@
 set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
-SYSTEMD_DIR=/etc/systemd/system
 ETC=/etc/lpanel
 ACCOUNT_ETC=/etc/lpanel-account
 AUTHOR_ETC=/etc/lpanel-author

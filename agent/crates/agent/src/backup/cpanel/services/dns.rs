@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 #[derive(Serialize)]
 pub(super) struct Zone {
-    domain: String,
-    records: Vec<Value>,
+    pub(super) domain: String,
+    pub(super) records: Vec<Value>,
     pub(super) manual_review: bool,
 }
 

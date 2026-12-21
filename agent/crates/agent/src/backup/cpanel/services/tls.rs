@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    io::BufReader,
     path::{Path, PathBuf},
 };
 
@@ -22,9 +23,20 @@ pub(crate) struct Material {
     pub expires_at: OffsetDateTime,
 }
 
+pub(crate) fn system_roots(fs: &crate::fs_root::FsRoot) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    if let Ok(file) = fs.open_trusted_file(Path::new("/etc/ssl/certs/ca-certificates.crt"), 0o022) {
+        roots.add_parsable_certificates(
+            CertificateDer::pem_reader_iter(BufReader::new(file)).filter_map(Result::ok),
+        );
+    }
+    roots
+}
+
 pub(crate) fn validate<'a>(
     bundle: &str,
     names: impl IntoIterator<Item = &'a String>,
+    roots: &RootCertStore,
 ) -> Result<Material, ()> {
     let certificates = CertificateDer::pem_slice_iter(bundle.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -82,20 +94,14 @@ pub(crate) fn validate<'a>(
         _ => return Err(()),
     };
     let provider = default_provider();
-    if let [_, intermediate @ .., anchor] = certificates.as_slice() {
-        // Authenticate the supplied chain to its final certificate. Local
-        // installation accepts private CAs and does not assert browser trust.
-        let mut roots = RootCertStore::empty();
-        roots.add(anchor.clone()).map_err(|_| ())?;
-        verify_server_cert_signed_by_trust_anchor(
-            &parsed,
-            &roots,
-            intermediate,
-            UnixTime::now(),
-            provider.signature_verification_algorithms.all,
-        )
-        .map_err(|_| ())?;
-    }
+    verify_server_cert_signed_by_trust_anchor(
+        &parsed,
+        roots,
+        &certificates[1..],
+        UnixTime::now(),
+        provider.signature_verification_algorithms.all,
+    )
+    .map_err(|_| ())?;
     let pem =
         Zeroizing::new(encode_string(label, LineEnding::LF, key.secret_der()).map_err(|_| ())?);
     let signing_key = provider
@@ -142,37 +148,43 @@ pub(in crate::backup::cpanel) fn bundle(
 
 #[cfg(test)]
 mod tests {
-    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose};
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair,
+    };
 
     use super::*;
 
     #[test]
-    fn leaf_only_bundle_requires_tls_server_usage() {
-        let name = String::from("example.net");
+    fn requires_the_archived_intermediate_and_a_system_trust_anchor() {
+        let name = "example.net".to_owned();
+        let root_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = CertifiedIssuer::self_signed(ca.clone(), root_key).unwrap();
+        let intermediate_key = KeyPair::generate().unwrap();
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "intermediate");
+        let intermediate = CertifiedIssuer::signed_by(ca, intermediate_key, &root).unwrap();
         let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec![name.clone()]).unwrap();
-        for (eku, usage, accepted) in [
-            (
-                ExtendedKeyUsagePurpose::ClientAuth,
-                KeyUsagePurpose::DigitalSignature,
-                false,
-            ),
-            (
-                ExtendedKeyUsagePurpose::ServerAuth,
-                KeyUsagePurpose::CrlSign,
-                false,
-            ),
-            (
-                ExtendedKeyUsagePurpose::ServerAuth,
-                KeyUsagePurpose::DigitalSignature,
-                true,
-            ),
-        ] {
-            params.extended_key_usages = vec![eku];
-            params.key_usages = vec![usage];
-            let cert = params.self_signed(&key).unwrap();
-            let bundle = format!("{}{}", cert.pem(), key.serialize_pem());
-            assert_eq!(validate(&bundle, [&name]).is_ok(), accepted);
-        }
+        let mut leaf_params = CertificateParams::new(vec![name.clone()]).unwrap();
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = leaf_params.signed_by(&key, &intermediate).unwrap();
+        let key = key.serialize_pem();
+        let mut system = RootCertStore::empty();
+        system.add(root.der().clone()).unwrap();
+
+        let complete = format!("{}{}{key}", leaf.pem(), intermediate.pem());
+        assert!(validate(&complete, [&name], &system).is_ok());
+        assert!(validate(&complete, [&"other.example.net".into()], &system).is_err());
+        assert!(validate(&format!("{}{key}", leaf.pem()), [&name], &system).is_err());
+        assert!(
+            validate(
+                &format!("{}{}", complete, root.pem()),
+                [&name],
+                &RootCertStore::empty()
+            )
+            .is_err()
+        );
     }
 }

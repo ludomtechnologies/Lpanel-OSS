@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from secrets import token_urlsafe
+from time import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -600,6 +601,18 @@ def _check_mail_domain(domain: str, settings: Settings) -> None:
         raise MailConflict(str(exc)) from None
 
 
+def _open_import_window(window: JsonValue, now: float) -> bool:
+    if not isinstance(window, dict):
+        return False
+    start, stop = window.get("start"), window.get("stop")
+    return (
+        "start" in window
+        and "stop" in window
+        and (start is None or type(start) is int and start <= now)
+        and (stop is None or type(stop) is int and now < stop)
+    )
+
+
 def queue_cpanel_import(
     db: Session,
     site_id: int,
@@ -612,6 +625,7 @@ def queue_cpanel_import(
     account_id: int,
     actor_id: int,
     ip: str,
+    vacation_windows: dict[str, JsonValue] | None = None,
 ) -> int:
     forwarders, catch_all = _validate_edit(edit, str(source["domain"]), [])
     with auth.password_hash_slot():
@@ -655,6 +669,7 @@ def queue_cpanel_import(
             **child.params,
             "cpanel": source,
             "import_id": import_id,
+            "cpanel_vacation_windows": vacation_windows or {},
             "reset_mailboxes": [
                 item.local for item in mailboxes if item.local not in hashes
             ],
@@ -1007,6 +1022,22 @@ def _load_job(
         if site.account_id != job.account_id:
             return None
         config = MailConfig.model_validate(record.config)
+        payload = record.config
+        if isinstance(job.params.get("cpanel"), dict):
+            now = time()
+            windows = job.params.get("cpanel_vacation_windows")
+            changed = False
+            for mailbox in config.mailboxes:
+                window = (
+                    windows.get(mailbox.local) if isinstance(windows, dict) else None
+                )
+                if mailbox.vacation is not None and not _open_import_window(
+                    window, now
+                ):
+                    mailbox.vacation = None
+                    changed = True
+            if changed:
+                payload = config.model_dump(mode="json")
         return (
             site_id,
             revision,
@@ -1016,7 +1047,7 @@ def _load_job(
                 "site_id": site_id,
                 "revision": revision,
                 "mail_quota_mb": _mail_quota(db, account),
-                **record.config,
+                **payload,
                 "ownership_generation": tracking_generation(db, site_id),
             },
             _creates_entries(config, PublishedMail.from_record(record)),
@@ -1099,6 +1130,10 @@ async def _publish(
         if record is None or record.revision != revision or record.job_id != job.id:
             return False
         was_applied = record.applied_revision == revision
+        if isinstance(source, dict) and params.get("mailboxes") != record.config.get(
+            "mailboxes"
+        ):
+            record.config = {**record.config, "mailboxes": params["mailboxes"]}
         config = MailConfig.model_validate(record.config)
         retained = {item.id for item in config.lists}
         for item in PublishedMail.from_record(record).lists:

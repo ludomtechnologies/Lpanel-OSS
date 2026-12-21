@@ -33,6 +33,10 @@ class IntakeError(Exception):
     pass
 
 
+class ArchiveTooLarge(IntakeError):
+    pass
+
+
 def _path(archive: str) -> Path:
     if re.fullmatch(ARCHIVE_ID, archive) is None:
         raise IntakeError("Invalid cPanel archive reference.")
@@ -101,6 +105,7 @@ async def store(
     chunks: AsyncIterable[bytes],
     record: Callable[[str, int], None],
     record_expiry: Callable[[str, int], None],
+    declared_size: int | None = None,
 ) -> str:
     if not re.fullmatch(FILENAME, filename):
         raise IntakeError("Use a cpmove-*.tar.gz or backup-*.tar.gz archive.")
@@ -132,6 +137,8 @@ async def store(
             raise IntakeError(
                 "The cPanel intake directory has reached its storage limit."
             )
+        if declared_size is not None and declared_size > limit:
+            raise ArchiveTooLarge("The cPanel archive exceeds the intake size limit.")
         try:
             async with asyncio.timeout(20 * 60):
                 fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -139,7 +146,7 @@ async def store(
                     async for chunk in chunks:
                         size += len(chunk)
                         if size > limit:
-                            raise IntakeError(
+                            raise ArchiveTooLarge(
                                 "The cPanel archive exceeds the intake size limit."
                             )
                         await run_db_operation(file.write, chunk)

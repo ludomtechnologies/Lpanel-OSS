@@ -58,6 +58,28 @@ pub struct Files {
     pub user: String,
     pub account_uid: u32,
     pub check_only: bool,
+    pub import_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    pub archive: String,
+    pub digest: String,
+    pub user: String,
+    pub account_uid: u32,
+}
+
+pub fn access(params: &Map<String, Value>, passwd: &Path) -> Result<Access, ResponseError> {
+    let input: Access = decode(params)?;
+    target(
+        &input.archive,
+        &input.digest,
+        &input.user,
+        input.account_uid,
+        passwd,
+    )?;
+    Ok(input)
 }
 
 #[derive(Deserialize)]
@@ -110,6 +132,9 @@ pub fn files(params: &Map<String, Value>, passwd: &Path) -> Result<Files, Respon
         input.account_uid,
         passwd,
     )?;
+    if input.check_only != input.import_id.is_none() || input.import_id.is_some_and(|id| id <= 0) {
+        return Err(invalid("invalid cPanel publication ID"));
+    }
     Ok(input)
 }
 

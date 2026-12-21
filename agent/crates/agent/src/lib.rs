@@ -265,6 +265,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "backup.cpanel_inspect"
+        | "backup.cpanel_access"
         | "backup.cpanel_files"
         | "backup.cpanel_database"
         | "backup.cpanel_certificate"

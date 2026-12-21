@@ -23,6 +23,7 @@ from lpanel.services import (
     cpanel_services,
     databases,
     dns_settings,
+    hosting_tools,
     jobs,
     php_policy,
     sites,
@@ -63,11 +64,24 @@ class PreviewRequest(BaseModel):
     target: Annotated[ExistingTarget | NewTarget, Field(discriminator="kind")]
 
 
+class ApacheAccess(BaseModel):
+    manual_review: bool = False
+    denied: list[str] = Field(default_factory=list)
+    basic: list[str] = Field(default_factory=list)
+
+
+class StartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    acknowledge_apache: list[str] = Field(default_factory=list, max_length=64)
+
+
 class SourceSite(BaseModel):
     domain: str
     aliases: list[str]
     docroot: str
     php: str | None
+    access: ApacheAccess = Field(default_factory=ApacheAccess)
 
 
 class SourceGrant(BaseModel):
@@ -136,6 +150,8 @@ class ImportView(BaseModel):
     report: ImportPreview | None
     run: JobView | None
     final_report: FinalReport | None = None
+    apache_holds: list[str] = Field(default_factory=list)
+    dns_holds: dict[str, int] = Field(default_factory=dict)
 
 
 def request_preview(db: Session, data: PreviewRequest, user: int, ip: str) -> Job:
@@ -164,72 +180,140 @@ def view(db: Session, preview: Job) -> ImportView:
     )
     run = db.scalar(_run_query(preview.id))
     final = (run.result or {}).get("final_report") if run else None
+    site_ids = run.params.get("site_ids") if run else None
+    imported = (
+        db.scalars(
+            select(Site).where(
+                Site.id.in_(value for value in site_ids.values() if type(value) is int)
+            )
+        ).all()
+        if isinstance(site_ids, dict)
+        else []
+    )
     return ImportView(
         preview=JobView.model_validate(preview),
         report=ImportPreview.model_validate(report) if report is not None else None,
         run=JobView.model_validate(run) if run is not None else None,
         final_report=FinalReport.model_validate(final) if final is not None else None,
+        apache_holds=[
+            site.domain
+            for site in imported
+            if (site.site_tools or {}).get("import_hold") is True
+        ],
+        dns_holds={
+            name: site.id for site in imported for name in site.dns_import_hold or []
+        },
     )
 
 
-def start(db: Session, preview_id: int, user: int, ip: str) -> Job:
-    with write_transaction(db):
-        preview = db.get(Job, preview_id)
-        if (
-            preview is None
-            or preview.kind != PREVIEW
-            or preview.status != "ok"
-            or preview.result is None
-        ):
-            raise ImportConflict("A completed cPanel preview is required.")
-        report = ImportPreview.model_validate(preview.result.get("report"))
+def _completed_preview(
+    db: Session, preview_id: int
+) -> tuple[PreviewRequest, ImportPreview]:
+    preview = db.get(Job, preview_id, populate_existing=True)
+    if (
+        preview is None
+        or preview.kind != PREVIEW
+        or preview.status != "ok"
+        or preview.result is None
+    ):
+        raise ImportConflict("A completed cPanel preview is required.")
+    return (
+        PreviewRequest.model_validate(preview.params.get("request")),
+        ImportPreview.model_validate(preview.result.get("report")),
+    )
+
+
+def start(
+    db: Session,
+    preview_id: int,
+    user: int,
+    ip: str,
+    acknowledge: list[str] | None = None,
+) -> Job:
+    with db.begin():
+        archive = _completed_preview(db, preview_id)[0].archive
+    with cpanel_intake.lease(archive), write_transaction(db):
+        request, report = _completed_preview(db, preview_id)
+        if request.archive != archive:
+            raise ImportConflict("The cPanel preview changed. Review it again.")
         if report.conflicts or report.php_version is None:
             raise ImportConflict(
                 "Resolve the conflicts in the cPanel preview before importing."
             )
-        request = PreviewRequest.model_validate(preview.params.get("request"))
-        with cpanel_intake.lease(request.archive):
-            job = db.scalar(_run_query(preview_id))
-            if job is not None and job.status != "failed":
-                return job
-            if any(item.privileges is None for item in report.databases):
-                raise ImportConflict(
-                    "Create a new cPanel preview to review database grants. "
-                    "Databases from an earlier import may require administrator reconciliation."
-                )
-            active = db.scalar(
-                select(Job.id)
-                .where(
-                    Job.kind == IMPORT,
-                    Job.status.in_(("queued", "running")),
-                    Job.params["username"].as_string() == report.username,
-                )
-                .limit(1)
+        approved = set(acknowledge or [])
+        if approved - {
+            site.domain for site in report.sites if site.access.manual_review
+        }:
+            raise ImportConflict(
+                "Acknowledge only the sites flagged for Apache access review."
             )
-            if active is not None:
-                raise ImportConflict(
-                    "Another import is queued or running for this account."
-                )
-            if job is None:
-                return jobs.enqueue(
-                    db,
-                    IMPORT,
-                    {
-                        "preview_id": preview_id,
-                        "username": report.username,
-                        "user_id": user,
-                        "ip": ip,
-                    },
-                    user_id=user,
-                    ip=ip,
-                    audit_details={"action": IMPORT, "preview_id": preview_id},
-                )
-            job.status = "queued"
-            job.error = None
-            job.finished_at = None
-            job.params = {**job.params, "user_id": user, "ip": ip}
-            audit(db, "cpanel.resume", f"job:{job.id}", user_id=user, ip=ip)
+        job = db.scalar(_run_query(preview_id))
+        old = job.params.get("acknowledged_apache") if job is not None else None
+        previous = (
+            {name for name in old if isinstance(name, str)}
+            if isinstance(old, list)
+            else set()
+        )
+        added = sorted(approved - previous)
+        if (
+            job is not None
+            and job.status != "failed"
+            and (job.status != "ok" or not added)
+        ):
             return job
+        if added:
+            audit(
+                db,
+                "cpanel.apache_acknowledged",
+                f"job:{preview_id}",
+                user_id=user,
+                ip=ip,
+                details={"domains": added},
+            )
+        if any(item.privileges is None for item in report.databases):
+            raise ImportConflict(
+                "Create a new cPanel preview to review database grants. "
+                "Databases from an earlier import may require administrator reconciliation."
+            )
+        active = db.scalar(
+            select(Job.id)
+            .where(
+                Job.kind == IMPORT,
+                Job.status.in_(("queued", "running")),
+                Job.params["username"].as_string() == report.username,
+            )
+            .limit(1)
+        )
+        if active is not None:
+            raise ImportConflict(
+                "Another import is queued or running for this account."
+            )
+        if job is None:
+            return jobs.enqueue(
+                db,
+                IMPORT,
+                {
+                    "preview_id": preview_id,
+                    "username": report.username,
+                    "user_id": user,
+                    "ip": ip,
+                    "acknowledged_apache": sorted(approved),
+                },
+                user_id=user,
+                ip=ip,
+                audit_details={"action": IMPORT, "preview_id": preview_id},
+            )
+        job.status = "queued"
+        job.error = None
+        job.finished_at = None
+        job.params = {
+            **job.params,
+            "user_id": user,
+            "ip": ip,
+            "acknowledged_apache": sorted(approved | previous),
+        }
+        audit(db, "cpanel.resume", f"job:{job.id}", user_id=user, ip=ip)
+        return job
 
 
 def _database_identifier(value: str, source: str, target: str, max_length: int) -> str:
@@ -556,14 +640,11 @@ def _import(
         digest = str(preview.result["digest"])
     with cpanel_intake.lease(request.archive):
         started = job.params.get("started") is True
-        recheck_services = (
-            started
-            and job.params.get("services_reviewed") is not True
-            and bool(
-                report.services.mail or report.services.dns or report.services.cron
-            )
-        )
-        if not started or recheck_services:
+        if (
+            not started
+            or job.params.get("import_safety") != 1
+            or job.params.get("services_reviewed") is not True
+        ):
             _log(engine, job.id, lines, "Verifying the archive and dry-run report")
             inspection = Inspection.model_validate(
                 asyncio.run(
@@ -580,6 +661,7 @@ def _import(
                 # Earlier service previews can predate the catch-all, cron and
                 # DNSSEC checks. Keep the verified file and database mappings.
                 report.services = inspection.inventory.services
+                report.sites = inspection.inventory.sites
                 _checkpoint(
                     db,
                     job.id,
@@ -593,7 +675,9 @@ def _import(
                     raise ImportConflict(
                         "The destination changed. Review a new preview before importing."
                     )
-                _checkpoint(db, job.id, started=True, services_reviewed=True)
+                _checkpoint(
+                    db, job.id, started=True, services_reviewed=True, import_safety=1
+                )
         if started:
             _log(engine, job.id, lines, "Resuming from the last completed step")
             done = job.params.get("restored")
@@ -618,6 +702,36 @@ def _import(
             report,
             digest,
         )
+
+
+def _site_tools(
+    site: SourceSite,
+    reply: JsonValue,
+    hold: bool,
+) -> hosting_tools.SiteToolsState | None:
+    if not (site.access.denied or site.access.basic):
+        if not hold:
+            return None
+        return hosting_tools.SiteToolsState(
+            revision=1,
+            redirects=[],
+            errors=[],
+            protection=[],
+            import_hold=True,
+        )
+    if (
+        not isinstance(reply, dict)
+        or reply.get("manual_review") != site.access.manual_review
+    ):
+        raise ImportConflict(f"{site.domain}: the Apache access review changed.")
+    rules = hosting_tools.SiteToolsState.model_validate(reply.get("rules"))
+    if (
+        rules.denied != site.access.denied
+        or [rule.path for rule in rules.protection] != site.access.basic
+    ):
+        raise ImportConflict(f"{site.domain}: the Apache access rules changed.")
+    rules.import_hold = hold
+    return rules
 
 
 def _apply(
@@ -739,6 +853,71 @@ def _apply(
                 )
             restored.append(item.name)
             _checkpoint(db, job.id, restored=list(restored))
+    saved_sites = job.params.get("site_ids")
+    acknowledged = job.params.get("acknowledged_apache")
+    approved = (
+        {item for item in acknowledged if isinstance(item, str)}
+        if isinstance(acknowledged, list)
+        else set()
+    )
+    manual_dns = {zone.domain for zone in report.services.dns if zone.manual_review}
+    if job.params.get("sites_reserved") is not True:
+        pending_sites = [
+            site
+            for site in report.sites
+            if not isinstance(saved_sites, dict)
+            or type(saved_sites.get(site.domain)) is not int
+        ]
+        access: JsonValue = {}
+        if any(site.access.denied or site.access.basic for site in pending_sites):
+            access = asyncio.run(
+                agent.call(
+                    "backup.cpanel_access",
+                    {
+                        "archive": request.archive,
+                        "digest": digest,
+                        "user": report.username,
+                        "account_uid": uid,
+                    },
+                    response_timeout=TIMEOUT,
+                )
+            )
+        entries = []
+        for site in pending_sites:
+            hold = site.access.manual_review and site.domain not in approved
+            tools = _site_tools(
+                site,
+                access.get(site.domain) if isinstance(access, dict) else None,
+                hold,
+            )
+            entries.append(
+                sites.ImportedSite(
+                    domain=site.domain,
+                    aliases=site.aliases,
+                    tools=tools.model_dump(mode="json") if tools else None,
+                    protected_paths=sorted(rule.path for rule in tools.protection)
+                    if tools and tools.protection
+                    else None,
+                    hold_dns=bool(
+                        manual_dns.intersection((site.domain, *site.aliases))
+                    ),
+                )
+            )
+        if entries:
+            with accounts.lock_existing(db, database_path, account_id):
+                with db.begin():
+                    _check_account(db, account_id, report)
+                sites.reserve_cpanel_sites(
+                    db,
+                    settings,
+                    account_id,
+                    job.id,
+                    report.php_version,
+                    entries,
+                    actor,
+                    ip,
+                )
+        _checkpoint(db, job.id, sites_reserved=True)
     if job.params.get("files_published") is not True:
         _log(
             engine,
@@ -752,12 +931,16 @@ def _apply(
             asyncio.run(
                 agent.call(
                     "backup.cpanel_files",
-                    _file_args(request, digest, report.username, uid, check=False),
+                    {
+                        **_file_args(
+                            request, digest, report.username, uid, check=False
+                        ),
+                        "import_id": job.id,
+                    },
                     response_timeout=TIMEOUT,
                 )
             )
             _checkpoint(db, job.id, files_published=True)
-    saved_sites = job.params.get("site_ids")
     site_ids: dict[str, int] = {}
     for site in report.sites:
         retained = (
@@ -773,6 +956,13 @@ def _apply(
                     raise ImportConflict(
                         f"{site.domain}: the imported site was replaced."
                     )
+            if site.domain in approved:
+                hosting_tools.release_cpanel_hold(
+                    db, agent, database_path, retained, actor, ip
+                )
+            site_ids[site.domain] = retained
+            continue
+        hold = site.access.manual_review and site.domain not in approved
         licensing.require_active()
         _log(
             engine,
@@ -792,9 +982,22 @@ def _apply(
             user_id=actor,
             ip=ip,
             provision_plan_id=report.plan_id,
+            cpanel_import_id=job.id,
         )
-        if retained is not None and retained != created.id:
-            raise ImportConflict(f"{site.domain}: the imported site was replaced.")
+        if (
+            site.domain in approved
+            and (created.site_tools or {}).get("import_hold") is True
+        ):
+            hosting_tools.release_cpanel_hold(
+                db, agent, database_path, created.id, actor, ip
+            )
+        if hold:
+            _log(
+                engine,
+                job.id,
+                lines,
+                f"{site.domain}: website access held for Apache review",
+            )
         site_ids[site.domain] = created.id
         _checkpoint(
             db,
@@ -909,8 +1112,19 @@ def _result(
         )
         if isinstance(restored, list):
             applied.extend(f"{name}: database restored." for name in restored)
+        held: list[str] = []
         if isinstance(created, dict):
-            applied.extend(f"{domain}: site configured." for domain in created)
+            for domain, site_id in created.items():
+                site = db.get(Site, site_id) if type(site_id) is int else None
+                if (
+                    site is not None
+                    and (site.site_tools or {}).get("import_hold") is True
+                ):
+                    held.append(
+                        f"{domain}: website access is blocked pending Apache review."
+                    )
+                else:
+                    applied.append(f"{domain}: site configured.")
         outcomes = (
             [
                 cpanel_services.ServiceOutcome.model_validate(value)
@@ -919,7 +1133,7 @@ def _result(
             if isinstance(saved, dict)
             else []
         )
-    skipped = list(report.unsupported)
+    skipped = [*report.unsupported, *held]
     if isinstance(rechecked, list):
         skipped.extend(
             item for item in rechecked if isinstance(item, str) and item not in skipped

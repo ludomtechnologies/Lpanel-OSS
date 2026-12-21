@@ -119,6 +119,10 @@ class SiteToolsState(Input):
     redirects: list[RedirectRule] = Field(max_length=10)
     errors: list[ErrorPageRule] = Field(max_length=10)
     protection: list[StoredDirectoryRule] = Field(max_length=10, repr=False)
+    denied: list[str] = Field(
+        default_factory=list, max_length=10, exclude_if=lambda value: not value
+    )
+    import_hold: bool = Field(default=False, exclude_if=lambda value: not value)
     credential_generation: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
 
     def view(self) -> SiteToolsView:
@@ -473,6 +477,60 @@ def save_site_tools(
             ):
                 audit(db, action, target, user_id=user.id, ip=ip, details=details)
         return result.view()
+
+
+def release_cpanel_hold(
+    db: Session,
+    agent: AgentClient,
+    database_path: Path,
+    site_id: int,
+    actor_id: int,
+    ip: str,
+) -> None:
+    with sites.lock_site(db, database_path, site_id):
+        with db.begin():
+            site = sites.get(db, site_id)
+            account = accounts.get(db, site.account_id)
+            accounts.require_available(account)
+            _require_active(account)
+            domain, username = site.domain, account.username
+        current = reconcile_site_tools(db, agent, site_id, domain, username)
+        if not current.import_hold:
+            return
+        intended = current.model_copy(
+            update={"revision": current.revision + 1, "import_hold": False}
+        )
+        with write_transaction(db):
+            site.pending_site_tools = intended.model_dump(mode="json")
+            audit(
+                db,
+                "cpanel.apache_release",
+                f"site:{site_id}",
+                user_id=actor_id,
+                ip=ip,
+                dispatch=True,
+            )
+        result = _apply(
+            db,
+            agent,
+            "site.set_tools",
+            {
+                "user": username,
+                "domain": domain,
+                "previous_revision": current.revision,
+                "rules": intended.model_dump(mode="json"),
+            },
+            SiteToolsState,
+        )
+        if result != intended:
+            raise AgentProtocolError(
+                "The agent did not confirm the cPanel site release."
+            )
+        with write_transaction(db):
+            _commit_site_state(site, result)
+            audit(
+                db, "cpanel.apache_released", f"site:{site_id}", user_id=actor_id, ip=ip
+            )
 
 
 def _apply[Model: BaseModel](

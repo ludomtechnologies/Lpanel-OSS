@@ -196,6 +196,7 @@ fn vhost_has_rules_at<'a>(
                 let markers = [
                     b"$lpanel_redirect_".as_slice(),
                     b"$lpanel_auth_",
+                    b"$lpanel_deny_",
                     b"    error_page ",
                 ];
                 loop {
@@ -433,6 +434,8 @@ fn intended_rules(current: &Rules, input: HashedSiteUpdate) -> Result<Rules, Res
         redirects: input.redirects,
         errors: input.errors,
         protection,
+        denied: current.denied.clone(),
+        import_hold: current.import_hold,
         credential_generation,
     })
 }
@@ -461,6 +464,7 @@ fn prepare_transaction(
         return Ok(None);
     }
     if previous.checked_add(1) != Some(new.revision)
+        || new.denied != current.denied
         || (!new.protection.is_empty() && new.credential_generation.is_none())
         || (new.protection != current.protection
             && !new.protection.is_empty()
@@ -715,6 +719,7 @@ pub(crate) struct NginxRules {
     errors: Vec<ErrorPage>,
     error_files: Vec<String>,
     protection: Vec<NginxProtection>,
+    denied: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -731,7 +736,7 @@ struct NginxProtection {
 }
 
 pub(crate) fn nginx_rules(user: &str, domain: &str, rules: &Rules) -> Option<NginxRules> {
-    if rules.redirects.is_empty() && rules.errors.is_empty() && rules.protection.is_empty() {
+    if !rules.has_rules() {
         return None;
     }
     let key = site_key(user, domain);
@@ -769,6 +774,15 @@ pub(crate) fn nginx_rules(user: &str, domain: &str, rules: &Rules) -> Option<Ngi
                 file: credential_path(&key, &rule.path, rules.credential_generation.as_deref()),
             })
             .collect(),
+        denied: if rules.import_hold {
+            vec![path_pattern("/", RedirectMode::Prefix)]
+        } else {
+            rules
+                .denied
+                .iter()
+                .map(|path| path_pattern(path, RedirectMode::Prefix))
+                .collect()
+        },
         key: key[..24].to_owned(),
         errors,
         error_files,

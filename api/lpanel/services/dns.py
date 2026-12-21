@@ -49,6 +49,11 @@ class DnsRecords(BaseModel):
     records: list[DnsRecord] = Field(max_length=MAX_RECORDS)
 
 
+class ImportReview(DnsRecords):
+    site_id: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+    records: list[DnsRecord] = Field(min_length=1, max_length=MAX_RECORDS)
+
+
 class DnsChange(DnsRecords):
     revision: int = Field(strict=True, ge=1, le=2**53 - 1)
 
@@ -603,7 +608,10 @@ class Authority:
                 continue
             if site.pending_action == "set_aliases":
                 for name in staged_zones(site):
-                    self.staged[name] = Host(site.id, account.id, account.owner_user_id)
+                    if name not in (site.dns_import_hold or []):
+                        self.staged[name] = Host(
+                            site.id, account.id, account.owner_user_id
+                        )
                 if "pointers" not in (site.pending_operation or {}):
                     pending.update(stored_name(name) for name in site.pointers)
                 # Keep the committed zones and their records until the edit is
@@ -613,6 +621,8 @@ class Authority:
                 try:
                     canonical = domain_key(name)
                 except ValueError:
+                    continue
+                if canonical in (site.dns_import_hold or []):
                     continue
                 self.hosts.setdefault(
                     canonical, Host(site.id, account.id, account.owner_user_id)
@@ -702,6 +712,67 @@ def require_authority(db: Session, zone: DnsZone, settings: Settings) -> None:
         raise ZoneConflict("This account cannot currently publish the DNS zone.")
 
 
+def resolve_import_review(
+    db: Session,
+    agent: AgentClient,
+    settings: Settings,
+    domain: str,
+    data: ImportReview,
+    actor_id: int,
+    ip: str,
+) -> DnsAdminZoneView:
+    require_enabled(settings)
+    records = record_json(data.records)
+    with db.begin():
+        nameservers = read_template(db, settings).nameservers
+    asyncio.run(agent.call("dns.validate", zone_params(domain, nameservers, records)))
+    with write_transaction(db):
+        site = db.get(Site, data.site_id)
+        if (
+            site is None
+            or site.pending_operation is not None
+            or domain not in (site.dns_import_hold or [])
+            or domain
+            not in {
+                stored_name(name)
+                for name in (site.domain, *site.aliases, *site.pointers)
+            }
+        ):
+            raise ZoneMissing("This site has no pending DNS review for that domain.")
+        account = db.get_one(Account, site.account_id)
+        if account.lifecycle_status != "active":
+            raise ZoneConflict("This hosting account is unavailable for DNS changes.")
+        if nameservers != read_template(db, settings).nameservers:
+            raise ZoneConflict("The DNS template changed. Review the zone again.")
+        authority = Authority(db, settings, protected_nameservers(db, settings))
+        if not authority.may_authorize(account.id, domain) or reserved_zones(
+            db
+        ).overlaps(domain):
+            raise ZoneConflict("This account cannot currently publish the DNS zone.")
+        zone = db.get(DnsZone, domain)
+        if zone is not None and not withdrawn(zone):
+            raise ZoneConflict("Wait for the previous DNS zone to be withdrawn.")
+        if zone is None:
+            zone = DnsZone(domain=domain)
+            db.add(zone)
+        else:
+            zone.retiring = False
+            enqueue(zone)
+        zone.site_id = site.id
+        zone.account_id = account.id
+        zone.owner_user_id = account.owner_user_id
+        zone.records = records
+        zone.nameservers = nameservers
+        site.dns_import_hold = [
+            name for name in site.dns_import_hold or [] if name != domain
+        ] or None
+        audit(
+            db, "cpanel.dns_review_resolved", f"dns:{domain}", user_id=actor_id, ip=ip
+        )
+        db.flush()
+        return admin_zone_view(zone, settings)
+
+
 def stage_parked_zones(
     db: Session, settings: Settings, site: Site, account: Account, names: set[str]
 ) -> list[str]:
@@ -714,7 +785,7 @@ def stage_parked_zones(
     # Keep the inventory's preference for existing eligible zones and for the
     # parent when neither zone exists yet.
     selected = reserved_zones(db)
-    new_names = names - set(staged)
+    new_names = names - set(staged) - set(site.dns_import_hold or [])
     for name in sorted(
         authority.hosts.keys() | new_names, key=lambda name: (name.count("."), name)
     ):

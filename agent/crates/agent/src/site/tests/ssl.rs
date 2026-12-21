@@ -322,9 +322,18 @@ async fn imported_certificate_rolls_back_replays_and_stays_out_of_acme_renewal()
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(vec!["example.com".into()]).unwrap();
     params.not_after = OffsetDateTime::now_utc() + time::Duration::days(10);
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "fixture CA");
+    let ca = rcgen::CertifiedIssuer::self_signed(ca, ca_key).unwrap();
+    let trust = fixture.path("etc/ssl/certs");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(trust.join("ca-certificates.crt"), ca.pem()).unwrap();
     let bundle = format!(
         "{}{}",
-        params.self_signed(&key).unwrap().pem(),
+        params.signed_by(&key, &ca).unwrap().pem(),
         key.serialize_pem()
     );
     let ops = &fixture.ops;

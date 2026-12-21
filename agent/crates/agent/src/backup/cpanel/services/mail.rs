@@ -32,6 +32,44 @@ pub(super) struct Mailbox {
     bytes: u64,
     reset_password: bool,
     vacation: Option<String>,
+    autoresponder: Option<Autoresponder>,
+}
+
+#[derive(Serialize)]
+struct Autoresponder {
+    source_rule: bool,
+    schedule_known: bool,
+    start: Option<u64>,
+    stop: Option<u64>,
+}
+
+fn schedule(text: Option<&str>) -> Option<(Option<u64>, Option<u64>)> {
+    let metadata: serde_json::Value = serde_json::from_str(text?).ok()?;
+    let bound = |name| match metadata.get(name)? {
+        serde_json::Value::Null => Some(None),
+        value => value
+            .as_u64()
+            .filter(|seconds| *seconds <= 253_402_300_799)
+            .map(Some),
+    };
+    let (start, stop) = (bound("start")?, bound("stop")?);
+    if matches!((start, stop), (Some(start), Some(stop)) if start >= stop) {
+        return None;
+    }
+    Some((start, stop))
+}
+
+fn autoresponder_rule(destination: &str, address: &str, home: &str) -> bool {
+    let command = destination.trim().trim_matches('"');
+    let Some(command) = command.strip_prefix('|') else {
+        return false;
+    };
+    let fields: Vec<_> = command
+        .split_ascii_whitespace()
+        .map(|field| field.trim_matches('"'))
+        .collect();
+    matches!(fields.as_slice(), ["/usr/local/cpanel/bin/autorespond", mailbox, directory]
+        if *mailbox == address && *directory == format!("{home}/.autorespond"))
 }
 
 #[derive(Serialize)]
@@ -94,6 +132,7 @@ pub(super) fn parse(
     mut messages: BTreeMap<(String, String), (u64, usize)>,
     domains: &BTreeSet<&str>,
     unread_mail: &BTreeSet<PathBuf>,
+    home: &str,
     skipped: &mut BTreeSet<String>,
 ) -> Vec<Domain> {
     let mut result = Vec::new();
@@ -177,14 +216,39 @@ pub(super) fn parse(
                 );
             }
             let vacation_path = Path::new("homedir/.autorespond").join(&address);
-            let vacation = text.get(&vacation_path).and_then(|value| vacation(value));
-            if vacation.is_some() {
+            let metadata_path = vacation_path.with_file_name(format!("{address}.json"));
+            let mut vacation = text.get(&vacation_path).and_then(|value| vacation(value));
+            let autoresponder = if text.contains_key(&vacation_path)
+                || text.contains_key(&metadata_path)
+            {
                 vacations.insert(vacation_path);
-                notice(
-                    skipped,
-                    format!("{address}: autoresponder uses Lpanel’s subject and reply interval"),
-                );
-            }
+                vacations.insert(metadata_path.clone());
+                let window = schedule(text.get(&metadata_path).map(|value| value.as_str()));
+                let source_rule = text.get(&aliases).is_some_and(|rules| {
+                    rules.lines().filter_map(|line| line.split_once(':'))
+                        .filter(|(from, _)| matches!(from.trim(), from if from == local || from == address))
+                        .filter(|(_, destination)| autoresponder_rule(destination, &address, home))
+                        .count() == 1
+                });
+                let (start, stop) = window.unwrap_or_default();
+                if !source_rule || window.is_none() || vacation.is_none() {
+                    vacation = None;
+                    notice(
+                        skipped,
+                        format!(
+                            "{address}: autoresponder requires manual review of the source rule, schedule or message."
+                        ),
+                    );
+                }
+                Some(Autoresponder {
+                    source_rule,
+                    schedule_known: window.is_some(),
+                    start,
+                    stop,
+                })
+            } else {
+                None
+            };
             mailboxes.push(Mailbox {
                 local: local.into(),
                 quota_mb,
@@ -192,6 +256,7 @@ pub(super) fn parse(
                 bytes,
                 reset_password: hash.is_none(),
                 vacation,
+                autoresponder,
             });
         }
         let locals: BTreeSet<_> = mailboxes.iter().map(|item| item.local.as_str()).collect();
@@ -208,13 +273,8 @@ pub(super) fn parse(
                         .strip_suffix(&format!("@{domain}"))
                         .unwrap_or(from.trim());
                     let destination = destination.trim();
-                    // The pipe marks a source autoresponder. Its message is
-                    // translated separately without loading the command.
-                    if destination.starts_with("|")
-                        && vacations.contains(
-                            &Path::new("homedir/.autorespond").join(format!("{local}@{domain}")),
-                        )
-                        && destination.contains("/cpanel/bin/autorespond ")
+                    if locals.contains(local)
+                        && autoresponder_rule(destination, &format!("{local}@{domain}"), home)
                     {
                         continue;
                     }

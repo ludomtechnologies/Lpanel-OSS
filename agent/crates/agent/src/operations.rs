@@ -419,6 +419,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("backup.cpanel_mail_apply", |ops, params, deadline| {
         Box::pin(crate::mail::apply_cpanel(ops, params, deadline))
     }),
+    ("backup.cpanel_access", |ops, params, deadline| {
+        Box::pin(backup::cpanel::site_access(ops, params, deadline))
+    }),
     ("backup.cpanel_files", |ops, params, deadline| {
         Box::pin(backup::cpanel::import_files(ops, params, deadline))
     }),

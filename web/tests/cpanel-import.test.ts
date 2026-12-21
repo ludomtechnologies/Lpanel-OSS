@@ -91,22 +91,27 @@ test('shows source service mappings and the completed import report', async () =
   const domain = 'imported.example.test'
   const withServices = {
     ...report,
+    sites: report.sites.map((site) => ({ ...site, access: { manual_review: true, denied: [], basic: [] } })),
     mail_enabled: true,
     dns_enabled: false,
     services: {
       mail: [{
-        domain, mailboxes: [{ local: 'support', messages: 3, quota_mb: 20, reset_password: true }],
+        domain, mailboxes: [{
+          local: 'support', messages: 3, quota_mb: 20, reset_password: true, vacation: 'Away',
+          autoresponder: { source_rule: true, schedule_known: true, start: 1735689600, stop: 1735776000 },
+        }],
         forwarders: [{ local: 'hello', destination: `support@${domain}` }], catch_all: null,
       }],
       dns: [{ domain, manual_review: true, records: [{ name: '@', type: 'A', ttl: 300, value: '192.0.2.4' }] }],
       cron: [{ line: 5, schedule: '*/5 * * * *', php: true, path: `web/${domain}/public_html/job.php`, args: [] }],
-      certificates: [domain],
+      certificates: [domain], needs_certificate: ['other.example.net'],
     },
   }
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const url = new URL((input as Request).url).pathname
     if (url === prefix) return Response.json([{
       preview, report: withServices, run: { ...preview, id: 43, kind: 'cpanel.import' },
+      apache_holds: [domain], dns_holds: { [domain]: 5 },
       final_report: {
         applied: [`${domain}: custom TLS certificate installed.`],
         skipped: [`support@${domain}: set a new mailbox password in the client panel.`],
@@ -120,10 +125,15 @@ test('shows source service mappings and the completed import report', async () =
   await vi.waitFor(() => expect(root.content).toContain('migrated'))
   root.button('Review').click()
   await vi.waitFor(() => expect(root.content).toContain('Final report'))
+  expect(root.content).toContain('Website access is blocked')
+  expect(root.content).toContain('DNS publication on hold')
+  expect(root.content).toContain('Disabled for review')
+  expect(root.content).toContain('2025-01-01T00:00:00.000Z')
+  expect(root.content).toContain('Standard ACME issuance will be queued for other.example.net')
   expect(root.content).toContain('Reset required')
   expect(root.content).toContain('192.0.2.4')
   expect(root.content).toContain('Hosted DNS is disabled')
-  expect(root.content).toContain('Review the source zone before manual publication')
+  expect(root.content).toContain('Publication is held until an administrator reviews the source zone')
   expect(root.content).toContain('public_html/job.php')
   expect(root.content).toContain('custom TLS certificate installed')
   expect(root.content).toContain('set a new mailbox password')

@@ -10,6 +10,7 @@ from starlette.requests import ClientDisconnect
 from lpanel.db import write_transaction
 from lpanel.models import Job, User
 from lpanel.routers.dependencies import (
+    Authenticated,
     Db,
     client_ip,
     require_admin,
@@ -22,6 +23,13 @@ from lpanel.services.audit import audit
 
 router = APIRouter(prefix="/cpanel-imports")
 Admin = Annotated[User, Depends(require_admin)]
+
+
+def require_browser_admin(session: Authenticated) -> User:
+    return require_admin(session[1])
+
+
+BrowserAdmin = Annotated[User, Depends(require_browser_admin)]
 ArchiveName = Annotated[str, Field(pattern=intake.FILENAME)]
 
 
@@ -36,7 +44,12 @@ class LocalArchive(BaseModel):
 
 
 async def _store(
-    request: Request, user: User, db: Db, filename: str, chunks: AsyncIterable[bytes]
+    request: Request,
+    user: User,
+    db: Db,
+    filename: str,
+    chunks: AsyncIterable[bytes],
+    declared_size: int | None = None,
 ) -> ArchiveReference:
     ip = client_ip(request)
 
@@ -65,8 +78,12 @@ async def _store(
 
     try:
         return ArchiveReference(
-            archive=await intake.store(filename, chunks, record, record_expiry)
+            archive=await intake.store(
+                filename, chunks, record, record_expiry, declared_size
+            )
         )
+    except intake.ArchiveTooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
     except intake.IntakeError as exc:
         raise HTTPException(409, str(exc)) from exc
     except OSError as exc:
@@ -92,10 +109,21 @@ async def _store(
 async def upload(
     request: Request,
     db: Db,
-    user: Admin,
+    user: BrowserAdmin,
     filename: Annotated[str, Header(alias="X-Archive-Name", pattern=intake.FILENAME)],
 ) -> ArchiveReference:
-    return await _store(request, user, db, filename, request.stream())
+    if request.headers.getlist("content-type") != ["application/octet-stream"]:
+        raise HTTPException(415, "Expected application/octet-stream.")
+    lengths = request.headers.getlist("content-length")
+    size = None
+    if lengths:
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+            raise HTTPException(400, "Invalid content length.")
+        try:
+            size = int(lengths[0])
+        except ValueError:
+            raise HTTPException(400, "Invalid content length.") from None
+    return await _store(request, user, db, filename, request.stream(), size)
 
 
 @router.post("/archives/local", status_code=201)
@@ -132,10 +160,22 @@ def list_previews(db: Db) -> list[imports.ImportView]:
 @router.post(
     "/{id}/run", status_code=202, dependencies=[Depends(require_license_active)]
 )
-def start(id: JobId, request: Request, db: Db, user: Admin) -> JobView:
+def start(
+    id: JobId,
+    request: Request,
+    db: Db,
+    user: Admin,
+    data: imports.StartRequest | None = None,
+) -> JobView:
     try:
         return JobView.model_validate(
-            imports.start(db, id, user.id, client_ip(request))
+            imports.start(
+                db,
+                id,
+                user.id,
+                client_ip(request),
+                data.acknowledge_apache if data else None,
+            )
         )
     except (imports.ImportConflict, intake.IntakeError) as exc:
         raise HTTPException(409, str(exc)) from exc

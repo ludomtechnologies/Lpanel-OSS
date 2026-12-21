@@ -220,12 +220,13 @@ pub(super) fn walk(
     Ok(())
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 pub(super) struct Site {
     pub domain: String,
     pub aliases: Vec<String>,
     pub docroot: String,
     pub php: Option<String>,
+    pub access: super::access::Preview,
 }
 
 #[derive(Serialize)]
@@ -255,6 +256,8 @@ pub(super) struct Inventory {
     pub members: BTreeMap<PathBuf, tar::EntryType>,
     #[serde(skip)]
     pub(super) home_prefix: String,
+    #[serde(skip)]
+    pub access_rules: BTreeMap<String, super::access::Access>,
 }
 
 fn field<'a>(metadata: &'a str, prefix: &str) -> Option<&'a str> {
@@ -279,6 +282,7 @@ fn site(domain: &str, docroot: &str, php: Option<&str>) -> io::Result<Site> {
         aliases: Vec::new(),
         docroot: docroot.into(),
         php: php_version(php),
+        access: super::access::Preview::default(),
     })
 }
 
@@ -486,15 +490,17 @@ fn local_grants(
 }
 
 pub(super) fn inspect(file: &File, deadline: Instant, check_sql: bool) -> io::Result<Inventory> {
-    inspect_with_services(file, deadline, check_sql, check_sql)
+    let roots = rustls::RootCertStore::empty();
+    inspect_with_services(file, deadline, check_sql, check_sql.then_some(&roots))
 }
 
 pub(super) fn inspect_with_services(
     file: &File,
     deadline: Instant,
     check_sql: bool,
-    check_services: bool,
+    roots: Option<&rustls::RootCertStore>,
 ) -> io::Result<Inventory> {
+    let check_services = roots.is_some();
     let mut members = BTreeMap::new();
     let mut metadata = BTreeMap::new();
     let mut dumps = BTreeMap::new();
@@ -502,6 +508,7 @@ pub(super) fn inspect_with_services(
     let mut links = BTreeMap::new();
     let mut sections = BTreeSet::new();
     let mut file_sizes = BTreeMap::new();
+    let mut access = super::access::Files::new();
     let mut service_files = super::services::ArchiveFiles::default();
     walk(file, deadline, |path, kind, size, mode, link, data| {
         if members.insert(path.to_owned(), kind).is_some() {
@@ -511,6 +518,11 @@ pub(super) fn inspect_with_services(
         let section = parts.next().unwrap_or_default();
         let name = parts.next();
         let direct = parts.next().is_none();
+        if check_services && super::access::member(path) {
+            access.read(path, kind, size, data)?;
+            file_sizes.insert(path.to_owned(), size);
+            return Ok(());
+        }
         if check_services && super::services::section(path) {
             service_files.read(path, kind, size, data, &mut sections)?;
             return Ok(());
@@ -745,9 +757,19 @@ pub(super) fn inspect_with_services(
         services: super::services::Inventory::default(),
         members,
         home_prefix,
+        access_rules: BTreeMap::new(),
     };
-    if check_services {
-        inventory.services = service_files.inventory(&inventory);
+    if let Some(roots) = roots {
+        let linked = links.keys().cloned().collect();
+        for index in 0..inventory.sites.len() {
+            let site = &inventory.sites[index];
+            let domain = site.domain.clone();
+            let root = Path::new("homedir").join(&site.docroot);
+            let rules = access.site(&inventory, &root, &linked);
+            inventory.sites[index].access = rules.preview();
+            inventory.access_rules.insert(domain, rules);
+        }
+        inventory.services = service_files.inventory(&inventory, roots);
         inventory
             .unsupported
             .append(&mut inventory.services.skipped);
@@ -807,7 +829,16 @@ fn valid_home(path: &str, user: &str) -> bool {
 }
 
 impl Inventory {
+    pub(super) fn control_file(&self, path: &str) -> Option<PathBuf> {
+        let relative = path.strip_prefix(&self.home_prefix)?.strip_prefix('/')?;
+        let path = Path::new("homedir").join(clean_path(relative.as_bytes()).ok()?);
+        super::access::credentials(&path).then_some(path)
+    }
+
     pub(super) fn destination(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        if super::access::credentials(path) {
+            return None;
+        }
         let relative = path.strip_prefix("homedir").ok()?;
         let first = relative.iter().next()?.to_str()?;
         if matches!(
@@ -985,6 +1016,60 @@ mod tests {
     }
 
     #[test]
+    fn previews_apache_denies_basic_auth_and_manual_review_per_site() {
+        let hash = format!("reader:$2y$10${}", "A".repeat(53));
+        let inventory = service_fixture(&[
+            ("homedir/public_html/private/.htaccess", 0o600, b"AuthType Basic\nAuthName Private\nAuthUserFile /home/legacy/.htpasswds/private/passwd\nRequire valid-user\n"),
+            ("homedir/.htpasswds/private/passwd", 0o600, hash.as_bytes()),
+            ("homedir/public_html/secret/.htaccess", 0o600, b"Order Allow,Deny\nDeny from all\n"),
+            ("homedir/addon/.htaccess", 0o600, b"<FilesMatch \"[.]ini$\">\n  Require all denied\n</FilesMatch>\nRewriteRule ^private - [F,L]\n"),
+        ]);
+        let summary = serde_json::to_value(&inventory).unwrap();
+        let main = &summary["sites"][0]["access"];
+        assert_eq!(main["manual_review"], false);
+        assert_eq!(main["basic"], serde_json::json!(["/private"]));
+        assert_eq!(main["denied"], serde_json::json!(["/secret"]));
+        assert_eq!(summary["sites"][1]["access"]["manual_review"], true);
+        assert!(!summary.to_string().contains(&hash));
+        assert!(
+            inventory
+                .destination(Path::new("homedir/.htpasswds/private/passwd"))
+                .is_none()
+        );
+
+        let controls = service_fixture(&[
+            ("homedir/public_html/.htpasswd", 0o600, b"standalone file"),
+            (
+                "homedir/addon/.htaccess",
+                0o600,
+                b"RewriteRule ^private - [NC,F]\n",
+            ),
+        ]);
+        for site in controls.access_rules.values() {
+            assert!(site.manual_review);
+        }
+    }
+
+    #[test]
+    fn cron_environment_assignments_hold_subsequent_jobs_for_manual_migration() {
+        let inventory = service_fixture(&[
+            ("homedir/public_html/task.php", 0o600, b"<?php"),
+            ("cron/legacy", 0o600, b"*/5 * * * * php /home/legacy/public_html/task.php\nCRON_TZ=Europe/Paris\nPATH=/custom/bin\n0 8 * * * php /home/legacy/public_html/task.php\n"),
+        ]);
+        let summary = serde_json::to_value(&inventory).unwrap();
+        let jobs = summary["services"]["cron"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["line"], 1);
+        assert!(
+            inventory
+                .unsupported
+                .iter()
+                .any(|line| line.starts_with("Cron line 4: job depends"))
+        );
+        assert!(!summary.to_string().contains("/custom/bin"));
+    }
+
+    #[test]
     fn cron_preview_skips_arguments_and_scheduler_reserved_names_individually() {
         let inventory = service_fixture(&[
             ("homedir/public_html/task.php", 0o600, b"<?php"),
@@ -1108,6 +1193,10 @@ mod tests {
                 String::from("Subject: Away\nContent-Type: text/plain\n\nBack tomorrow."),
             ),
             (
+                "homedir/.autorespond/support@primary.example.test.json",
+                String::from(r#"{"start":null,"stop":null,"interval":3600}"#),
+            ),
+            (
                 "homedir/mail/primary.example.test/support/.Sent/cur/123:2,S",
                 String::from("Subject: test\n\nBody"),
             ),
@@ -1117,7 +1206,9 @@ mod tests {
             ),
             (
                 "va/primary.example.test",
-                format!("hello@{domain}: support@{domain}\npipe@{domain}: |/bin/example\n"),
+                format!(
+                    "hello@{domain}: support@{domain}\npipe@{domain}: |/bin/example\nsupport@{domain}: |/usr/local/cpanel/bin/autorespond support@{domain} /home/legacy/.autorespond\n"
+                ),
             ),
             (
                 "dnszones/primary.example.test.db",
@@ -1174,7 +1265,8 @@ mod tests {
             services["cron"][0]["path"],
             format!("web/{domain}/public_html/task.php")
         );
-        assert_eq!(services["certificates"][0], domain);
+        assert_eq!(services["needs_certificate"][0], domain);
+        assert_eq!(services["certificates"], serde_json::json!([]));
         let rendered = summary.to_string();
         for secret in [
             hash.as_str(),
@@ -1245,12 +1337,18 @@ mod tests {
         assert!(
             super::super::services::tls::validate(
                 &format!("{}{mismatched}", cert.cert.pem()),
-                [&domain.to_owned()]
+                [&domain.to_owned()],
+                &rustls::RootCertStore::empty()
             )
             .is_err()
         );
         assert!(
-            super::super::services::tls::validate(&bundle, [&"other.example.test".into()]).is_err()
+            super::super::services::tls::validate(
+                &bundle,
+                [&"other.example.test".into()],
+                &rustls::RootCertStore::empty()
+            )
+            .is_err()
         );
     }
 

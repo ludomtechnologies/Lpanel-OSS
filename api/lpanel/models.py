@@ -568,6 +568,8 @@ class Site(Base):
     aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
     pointers: Mapped[list[str]] = mapped_column(JSON, server_default="[]")
     php_version: Mapped[str]
+    cpanel_import_id: Mapped[int | None]
+    dns_import_hold: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
     protected_paths: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(

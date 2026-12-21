@@ -1,8 +1,11 @@
 import asyncio
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 
 import pytest
 from conftest import FakeAgent
@@ -14,7 +17,7 @@ from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
 from test_client_api import app as app  # noqa: PLC0414 - pytest fixture re-export
 
-from lpanel.db import db_path
+from lpanel.db import db_path, write_transaction
 from lpanel.models import (
     Account,
     AuditLog,
@@ -51,7 +54,7 @@ def test_intake_requires_admin_host_csrf_and_confines_local_archive(
     monkeypatch.setattr(intake, "DIRECTORY", spool)
     monkeypatch.setattr(intake, "INBOX", inbox)
     monkeypatch.setattr(intake, "_INBOX_OWNER", os.getuid())
-    monkeypatch.setattr(intake, "MAX_ARCHIVE", 20)
+    monkeypatch.setattr(intake, "MAX_ARCHIVE", 128 * 1024)
     upload = f"{PREFIX}/archives"
     write = {
         "X-Archive-Name": "cpmove-legacy.tar.gz",
@@ -79,8 +82,22 @@ def test_intake_requires_admin_host_csrf_and_confines_local_archive(
     )
     assert not spool.exists()
     browser = TestClient(app, base_url=ADMIN, headers=headers("admin"))
-    assert browser.post(upload, content=b"x" * 21, headers=write).status_code == 409
+    payload = b"x" * (64 * 1024 + 1)
+    uploaded = browser.post(upload, content=payload, headers=write)
+    assert uploaded.status_code == 201, uploaded.text
+    assert (spool / f"{uploaded.json()['archive']}.tar.gz").read_bytes() == payload
+    assert (
+        browser.post(upload, content=b"x" * (128 * 1024 + 1), headers=write).status_code
+        == 413
+    )
+    assert (
+        browser.post(
+            upload, content=iter([payload, payload]), headers=write
+        ).status_code
+        == 413
+    )
     assert not list(spool.glob("*.part"))
+    assert len(list(spool.glob("*.tar.gz"))) == 1
     assert (
         browser.post(
             f"{upload}/local", json={"filename": "../cpmove-legacy.tar.gz"}
@@ -111,7 +128,10 @@ def test_intake_requires_admin_host_csrf_and_confines_local_archive(
     assert saved.stat().st_mode & 0o777 == 0o600
     with Session(app.state.db) as db:
         event = db.scalar(
-            select(AuditLog).where(AuditLog.action == "cpanel.archive_received")
+            select(AuditLog).where(
+                AuditLog.action == "cpanel.archive_received",
+                AuditLog.target == f"cpanel:{response.json()['archive']}",
+            )
         )
         assert event is not None and event.user_id == 3
 
@@ -137,7 +157,10 @@ def test_failed_upload_audits_expiry_and_keeps_leased_archives(
         return browser.post(
             f"{PREFIX}/archives",
             content=b"x" * 21,
-            headers={"X-Archive-Name": "cpmove-legacy.tar.gz"},
+            headers={
+                "X-Archive-Name": "cpmove-legacy.tar.gz",
+                "Content-Type": "application/octet-stream",
+            },
         )
 
     with intake.lease(leased):
@@ -145,7 +168,7 @@ def test_failed_upload_audits_expiry_and_keeps_leased_archives(
         assert upload().status_code == 507
         assert (tmp_path / f"{expired}.tar.gz").exists()
         monkeypatch.setattr(imports_router, "audit", original_audit)
-        assert upload().status_code == 409
+        assert upload().status_code == 413
     assert not (tmp_path / f"{expired}.tar.gz").exists()
     assert (tmp_path / f"{leased}.tar.gz").exists()
     with Session(app.state.db) as db:
@@ -156,6 +179,114 @@ def test_failed_upload_audits_expiry_and_keeps_leased_archives(
             (event.action, event.target, event.user_id, event.details)
             for event in events
         ] == [("cpanel.archive_expiry_requested", f"cpanel:{expired}", 3, {"size": 6})]
+
+
+def seed_preview(app: FastAPI, archive: str, report: imports.ImportPreview) -> int:
+    with Session(app.state.db, expire_on_commit=False) as db, db.begin():
+        preview = Job(
+            kind=imports.PREVIEW,
+            status="ok",
+            params={
+                "request": {
+                    "archive": archive,
+                    "target": {"kind": "existing", "account_id": 1},
+                }
+            },
+            result={"report": report.model_dump(mode="json"), "digest": DIGEST},
+        )
+        db.add(preview)
+        db.flush()
+        return preview.id
+
+
+def review_report(*sites: imports.SourceSite) -> imports.ImportPreview:
+    return imports.ImportPreview(
+        username="alice",
+        plan_id=1,
+        owner_user_id=1,
+        php_version="8.3",
+        sites=list(sites),
+        databases=[],
+        file_bytes=1,
+        file_entries=1,
+        skipped_links=0,
+        conflicts=[],
+        unsupported=[],
+    )
+
+
+@pytest.mark.parametrize("expiry_first", [False, True])
+def test_archive_expiry_and_import_start_take_lease_before_sqlite(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    expiry_first: bool,
+) -> None:
+    monkeypatch.setattr(intake, "DIRECTORY", tmp_path)
+    archive = "a" * 32
+    path = tmp_path / f"{archive}.tar.gz"
+    path.write_bytes(b"a")
+    old = time.time() - intake.RETENTION - 10
+    os.utime(path, (old, old))
+    preview = seed_preview(app, archive, review_report())
+    expiring, lease_attempted, writing, expired_checked = (
+        Event(),
+        Event(),
+        Event(),
+        Event(),
+    )
+    lease = intake.lease
+
+    @contextmanager
+    def observed_lease(key):
+        lease_attempted.set()
+        with lease(key):
+            yield
+
+    @contextmanager
+    def observed_write(db):
+        with write_transaction(db):
+            writing.set()
+            if not expiry_first:
+                assert expired_checked.wait(5)
+            yield
+
+    def begin():
+        with Session(app.state.db, expire_on_commit=False) as db:
+            try:
+                return imports.start(db, preview, 3, "192.0.2.10").status
+            except intake.IntakeError:
+                return "expired"
+
+    def mark_expiry(key, size):
+        expiring.set()
+        assert lease_attempted.wait(5)
+        with Session(app.state.db) as db, write_transaction(db, busy_timeout_ms=500):
+            imports.audit(
+                db, "test.expiry", f"cpanel:{key}", user_id=3, ip="192.0.2.10"
+            )
+
+    def expire():
+        try:
+            return intake._intake_usage(mark_expiry)
+        finally:
+            expired_checked.set()
+
+    monkeypatch.setattr(intake, "lease", observed_lease)
+    monkeypatch.setattr(imports, "write_transaction", observed_write)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if expiry_first:
+            expiry = pool.submit(expire)
+            assert expiring.wait(5)
+            start = pool.submit(begin)
+            assert expiry.result(5) == 0
+            assert start.result(5) == "expired"
+        else:
+            start = pool.submit(begin)
+            assert writing.wait(5)
+            expiry = pool.submit(expire)
+            assert expiry.result(5) == 1
+            assert start.result(5) == "queued"
 
 
 def test_dry_run_and_resume_after_a_lost_database_restore_reply(
@@ -170,7 +301,10 @@ def test_dry_run_and_resume_after_a_lost_database_restore_reply(
     upload = browser.post(
         f"{PREFIX}/archives",
         content=b"synthetic fixture",
-        headers={"X-Archive-Name": "cpmove-legacy.tar.gz"},
+        headers={
+            "X-Archive-Name": "cpmove-legacy.tar.gz",
+            "Content-Type": "application/octet-stream",
+        },
     )
     assert upload.status_code == 201, upload.text
     archive = upload.json()["archive"]
@@ -486,6 +620,217 @@ def test_dry_run_and_resume_after_a_lost_database_restore_reply(
     asyncio.run(run())
 
 
+def test_import_holds_apache_sites_and_dns_until_review_and_queues_acme(
+    app: FastAPI,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(intake, "DIRECTORY", tmp_path)
+    engine = app.state.db
+    settings = app.state.settings
+    settings.dns_enabled = True
+    settings.dns_nameservers = "ns.example.org"
+    monkeypatch.setattr(cpanel_services.dns_settings, "live", lambda config: config)
+    archive = "b" * 32
+    (tmp_path / f"{archive}.tar.gz").write_bytes(b"fixture")
+    held = "held.example.net"
+    alias = "alias.example.net"
+    mapped = "mapped.example.net"
+    report = review_report(
+        imports.SourceSite(
+            domain=held,
+            aliases=[alias],
+            docroot="public_html",
+            php="8.3",
+            access=imports.ApacheAccess(manual_review=True),
+        ),
+        imports.SourceSite(
+            domain=mapped,
+            aliases=[],
+            docroot="mapped",
+            php="8.3",
+            access=imports.ApacheAccess(denied=["/private"]),
+        ),
+    )
+    records = [{"name": "@", "type": "MX", "ttl": 300, "value": "10 mail.example.net."}]
+    report.services.dns = [
+        cpanel_services.Zone.model_validate(
+            {"domain": alias, "manual_review": True, "records": records}
+        )
+    ]
+    report.services.needs_certificate = [mapped]
+    report.dns_enabled = True
+    preview = seed_preview(app, archive, report)
+
+    async def scenario() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=ADMIN,
+                headers=headers("admin"),
+            ) as admin,
+        ):
+            response = await admin.post(f"{PREFIX}/{preview}/run")
+            assert response.status_code == 202, response.text
+            job_id = response.json()["id"]
+            with Session(engine) as db, db.begin():
+                row = db.get_one(Job, job_id)
+                row.params = {
+                    **row.params,
+                    "started": True,
+                    "services_reviewed": True,
+                    "import_safety": 1,
+                }
+
+            async def step():
+                job = jobs.claim_next_job(engine, include_kind=imports.IMPORT)
+                assert job is not None and job.id == job_id
+                outcome = await asyncio.to_thread(
+                    imports.import_job,
+                    engine,
+                    app.state.agent,
+                    settings,
+                    db_path(settings.db_url),
+                    app.state.license,
+                    job,
+                )
+                jobs.finish_job(engine, job.id, outcome)
+                return outcome
+
+            fake_agent.queue_result({"uid": 1200})
+            fake_agent.queue_result(
+                {
+                    mapped: {
+                        "manual_review": False,
+                        "rules": {
+                            "revision": 1,
+                            "redirects": [],
+                            "errors": [],
+                            "denied": ["/private"],
+                            "protection": [],
+                        },
+                    }
+                }
+            )
+            fake_agent.queue_response(b"")
+            outcome = await step()
+            assert outcome.error == "Agent closed the connection without a response."
+            assert fake_agent.calls[-1]["params"]["import_id"] == job_id
+            assert all(call["op"] != "site.create" for call in fake_agent.calls)
+            with Session(engine) as db:
+                site = db.scalar(select(Site).where(Site.domain == held))
+                assert site is not None and site.pending_action == "create"
+                assert site.dns_import_hold == [alias, held]
+                assert site.site_tools and site.site_tools["import_hold"] is True
+                site_id = site.id
+
+            assert (await admin.post(f"{PREFIX}/{preview}/run")).status_code == 202
+            for result in (
+                {"uid": 1200},
+                {},
+                {"docroot": "/held"},
+                {"docroot": "/mapped"},
+            ):
+                fake_agent.queue_result(result)
+            outcome = await step()
+            assert outcome.error is None, outcome.error
+            publications = [
+                call["params"]
+                for call in fake_agent.calls
+                if call["op"] == "backup.cpanel_files"
+            ]
+            assert len(publications) == 2 and publications[0] == publications[1]
+            creates = {
+                call["params"]["domain"]: call["params"]
+                for call in fake_agent.calls
+                if call["op"] == "site.create"
+            }
+            assert creates[held]["initial_tools"]["import_hold"] is True
+            assert creates[mapped]["initial_tools"]["denied"] == ["/private"]
+            assert not creates[mapped]["initial_tools"].get("import_hold", False)
+
+            dns = cpanel_services.dns
+            dns.reconcile_inventory(engine, settings)
+            with Session(engine) as db:
+                assert db.get(DnsZone, held) is None and db.get(DnsZone, alias) is None
+                certificate_job = db.scalar(
+                    select(Job).where(Job.kind == "ssl.issue", Job.status == "queued")
+                )
+                assert certificate_job is not None
+                assert certificate_job.params["domain"] == mapped
+                site = db.get_one(Site, site_id)
+                assert site.site_tools and site.site_tools["import_hold"] is True
+                saved_tools = site.site_tools
+            status = (await admin.get(PREFIX)).json()[0]
+            assert status["apache_holds"] == [held]
+            assert status["dns_holds"] == {alias: site_id, held: site_id}
+
+            fake_agent.queue_result({})
+            reviewed = await admin.put(
+                f"/api/admin/dns/zones/{alias}/import-review",
+                json={"site_id": site_id, "records": records},
+            )
+            assert reviewed.status_code == 200, reviewed.text
+            dns.reconcile_inventory(engine, settings)
+            with Session(engine) as db:
+                assert db.get(DnsZone, held) is None
+                assert db.get_one(DnsZone, alias).records == records
+            denied = await admin.post(
+                f"{PREFIX}/{preview}/run", json={"acknowledge_apache": [mapped]}
+            )
+            assert denied.status_code == 409
+            activate = await admin.post(
+                f"{PREFIX}/{preview}/run", json={"acknowledge_apache": [held]}
+            )
+            assert activate.status_code == 202, activate.text
+            for result in (
+                {"uid": 1200},
+                saved_tools,
+                {**saved_tools, "import_hold": False, "revision": 2},
+            ):
+                fake_agent.queue_result(result)
+            outcome = await step()
+            assert outcome.error is None, outcome.error
+            assert fake_agent.calls[-1]["op"] == "site.set_tools"
+            assert (await admin.get(PREFIX)).json()[0]["apache_holds"] == []
+            with Session(engine) as db:
+                assert db.scalar(
+                    select(AuditLog.id).where(
+                        AuditLog.action == "cpanel.apache_acknowledged"
+                    )
+                )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("rule", "known", "start", "stop", "active"),
+    [
+        (True, True, 100, 201, True),
+        (True, True, 200, None, True),
+        (True, True, 201, None, False),
+        (True, True, None, 200, False),
+        (False, True, None, None, False),
+        (True, False, None, None, False),
+    ],
+)
+def test_autoresponder_activation_requires_the_source_rule_and_open_window(
+    rule,
+    known,
+    start,
+    stop,
+    active,
+) -> None:
+    assert (
+        cpanel_services.Autoresponder(
+            source_rule=rule, schedule_known=known, start=start, stop=stop
+        ).active(200)
+        is active
+    )
+
+
 def test_cpanel_service_import_reuses_owned_service_paths(
     app: FastAPI, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -511,10 +856,23 @@ def test_cpanel_service_import_reuses_owned_service_paths(
                     "messages": 2,
                     "bytes": 120,
                     "vacation": "Away",
+                    "autoresponder": {
+                        "source_rule": True,
+                        "schedule_known": True,
+                        "start": 100,
+                        "stop": None,
+                    },
                     "reset_password": False,
                 },
                 {
                     "local": "billing",
+                    "vacation": "Archived reply",
+                    "autoresponder": {
+                        "source_rule": True,
+                        "schedule_known": True,
+                        "start": 100,
+                        "stop": 200,
+                    },
                     "quota_mb": 20,
                     "messages": 0,
                     "bytes": 0,
@@ -655,7 +1013,8 @@ def test_cpanel_service_import_reuses_owned_service_paths(
                 result = await retry
                 assert "2 messages" in result.applied[0]
                 assert result.skipped == [
-                    f"billing@{domain}: set a new mailbox password in the client panel."
+                    f"billing@{domain}: autoresponder imported disabled. Review its source schedule.",
+                    f"billing@{domain}: set a new mailbox password in the client panel.",
                 ]
                 assert fake_agent.calls[-1]["op"] == "backup.cpanel_mail_apply"
                 assert saved_hash not in repr(child.params)
@@ -700,6 +1059,11 @@ def test_cpanel_service_import_reuses_owned_service_paths(
                 assert (
                     record.applied_config["mailboxes"][0]["password_hash"] == saved_hash
                 )
+                replies = {
+                    box["local"]: box["vacation"]
+                    for box in record.applied_config["mailboxes"]
+                }
+                assert replies == {"support": "Away", "billing": None}
                 notice = db.scalars(
                     select(OutboxEmail).where(
                         OutboxEmail.template == "cpanel_mail_reset"

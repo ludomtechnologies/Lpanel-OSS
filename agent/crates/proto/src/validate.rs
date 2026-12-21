@@ -1514,6 +1514,7 @@ pub struct SiteCreateParams<'a> {
     pub aliases: Vec<String>,
     pub php: &'a str,
     pub request_id: Option<&'a str>,
+    pub initial_tools: Option<hosting_tools::SiteRules>,
 }
 
 pub fn site_create_params<'a>(
@@ -1534,11 +1535,31 @@ pub fn site_create_params<'a>(
             )
         })
         .transpose()?;
+    let initial_tools = params
+        .get("initial_tools")
+        .map(|rules| {
+            let rules: hosting_tools::SiteRules = serde_json::from_value(rules.clone())
+                .map_err(|_| invalid("invalid initial site tools"))?;
+            rules.validate()?;
+            if request_id.is_none()
+                || rules.revision != 1
+                || !rules.has_rules()
+                || !rules.redirects.is_empty()
+                || !rules.errors.is_empty()
+                || !rules.protection.is_empty() && rules.credential_generation.is_none()
+            {
+                return Err(invalid("invalid initial site tools"));
+            }
+            Ok(rules)
+        })
+        .transpose()?;
     if params.len()
-        != 3 + usize::from(params.contains_key("aliases")) + usize::from(request_id.is_some())
+        != 3 + usize::from(params.contains_key("aliases"))
+            + usize::from(request_id.is_some())
+            + usize::from(initial_tools.is_some())
     {
         return Err(invalid(
-            "expected only user, domain, php and optional aliases and request_id",
+            "expected only user, domain, php and optional aliases, request_id and initial_tools",
         ));
     }
     let aliases = params
@@ -1552,6 +1573,7 @@ pub fn site_create_params<'a>(
         aliases,
         php,
         request_id,
+        initial_tools,
     })
 }
 

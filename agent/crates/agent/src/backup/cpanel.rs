@@ -1,3 +1,4 @@
+mod access;
 mod archive;
 mod dump;
 mod files;
@@ -56,6 +57,17 @@ impl RestoreReceipt {
         }
     }
 
+    fn for_files(input: &validate::Files) -> Option<Self> {
+        let id = input.import_id?;
+        Some(Self {
+            name: format!("files-{id}-{}", input.digest),
+            identity: format!(
+                "{} {} {} {}",
+                input.archive, input.user, input.account_uid, input.digest
+            ),
+        })
+    }
+
     fn completed(&self, fs: &FsRoot) -> Result<bool, ResponseError> {
         let directory = fs
             .durable_private_directory(Path::new(STATE))
@@ -82,7 +94,7 @@ impl RestoreReceipt {
         }
         Err(ResponseError::new(
             ErrorCode::Conflict,
-            "cPanel database publication needs administrator reconciliation before it can be retried",
+            "cPanel publication needs administrator reconciliation before it can be retried",
         ))
     }
 
@@ -190,8 +202,48 @@ pub(crate) async fn inspect(
     blocking(move || {
         let file = open_archive(&fs, &input.archive).map_err(import_error)?;
         let digest = digest(&file, deadline).map_err(import_error)?;
-        let inventory = archive::inspect(&file, deadline.into_std(), true).map_err(import_error)?;
+        let inventory = archive::inspect_with_services(
+            &file,
+            deadline.into_std(),
+            true,
+            Some(&services::tls::system_roots(&fs)),
+        )
+        .map_err(import_error)?;
         Ok(json!({"digest": digest, "inventory": inventory}))
+    })
+    .await
+}
+
+pub(crate) async fn site_access(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let input = validate::access(params, &ops.fs.system_path("/etc/passwd"))?;
+    let fs = ops.fs.clone();
+    blocking(move || {
+        let (owner, _) = account::ready_account(&fs, &input.user)?;
+        verify_uid(owner, input.account_uid)?;
+        let source = verify(&fs, &input.archive, &input.digest, deadline)?;
+        let inventory = archive::inspect_with_services(
+            &source,
+            deadline.into_std(),
+            false,
+            Some(&rustls::RootCertStore::empty()),
+        )
+        .map_err(import_error)?;
+        let rules: Map<String, Value> = inventory
+            .access_rules
+            .into_iter()
+            .filter(|(_, access)| access.rules.has_rules())
+            .map(|(domain, access)| {
+                (
+                    domain,
+                    json!({"manual_review": access.manual_review, "rules": access.rules}),
+                )
+            })
+            .collect();
+        Ok(Value::Object(rules))
     })
     .await
 }
@@ -268,8 +320,13 @@ pub(crate) async fn mail_source(
         }
         let file = verify(&fs, &input.archive, &input.digest, deadline)?;
         if let Some(catch_all) = catch_all {
-            let inventory = archive::inspect_with_services(&file, deadline.into_std(), false, true)
-                .map_err(import_error)?;
+            let inventory = archive::inspect_with_services(
+                &file,
+                deadline.into_std(),
+                false,
+                Some(&rustls::RootCertStore::empty()),
+            )
+            .map_err(import_error)?;
             let matches = inventory
                 .services
                 .catch_all(&input.domain)
@@ -418,6 +475,18 @@ pub(crate) async fn import_files(
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
     let input = validate::files(params, &ops.fs.system_path("/etc/passwd"))?;
+    let ops = ops.clone();
+    // Finish publication and its receipt even if the requesting connection closes.
+    tokio::spawn(async move { publish_files(&ops, input, deadline).await })
+        .await
+        .map_err(|error| storage_error(error.into()))?
+}
+
+async fn publish_files(
+    ops: &Operations,
+    input: validate::Files,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
     let _lock = ops.lock_account_database(&input.user, deadline).await?;
     let (owner, suspended) = account::ready_account(&ops.fs, &input.user)?;
     verify_uid(owner, input.account_uid)?;
@@ -431,6 +500,12 @@ pub(crate) async fn import_files(
     let _storage = timeout_at(deadline, ops.backup_storage.lock())
         .await
         .map_err(|_| timed_out())?;
+    let receipt = RestoreReceipt::for_files(&input);
+    if let Some(receipt) = &receipt
+        && receipt.completed(&ops.fs)?
+    {
+        return Ok(json!({}));
+    }
     let fs = ops.fs.clone();
     let user = input.user;
     let (source, workspace) = blocking(move || {
@@ -483,6 +558,12 @@ pub(crate) async fn import_files(
         .await
     }
     .await;
+    let result = result.and_then(|()| {
+        if let Some(receipt) = receipt {
+            receipt.store(&ops.fs, true)?;
+        }
+        Ok(())
+    });
     blocking(move || {
         if let Err(error) = workspace.cleanup() {
             tracing::warn!(%error, "could not clean cPanel file staging");
@@ -634,4 +715,94 @@ fn restore_receipt_distinguishes_an_interrupted_publication_from_a_lost_reply() 
         ..receipt
     };
     assert!(other.completed(&reopened).is_err());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+    use super::*;
+    use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth};
+
+    #[tokio::test]
+    async fn lost_publication_reply_is_recovered_without_reopening_files() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        let agent = Owner {
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+        };
+        let owner = if agent.uid == 0 {
+            Owner {
+                uid: 23001,
+                gid: 23001,
+            }
+        } else if agent.uid >= 1000 && agent.gid >= 1000 {
+            agent
+        } else {
+            return;
+        };
+        fs::create_dir_all(root.path().join("home")).unwrap();
+        fs::create_dir_all(root.path().join("etc")).unwrap();
+        fs::write(
+            root.path().join("etc/passwd"),
+            format!(
+                "alice:x:{}:{}:Lpanel hosting account:/home/alice:/usr/sbin/nologin\n",
+                owner.uid, owner.gid
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("etc/group"),
+            format!("alice:x:{}:\n", owner.gid),
+        )
+        .unwrap();
+        fs.write_atomic("/etc/shadow", b"alice:!:20000:0:99999:7:::\n", 0o600, agent)
+            .unwrap();
+        fs.durable_private_directory(Path::new("/var/lib/lpanel-agent/accounts"))
+            .unwrap();
+        fs.write_atomic(
+            "/var/lib/lpanel-agent/accounts/alice.json",
+            &serde_json::to_vec(&json!({
+                "disk_mb": null,
+                "state": {"phase": "ready", "owner": owner, "suspended": false, "quota_enforced": false}
+            })).unwrap(),
+            0o600,
+            agent,
+        ).unwrap();
+        fs.create_account_home("alice", owner, owner.gid).unwrap();
+        let published = root.path().join("home/alice/owner-unreadable");
+        fs::write(&published, b"already published").unwrap();
+        if agent.uid == 0 {
+            nix::unistd::chown(
+                &published,
+                Some(nix::unistd::Uid::from_raw(owner.uid)),
+                Some(nix::unistd::Gid::from_raw(owner.gid)),
+            )
+            .unwrap();
+        }
+        fs::set_permissions(&published, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let input = validate::Files {
+            archive: "a".repeat(32),
+            digest: "b".repeat(64),
+            user: "alice".into(),
+            account_uid: owner.uid,
+            check_only: false,
+            import_id: Some(42),
+        };
+        let receipt = RestoreReceipt::for_files(&input).unwrap();
+        assert!(!receipt.completed(&fs).unwrap());
+        receipt.store(&fs, true).unwrap();
+        let runner = Arc::new(FakeRunner::default());
+        let ops = Operations::new(fs, runner.clone(), RecoveryHealth::default());
+        // Neither an archive nor a staging tree is needed after the receipt commits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            publish_files(&ops, input, deadline).await.unwrap(),
+            json!({})
+        );
+        assert!(runner.calls().is_empty());
+        assert_eq!(published.metadata().unwrap().mode() & 0o777, 0);
+    }
 }

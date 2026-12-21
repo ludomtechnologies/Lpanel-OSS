@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
@@ -19,10 +19,26 @@ from lpanel.services.audit import audit
 TIMEOUT = 320
 
 
+class Autoresponder(BaseModel):
+    source_rule: bool
+    schedule_known: bool
+    start: int | None
+    stop: int | None
+
+    def active(self, now: float) -> bool:
+        return (
+            self.source_rule
+            and self.schedule_known
+            and (self.start is None or self.start <= now)
+            and (self.stop is None or now < self.stop)
+        )
+
+
 class SourceMailbox(mail.MailboxSettings):
     messages: int
     bytes: int
     reset_password: bool
+    autoresponder: Autoresponder | None = None
 
 
 class MailDomain(BaseModel):
@@ -50,6 +66,7 @@ class Inventory(BaseModel):
     dns: list[Zone] = Field(default_factory=list)
     cron: list[Cron] = Field(default_factory=list)
     certificates: list[str] = Field(default_factory=list)
+    needs_certificate: list[str] = Field(default_factory=list)
 
 
 class ServiceOutcome(BaseModel):
@@ -113,6 +130,10 @@ class Import:
             if key not in done:
                 log(f"Installing the custom certificate for {domain}")
                 record(key, self.certificate(domain))
+        for domain in inventory.needs_certificate:
+            key = f"tls:{domain}"
+            if key not in done:
+                record(key, self.needs_certificate(domain))
         for item in inventory.mail:
             key = f"mail:{item.domain}"
             if key not in done:
@@ -133,6 +154,22 @@ class Import:
                     log(f"Processing DNS for {zone.domain}")
                     record(key, self.zone(zone, settings))
 
+    def needs_certificate(self, domain: str) -> ServiceOutcome:
+        self.require_license()
+        with self.db.begin():
+            site = self.site(domain)
+            if site.ssl_enabled:
+                return ServiceOutcome(
+                    skipped=[f"{domain}: existing certificate retained."]
+                )
+            actor = self.db.get(User, self.actor_id)
+        job = ssl.enqueue_issue(self.db, site.id, actor, self.ip)
+        if job is None:
+            raise ServiceConflict(f"{domain}: the certificate target is unavailable.")
+        return ServiceOutcome(
+            applied=[f"{domain}: needs certificate. ACME issuance was queued."]
+        )
+
     def certificate(self, domain: str) -> ServiceOutcome:
         self.require_license()
         with accounts.lock_existing(self.db, self.database_path, self.account_id):
@@ -152,9 +189,7 @@ class Import:
                     )
                 )
             except AgentValidationError:
-                return ServiceOutcome(
-                    skipped=[f"{domain}: certificate is invalid or no longer valid."]
-                )
+                return self.needs_certificate(domain)
             except AgentConflictError as exc:
                 if exc.message in {
                     "the site already has a certificate",
@@ -218,6 +253,17 @@ class Import:
             )
             return ServiceOutcome(skipped=[f"{domain}: {reason}"])
         self.require_license()
+        now = time()
+        active_vacations: dict[str, JsonValue] = {
+            box.local: {
+                "start": box.autoresponder.start,
+                "stop": box.autoresponder.stop,
+            }
+            for box in item.mailboxes
+            if box.vacation
+            and box.autoresponder is not None
+            and box.autoresponder.active(now)
+        }
         with accounts.lock_existing(self.db, self.database_path, self.account_id):
             with self.db.begin():
                 site_id = self.site(domain).id
@@ -230,9 +276,13 @@ class Import:
                         revision=revision,
                         mailboxes=[
                             mail.MailboxEdit.model_validate(
-                                box.model_dump(
-                                    include={"local", "quota_mb", "vacation"}
-                                )
+                                {
+                                    "local": box.local,
+                                    "quota_mb": box.quota_mb,
+                                    "vacation": box.vacation
+                                    if box.local in active_vacations
+                                    else None,
+                                }
                             )
                             for box in item.mailboxes
                         ],
@@ -274,6 +324,7 @@ class Import:
                         account_id=self.account_id,
                         actor_id=self.actor_id,
                         ip=self.ip,
+                        vacation_windows=active_vacations,
                     )
             except (mail.InvalidMail, mail.MailConflict) as exc:
                 return ServiceOutcome(skipped=[f"{domain}: {exc}"])
@@ -282,6 +333,9 @@ class Import:
             with self.db.begin():
                 child = self.db.get_one(Job, job, populate_existing=True)
                 if child.status == "ok":
+                    published = mail.PublishedMail.from_record(
+                        self.db.get_one(MailSettings, site_id, populate_existing=True)
+                    )
                     break
                 if child.status == "failed":
                     raise ServiceConflict(
@@ -292,11 +346,19 @@ class Import:
             raise ServiceConflict(
                 f"{domain}: mail publication is pending. Resume this import after it settles."
             )
+        enabled_vacations = {box.local for box in published.mailboxes if box.vacation}
+        inactive_vacations = [
+            f"{box.local}@{domain}: autoresponder imported disabled. Review its source schedule."
+            for box in item.mailboxes
+            if (box.autoresponder is not None or box.vacation)
+            and box.local not in enabled_vacations
+        ]
         return ServiceOutcome(
             applied=[
                 f"{domain}: imported {len(item.mailboxes)} mailboxes, {sum(box.messages for box in item.mailboxes)} messages and {len(item.forwarders) + (item.catch_all is not None)} forwarding rules."
             ],
-            skipped=[
+            skipped=inactive_vacations
+            + [
                 f"{box.local}@{domain}: set a new mailbox password in the client panel."
                 for box in item.mailboxes
                 if box.reset_password

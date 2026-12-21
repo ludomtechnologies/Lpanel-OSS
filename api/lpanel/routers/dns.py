@@ -144,6 +144,29 @@ def get_dns_template(request: Request, db: Db) -> dns.DnsTemplateView:
         return dns.read_template(db, dns_settings.live(get_settings(request)))
 
 
+@admin_router.put(
+    "/zones/{domain}/import-review", dependencies=[Depends(require_license_active)]
+)
+def put_import_review(
+    domain: DnsDomain,
+    data: dns.ImportReview,
+    request: Request,
+    db: Db,
+    agent: Agent,
+    user: Annotated[User, Depends(require_admin)],
+) -> dns.DnsAdminZoneView:
+    with dns_errors():
+        return dns.resolve_import_review(
+            db,
+            agent,
+            dns_settings.live(get_settings(request)),
+            canonical_domain(domain),
+            data,
+            user.id,
+            client_ip(request),
+        )
+
+
 @admin_router.put("/template")
 def put_dns_template(
     data: dns.DnsRecords,

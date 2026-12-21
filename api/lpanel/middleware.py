@@ -199,7 +199,13 @@ class PanelIngress:
             return
         route_path = path.removesuffix("/")
         file_route = FILE_ROUTE.fullmatch(route_path)
-        if method == "PUT" and file_route and file_route[1] == "upload":
+        if (
+            method == "PUT"
+            and file_route
+            and file_route[1] == "upload"
+            or method == "POST"
+            and route_path == "/api/admin/cpanel-imports/archives"
+        ):
             # The upload route authenticates first and checks the declared
             # size and each streamed chunk before committing the transfer.
             await self.app(scope, receive, send)
@@ -250,6 +256,10 @@ class PanelIngress:
             limit, too_large = PLAN_REORDER_BODY_LIMIT, "Plan order request too large."
         elif method == "PUT" and (
             route_path == DNS_TEMPLATE_PATH
+            or (
+                route_path.startswith("/api/admin/dns/zones/")
+                and route_path.endswith("/import-review")
+            )
             or (
                 route_path.rpartition("/")[0] == CLIENT_DNS_ZONES_PATH
                 and not route_path.endswith("/")

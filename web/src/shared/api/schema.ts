@@ -608,6 +608,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/dns/zones/{domain}/import-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put Import Review */
+        put: operations["put_import_review_api_admin_dns_zones__domain__import_review_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/files/{account_id}/changes": {
         parameters: {
             query?: never;
@@ -4472,6 +4489,18 @@ export interface components {
             /** Ssl Enabled */
             ssl_enabled: boolean;
         };
+        /** ApacheAccess */
+        ApacheAccess: {
+            /** Basic */
+            basic?: string[];
+            /** Denied */
+            denied?: string[];
+            /**
+             * Manual Review
+             * @default false
+             */
+            manual_review?: boolean;
+        };
         /** ApiKeyArea */
         ApiKeyArea: {
             /**
@@ -4782,6 +4811,17 @@ export interface components {
             confirm_local_delivery: true;
             /** Revision */
             revision: number;
+        };
+        /** Autoresponder */
+        Autoresponder: {
+            /** Schedule Known */
+            schedule_known: boolean;
+            /** Source Rule */
+            source_rule: boolean;
+            /** Start */
+            start: number | null;
+            /** Stop */
+            stop: number | null;
         };
         /** BackupAccountView */
         BackupAccountView: {
@@ -6424,8 +6464,21 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** ImportReview */
+        ImportReview: {
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
+            /** Site Id */
+            site_id: number;
+        };
         /** ImportView */
         ImportView: {
+            /** Apache Holds */
+            apache_holds?: string[];
+            /** Dns Holds */
+            dns_holds?: {
+                [key: string]: number;
+            };
             final_report?: components["schemas"]["FinalReport"] | null;
             preview: components["schemas"]["JobView"];
             report: components["schemas"]["ImportPreview"] | null;
@@ -6539,6 +6592,8 @@ export interface components {
             dns?: components["schemas"]["Zone"][];
             /** Mail */
             mail?: components["schemas"]["MailDomain"][];
+            /** Needs Certificate */
+            needs_certificate?: string[];
         };
         /** Invitation */
         Invitation: {
@@ -8688,6 +8743,7 @@ export interface components {
         };
         /** SourceMailbox */
         SourceMailbox: {
+            autoresponder?: components["schemas"]["Autoresponder"] | null;
             /** Bytes */
             bytes: number;
             /** Filters */
@@ -8706,6 +8762,7 @@ export interface components {
         };
         /** SourceSite */
         SourceSite: {
+            access?: components["schemas"]["ApacheAccess"];
             /** Aliases */
             aliases: string[];
             /** Docroot */
@@ -8786,6 +8843,11 @@ export interface components {
             host: string;
             /** Port */
             port: number;
+        };
+        /** StartRequest */
+        StartRequest: {
+            /** Acknowledge Apache */
+            acknowledge_apache?: string[];
         };
         /** SystemHealth */
         SystemHealth: {
@@ -9929,7 +9991,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["StartRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             202: {
@@ -10571,6 +10637,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["DnssecEnable"] | components["schemas"]["DnssecDisable"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsAdminZoneView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_import_review_api_admin_dns_zones__domain__import_review_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                domain: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportReview"];
             };
         };
         responses: {
