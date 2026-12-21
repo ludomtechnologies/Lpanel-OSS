@@ -273,7 +273,7 @@ def test_notification_retry_migration_preserves_deliveries_and_ids(
     """
     with db.migration_transaction(engine) as connection:
         config.attributes["connection"] = connection
-        command.upgrade(config, "0073")
+        command.upgrade(config, "0074")
         connection.exec_driver_sql(
             "INSERT INTO users (id, role, username, password_hash, name) "
             "VALUES (1, 'admin', 'admin', '', 'Test')"
@@ -290,7 +290,7 @@ def test_notification_retry_migration_preserves_deliveries_and_ids(
             "SELECT id, status FROM notification_deliveries ORDER BY id"
         ).all() == [(1, "failed"), (3, "sent")]
         config.attributes["connection"] = connection
-        command.downgrade(config, "0073")
+        command.downgrade(config, "0074")
         assert connection.exec_driver_sql(
             "SELECT id, status FROM notification_deliveries"
         ).all() == [(3, "sent")]
