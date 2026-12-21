@@ -36,16 +36,19 @@ NewPassword = Annotated[
 ]
 
 
-class UserView(BaseModel):
+class UserProfile(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
     username: str | None
     email: str | None
     role: UserRole
     name: str
     email_verified_at: datetime | None
     two_factor_enabled: bool = False
+
+
+class UserView(UserProfile):
+    id: int
 
 
 class LoginRequest(BaseModel):

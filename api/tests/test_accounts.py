@@ -175,6 +175,18 @@ def test_account_id_exhaustion_never_provisions_unix_account(
 def test_account_lifecycle(
     settings: Settings, engine: Engine, fake_agent: FakeAgent
 ) -> None:
+    owner_id = 2**53 + 1
+    with Session(engine) as db, db.begin():
+        db.add(
+            User(
+                id=owner_id,
+                email="owner@example.test",
+                name="Owner",
+                role="client",
+                password_hash="unused",
+            )
+        )
+    request = ACCOUNT | {"owner_user_id": str(owner_id)}
     fake_agent.queue_result({"user": "tenant", "disk_mb": 512, "quota_enforced": False})
     fake_agent.queue_result({"user": "tenant", "suspended": True})
     fake_agent.queue_result({"user": "tenant", "suspended": False})
@@ -183,13 +195,14 @@ def test_account_lifecycle(
     async def exercise() -> int:
         async with fake_agent.serve(), browser(settings) as client:
             assert (await client.get(ACCOUNTS)).json() == []
-            created = await client.post(ACCOUNTS, json=ACCOUNT)
+            created = await client.post(ACCOUNTS, json=request)
             assert created.status_code == 201, created.text
             account = created.json()
             account_id = account["id"]
             path = f"{ACCOUNTS}/{account_id}"
             assert account == {
                 **ACCOUNT,
+                "owner_user_id": owner_id,
                 "id": account_id,
                 "status": "active",
                 "created_at": account["created_at"],
@@ -199,7 +212,7 @@ def test_account_lifecycle(
             }
             assert (await client.get(ACCOUNTS)).json() == [account]
             assert (await client.get(path)).json() == account
-            assert (await client.post(ACCOUNTS, json=ACCOUNT)).status_code == 409
+            assert (await client.post(ACCOUNTS, json=request)).status_code == 409
 
             patched = await client.patch(path, json={"plan_id": 2})
             assert patched.status_code == 200

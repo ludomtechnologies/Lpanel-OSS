@@ -17,6 +17,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
+from lpanel.routers.user_ids import UserId
 from lpanel.services import accounts, database_quota
 from lpanel.services.database_quota import DatabaseQuotaView
 from lpanel.services.hosting_quota import QuotaView as HostingQuotaView
@@ -30,7 +31,7 @@ Admin = Annotated[User, Depends(require_admin)]
 class AccountCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    owner_user_id: ReferenceId
+    owner_user_id: ReferenceId | UserId
     plan_id: ReferenceId
     username: str = Field(pattern=accounts.USERNAME_PATTERN)
 
@@ -141,7 +142,7 @@ def create_account(
             db,
             agent,
             database_path=database_path,
-            owner_user_id=data.owner_user_id,
+            owner_user_id=int(data.owner_user_id),
             plan_id=data.plan_id,
             username=data.username,
             user_id=user.id,

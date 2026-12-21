@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -31,7 +31,7 @@ from lpanel.routers.admin import (
     waf,
 )
 from lpanel.routers.admin.pagination import BeforeId, Page, page
-from lpanel.routers.auth import UserView
+from lpanel.routers.auth import UserProfile, UserView
 from lpanel.routers.dependencies import (
     SESSION_COOKIE,
     Agent,
@@ -42,6 +42,7 @@ from lpanel.routers.dependencies import (
 )
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.routers.mail import admin_router as mail_router
+from lpanel.routers.user_ids import UserIdPath
 from lpanel.services import admin, package_output
 from lpanel.services.jobs import find_job
 
@@ -84,10 +85,11 @@ router.include_router(activity.admin_router)
 router.include_router(two_factor.admin_router)
 
 
-class ClientView(UserView):
+class ClientView(UserProfile):
+    id: str = Field(coerce_numbers_to_str=True)
     status: Literal["active", "disabled"]
     created_at: datetime
-    reseller_id: int | None
+    reseller_id: str | None = Field(coerce_numbers_to_str=True)
 
 
 class JobSummary(BaseModel):
@@ -118,7 +120,7 @@ def clients(db: Db, before_id: BeforeId | None = None) -> Page[ClientView]:
 
 @router.delete("/users/{user_id}", status_code=204)
 def delete_user(
-    user_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
+    user_id: UserIdPath,
     request: Request,
     db: Db,
     current: Authenticated,
@@ -126,7 +128,7 @@ def delete_user(
     try:
         admin.delete_user(
             db,
-            user_id,
+            int(user_id),
             actor_id=current[1].id,
             session_token=request.cookies.get(SESSION_COOKIE),
             ip=client_ip(request),

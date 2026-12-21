@@ -18,15 +18,18 @@ export class ApiError extends Error {
   }
 }
 
+export function responseTwoFactorStep(response: Response) {
+  const step = response.headers.get('X-Panel-Two-Factor-Step')
+  return response.status === 401 && (step === 'verify' || step === 'enroll') ? step : undefined
+}
+
 export function checkResponse({ response, error }: { response: Response; error?: unknown }) {
   if (response.ok) return
 
   const detail = error && typeof error === 'object'
     ? ('detail' in error ? error.detail : 'message' in error ? error.message : null)
     : null
-  const step = response.headers.get('X-Panel-Two-Factor-Step')
-  throw new ApiError(response.status, typeof detail === 'string' ? detail : '',
-    response.status === 401 && (step === 'verify' || step === 'enroll') ? step : undefined)
+  throw new ApiError(response.status, typeof detail === 'string' ? detail : '', responseTwoFactorStep(response))
 }
 
 export function responseData<T>(result: { response: Response; data?: T; error?: unknown }): T {

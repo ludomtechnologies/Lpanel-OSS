@@ -164,10 +164,10 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async clients(beforeId: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/clients', { params: { query: { before_id: beforeId } }, signal }))
     },
-    async deleteUser(user_id: number, signal: AbortSignal) {
+    async deleteUser(user_id: string, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/admin/users/{user_id}', { params: { path: { user_id } }, signal }))
     },
-    async resetClientTwoFactor(user_id: number, body: AdminSchema['CredentialInput'], signal: AbortSignal) {
+    async resetClientTwoFactor(user_id: string, body: AdminSchema['CredentialInput'], signal: AbortSignal) {
       checkResponse(await api.POST('/api/admin/two-factor/clients/{user_id}/reset', {
         params: { path: { user_id } }, body, signal,
       }))

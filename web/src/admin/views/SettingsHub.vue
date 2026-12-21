@@ -4,6 +4,7 @@ import { computed, onMounted, onScopeDispose, provide, type Ref } from 'vue'
 import { RouterLink, RouterView, onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 
 import PageHeader from '../../shared/components/PageHeader.vue'
+import { isTwoFactorRoute } from '../../shared/router'
 import { settingsDraftsKey } from '../settings-form'
 import { settingsName, settingsSections } from '../settings-sections'
 
@@ -14,7 +15,7 @@ const drafts = new Set<Readonly<Ref<boolean>>>()
 provide(settingsDraftsKey, drafts)
 const isDirty = () => [...drafts].some((draft) => draft.value)
 const mayLeave = () => !isDirty() || globalThis.confirm('Discard unsaved settings changes?')
-onBeforeRouteLeave(mayLeave)
+onBeforeRouteLeave((to) => isTwoFactorRoute(to.name) || mayLeave())
 onBeforeRouteUpdate((to, from) => to.name === from.name || mayLeave())
 
 function unload(event: globalThis.BeforeUnloadEvent) {

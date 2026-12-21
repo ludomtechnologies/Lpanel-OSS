@@ -142,7 +142,9 @@ test('required enrollment renders a local QR and recovery codes before resuming 
 })
 
 test('admins can save role requirements and reset a client with fresh credentials', async () => {
+  const clientId = '9007199254740993'
   let reset = false
+  let deleted = false
   const requests: unknown[] = []
   const { root, router } = await mount('/two-factor', async (request, url) => {
     if (url === '/api/admin/me') return Response.json({ ...user, role: 'admin', two_factor_enabled: true })
@@ -152,10 +154,14 @@ test('admins can save role requirements and reset a client with fresh credential
       requests.push(await request.json())
       return Response.json({ admin_deadline: null, client_deadline: '2030-01-01T00:00:00Z', grace_days: 7 })
     }
-    if (url === '/api/admin/clients') return Response.json({ items: [{ ...user, status: 'active', two_factor_enabled: !reset }] })
-    if (url === '/api/admin/two-factor/clients/4/reset') {
+    if (url === '/api/admin/clients') return Response.json({ items: deleted ? [] : [{ ...user, id: clientId, status: 'active', two_factor_enabled: !reset }] })
+    if (url === `/api/admin/two-factor/clients/${clientId}/reset`) {
       requests.push(await request.json())
       reset = true
+      return new Response(null, { status: 204 })
+    }
+    if (url === `/api/admin/users/${clientId}` && request.method === 'DELETE') {
+      deleted = true
       return new Response(null, { status: 204 })
     }
     throw new Error(`Unexpected request ${url}`)
@@ -171,6 +177,7 @@ test('admins can save role requirements and reset a client with fresh credential
   expect(requests[0]).toEqual({ require_admins: false, require_clients: true, grace_days: 7, password: 'admin-password' })
   await router.push('/clients')
   await vi.waitFor(() => expect(root.content).toContain('Reset 2FA'))
+  expect(root.content).toContain(clientId)
   root.button('Reset 2FA').click()
   await nextTick()
   const dialog = root.findAll('dialog')[0]
@@ -180,4 +187,33 @@ test('admins can save role requirements and reset a client with fresh credential
   submit(dialog)
   await vi.waitFor(() => expect(root.content).not.toContain('Reset 2FA'))
   expect(requests[1]).toEqual({ password: 'admin-password', code: '987654' })
+  root.button('Delete').click()
+  await nextTick()
+  const confirmation = root.findAll('dialog')[0]
+  expect(confirmation.content).toContain(`user #${clientId}`)
+  input(confirmation.findAll('input')[0], 'DELETE')
+  submit(confirmation)
+  await vi.waitFor(() => expect(root.content).toContain('No results.'))
+})
+
+test.each(['enroll', 'verify'] as const)('an API response on an open page immediately routes to %s', async (step) => {
+  const path = '/clients?filter=active#directory'
+  let expired = false
+  const { root, router, session } = await mount(path, (_request, url) => {
+    if (url === '/api/admin/me') {
+      expect(expired).toBe(false)
+      return Response.json({ ...user, role: 'admin' })
+    }
+    if (url === '/api/admin/clients') return expired ? denied(step) : Response.json({ items: [] })
+    if (url === base) return Response.json({ state: 'enroll', enabled: false, deadline: null })
+    throw new Error(`Unexpected request ${url}`)
+  }, 'admin')
+  await vi.waitFor(() => expect(root.content).toContain('No results.'))
+  expect(session.user?.role).toBe('admin')
+  expired = true
+  root.button('Refresh').click()
+  await vi.waitFor(() => expect(router.currentRoute.value.name).toBe(`two-factor-${step}`))
+  expect(router.currentRoute.value.query.next).toBe(path)
+  expect(session.user).toBeNull()
+  expect(session.twoFactorStep).toBe(step)
 })

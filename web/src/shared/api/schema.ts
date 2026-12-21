@@ -4277,7 +4277,7 @@ export interface components {
         /** AccountCreate */
         AccountCreate: {
             /** Owner User Id */
-            owner_user_id: number;
+            owner_user_id: number | string;
             /** Plan Id */
             plan_id: number;
             /** Username */
@@ -5149,11 +5149,11 @@ export interface components {
             /** Email Verified At */
             email_verified_at: string | null;
             /** Id */
-            id: number;
+            id: string;
             /** Name */
             name: string;
             /** Reseller Id */
-            reseller_id: number | null;
+            reseller_id: string | null;
             /**
              * Role
              * @enum {string}
@@ -13340,7 +13340,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                user_id: number | string;
+                user_id: string;
             };
             cookie?: never;
         };
@@ -13486,7 +13486,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                user_id: number | string;
+                user_id: string;
             };
             cookie?: never;
         };

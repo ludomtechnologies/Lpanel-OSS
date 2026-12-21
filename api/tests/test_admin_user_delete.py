@@ -92,7 +92,7 @@ def test_user_deletion_revokes_credentials_keeps_history_and_retires_id(
 ) -> None:
     now = auth.utcnow()
     email = "retired@example.test"
-    user_id = 4
+    user_id = 2**53 + 1
     with Session(app.state.db) as db, db.begin():
         db.add(
             User(
@@ -160,8 +160,11 @@ def test_user_deletion_revokes_credentials_keeps_history_and_retires_id(
         audit(db, "auth.login", f"user:{user_id}", user_id=user_id)
 
     client = TestClient(app, base_url=ADMIN, headers=headers("admin"))
-    assert client.delete(USERS + str(user_id)).status_code == 204
-    assert client.delete(USERS + str(user_id)).status_code == 404
+    listing = client.get("/api/admin/clients").json()["items"]
+    directory_id = next(item["id"] for item in listing if item["email"] == email)
+    assert directory_id == str(user_id)
+    assert client.delete(USERS + directory_id).status_code == 204
+    assert client.delete(USERS + directory_id).status_code == 404
     assert (
         client.get(ORIGIN + "/api/auth/me", headers=headers("retired")).status_code
         == 401

@@ -33,7 +33,7 @@ const selectedAccount = computed(() => props.section === 'accounts' && typeof ro
 const { busy: savingIp, run } = useAction()
 const { busy: deletingUser, run: runDelete } = useAction()
 const { busy: resettingFactor, run: runReset } = useAction()
-const factorReset = ref<{ id: number; name: string }>()
+const factorReset = ref<{ id: string; name: string }>()
 const factorPassword = ref('')
 const factorCode = ref('')
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
@@ -150,7 +150,7 @@ function resetTwoFactor() {
   }, 'Could not reset the client’s two-factor sign-in.')
 }
 
-function confirmDeleteUser(id: number, name: string) {
+function confirmDeleteUser(id: string, name: string) {
   confirmation.value = {
     title: 'Delete client?',
     message: `Permanently delete ${name} (user #${id}) and revoke their panel credentials?`,
@@ -210,10 +210,10 @@ function goTo(next: string | null) {
                 v-else-if="directory.columns[index] === 'Status' || directory.columns[index] === 'Quota status'"
                 :tone="statusTone(cell)"
               >{{ cell ?? '—' }}</Badge>
-              <template v-else-if="section === 'accounts' && 'dedicatedIp' in row && directory.columns[index] === 'Dedicated IP'">
+              <template v-else-if="section === 'accounts' && typeof row.id === 'number' && 'dedicatedIp' in row && directory.columns[index] === 'Dedicated IP'">
                 <span v-if="cell" class="mono">{{ cell }} </span>
                 <small v-if="'dedicatedIpPending' in row && row.dedicatedIpPending">Pending apply </small>
-                <button type="button" :disabled="savingIp || Boolean(ipEdit) || row.cells[3] === 'deleting'" @click="ipEdit = { id: Number(row.id), username: String(row.cells[0]), address: typeof row.dedicatedIp === 'string' ? row.dedicatedIp : '' }">
+                <button type="button" :disabled="savingIp || Boolean(ipEdit) || row.cells[3] === 'deleting'" @click="ipEdit = { id: row.id, username: String(row.cells[0]), address: typeof row.dedicatedIp === 'string' ? row.dedicatedIp : '' }">
                   {{ row.dedicatedIp ? 'Edit IP' : 'Assign IP' }}
                 </button>
               </template>
@@ -223,10 +223,10 @@ function goTo(next: string | null) {
               <button type="button" :disabled="row.cells[3] === 'deleting'"
                 @click="phpEdit = { id: String(row.id), username: String(row.cells[0]) }">CLI PHP</button>
             </td>
-            <td v-if="section === 'clients'" role="cell" data-label="Actions">
+            <td v-if="section === 'clients' && typeof row.id === 'string'" role="cell" data-label="Actions">
               <button v-if="row.twoFactorEnabled" type="button" :disabled="pending || resettingFactor"
-                @click="factorReset = { id: Number(row.id), name: String(row.cells[0]) }">Reset 2FA</button>
-              <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(Number(row.id), String(row.cells[0]))">Delete</button>
+                @click="factorReset = { id: row.id, name: String(row.cells[0]) }">Reset 2FA</button>
+              <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(row.id, String(row.cells[0]))">Delete</button>
             </td>
           </tr>
         </tbody>

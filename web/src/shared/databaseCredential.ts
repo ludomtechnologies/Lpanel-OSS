@@ -1,6 +1,7 @@
 import { computed, onMounted, onScopeDispose, shallowRef, watch, type Ref } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
+import { isTwoFactorRoute } from './router'
 import { useSessionStore } from './session'
 import { useToasts } from './toasts'
 
@@ -25,12 +26,12 @@ export function usePasswordCredential<T extends { password: string }>(
     return false
   }
 
-  if (routeName) onBeforeRouteLeave(allowNavigation)
+  if (routeName) onBeforeRouteLeave((to) => isTwoFactorRoute(to.name) || allowNavigation())
   let removeResolveGuard: (() => void) | undefined
   onMounted(() => {
     // A request can start while a navigation is waiting for session validation.
     removeResolveGuard = router.beforeResolve((to, from) =>
-      (routeName ? from.name === routeName && to.name !== from.name : to.fullPath !== from.fullPath)
+      !isTwoFactorRoute(to.name) && (routeName ? from.name === routeName && to.name !== from.name : to.fullPath !== from.fullPath)
         ? allowNavigation() : true,
     )
   })

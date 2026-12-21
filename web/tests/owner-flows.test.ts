@@ -60,7 +60,7 @@ function getData(path: string) {
     '/api/v1/admin/mail/relay': { enabled: false },
     '/api/admin/system/dashboard-counts': { orders: 10, pending_orders: 2, failed_jobs: 3 },
     '/api/admin/updates': { status: { state: 'available', auto_update: true } },
-    '/api/admin/clients': { items: [client] },
+    '/api/admin/clients': { items: [{ ...client, id: '9007199254740993' }] },
     '/api/admin/plans': [plan],
     '/api/admin/accounts': [account],
     '/api/admin/sites': [site],
@@ -394,7 +394,7 @@ test('admin customer wizard uses defaults and retries the website without recrea
   await vi.waitFor(() => expect(root.content).toContain('studio.example.test was created'))
   const writes = requests.filter(({ method }) => method === 'POST')
   expect(writes.map(({ url }) => new URL(url).pathname)).toEqual(['/api/admin/accounts', '/api/admin/sites', '/api/admin/sites', '/api/admin/sites/8/ssl'])
-  expect(await writes[0].json()).toEqual({ owner_user_id: 5, plan_id: 2, username: 'webavery' })
+  expect(await writes[0].json()).toEqual({ owner_user_id: '9007199254740993', plan_id: 2, username: 'webavery' })
   expect(await writes[2].json()).toEqual({ account_id: 7, domain: 'studio.example.test' })
 })
 

@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, SecretStr
 
 from lpanel.routers.auth import (
@@ -24,6 +24,7 @@ from lpanel.routers.dependencies import (
     client_ip,
     get_settings,
 )
+from lpanel.routers.user_ids import UserIdPath
 from lpanel.services import auth, two_factor, two_factor_policy
 from lpanel.services.audit import audit
 
@@ -261,7 +262,7 @@ def update_policy(
 
 @admin_router.post("/clients/{user_id}/reset", status_code=204)
 def reset_client(
-    user_id: Annotated[int, Path(ge=1, le=2**63 - 1)],
+    user_id: UserIdPath,
     data: CredentialInput,
     request: Request,
     token: BrowserToken,
@@ -275,7 +276,7 @@ def reset_client(
                 token,
                 data.password.get_secret_value(),
                 data.code.get_secret_value(),
-                user_id,
+                int(user_id),
                 client_ip(request),
                 get_settings(request).secret_key.get_secret_value(),
             )

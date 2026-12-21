@@ -457,18 +457,53 @@ def test_replacement_disable_and_remembered_device_revocation(
 
 
 def test_admin_and_cli_reset_are_audited_and_revoke_sessions(
-    settings: Settings, clock: list[datetime], monkeypatch: pytest.MonkeyPatch
+    settings: Settings,
+    clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+    neighbor: None,
 ) -> None:
-    with browser(settings, "admin") as admin, browser(settings, "client") as client:
+    client_id = 2**53 + 1
+    with Session(create_db_engine(settings.db_url)) as db, db.begin():
+        for email, user_id in (
+            (CLIENT[0], client_id),
+            (OTHER_CLIENT[0], client_id - 1),
+        ):
+            db.scalars(select(User).where(User.email == email)).one().id = user_id
+    with (
+        browser(settings, "admin") as admin,
+        browser(settings, "client") as client,
+        browser(settings, "client", "192.0.2.5") as other,
+    ):
         admin_id = login(admin, *ADMIN).json()["user"]["id"]
-        client_id = login(client, *CLIENT).json()["user"]["id"]
+        assert login(client, *CLIENT).json()["user"]["id"] == client_id
+        assert login(other, *OTHER_CLIENT).json()["user"]["id"] == client_id - 1
         seed, _ = enroll(admin, ADMIN[1])
         enroll(client, CLIENT[1])
+        enroll(other, OTHER_CLIENT[1])
         clock[0] += timedelta(seconds=30)
-        route = f"/api/admin/two-factor/clients/{client_id}/reset"
+        directory = admin.get("/api/admin/clients")
+        assert directory.status_code == 200
+        ids = {item["email"]: item["id"] for item in directory.json()["items"]}
+        assert ids == {CLIENT[0]: str(client_id), OTHER_CLIENT[0]: str(client_id - 1)}
+        base = "/api/admin/two-factor/clients"
+        route = f"{base}/{ids[CLIENT[0]]}/reset"
         data = {"password": ADMIN[1], "code": otp(seed)}
         assert client.post(route, headers=csrf(client), json=data).status_code == 403
         assert admin.post(route, json=data).status_code == 403
+        headers = csrf(admin)
+        for invalid_id in ("0", "-1", "1.0", "1e3", str(2**63)):
+            assert (
+                admin.post(
+                    f"{base}/{invalid_id}/reset", headers=headers, json=data
+                ).status_code
+                == 422
+            )
+        assert (
+            admin.post(
+                f"{base}/{client_id + 1}/reset", headers=headers, json=data
+            ).status_code
+            == 404
+        )
         assert (
             admin.post(
                 route, headers=csrf(admin), json=data | {"code": "bad"}
@@ -478,6 +513,7 @@ def test_admin_and_cli_reset_are_audited_and_revoke_sessions(
         assert admin.post(route, headers=csrf(admin), json=data).status_code == 204
         assert client.get("/api/auth/me").status_code == 401
         assert login(client, *CLIENT).json()["user"]["two_factor_enabled"] is False
+        assert other.get("/api/auth/me").json()["two_factor_enabled"] is True
 
         monkeypatch.setenv("LPANEL_DB_URL", settings.db_url)
         monkeypatch.setattr(cli, "_prepare_db_access", lambda: None)
