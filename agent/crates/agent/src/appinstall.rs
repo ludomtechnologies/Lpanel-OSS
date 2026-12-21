@@ -1010,7 +1010,7 @@ fn stage_app_vhost(
         docroot,
     )?;
     let traffic_id = site::traffic_identity(fs, &site.user, &site.domain)?;
-    crate::traffic::preserve_logging(&mut vhost.contents, &site.domain, traffic_id.as_deref())?;
+    crate::traffic::preserve_logging(fs, &mut vhost.contents, &site.domain, traffic_id.as_deref())?;
     txn.stage(&vhost.path, vhost.contents, 0o644, site::agent_owner())
         .map_err(fs_error)?;
     txn.require_active_services();

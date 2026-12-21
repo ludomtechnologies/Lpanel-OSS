@@ -46,6 +46,9 @@ mod postgresql;
 mod rebuild;
 mod resource_usage;
 mod site;
+pub use site::error_logs::{
+    detach as detach_site_logs, prepare as prepare_site_logs, rotate as rotate_site_logs,
+};
 pub mod ssh;
 mod system_info;
 pub mod templates;

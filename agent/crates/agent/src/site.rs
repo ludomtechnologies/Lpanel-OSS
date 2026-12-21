@@ -75,6 +75,7 @@ pub(crate) fn stage_quota(
             policy,
         )?;
         crate::traffic::preserve_logging(
+            fs,
             &mut rendered.contents,
             domain,
             vhost.traffic_id.as_deref(),
@@ -119,6 +120,10 @@ pub(crate) fn stage_suspension(
         .map(|vhost| (vhost.path.as_path(), vhost))
         .collect();
     let mut changes = Vec::new();
+    let shared_logging = vhosts
+        .iter()
+        .any(|vhost| vhost.owner.as_deref() == Some(user) && vhost.traffic_id.is_some());
+    let mut prepare_logs = false;
     for vhost in &vhosts {
         if Instant::now() >= deadline {
             return Err(timed_out());
@@ -161,10 +166,32 @@ pub(crate) fn stage_suspension(
                 changes.push(disabled);
             }
         } else {
-            stage_copy(fs, txn, &disabled, &enabled)?;
+            if let Some(id) = &normal.traffic_id
+                && !normal.error_logging
+            {
+                let domain = normal
+                    .names
+                    .first()
+                    .ok_or_else(|| conflict("managed site has no server name"))?;
+                let mut contents = String::new();
+                fs.open_trusted_file(&disabled, 0o022)
+                    .and_then(|mut file| file.read_to_string(&mut contents))
+                    .map_err(fs_error)?;
+                error_logs::configure(&mut contents, domain, id);
+                txn.stage(&enabled, contents, 0o644, agent_owner())
+                    .map_err(fs_error)?;
+                prepare_logs = true;
+            } else if !shared_logging
+                || !error_logs::stage_pool_log_fallback(fs, txn, &disabled, &enabled)?
+            {
+                stage_copy(fs, txn, &disabled, &enabled)?;
+            }
             txn.stage_removal(&disabled).map_err(fs_error)?;
             changes.extend([enabled, disabled]);
         }
+    }
+    if prepare_logs {
+        txn.test(error_logs::storage_command());
     }
     let mut pool_changed = false;
     if !suspended {
@@ -578,7 +605,7 @@ fn prepare_create(
         .map_err(fs_error)?;
     append_create_marker(&mut vhost.contents, request_id);
     let disabled = vhost.path.with_extension("off");
-    for existing in existing_vhosts {
+    for existing in &existing_vhosts {
         if existing.path == vhost.path
             || existing.path == disabled
             || existing.overlaps(requested.iter().copied())
@@ -610,16 +637,33 @@ fn prepare_create(
     let agent = agent_owner();
     txn.stage(&vhost.path, vhost.contents, 0o644, agent)
         .map_err(fs_error)?;
+    let mut paths = vec![vhost.path];
+    for sibling in existing_vhosts.iter().filter(|site| {
+        site.owner.as_deref() == Some(user)
+            && site
+                .path
+                .extension()
+                .is_some_and(|extension| extension == "conf")
+            && !site.error_logging
+            && !site.suspended
+    }) {
+        if error_logs::stage_pool_log_fallback(fs, &mut txn, &sibling.path, &sibling.path)? {
+            paths.push(sibling.path.clone());
+        }
+    }
+    txn.test(error_logs::storage_command());
     test_nginx(&mut txn);
     if pool.is_some() {
         txn.check_existing_php_pool(user);
     } else {
-        let pool = templates.render_pool()?;
+        let mut pool = templates.render_pool()?;
+        error_logs::configure_pool(&mut pool.contents, user, owner.uid);
         txn.stage(&pool.path, pool.contents, 0o644, agent)
             .map_err(fs_error)?;
         add_php_apply(&mut txn, &pool.path, php, pool_changes)?;
     }
-    add_nginx_apply(&mut txn, &vhost.path, "reload")?;
+    txn.reload_for(nginx_command("reload"), paths)
+        .map_err(fs_error)?;
     Ok((Some(txn), json!({"docroot": root})))
 }
 
@@ -683,7 +727,7 @@ fn prepare_php_switch(
     graceful_php: bool,
     deadline: Instant,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
-    let (_, suspended) = ready_account(fs, user)?;
+    let (owner, suspended) = ready_account(fs, user)?;
     let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     managed_vhost(&vhosts, user, domain)?;
     let old = account_pool(fs, user)?
@@ -708,7 +752,14 @@ fn prepare_php_switch(
     if crate::appinstall::wordpress_copy_gate_pending(fs, user)? {
         return Err(conflict("A WordPress copy or recovery is pending."));
     }
-    let new = render_php_pool(user, php)?;
+    let mut new = render_php_pool(user, php)?;
+    let mut old_config = String::new();
+    fs.open_trusted_file(&old.path, 0o022)
+        .and_then(|file| file.take(64 * 1024).read_to_string(&mut old_config))
+        .map_err(fs_error)?;
+    if error_logs::pool_enabled(&old_config, owner.uid) {
+        error_logs::configure_pool(&mut new.contents, user, owner.uid);
+    }
     let mut txn = ConfigTxn::new(fs.clone());
     if graceful_php {
         txn.require_active_services();
@@ -811,7 +862,12 @@ fn prepare_aliases(
     suspended: Option<&Vhost>,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
     let mut rendered = render_vhost(fs, user, domain, attachments, false)?;
-    crate::traffic::preserve_logging(&mut rendered.contents, domain, site.traffic_id.as_deref())?;
+    crate::traffic::preserve_logging(
+        fs,
+        &mut rendered.contents,
+        domain,
+        site.traffic_id.as_deref(),
+    )?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());
     let page_config = suspended
         .map(|_| render_vhost(fs, user, domain, attachments, true))
@@ -880,6 +936,7 @@ pub(crate) fn require_site_owner(
 }
 
 pub(crate) struct TrafficConfig {
+    pub(crate) user: String,
     pub(crate) path: PathBuf,
     pub(crate) domain: String,
     pub(crate) id: Option<String>,
@@ -893,14 +950,16 @@ pub(crate) fn traffic_configurations(
     Ok(hosted_vhosts(fs, deadline, None)?
         .into_iter()
         .filter_map(|vhost| {
-            if !vhost.managed || vhost.suspended || vhost.owner.is_none() {
+            if !vhost.managed || vhost.suspended {
                 return None;
             }
+            let user = vhost.owner?;
             let domain = vhost.names.into_iter().next()?;
             let path = vhost_path(&domain);
             (validate::normalize_domain(&domain).as_deref().ok() == Some(&domain)
                 && vhost.path.with_extension("conf") == path)
                 .then_some(TrafficConfig {
+                    user,
                     path: vhost.path,
                     domain,
                     id: vhost.traffic_id,

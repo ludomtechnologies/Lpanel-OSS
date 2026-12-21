@@ -338,6 +338,7 @@ pub(crate) async fn set(
             },
         )?;
         crate::traffic::preserve_logging(
+            fs,
             &mut rendered.contents,
             domain,
             site.traffic_id.as_deref(),

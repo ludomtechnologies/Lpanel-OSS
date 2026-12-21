@@ -15,6 +15,7 @@ NGINX_DROPIN="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
 NGINX_DIR="$ROOT/etc/nginx"
 NODE_NGINX_INCLUDE="$NGINX_DIR/conf.d/lpanel-apps.conf"
 PMA_TMP="$VAR/pma-tmp"
+SITE_LOG_ROOT="$ROOT/var/log/lpanel-site-errors"
 PMA_SOCKET="$ROOT/run/php/lpanel-pma.sock"
 CREDENTIALS="$ROOT/root/lpanel-credentials.txt"
 UPDATE_LOCK="$ROOT/run/lpanel-update.lock"
@@ -220,9 +221,15 @@ check_mounts() {
     printf -v target '%b' "$target"
     for path in "${paths[@]}"; do
       if [[ "$target" == "$path" || "$target" == "$path/"* ]]; then
-        if [[ "$policy" == allow-pma && "$target" == "$PMA_TMP" &&
+        if [[ "$policy" != strict && "$target" == "$PMA_TMP" &&
               "$source" == lpanel-pma && "$filesystem" == tmpfs && "$managed_pma_mount" == 0 ]]; then
           managed_pma_mount=1
+          break
+        fi
+        if [[ "$policy" == allow-panel && "$target" == "$SITE_LOG_ROOT/"* &&
+              "${target##*/}" =~ ^([0-9a-f]{32}|pool-[0-9]+)$ &&
+              "$target" == "$SITE_LOG_ROOT/${target##*/}" &&
+              "$source" == lpanel-site-errors && "$filesystem" == tmpfs ]]; then
           break
         fi
         die "unmount $target before removing $path"
@@ -804,7 +811,7 @@ save_runner() {
 
 main() {
   local purge=0 purge_config=0 explicit=0 role socket database config domain confirmation mode="" unit self
-  local resume=0 managed_pma_mount=0 mount_policy=strict
+  local resume=0 managed_pma_mount=0 mount_policy=strict retain_site_logs=0
   local -a fields unit_files dropin_dirs mount_paths users guarded_units unit_templates=()
   local purge_paths=() node_app_dirs=()
   local data_dirs=("$PREFIX") timers=(lpanel-update.timer)
@@ -870,16 +877,21 @@ main() {
   fi
   case "$role" in
     panel)
-      mount_policy=allow-pma
+      mount_policy=allow-panel
       timers+=(lpanel-appinstall-cron.timer lpanel-cloudflare-ips.timer lpanel-renew.timer
-        lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer lpanel-phpmyadmin-update.timer
-        lpanel-site-logrotate.timer)
+        lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer lpanel-phpmyadmin-update.timer)
+      if [[ "$purge" == 0 && -d "$SITE_LOG_ROOT" && -f "$SYSTEMD_DIR/lpanel-site-log-storage.service" ]]; then
+        retain_site_logs=1
+      else
+        timers+=(lpanel-site-logrotate.timer)
+        services+=(lpanel-site-logrotate.service)
+      fi
       services+=(lpanel-appinstall-cron.service lpanel-cloudflare-ips.service lpanel-renew.service
         lpanel-phpmyadmin-exchange.socket lpanel-ssh.socket lpanel-ssh-verify.socket lpanel-ssh.slice lpanel-sshverify.slice
         lpanel-api.service lpanel-ftp.service lpanelftp.slice
         lpanel-ftp-reserve-ports.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
-        lpanel-phpmyadmin-update.service lpanel-site-logrotate.service)
+        lpanel-phpmyadmin-update.service)
       # Configured mail services require this unit even after the panel is removed.
       if exists "$ETC/mail-recover-on-start.py"; then
         if [[ "$purge_config" == 1 ]]; then
@@ -893,6 +905,7 @@ main() {
       agent_unit=(lpanel-agent.service)
       post_nginx_services=(lpanel-phpmyadmin-storage-rollback.service lpanel-waf-audit-retention.timer
         lpanel-waf-audit-retention.service lpanel-waf-audit.service)
+      if [[ "$retain_site_logs" == 0 ]]; then post_nginx_services+=(lpanel-site-log-storage.service); fi
       firewall_unit=(lpanel-panel-firewall.service)
       links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update sbin/lpanel-author-update)
       if [[ "$resume" == 0 ]]; then
@@ -920,7 +933,7 @@ main() {
       "$ROOT/run/"lpanel{,-api,-nginx,-pma,-update.live} "$PMA_SOCKET" "$CREDENTIALS"
       "$ROOT/var/log/nginx/"lpanel-{account,author,panel,admin,landing}.{access,error}.log*)
     if [[ "$role" == panel ]]; then
-      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains" "$ROOT/var/lib/lpanel-site-logrotate"
+      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains" "$ROOT/var/lib/lpanel-site-logrotate" "$SITE_LOG_ROOT"
         "$ROOT/run/"lpanel-ssh{,-sessions,-verify} "$ROOT/run/lpanel-terminal")
     else
       node_app_dirs=("$NGINX_DIR/lpanel/apps" "$ROOT/srv/lpanel-apps")
@@ -1020,6 +1033,17 @@ main() {
   if [[ "$role" == panel && ! -f "$STATE/pma-storage.done" ]]; then
     remove_pma_mount
     mark_phase pma-storage
+  fi
+  if [[ "$role" == panel && "$purge" == 1 && -d "$SITE_LOG_ROOT" && ! -f "$STATE/site-logs.done" ]]; then
+    stop_units lpanel-site-log-storage.service
+    local log_release
+    log_release="$(sed -n 's|^ExecStart="\(.*\)/bin/lpanel-agent" prepare-site-logs$|\1|p' \
+      "$SYSTEMD_DIR/lpanel-site-log-storage.service")"
+    [[ "$log_release" == "$PREFIX/releases/"* && -x "$log_release/bin/lpanel-agent" ]] ||
+      die "the installed hosted log storage helper is required to unmount $SITE_LOG_ROOT"
+    LPANEL_ROOT="${ROOT:-/}" "$log_release/bin/lpanel-agent" detach-site-logs
+    check_mounts strict "$SITE_LOG_ROOT"
+    mark_phase site-logs
   fi
   if [[ ! -f "$STATE/units.done" ]]; then
     remove_units

@@ -18,8 +18,8 @@ requirements = {
     ),
     # The timer records the panel audit in SQLite and delegates renewal to the agent.
     "/opt/lpanel/current/venv/bin/lpanel ssl renew": ({"/var/lib/lpanel"}, set(), set()),
-    "/usr/sbin/logrotate --state /var/lib/lpanel-site-logrotate/status /opt/lpanel/current/packaging/logrotate/site-errors.conf": (
-        {"-/var/log/nginx/domains"}, set(), {"lpanel-site-logrotate"}
+    "/opt/lpanel/current/bin/lpanel-agent rotate-site-logs": (
+        {"-/var/log/lpanel-site-errors"}, set(), set()
     ),
 }
 checked = set()

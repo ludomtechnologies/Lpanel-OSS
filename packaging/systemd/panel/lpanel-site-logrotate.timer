@@ -1,9 +1,8 @@
 [Unit]
 Description=Check hosted site error log rotation
-ConditionPathExists=/opt/lpanel/current/packaging/logrotate/site-errors.conf
 
 [Timer]
-OnCalendar=*:0/15
+OnCalendar=minutely
 Persistent=true
 
 [Install]

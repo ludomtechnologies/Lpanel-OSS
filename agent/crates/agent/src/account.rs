@@ -867,10 +867,14 @@ fn ready_account_owner(fs: &FsRoot, user: &str, suspended: bool) -> Result<Owner
 }
 
 pub(crate) fn quota_uid(fs: &FsRoot, user: &str) -> Result<Option<u32>, ResponseError> {
+    Ok(recorded_owner(fs, user)?.map(|owner| owner.uid))
+}
+
+pub(crate) fn recorded_owner(fs: &FsRoot, user: &str) -> Result<Option<Owner>, ResponseError> {
     let path = Path::new(STATE_DIR).join(format!("{user}.json"));
     Ok(
         read_account(fs, &path)?.and_then(|account| match account.state {
-            State::Ready { owner, .. } => Some(owner.uid),
+            State::Ready { owner, .. } => Some(owner),
             _ => None,
         }),
     )

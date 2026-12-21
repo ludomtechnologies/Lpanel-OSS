@@ -775,6 +775,7 @@ impl Site {
         )?;
         if !self.suspended {
             crate::traffic::preserve_logging(
+                fs,
                 &mut vhost.contents,
                 domain,
                 self.traffic_id.as_deref(),
@@ -842,6 +843,7 @@ impl Site {
                 render_vhost_with_tls(fs, &self.user, domain, attachments, self.suspended, true)?;
             if !self.suspended {
                 crate::traffic::preserve_logging(
+                    fs,
                     &mut live.contents,
                     domain,
                     self.traffic_id.as_deref(),
@@ -854,6 +856,7 @@ impl Site {
             let mut saved =
                 render_vhost_with_tls(fs, &self.user, domain, attachments, false, true)?;
             crate::traffic::preserve_logging(
+                fs,
                 &mut saved.contents,
                 domain,
                 self.traffic_id.as_deref(),

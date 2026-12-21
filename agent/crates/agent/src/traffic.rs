@@ -93,7 +93,7 @@ pub(crate) fn new_id() -> Result<String, ResponseError> {
     Ok(data_encoding::HEXLOWER.encode(&bytes))
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -108,6 +108,12 @@ pub(crate) fn logging_id(config: &[u8]) -> Option<&str> {
 }
 
 pub(crate) fn enable_logging(config: &mut String, domain: &str, id: &str) -> io::Result<()> {
+    enable_access_logging(config, domain, id)?;
+    site::error_logs::configure(config, domain, id);
+    Ok(())
+}
+
+fn enable_access_logging(config: &mut String, domain: &str, id: &str) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -145,19 +151,21 @@ pub(crate) fn enable_logging(config: &mut String, domain: &str, id: &str) -> io:
         r#"{"ip":"$remote_addr","at":"$time_iso8601","method":"$request_method","uri":"$request_uri","status":"$status","bytes":"$body_bytes_sent","referer":"$http_referer","agent":"$http_user_agent","content_type":"$sent_http_content_type"}"#,
     );
     config.insert_str(header_end, &format);
-    site::error_logs::configure(config, domain, id);
     Ok(())
 }
 
 pub(crate) fn preserve_logging(
+    fs: &FsRoot,
     config: &mut String,
     domain: &str,
     id: Option<&str>,
 ) -> Result<(), ResponseError> {
     if let Some(id) = id {
-        enable_logging(config, domain, id)
+        enable_access_logging(config, domain, id)
             .map_err(|_| internal("Could not render the hosted traffic log."))?;
     }
+    site::error_logs::preserve_vhost_logging(fs, config, domain, id)
+        .map_err(|_| internal("Could not preserve the hosted error log."))?;
     Ok(())
 }
 
@@ -193,6 +201,9 @@ pub(crate) async fn run(ops: Arc<Operations>) {
         {
             tracing::warn!(reason = %error.message, "could not enable hosted traffic logging");
         }
+        if let Err(error) = site::error_logs::migrate_pools(&ops, &configs).await {
+            tracing::warn!(reason = %error.message, "could not enable PHP pool diagnostics");
+        }
         let fs = ops.fs.clone();
         progress = match spawn_blocking(move || {
             collect(&fs, configs, OffsetDateTime::now_utc(), progress)
@@ -222,15 +233,18 @@ async fn migrate(ops: &Operations) -> Result<(), ResponseError> {
     let txn = spawn_blocking(move || -> Result<_, ResponseError> {
         let mut txn = ConfigTxn::new(fs.clone());
         let mut paths = Vec::new();
+        let mut users = HashSet::new();
+        let configs = site::traffic_configurations(&fs, deadline)?;
         for TrafficConfig {
             path,
             domain,
             id,
             error_logging,
-        } in site::traffic_configurations(&fs, deadline)?
+            user,
+        } in &configs
         {
-            if !live(&path)
-                || error_logging
+            if !live(path)
+                || *error_logging
                 || reservations
                     .check_available(std::iter::once(domain.as_str()))
                     .is_err()
@@ -239,7 +253,7 @@ async fn migrate(ops: &Operations) -> Result<(), ResponseError> {
             }
             let rendered = (|| {
                 let mut config = String::new();
-                fs.open_trusted_file(&path, 0o022)?
+                fs.open_trusted_file(path, 0o022)?
                     .take(MAX_CONFIG_BYTES + 1)
                     .read_to_string(&mut config)?;
                 if config.len() as u64 > MAX_CONFIG_BYTES {
@@ -251,28 +265,29 @@ async fn migrate(ops: &Operations) -> Result<(), ResponseError> {
             })();
             let config = rendered.and_then(|mut config| {
                 if let Some(id) = id {
-                    site::error_logs::configure(&mut config, &domain, &id);
-                    if !site::error_logs::configured(&config, &id) {
+                    site::error_logs::configure(&mut config, domain, id);
+                    if !site::error_logs::configured(&config, id) {
                         return Err(io::Error::other(
                             "unexpected hosted error log configuration",
                         ));
                     }
                 } else {
                     let id = new_id().map_err(|error| io::Error::other(error.message))?;
-                    enable_logging(&mut config, &domain, &id)?;
+                    enable_logging(&mut config, domain, &id)?;
                 }
                 Ok(config)
             });
             match config {
                 Ok(config) => txn
-                    .stage(&path, config, 0o644, agent_owner())
+                    .stage(path, config, 0o644, agent_owner())
                     .map_err(|_| internal("Could not stage hosted traffic logging."))?,
                 Err(error) => {
                     tracing::warn!(%domain, %error, "could not prepare hosted traffic logging");
                     continue;
                 }
             }
-            paths.push(path);
+            paths.push(path.clone());
+            users.insert(user);
             if paths.len() == 100 {
                 break;
             }
@@ -280,6 +295,22 @@ async fn migrate(ops: &Operations) -> Result<(), ResponseError> {
         if paths.is_empty() {
             return Ok(None);
         }
+        for config in &configs {
+            if users.contains(&config.user)
+                && live(&config.path)
+                && !config.error_logging
+                && !paths.contains(&config.path)
+                && site::error_logs::stage_pool_log_fallback(
+                    &fs,
+                    &mut txn,
+                    &config.path,
+                    &config.path,
+                )?
+            {
+                paths.push(config.path.clone());
+            }
+        }
+        txn.test(site::error_logs::storage_command());
         site::test_nginx(&mut txn);
         txn.reload_for(site::nginx_command("reload"), paths)
             .map_err(|_| internal("Could not stage nginx reload for traffic logging."))?;

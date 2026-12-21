@@ -1227,6 +1227,15 @@ install_units() (
     name="$(basename "$f")"
     if retired_panel_unit "$name" || [[ "$name" == lpanel-ssh* ]]; then continue; fi
     unit="$f"
+    if [[ "$name" == lpanel-site-log-storage.service ]]; then
+      # Hosted configurations can outlive the release that enabled their
+      # capped logs. Keep the boot helper runnable across a rollback.
+      unit="$work/rendered"
+      awk -v release="$r" '
+        /^ExecStart=/ { print "ExecStart=\"" release "/bin/lpanel-agent\" prepare-site-logs"; next }
+        { print }
+      ' "$f" >"$unit" || return 1
+    fi
     if [[ "$ROLE" == panel && "$MYSQL_UNIT" == mysql.service &&
           ( "$name" == lpanel-agent.service || "$name" == lpanel-phpmyadmin-cleanup.service ) ]]; then
       unit="$work/rendered"
@@ -1428,13 +1437,15 @@ PY
 }
 
 prune_releases() {
-  local cur prev boot keep=3 n=0 d
+  local cur prev boot logs keep=3 n=0 d
   cur="$(current_dir)"; prev="$(previous_dir)"
   boot="$(readlink -e "$PREFIX/firewall-boot" 2>/dev/null || true)"
+  logs="$(sed -n 's|^ExecStart="\(.*\)/bin/lpanel-agent" prepare-site-logs$|\1|p' \
+    "$SYSTEMD_DIR/lpanel-site-log-storage.service" 2>/dev/null || true)"
   while IFS= read -r d; do
     [[ -z "$d" ]] && continue
     n=$((n + 1))
-    [[ "$d" == "$cur" || "$d" == "$prev" || "$d" == "$driver" || "$d" == "$recovery_driver" || "$d" == "$boot" ]] && continue
+    [[ "$d" == "$cur" || "$d" == "$prev" || "$d" == "$driver" || "$d" == "$recovery_driver" || "$d" == "$boot" || "$d" == "$logs" ]] && continue
     if [[ $n -gt $keep ]]; then log "removing old release $(basename "$d")"; rm -rf "$d"; fi
   done < <(find "$PREFIX/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp' -printf '%f\n' | sort -rV | sed "s|^|$PREFIX/releases/|")
   # keep DB backups from the last 10 switches
@@ -2025,6 +2036,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       rollback_now
       return 1
     fi
+  fi
+  if [[ "$ROLE" == panel && -f "$new/packaging/systemd/panel/lpanel-site-log-storage.service" ]] &&
+      ! systemctl enable --no-reload lpanel-site-log-storage.service; then
+    rollback_now
+    return 1
   fi
   if ! enable_timers; then rollback_now; return 1; fi
   if [[ -n "$old" ]]; then

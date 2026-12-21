@@ -806,6 +806,16 @@ pub(crate) mod test_support {
                         stderr: vec![],
                     });
                 }
+                if command.program == "/usr/bin/systemctl"
+                    && command.args == ["start", "--", "lpanel-site-log-storage.service"]
+                {
+                    // Fixture files stand in for the host's capped mounts.
+                    return Ok(Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: vec![],
+                        stderr: vec![],
+                    });
+                }
                 let output = self.actions.run(command).await?;
                 self.services.applied(command, &output)?;
                 Ok(output)

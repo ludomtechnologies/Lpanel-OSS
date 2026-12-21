@@ -253,6 +253,7 @@ enum DesiredFile {
     Pool {
         user: String,
         php: String,
+        preserve_logs: bool,
     },
     PhpMyAdminPool,
 }
@@ -264,6 +265,7 @@ struct HostedSite {
     pointers: Vec<String>,
     rules: Option<hosting_tools::Rules>,
     waf: Option<validate::waf::Policy>,
+    preserve_logs: bool,
 }
 
 struct VhostInput<'a> {
@@ -298,15 +300,33 @@ impl DesiredFile {
                         ..Default::default()
                     },
                 )?;
-                crate::traffic::preserve_logging(
-                    &mut config.contents,
-                    &site.domain,
-                    traffic_id.as_deref(),
-                )?;
+                if site.preserve_logs {
+                    crate::traffic::preserve_logging(
+                        fs,
+                        &mut config.contents,
+                        &site.domain,
+                        traffic_id.as_deref(),
+                    )?;
+                }
                 append_create_marker(&mut config.contents, create_request.as_deref());
                 config
             }
-            Self::Pool { user, php } => render_php_pool(user, php)?,
+            Self::Pool {
+                user,
+                php,
+                preserve_logs,
+            } => {
+                let mut config = render_php_pool(user, php)?;
+                if *preserve_logs {
+                    crate::site::error_logs::preserve_pool_logging(
+                        fs,
+                        &mut config.contents,
+                        user,
+                        php,
+                    );
+                }
+                config
+            }
             Self::PhpMyAdminPool => return Ok(crate::phpmyadmin::POOL.to_owned()),
         };
         Ok(config.contents)
@@ -348,6 +368,12 @@ fn index_desired<'a>(
     let mut desired = Desired::default();
     let domains = validate::DomainValidator::new(read_env);
     let php_root = fs.system_path(PHP_ROOT);
+    // A fresh rebuild has no existing error log configuration to preserve.
+    // Check once instead of looking for old files for every site and pool.
+    let preserve_logs = fs.system_path(SITES_DIR).is_dir()
+        || fs
+            .system_path(crate::site::error_logs::STORAGE_ROOT)
+            .is_dir();
     let mut checked_php = HashSet::new();
     let mut vhosts = Vec::with_capacity(state.sites.len());
     for site in &state.sites {
@@ -386,6 +412,7 @@ fn index_desired<'a>(
                     DesiredFile::Pool {
                         user: site.user.clone(),
                         php: site.php.clone(),
+                        preserve_logs,
                     },
                 )?;
                 desired.pool_users.insert(&site.user);
@@ -447,6 +474,7 @@ fn index_desired<'a>(
             aliases,
             pointers,
             waf: site.waf.clone(),
+            preserve_logs,
         });
         if stage_rules {
             desired.rules.push(hosted.clone());

@@ -3187,6 +3187,24 @@ async fn validate_restored_command(
     if journal.has_nginx_probe() && command.program == "/usr/sbin/nginx" {
         prepare_nginx_probe_directory(fs)?;
     }
+    if (command.program == "/usr/sbin/nginx"
+        || command
+            .program
+            .as_encoded_bytes()
+            .starts_with(b"/usr/sbin/php-fpm"))
+        && fs
+            .system_path("/etc/systemd/system/lpanel-site-log-storage.service")
+            .is_file()
+        && journal.written_backups().iter().any(|backup| {
+            backup.path().parent() == Some(Path::new(SITES_DIR))
+                || backup.path().starts_with("/etc/php")
+        })
+    {
+        // A boot can provision only the candidate sites and pools. Recovery
+        // must provision the restored configuration before validating it.
+        let storage = crate::site::error_logs::storage_command();
+        run(runner, &storage, RESTORED_CONFIG_TEST).await?;
+    }
     if crate::modsecurity::is_audit_preflight(command) {
         // Restored nginx validation prepares mounts from the restored vhosts.
         return Ok(());

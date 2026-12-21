@@ -86,11 +86,8 @@ fn generated_php_and_nginx_logs_use_the_site_incarnation() {
     assert!(configured(&first, ID));
     assert!(!configured(&first, NEXT));
     assert!(!first.contains(&legacy_error_log_path(DOMAIN)));
-    assert!(first.contains(&format!(
-        "error_log {PREFIX}{};",
-        name(SiteLogSource::Php, ID)
-    )));
-    assert!(first.contains(r#"fastcgi_param PHP_ADMIN_VALUE "log_errors=1\nerror_log=''";"#));
+    assert!(first.contains(&php_parameter(ID)));
+    assert!(!first.contains("        error_log "));
     assert!(!name(SiteLogSource::Php, ID).contains(DOMAIN));
 }
 
@@ -207,4 +204,116 @@ async fn rotation_filters_redaction_and_sparse_files_respect_budgets() {
     let result = read_params(&ops, &filtered).await.unwrap();
     assert_eq!(result["limited"], true);
     assert_eq!(result["entries"].as_array().unwrap().len(), MAX_LINES);
+}
+
+#[test]
+fn migration_keeps_the_waf_threshold_for_php_requests() {
+    let (root, _) = fixture();
+    let active = storage::nginx_directory(ID);
+    let old_php = name(SiteLogSource::Php, ID);
+    let mut existing = config(&root, "alice", ID)
+        .replace(
+            &format!("{}/nginx.log;", active.display()),
+            &format!("{PREFIX}{} crit;", name(SiteLogSource::Nginx, ID)),
+        )
+        .replace(
+            &php_parameter(ID),
+            &format!(
+                "        error_log {PREFIX}{old_php};\n{}",
+                r#"        fastcgi_param PHP_ADMIN_VALUE "log_errors=1\nerror_log=''";"#
+            ),
+        );
+    assert!(!configured(&existing, ID));
+    configure(&mut existing, DOMAIN, ID);
+    assert!(configured(&existing, ID));
+    assert!(existing.contains(&format!("error_log {}/nginx.log crit;", active.display())));
+    assert!(!existing.contains("        error_log "));
+    assert!(!existing.contains(&old_php));
+    assert!(existing.contains(&php_parameter(ID)));
+    let migrated = existing.clone();
+    configure(&mut existing, DOMAIN, ID);
+    assert_eq!(existing, migrated);
+}
+
+#[test]
+fn legacy_sibling_resets_the_shared_pools_log_destination() {
+    let (root, _) = fixture();
+    let mut legacy = config(&root, "alice", ID).replace(&format!("{}\n", php_parameter(ID)), "");
+    assert!(set_pool_log_fallback(&mut legacy));
+    assert!(legacy.contains(PHP_STDERR));
+    assert!(!set_pool_log_fallback(&mut legacy));
+    let safe_directive = &format!("{}\n{}", php_parameter(ID), FASTCGI);
+    configure(&mut legacy, DOMAIN, ID);
+    assert!(legacy.contains(safe_directive));
+    assert!(!set_pool_log_fallback(&mut legacy));
+}
+
+#[test]
+fn native_php_errors_and_only_the_sites_pool_diagnostics_reach_the_viewer() {
+    let (root, ops) = fixture();
+    let rendered = config(&root, "alice", ID);
+    let site = storage::site_path(ID);
+    let pool = storage::pool_path(1201);
+    for path in [&site, &pool] {
+        fs::create_dir_all(root.path().join(path.strip_prefix("/").unwrap())).unwrap();
+    }
+    let php_path = site.join("php.log");
+    assert!(rendered.contains(&format!("error_log={}", php_path.display())));
+    let php = root.path().join(php_path.strip_prefix("/").unwrap());
+    fs::write(
+        &php,
+        concat!(
+            "[20-Dec-2026 04:06:03 UTC] PHP Warning: after fastcgi_finish_request()\n",
+            "[20-Dec-2026 04:06:04 UTC] PHP Fatal error: password=hidden\n",
+            "unlabelled stack frame\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(php, Permissions::from_mode(0o620)).unwrap();
+
+    let slow = pool.join("slow.log");
+    assert!(storage::pool_directives(1201).contains(&format!("slowlog = {}", slow.display())));
+    let slow = root.path().join(slow.strip_prefix("/").unwrap());
+    fs::write(
+        &slow,
+        concat!(
+            "\n[20-Dec-2026 04:06:01] [pool lp-alice-1201] pid 100\n",
+            "script_filename = /home/alice/web/example.test/public_html/index.php\n",
+            "[0xf00] opaque frame\n",
+            "\n[20-Dec-2026 04:06:02] [pool lp-alice-1201] pid 100\n",
+            "script_filename = /home/alice/web/example.test.other/public_html/index.php\n",
+            "\n[20-Dec-2026 04:06:02] [pool lp-alice-1201] pid 100\n",
+            "script_filename = /home/alice/web/example.test/../other.test/index.php\n",
+            "\n[20-Dec-2026 04:06:02] [pool lp-bob-1202] pid 100\n",
+            "script_filename = /home/alice/web/example.test/public_html/not-alice.php\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(slow, Permissions::from_mode(0o600)).unwrap();
+
+    let input = SiteLogRead {
+        user: "alice".into(),
+        domain: DOMAIN.into(),
+        source: SiteLogSource::Php,
+        kib: 8,
+        search: String::new(),
+        level: None,
+    };
+    let master = root.path().join("var/log/php8.3-fpm.log");
+    fs::write(master, concat!(
+        "[20-Dec-2026 04:06:00] WARNING: [pool lp-alice-1201] server reached pm.max_children setting (5), consider raising it\n",
+        "[20-Dec-2026 04:06:01] WARNING: [pool lp-bob-1202] child 100 exited with code 1\n",
+        "[20-Dec-2026 04:06:01] WARNING: [pool lp-alice-1203] child 100 exited with code 1\n",
+        "[20-Dec-2026 04:06:02] WARNING: [pool lp-alice-1201] child 100 said into stderr: private\n",
+    )).unwrap();
+    let result = read_tail(&ops.fs, ID, &input, Some(1201), Some("8.3")).unwrap();
+    assert_eq!(
+        result["entries"],
+        json!([
+            {"level": "error", "text": "[Log entry redacted]"},
+            {"level": "warn", "text": "[20-Dec-2026 04:06:03 UTC] PHP Warning: after fastcgi_finish_request()"},
+            {"level": "warn", "text": "[20-Dec-2026 04:06:01] PHP-FPM slow request: /home/alice/web/example.test/public_html/index.php"},
+        {"level": "warn", "text": "[20-Dec-2026 04:06:00] PHP-FPM pool reached its 5-worker limit"}
+        ])
+    );
 }
