@@ -1953,7 +1953,7 @@ async fn site_copy_database_with_session(
         )
         .await?;
     } else if journal::matches_receipt(fs, &identity, request_id)? {
-        delete_database(fs, session, &identity, Some(request_id), deadline).await?;
+        delete_database(fs, session, &identity, Some(request_id), deadline, None).await?;
     }
     Ok(())
 }
