@@ -108,21 +108,43 @@ def recover_interrupted_jobs(engine: Engine, recoverable: tuple[str, ...]) -> li
         )
 
 
-def _runnable_job() -> ColumnElement[bool]:
-    backup = aliased(Job)
+_BACKUP_DEPENDENT_KINDS = ("appinstall.run", "site.copy")
+
+
+def _runnable_job(
+    backup_dependent_kinds: tuple[str, ...] = _BACKUP_DEPENDENT_KINDS,
+) -> ColumnElement[bool]:
     params = case((func.json_valid(Job.params) == 1, Job.params), else_=literal("{}"))
+    managed_backup = (Job.kind == "account.backup") & func.coalesce(
+        func.json_extract(params, "$.site_copy_managed"), 0
+    ).is_(True)
+    runnable = (Job.status == "queued") & ~managed_backup
+    if not backup_dependent_kinds:
+        return runnable
+
+    backup = aliased(Job)
+    backup_params = case(
+        (func.json_valid(backup.params) == 1, backup.params), else_=literal("{}")
+    )
     waiting_for_backup = (
         select(backup.id)
         .where(
-            Job.kind == "appinstall.run",
-            backup.id == func.json_extract(params, "$.wordpress_backup_job_id"),
+            Job.kind.in_(backup_dependent_kinds),
+            backup.id
+            == func.coalesce(
+                func.json_extract(params, "$.backup_job_id"),
+                func.json_extract(params, "$.wordpress_backup_job_id"),
+            ),
             backup.account_id == Job.account_id,
             backup.kind == "account.backup",
+            ~func.coalesce(
+                func.json_extract(backup_params, "$.site_copy_managed"), 0
+            ).is_(True),
             backup.status.in_(("queued", "running")),
         )
         .exists()
     )
-    return (Job.status == "queued") & ~waiting_for_backup
+    return runnable & ~waiting_for_backup
 
 
 def _runnable_lanes(
@@ -139,11 +161,53 @@ def claim_next_job(
     include_kind: str | None = None,
     exclude_kinds: tuple[str, ...] = (),
 ) -> Job | None:
-    queued = select(Job.id).where(_runnable_job())
+    backup_dependent_kinds = tuple(
+        kind
+        for kind in _BACKUP_DEPENDENT_KINDS
+        if include_kind in (None, kind) and kind not in exclude_kinds
+    )
+    queued = select(Job.id).where(_runnable_job(backup_dependent_kinds))
     if include_kind is not None:
         queued = queued.where(Job.kind == include_kind)
     if exclude_kinds:
         queued = queued.where(Job.kind.not_in(exclude_kinds))
+    # Only queues that can claim a copy job need to inspect its backup dependency.
+    backup_dependent_kinds = tuple(
+        kind
+        for kind in ("appinstall.run", "site.copy")
+        if include_kind in (None, kind) and kind not in exclude_kinds
+    )
+    if backup_dependent_kinds:
+        backup = aliased(Job)
+        params = case(
+            (func.json_valid(Job.params) == 1, Job.params), else_=literal("{}")
+        )
+        waiting_for_backup = (
+            select(backup.id)
+            .where(
+                Job.kind.in_(backup_dependent_kinds),
+                backup.id
+                == func.coalesce(
+                    func.json_extract(params, "$.backup_job_id"),
+                    func.json_extract(params, "$.wordpress_backup_job_id"),
+                ),
+                backup.account_id == Job.account_id,
+                backup.kind == "account.backup",
+                ~func.coalesce(
+                    func.json_extract(
+                        case(
+                            (func.json_valid(backup.params) == 1, backup.params),
+                            else_=literal("{}"),
+                        ),
+                        "$.site_copy_managed",
+                    ),
+                    0,
+                ).is_(True),
+                backup.status.in_(("queued", "running")),
+            )
+            .exists()
+        )
+        queued = queued.where(~waiting_for_backup)
     next_id = queued.order_by(Job.id).limit(1)
     # The independent workers frequently poll empty lanes. Avoid competing
     # for SQLite's writer lock unless this lane has something to claim.

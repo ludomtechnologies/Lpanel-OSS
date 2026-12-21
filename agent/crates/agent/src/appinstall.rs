@@ -6,6 +6,7 @@ mod pending;
 mod queue;
 mod recipe;
 mod schedule;
+pub(crate) mod site_copy;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -477,6 +478,7 @@ async fn install_with_env(
         update_database: None,
         publication: None,
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,

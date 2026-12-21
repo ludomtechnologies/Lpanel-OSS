@@ -29,31 +29,7 @@ pub(crate) fn set_selected_limits(
     blocks: Option<u64>,
     inodes: Option<u64>,
 ) -> io::Result<bool> {
-    let mut status = QuotaStatus {
-        version: 1,
-        padding: 0,
-        flags: 0,
-        remaining_fields: [0; 156],
-    };
-    // The fd identifies the home filesystem even when /home is a separate mount.
-    // SAFETY: the borrowed fd stays open and status is writable for the kernel ABI.
-    let result = unsafe {
-        libc::syscall(
-            SYS_quotactl_fd,
-            home.as_raw_fd(),
-            Q_XGETQSTATV << 8,
-            0u32,
-            &mut status,
-        )
-    };
-    if result == -1 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::ESRCH) => Ok(false),
-            _ => Err(error),
-        };
-    }
-    if status.flags & USER_QUOTA_ENFORCED == 0 {
+    if !user_quota_enforced(home)? {
         return Ok(false);
     }
 
@@ -95,6 +71,41 @@ pub(crate) fn set_selected_limits(
     } else {
         Ok(requested(&read(home, uid)?))
     }
+}
+
+fn user_quota_enforced(home: &File) -> io::Result<bool> {
+    let mut status = QuotaStatus {
+        version: 1,
+        padding: 0,
+        flags: 0,
+        remaining_fields: [0; 156],
+    };
+    // The fd identifies the home filesystem even when /home is a separate mount.
+    // SAFETY: the borrowed fd stays open and status is writable for the kernel ABI.
+    let result = unsafe {
+        libc::syscall(
+            SYS_quotactl_fd,
+            home.as_raw_fd(),
+            Q_XGETQSTATV << 8,
+            0u32,
+            &mut status,
+        )
+    };
+    if result == -1 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::ESRCH) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    Ok(status.flags & USER_QUOTA_ENFORCED != 0)
+}
+
+pub(crate) fn read_enforced(home: &File, uid: u32) -> io::Result<dqblk> {
+    if !user_quota_enforced(home)? {
+        return Err(io::Error::other("user quota is not enforced"));
+    }
+    read(home, uid)
 }
 
 /// Read allocated space for this account UID on the home filesystem.

@@ -592,6 +592,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("site.copy", |ops, params, deadline| {
+        Box::pin(appinstall::site_copy::dispatch(ops, params, deadline))
+    }),
+    ("site.copy_status", |ops, params, deadline| {
+        Box::pin(appinstall::site_copy::status(ops, params, deadline))
+    }),
     ("site.create", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Create, params, deadline))
     }),

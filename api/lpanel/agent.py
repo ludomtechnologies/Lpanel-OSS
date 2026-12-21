@@ -32,6 +32,7 @@ _OPERATION_TIMEOUTS = {
     "account.delete": 180.0,
     "account.finalize_bandwidth": 45.0,
     "site.delete": 180.0,
+    "site.copy": 310.0,
     "site.set_php": 180.0,
     "php.enable_source": 610.0,
     "php.install": 610.0,

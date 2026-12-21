@@ -190,6 +190,7 @@ class AgentArchive(BaseModel):
     storage_limit: int | None = Field(default=None, strict=True, gt=0)
     base_archive: BackupId | None = None
     databases: list[SavedDatabase]
+    site_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 def now() -> datetime:
@@ -285,8 +286,11 @@ def _active_backup_work() -> ColumnElement[bool]:
     return Job.status.in_(PENDING) & (
         (Job.kind == KIND)
         | (
-            (Job.kind == "appinstall.run")
-            & func.json_extract(params, "$.wordpress_backup_job_id").is_not(None)
+            Job.kind.in_(("appinstall.run", "site.copy"))
+            & func.coalesce(
+                func.json_extract(params, "$.backup_job_id"),
+                func.json_extract(params, "$.wordpress_backup_job_id"),
+            ).is_not(None)
         )
     )
 
@@ -305,12 +309,18 @@ def busy(db: Session, account_id: int) -> bool:
 def require_idle(db: Session, account_id: int) -> None:
     if busy(db, account_id):
         raise BackupConflict(
-            "A backup, restore or WordPress push is already queued for this account."
+            "A backup, restore or staging push is already queued for this account."
         )
 
 
 def queue_backup(
-    db: Session, account: Account, user_id: int | None, ip: str | None
+    db: Session,
+    account: Account,
+    user_id: int | None,
+    ip: str | None,
+    *,
+    snapshot_site: str | None = None,
+    site_copy_managed: bool = False,
 ) -> Job:
     accounts.require_available(account)
     require_idle(db, account.id)
@@ -375,11 +385,13 @@ def queue_backup(
             )
             .limit(1)
         )
-        if not over_budget and failed_since_newest is None:
+        if not site_copy_managed and not over_budget and failed_since_newest is None:
             for count, (row, job) in enumerate(archives, start=1):
                 if count >= min(keep, MAX_POINTS_PER_FULL):
                     break
                 if row.base_archive is None:
+                    if job.params.get("site_copy_managed") is True:
+                        break
                     if job.status == "ok" and job.created_at >= now() - MAX_FULL_AGE:
                         base_archive = row.id
                     break
@@ -387,7 +399,12 @@ def queue_backup(
     job = enqueue(
         db,
         KIND,
-        {"action": "create", "archive": archive_id},
+        {
+            "action": "create",
+            "archive": archive_id,
+            **({"site_copy_managed": True} if site_copy_managed else {}),
+            **({"snapshot_site": snapshot_site} if snapshot_site is not None else {}),
+        },
         account_id=account.id,
         user_id=user_id,
         ip=ip,
@@ -737,6 +754,70 @@ def _create_params(db: Session, account: Account) -> dict[str, JsonValue]:
     }
 
 
+def site_copy_request(
+    db: Session, account: Account, job_id: int
+) -> dict[str, JsonValue]:
+    job = db.get(Job, job_id)
+    archive_id = job.params.get("archive") if job is not None else None
+    archive = db.get(AccountBackup, archive_id) if isinstance(archive_id, str) else None
+    if (
+        job is None
+        or job.kind != KIND
+        or job.status != "queued"
+        or job.params.get("site_copy_managed") is not True
+        or archive is None
+        or archive.account_id != account.id
+        or archive.removing
+    ):
+        raise BackupConflict("The automatic backup is unavailable.")
+    snapshot = job.params.get("snapshot_site")
+    if not isinstance(snapshot, str):
+        raise BackupConflict("The automatic backup has no live site.")
+    return {
+        **_create_params(db, account),
+        "archive": archive.id,
+        "account_id": account.id,
+        "user": account.username,
+        "snapshot_site": snapshot,
+    }
+
+
+def finish_site_copy_backup(
+    db: Session,
+    job_id: int,
+    confirmed: AgentArchive | None,
+) -> None:
+    job = db.get(Job, job_id)
+    if (
+        job is None
+        or job.status != "queued"
+        or job.params.get("site_copy_managed") is not True
+    ):
+        return
+    archive = db.get(AccountBackup, job.params.get("archive"))
+    job.finished_at = now().replace(tzinfo=None)
+    if archive is None or confirmed is None or confirmed.base_archive is not None:
+        job.status = "failed"
+        job.error = "The automatic backup was not confirmed."
+    else:
+        archive.size_bytes = confirmed.size_bytes
+        archive.databases = [item.model_dump() for item in confirmed.databases]
+        archive.remote_status = (
+            "disabled"
+            if db.get(Setting, backup_targets.TARGET_SETTING) is None
+            else "pending"
+        )
+        job.status = "ok"
+        job.result = {"archive": archive.id, "remote_status": archive.remote_status}
+        job.params = {
+            **job.params,
+            "storage_bytes": confirmed.storage_bytes,
+            "storage_limit": confirmed.storage_limit,
+            "site_fingerprint": confirmed.site_fingerprint,
+        }
+    audit(db, f"job.{job.status}", f"job:{job.id}")
+
+
 async def _upload(
     engine: Engine,
     target: RemoteConfiguration,
@@ -898,6 +979,9 @@ async def run_job(
                     params.update(_create_params(db, account))
                     if archive.base_archive is not None:
                         params["base_archive"] = archive.base_archive
+                    snapshot_site = job.params.get("snapshot_site")
+                    if isinstance(snapshot_site, str):
+                        params["snapshot_site"] = snapshot_site
             if action == "restore" or archive.size_bytes is None:
                 identity = await agent.call(
                     "backup.identity", {"user": account.username}
@@ -931,6 +1015,11 @@ async def run_job(
                         **current.params,
                         "storage_bytes": confirmed.storage_bytes,
                         "storage_limit": confirmed.storage_limit,
+                        **(
+                            {"site_fingerprint": confirmed.site_fingerprint}
+                            if confirmed.site_fingerprint is not None
+                            else {}
+                        ),
                     }
                     updated.databases = [
                         item.model_dump() for item in confirmed.databases

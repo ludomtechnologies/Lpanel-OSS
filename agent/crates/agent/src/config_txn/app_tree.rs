@@ -1,6 +1,7 @@
 //! Move staged application entries with identity checks and idempotent rollback.
 use std::{ffi::OsStr, fs::File, io, path::Path};
 
+use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
 use serde::{Deserialize, Serialize};
 
 use super::ConfigTxn;
@@ -56,7 +57,14 @@ impl ConfigTxn {
     }
 
     pub(crate) fn prepare_wordpress_config(staged: &File, live: &File) -> io::Result<AppTree> {
-        let name = "wp-config.php";
+        Self::prepare_site_copy_config(staged, live, "wp-config.php")
+    }
+
+    pub(crate) fn prepare_site_copy_config(
+        staged: &File,
+        live: &File,
+        name: &str,
+    ) -> io::Result<AppTree> {
         for directory in [staged, live] {
             let file = open_update_entry(directory, name.as_ref())?.ok_or_else(changed)?;
             if !file.metadata()?.is_file() {
@@ -68,7 +76,9 @@ impl ConfigTxn {
             entries: vec![Exchange::prepare(staged, live, name.into(), false)?],
             bootstrap: None,
         };
-        tree.validate()?;
+        if !tree.is_site_copy_config() {
+            return Err(changed());
+        }
         Ok(tree)
     }
 
@@ -156,6 +166,12 @@ impl AppTree {
             )
     }
 
+    pub(crate) fn is_site_copy_config(&self) -> bool {
+        self.bootstrap.is_none()
+            && matches!(self.entries.as_slice(), [entry] if
+                entry.before.is_some() && matches!(entry.name.as_str(), "wp-config.php" | ".env" | "configuration.php"))
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
         if self.is_wordpress_config() {
             return Ok(());
@@ -238,6 +254,46 @@ impl AppTree {
         result
     }
 
+    pub(crate) fn rollback_copy_config(&self, staged: &File, live: &File) -> io::Result<()> {
+        if !self.is_site_copy_config() {
+            return Err(changed());
+        }
+        self.check_parent(live)?;
+        let entry = &self.entries[0];
+        let saved = copy_config_identity(staged, &entry.name)?;
+        let current = copy_config_identity(live, &entry.name)?;
+        if saved == Some(entry.after) && current == Some(entry.after) {
+            return Err(changed());
+        }
+        if saved != Some(entry.after) {
+            if current != entry.before {
+                // The protected stage contains the entry actually displaced
+                // by the exchange, even if the tenant edited either name.
+                let restore = saved.ok_or_else(changed)?;
+                move_update_entry(staged, live, entry.name.as_ref(), current.is_some())?;
+                if copy_config_identity(live, &entry.name)? != Some(restore) {
+                    return Err(changed());
+                }
+            }
+            if copy_config_identity(staged, &entry.name)?.is_some_and(|value| value != entry.after)
+            {
+                // Restore the site's config and retain any intervening tenant
+                // edit under a private name in that same directory.
+                let nonce = crate::database::new_operation_lock()
+                    .map_err(|error| io::Error::other(error.message))?;
+                rustix::fs::renameat_with(
+                    staged,
+                    entry.name.as_str(),
+                    live,
+                    format!(".lpanel-copy-rollback-{nonce}"),
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )?;
+            }
+        }
+        live.sync_all()?;
+        staged.sync_all()
+    }
+
     fn with_entry(
         &self,
         staged: &File,
@@ -267,6 +323,22 @@ impl AppTree {
     }
 }
 
+fn copy_config_identity(dir: &File, name: &str) -> io::Result<Option<Identity>> {
+    match openat2(
+        dir,
+        name,
+        OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_NO_XDEV),
+    ) {
+        Ok(fd) => File::from(fd)
+            .metadata()
+            .map(|info| Some(Identity::of(&info))),
+        Err(nix::errno::Errno::ENOENT | nix::errno::Errno::EXDEV) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn identity(dir: &File, name: &OsStr) -> io::Result<Option<Identity>> {
     open_update_entry(dir, name)?
         .map(|file| file.metadata().map(|meta| Identity::of(&meta)))
@@ -291,6 +363,53 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn database_copy_rollback_preserves_tenant_edits_and_can_be_replayed() {
+        for published in [false, true] {
+            let staged = tempfile::tempdir().unwrap();
+            let live = tempfile::tempdir().unwrap();
+            let live_config = live.path().join(".env");
+            fs::write(&live_config, b"old").unwrap();
+            fs::write(staged.path().join(".env"), b"new").unwrap();
+            let stage = File::open(staged.path()).unwrap();
+            let destination = File::open(live.path()).unwrap();
+            let tree = ConfigTxn::prepare_site_copy_config(&stage, &destination, ".env").unwrap();
+            if published {
+                tree.publish(&stage, &destination).unwrap();
+            }
+            fs::write(live.path().join("replacement"), b"tenant config").unwrap();
+            fs::rename(live.path().join("replacement"), &live_config).unwrap();
+            if !published {
+                tree.publish(&stage, &destination).unwrap_err();
+            }
+            for _ in 0..2 {
+                tree.rollback_copy_config(&stage, &destination).unwrap();
+                assert_eq!(
+                    fs::read(&live_config).unwrap(),
+                    if published {
+                        b"old".as_slice()
+                    } else {
+                        b"tenant config".as_slice()
+                    }
+                );
+            }
+            if published {
+                let saved = fs::read_dir(live.path())
+                    .unwrap()
+                    .find_map(|entry| {
+                        let entry = entry.unwrap();
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".lpanel-copy-rollback-")
+                            .then(|| fs::read(entry.path()).unwrap())
+                    })
+                    .unwrap();
+                assert_eq!(saved, b"tenant config");
+            }
+        }
+    }
 
     #[test]
     fn plugin_exchange_retains_working_directory_for_rollback() {

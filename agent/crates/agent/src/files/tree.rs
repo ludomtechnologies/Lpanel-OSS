@@ -8,7 +8,7 @@ use std::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
-    path::Path,
+    path::{Component, Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -32,7 +32,7 @@ use ring::{
 use rustix::{
     fs::{
         Access, AtFlags, CWD, Dir, RenameFlags, XattrFlags, accessat, fgetxattr, fremovexattr,
-        fsetxattr, linkat, renameat_with, symlinkat,
+        fsetxattr, linkat, readlinkat, renameat_with, symlinkat,
     },
     io::Errno as FsErrno,
 };
@@ -855,7 +855,7 @@ pub(super) fn open_regular(parent: &File, path: &OsStr) -> io::Result<(File, Met
     Ok((file, metadata))
 }
 
-pub(super) fn create_file(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(crate) fn create_file(parent: &File, name: &OsStr) -> io::Result<File> {
     open_file(
         parent,
         name,
@@ -1146,14 +1146,28 @@ fn copy(
 }
 
 pub(crate) fn copy_wordpress(source: &File, destination: &File) -> io::Result<()> {
-    const LIMIT: u64 = 1024 * 1024 * 1024;
+    copy_site(source, destination, 1024 * 1024 * 1024, true).map(|_| ())
+}
+
+pub(crate) fn copy_site(
+    source: &File,
+    destination: &File,
+    limit: u64,
+    wordpress: bool,
+) -> io::Result<u64> {
+    struct CopyBudget {
+        used: Budget,
+        limit: u64,
+        wordpress: bool,
+        owner: u32,
+        source: Option<PathBuf>,
+    }
 
     fn visit(
         path: &Path,
         source: &File,
         destination: &File,
-        budget: &mut Budget,
-        owner: u32,
+        budget: &mut CopyBudget,
         depth: usize,
     ) -> io::Result<()> {
         for entry in Dir::read_from(source)? {
@@ -1163,41 +1177,50 @@ pub(crate) fn copy_wordpress(source: &File, destination: &File) -> io::Result<()
                 continue;
             }
             let path = path.join(name);
-            if matches!(
-                path.as_os_str().as_bytes(),
-                b"wp-config.php"
-                    | b".maintenance"
-                    | b"wp-content/db.php"
-                    | b"wp-content/object-cache.php"
-                    | b"wp-content/advanced-cache.php"
-                    | b"wp-content/mu-plugins/lpanel-admin-login.php"
-                    | b"wp-content/mu-plugins/lpanel-staging.php"
-            ) {
+            if budget.wordpress
+                && matches!(
+                    path.as_os_str().as_bytes(),
+                    b"wp-config.php"
+                        | b".maintenance"
+                        | b"wp-content/db.php"
+                        | b"wp-content/object-cache.php"
+                        | b"wp-content/advanced-cache.php"
+                        | b"wp-content/mu-plugins/lpanel-admin-login.php"
+                        | b"wp-content/mu-plugins/lpanel-staging.php"
+                )
+            {
                 continue;
             }
-            budget.entry_with_limit(depth, WORDPRESS_MAX_ENTRIES)?;
-            let metadata = inspect(source, name)?;
-            if metadata.uid() != owner {
+            budget.used.entry_with_limit(depth, WORDPRESS_MAX_ENTRIES)?;
+            let entry = open_file(source, name, OFlag::O_PATH, 0)?;
+            let metadata = entry.metadata()?;
+            if metadata.uid() != budget.owner {
                 return Err(invalid(
-                    "WordPress copy encountered a file owned by another account",
+                    "Site copy encountered a file owned by another account",
                 ));
             }
             if metadata.is_dir() {
                 let from = directory(source, name)?;
                 if !same_file(&metadata, &from.metadata()?) {
-                    return Err(invalid("WordPress copy source changed"));
+                    return Err(invalid("Site copy source changed"));
                 }
                 let to = create_public_directory(destination, name)?;
-                visit(&path, &from, &to, budget, owner, depth + 1)?;
+                visit(&path, &from, &to, budget, depth + 1)?;
                 to.set_permissions(Permissions::from_mode(metadata.mode() & 0o777))?;
                 to.sync_all()?;
+            } else if metadata.is_symlink() && !budget.wordpress {
+                let target = readlinkat(&entry, "", Vec::new())?;
+                let target = Path::new(OsStr::from_bytes(target.as_bytes()));
+                let relocated = site_copy_link(target, budget.source.as_deref(), depth)?;
+                symlinkat(relocated, destination, name)?;
             } else {
                 let (mut from, actual) = open_regular(source, name)?;
                 if !same_file(&metadata, &actual) {
-                    return Err(invalid("WordPress copy source changed"));
+                    return Err(invalid("Site copy source changed"));
                 }
                 let mut to = create_file(destination, name)?;
-                budget.bytes += limited_copy(&mut from, &mut to, LIMIT - budget.bytes)?;
+                budget.used.bytes +=
+                    limited_copy(&mut from, &mut to, budget.limit - budget.used.bytes)?;
                 to.set_permissions(Permissions::from_mode(metadata.mode() & 0o777))?;
                 to.sync_all()?;
             }
@@ -1205,39 +1228,211 @@ pub(crate) fn copy_wordpress(source: &File, destination: &File) -> io::Result<()
         Ok(())
     }
 
-    let owner = nix::unistd::geteuid().as_raw();
+    let mut budget = CopyBudget {
+        used: Budget::default(),
+        limit,
+        wordpress,
+        owner: geteuid().as_raw(),
+        source: if wordpress {
+            None
+        } else {
+            Some(fs::read_link(crate::fs_root::directory_path(source))?)
+        },
+    };
+    visit(Path::new(""), source, destination, &mut budget, 0)?;
+    destination.sync_all()?;
+    Ok(budget.used.bytes)
+}
+
+pub(crate) fn sync_site_copy_tree(root: &File, static_only: bool) -> io::Result<()> {
+    fn visit(
+        root: &File,
+        dir: &File,
+        path: &Path,
+        budget: &mut Budget,
+        depth: usize,
+        static_only: bool,
+    ) -> io::Result<()> {
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if matches!(name.as_bytes(), b"." | b"..") {
+                continue;
+            }
+            budget.entry_with_limit(depth, WORDPRESS_MAX_ENTRIES)?;
+            let path = path.join(name);
+            let file = open_file(dir, name, OFlag::O_PATH, 0)?;
+            let kind = file.metadata()?.file_type();
+            if kind.is_dir() {
+                visit(
+                    root,
+                    &directory(dir, name)?,
+                    &path,
+                    budget,
+                    depth + 1,
+                    static_only,
+                )?;
+                continue;
+            }
+            if static_only
+                && !path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "html"
+                            | "htm"
+                            | "css"
+                            | "js"
+                            | "mjs"
+                            | "txt"
+                            | "xml"
+                            | "json"
+                            | "avif"
+                            | "gif"
+                            | "ico"
+                            | "jpeg"
+                            | "jpg"
+                            | "png"
+                            | "svg"
+                            | "webp"
+                            | "otf"
+                            | "ttf"
+                            | "woff"
+                            | "woff2"
+                            | "mp3"
+                            | "mp4"
+                            | "webm"
+                            | "pdf"
+                    )
+                })
+            {
+                return Err(invalid("Files-only copies require a static site"));
+            }
+            if kind.is_symlink() {
+                // Resolve the entire chain against the staged tree. A link's
+                // own relative target is insufficient to prove containment.
+                openat2(
+                    root,
+                    &path,
+                    OpenHow::new()
+                        .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+                        .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_XDEV),
+                )?;
+            } else if kind.is_file() {
+                File::open(crate::fs_root::directory_path(&file))?.sync_all()?;
+            } else {
+                return Err(invalid("Unsupported site copy file type"));
+            }
+        }
+        dir.sync_all()
+    }
     visit(
+        root,
+        root,
         Path::new(""),
-        source,
-        destination,
         &mut Budget::default(),
-        owner,
         0,
+        static_only,
+    )
+}
+
+pub(crate) fn site_copy_link(
+    target: &Path,
+    source: Option<&Path>,
+    depth: usize,
+) -> io::Result<PathBuf> {
+    let outside = || invalid("Site copy encountered a link outside the site");
+    if target.is_absolute() {
+        // Laravel's storage link can name its original project absolutely.
+        // Convert an internal target to the equivalent relative link so it
+        // continues to refer to the copied files after publication.
+        let relative = source
+            .and_then(|source| target.strip_prefix(source).ok())
+            .ok_or_else(outside)?;
+        let target = site_copy_link(relative, None, 0)?;
+        let mut relocated = PathBuf::new();
+        relocated.extend(std::iter::repeat_n("..", depth));
+        relocated.push(target);
+        return Ok(relocated);
+    }
+    let mut levels = depth;
+    let mut descended = false;
+    for part in target.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir if !descended && levels > 0 => levels -= 1,
+            Component::Normal(_) => descended = true,
+            _ => return Err(outside()),
+        }
+    }
+    Ok(if target.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        target.to_owned()
+    })
+}
+
+/// Validate and normalize a link as a relative entry in the snapshot.
+pub(crate) fn snapshot_link(root: &File, path: &Path, target: &Path) -> io::Result<PathBuf> {
+    let root_path = fs::read_link(crate::fs_root::directory_path(root))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("missing link parent"))?;
+    let relative = site_copy_link(target, Some(&root_path), parent.components().count())?;
+    let resolved = parent.join(&relative);
+    openat2(
+        root,
+        &resolved,
+        OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_XDEV),
     )?;
-    destination.sync_all()
+    Ok(relative)
 }
 
 // Detect changes by other account writers while PHP admission is closed.
 // ctime also changes when a writer restores the previous mtime or contents.
 pub(crate) fn fingerprint_wordpress(source: &File) -> io::Result<ring::digest::Digest> {
-    fn fingerprint(metadata: &Metadata, digest: &mut Context) {
+    fingerprint_tree(source, false, false)
+}
+
+pub(crate) fn fingerprint_site_copy(
+    source: &File,
+    backup: bool,
+) -> io::Result<ring::digest::Digest> {
+    fingerprint_tree(source, true, backup)
+}
+
+fn fingerprint_tree(
+    source: &File,
+    relocatable_root: bool,
+    backup: bool,
+) -> io::Result<ring::digest::Digest> {
+    fn fingerprint(metadata: &Metadata, digest: &mut Context, relocated: bool) {
         digest.update(&metadata.dev().to_le_bytes());
         digest.update(&metadata.ino().to_le_bytes());
         digest.update(&metadata.mode().to_le_bytes());
         digest.update(&metadata.len().to_le_bytes());
-        digest.update(&metadata.ctime().to_le_bytes());
-        digest.update(&metadata.ctime_nsec().to_le_bytes());
+        if !relocated {
+            digest.update(&metadata.ctime().to_le_bytes());
+            digest.update(&metadata.ctime_nsec().to_le_bytes());
+        }
         digest.update(&metadata.mtime().to_le_bytes());
         digest.update(&metadata.mtime_nsec().to_le_bytes());
     }
 
     fn visit(
         source: &File,
+        path: &Path,
+        root: &File,
         budget: &mut Budget,
         digest: &mut Context,
-        depth: usize,
+        relocatable_root: bool,
+        backup: bool,
     ) -> io::Result<()> {
-        fingerprint(&source.metadata()?, digest);
+        let depth = path.components().count();
+        // Exchanging the document root changes its own ctime. Its child
+        // entries still have their original metadata after the exchange.
+        fingerprint(&source.metadata()?, digest, relocatable_root && depth == 0);
         let mut names = BTreeSet::new();
         for entry in Dir::read_from(source)? {
             let entry = entry?;
@@ -1252,14 +1447,39 @@ pub(crate) fn fingerprint_wordpress(source: &File) -> io::Result<ring::digest::D
             digest.update(&name);
             let name = OsStr::from_bytes(&name);
             let metadata = inspect(source, name)?;
+            if backup
+                && (metadata.uid() != root.metadata()?.uid()
+                    || !(metadata.is_dir() || metadata.is_file() || metadata.is_symlink()))
+            {
+                return Err(invalid(
+                    "The account backup cannot capture this live site entry",
+                ));
+            }
             if metadata.is_dir() {
                 let directory = directory(source, name)?;
                 if !same_file(&metadata, &directory.metadata()?) {
                     return Err(invalid("WordPress copy source changed"));
                 }
-                visit(&directory, budget, digest, depth + 1)?;
+                visit(
+                    &directory,
+                    &path.join(name),
+                    root,
+                    budget,
+                    digest,
+                    relocatable_root,
+                    backup,
+                )?;
             } else {
-                fingerprint(&metadata, digest);
+                if backup && metadata.is_symlink() {
+                    let inode = open_file(source, name, OFlag::O_PATH, 0)?;
+                    let target = readlinkat(&inode, "", Vec::new())?;
+                    snapshot_link(
+                        root,
+                        &path.join(name),
+                        Path::new(OsStr::from_bytes(target.as_bytes())),
+                    )?;
+                }
+                fingerprint(&metadata, digest, false);
             }
         }
         // Boundary between a directory's entries and its parent's next entry.
@@ -1268,7 +1488,15 @@ pub(crate) fn fingerprint_wordpress(source: &File) -> io::Result<ring::digest::D
     }
 
     let mut digest = Context::new(&SHA256);
-    visit(source, &mut Budget::default(), &mut digest, 0)?;
+    visit(
+        source,
+        Path::new(""),
+        source,
+        &mut Budget::default(),
+        &mut digest,
+        relocatable_root,
+        backup,
+    )?;
     Ok(digest.finish())
 }
 
@@ -1350,6 +1578,58 @@ impl Drop for Stage<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_copy_backup_fingerprint_survives_root_exchange_and_detects_new_files() {
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("live");
+        let displaced = root.path().join("displaced");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("index.html"), b"backed up").unwrap();
+        let directory = File::open(&live).unwrap();
+        let expected = fingerprint_site_copy(&directory, true).unwrap();
+        fs::rename(live, &displaced).unwrap();
+        assert_eq!(
+            fingerprint_site_copy(&directory, false).unwrap().as_ref(),
+            expected.as_ref()
+        );
+        fs::write(displaced.join("upload.html"), b"new upload").unwrap();
+        assert_ne!(
+            fingerprint_site_copy(&directory, false).unwrap().as_ref(),
+            expected.as_ref()
+        );
+        std::os::unix::fs::symlink("index.html", displaced.join("symlink.html")).unwrap();
+        assert!(fingerprint_site_copy(&directory, true).is_ok());
+        std::os::unix::fs::symlink("../outside", displaced.join("outside.html")).unwrap();
+        assert!(fingerprint_site_copy(&directory, true).is_err());
+    }
+
+    #[test]
+    fn site_copy_relocates_internal_links_and_enforces_the_byte_budget() {
+        let source = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("public")).unwrap();
+        fs::create_dir(source.path().join("storage")).unwrap();
+        fs::write(source.path().join("storage/example"), b"data").unwrap();
+        for (name, target) in [
+            ("relative", PathBuf::from("../storage")),
+            ("absolute", source.path().join("storage")),
+        ] {
+            std::os::unix::fs::symlink(target, source.path().join("public").join(name)).unwrap();
+        }
+        let src = File::open(source.path()).unwrap();
+        let dest = File::open(copy.path()).unwrap();
+        assert_eq!(copy_site(&src, &dest, 4, false).unwrap(), 4);
+        for name in ["relative", "absolute"] {
+            let copied = copy.path().join("public").join(name);
+            assert_eq!(fs::read_link(&copied).unwrap(), Path::new("../storage"));
+            assert_eq!(fs::read(copied.join("example")).unwrap(), b"data");
+        }
+        let limited = tempfile::tempdir().unwrap();
+        assert!(copy_site(&src, &File::open(limited.path()).unwrap(), 3, false).is_err());
+        assert!(site_copy_link(Path::new("../../outside"), Some(source.path()), 1).is_err());
+        assert!(site_copy_link(Path::new("/var/tmp"), Some(source.path()), 1).is_err());
+    }
 
     #[test]
     fn dav_copy_overwrite_keeps_destination_mapped_before_retirement() {

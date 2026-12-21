@@ -667,6 +667,9 @@ class Site(Base):
     page_cache_pending: Mapped[bool] = mapped_column(server_default="0")
     page_cache_error: Mapped[str | None]
     page_cache_token_id: Mapped[str | None]
+    staging_copy: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     protected_paths: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)

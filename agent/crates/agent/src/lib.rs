@@ -331,6 +331,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         }
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
+        "site.copy" => Duration::from_secs(240),
         "wordpress.manage" => Duration::from_secs(150),
         "site.optimize_images" => Duration::from_secs(105),
         "runtime.manage"

@@ -3705,6 +3705,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{id}/copy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Copy Site */
+        post: operations["copy_site_api_client_sites__id__copy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{id}/domain-connection": {
         parameters: {
             query?: never;
@@ -5796,6 +5813,28 @@ export interface components {
             code: string;
             /** Current Code */
             current_code?: string | null;
+        };
+        /** CopyRequest */
+        CopyRequest: {
+            /** Database Ids */
+            database_ids?: (number | string)[];
+            /** Destination Site Id */
+            destination_site_id?: number | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "clone" | "staging" | "push";
+            /**
+             * Parts
+             * @default both
+             * @enum {string}
+             */
+            parts?: "files" | "database" | "both";
+            /** Staging Domain */
+            staging_domain?: string | null;
+            /** Staging Password */
+            staging_password?: string | null;
         };
         /** CredentialInput */
         CredentialInput: {
@@ -9320,6 +9359,11 @@ export interface components {
              */
             pointers?: string[] | null;
         };
+        /** SiteCopyQueued */
+        SiteCopyQueued: {
+            /** Job Id */
+            job_id: string;
+        };
         /** SiteCreate */
         SiteCreate: {
             /** Account Id */
@@ -9452,6 +9496,10 @@ export interface components {
             ssl_job?: components["schemas"]["ClientSslJob"] | null;
             /** Ssl Pending */
             readonly ssl_pending: boolean;
+            /** Staging For Site Id */
+            staging_for_site_id?: number | null;
+            /** Staging Push Parts */
+            staging_push_parts?: ("files" | "database" | "both")[];
         };
         /** SourceChange */
         SourceChange: {
@@ -17959,6 +18007,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppUpdateJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    copy_site_api_client_sites__id__copy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CopyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteCopyQueued"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */

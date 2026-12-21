@@ -108,12 +108,15 @@ pub(crate) struct FakeSession {
     lock_busy: bool,
     on_operation_lock: Option<Box<dyn FnOnce() + Send + Sync>>,
     pub(crate) before_schema_drop: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
-    quota_tables: Vec<(&'static str, String, Option<u64>)>,
+    pub(crate) quota_tables: Vec<(&'static str, String, Option<u64>)>,
     quota_size_queries: Vec<String>,
     quota_size_warning: Option<&'static str>,
     bravo: bool,
     quick_app: bool,
     pub(crate) quick_app_password: Option<String>,
+    pub(crate) site_copy_source: bool,
+    pub(crate) site_copy_file_bytes: Option<u64>,
+    pub(crate) site_copy_restored_bytes: Option<u64>,
 }
 
 impl FakeSession {
@@ -412,6 +415,20 @@ impl SqlSession for FakeSession {
                 });
             }
         }
+        if self.site_copy_source {
+            let old_sql = sql.replace("alice_old", "alice_live");
+            let sql = old_sql.as_str();
+            if sql.contains("BINARY SCHEMA_NAME = 'alice_live'")
+                || sql.starts_with("SELECT EXISTS(SELECT 1 FROM mysql.global_priv WHERE BINARY User = 'alice_live'")
+            {
+                return Ok(true);
+            }
+            if sql.starts_with("SELECT EXISTS(SELECT 1 FROM mysql.db WHERE ")
+                && sql.contains("BINARY User = 'alice_live'")
+            {
+                return Ok(!sql.contains(" AND NOT "));
+            }
+        }
         let quick_app_sql;
         let sql = if self.quick_app {
             quick_app_sql = sql
@@ -599,6 +616,11 @@ impl SqlSession for FakeSession {
                 .quota_tables
                 .iter()
                 .map(|(schema, _, _)| *schema)
+                .chain(
+                    self.site_copy_restored_bytes
+                        .filter(|_| self.schema)
+                        .map(|_| "alice_store"),
+                )
                 .filter(|schema| schema.starts_with(prefix) && *schema > after)
                 .min()
                 .map(|schema| vec![(schema.to_owned(), String::new())])
@@ -614,6 +636,13 @@ impl SqlSession for FakeSession {
                 .filter(|(name, table, _)| *name == schema && table.as_str() > after)
                 .map(|(_, table, _)| (table.clone(), String::new()))
                 .collect();
+            if self.site_copy_restored_bytes.is_some()
+                && self.schema
+                && schema == "alice_store"
+                && after < "726573746F726564"
+            {
+                rows.push(("726573746F726564".into(), String::new()));
+            }
             rows.sort_unstable();
             rows.truncate(limit);
             return Ok(rows);
@@ -841,6 +870,14 @@ impl SqlSession for FakeSession {
         let deprecated = self.provider == Provider::Percona
             && (sql.contains("BINARY ") || sql.contains("USING utf8mb3"));
         let schema = quoted_after(sql, "TABLE_SCHEMA = '");
+        if sql.contains("SUM(") {
+            return Ok(Some(
+                self.quota_tables
+                    .iter()
+                    .filter_map(|(name, _, size)| (*name == schema).then_some(*size).flatten())
+                    .sum(),
+            ));
+        }
         let table = quoted_after(sql, "TABLE_NAME = _utf8mb4 X'");
         self.quota_size_queries.push(format!("{schema}/{table}"));
         if self.provider == Provider::Percona {
@@ -856,6 +893,11 @@ impl SqlSession for FakeSession {
             .iter()
             .find(|(name, hex, _)| *name == schema && hex == table)
             .map_or(Some(0), |(_, _, size)| *size);
+        let size = if self.schema && schema == "alice_store" && table == "726573746F726564" {
+            self.site_copy_restored_bytes
+        } else {
+            size
+        };
         let warnings = u16::from(deprecated || self.quota_size_warning == Some(table));
         Ok(verified_table_size(size.as_slice(), warnings))
     }

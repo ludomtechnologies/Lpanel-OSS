@@ -252,6 +252,7 @@ async fn update_install(
             restart_queue: false,
             maintenance_php: Some(php.version.clone()),
         }),
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,

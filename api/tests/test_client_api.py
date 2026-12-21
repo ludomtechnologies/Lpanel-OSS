@@ -758,6 +758,7 @@ def test_every_client_resource_route_hides_other_clients(
         ("POST", "/sites/2/ssl", None),
         ("GET", "/sites/2/domain-connection", None),
         ("POST", "/sites/2/appinstall", {"app": "laravel", "version": "^12.0"}),
+        ("POST", "/sites/2/copy", {"mode": "clone", "destination_site_id": 1}),
         (
             "POST",
             "/orders/upgrade",
@@ -792,6 +793,44 @@ def test_every_client_resource_route_hides_other_clients(
     assert fake_agent.calls == []
     with Session(app.state.db) as db:
         assert db.scalars(select(AuditLog)).first() is None
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_site_copy_hides_foreign_destination_and_databases(
+    app: FastAPI, fake_agent: FakeAgent, restricted: bool
+) -> None:
+    app.state.license.dev = not restricted
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            [
+                Site(
+                    id=1, account_id=1, domain="alice.example.test", php_version="8.3"
+                ),
+                Site(id=3, account_id=1, domain="copy.example.test", php_version="8.3"),
+            ]
+        )
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    for params, selector in [
+        ({"mode": "clone"}, "destination_site_id"),
+        ({"mode": "clone", "destination_site_id": 3}, "database_ids"),
+        (
+            {"mode": "staging", "staging_password": "private staging password"},
+            "database_ids",
+        ),
+    ]:
+        foreign, missing = (
+            browser.post(
+                f"{BASE}/sites/1/copy",
+                json={**params, selector: [id] if selector == "database_ids" else id},
+            )
+            for id in (2, 99)
+        )
+        assert foreign.status_code == missing.status_code == 404
+        assert foreign.json() == missing.json()
+    assert fake_agent.calls == []
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Job.id).where(Job.kind == "site.copy")) is None
+        assert db.scalar(select(AuditLog.id)) is None
 
 
 def test_domain_connection_checks_the_owned_domain_and_expected_address(
@@ -3516,6 +3555,236 @@ def test_redis_settings_admin_host_and_private_account_credentials(
         )
         assert len(entries) == 6
         assert all("redis test secret" not in str(entry.details) for entry in entries)
+
+
+def test_site_staging_protects_the_new_site_before_queueing(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    from lpanel.services import site_copy
+
+    domain = "staging.alice.example.test"
+    password = "private staging password"
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    assign_domain(app, domain)
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    for invalid_password in ["é" * 37, "private\u0085password"]:
+        response = browser.post(
+            f"{BASE}/sites/1/copy",
+            json={
+                "mode": "staging",
+                "parts": "files",
+                "staging_password": invalid_password,
+            },
+        )
+        assert response.status_code == 422, response.text
+    assert fake_agent.calls == []
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Site).where(Site.domain == domain)) is None
+    initial: dict[str, JsonValue] = {
+        "revision": 0,
+        "redirects": [],
+        "errors": [],
+        "protection": [],
+    }
+    protected = rules_with_hash(
+        {**initial, "revision": 1, "protection": [{"path": "/", "username": "staging"}]}
+    )
+
+    async def exercise() -> int:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as browser,
+        ):
+            fake_agent.queue_result(
+                {"docroot": f"/home/alice/web/{domain}/public_html"}
+            )
+            fake_agent.queue_result(initial)
+            fake_agent.queue_result(initial)
+            fake_agent.queue_result(protected)
+            fake_agent.queue_result(protected)
+            response = await browser.post(
+                f"{BASE}/sites/1/copy",
+                headers=headers(),
+                json={
+                    "mode": "staging",
+                    "parts": "files",
+                    "staging_password": password,
+                },
+            )
+            assert response.status_code == 202, response.text
+            assert password not in response.text
+            return int(response.json()["job_id"])
+
+    job_id = asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "site.create",
+        "site.tools",
+        "site.tools",
+        "site.prepare_tools",
+        "site.set_tools",
+    ]
+    assert fake_agent.calls[-2]["params"]["protection"] == [
+        {"path": "/", "username": "staging", "password": password}
+    ]
+    with Session(app.state.db) as db:
+        job = db.get_one(Job, job_id)
+        assert job.kind == site_copy.KIND
+        assert password not in str(job.params)
+        destination = db.scalar(select(Site).where(Site.domain == domain))
+        assert destination is not None and destination.protected_paths == ["/"]
+        assert all(
+            password not in str(event.details) for event in db.scalars(select(AuditLog))
+        )
+
+
+def test_site_clone_allows_multiple_databases_within_the_plan(app: FastAPI) -> None:
+    database_ids = list(range(10, 15))
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Plan, 1).max_databases = 10
+        db.add_all(
+            [
+                Site(
+                    id=1, account_id=1, domain="alice.example.test", php_version="8.3"
+                ),
+                Site(
+                    id=3, account_id=1, domain="clone.example.test", php_version="8.3"
+                ),
+                *(
+                    Database(
+                        id=id,
+                        account_id=1,
+                        name=f"alice_db{id}",
+                        db_user=f"alice_db{id}",
+                    )
+                    for id in database_ids
+                ),
+            ]
+        )
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    response = browser.post(
+        f"{BASE}/sites/1/copy",
+        json={
+            "mode": "clone",
+            "destination_site_id": 3,
+            "database_ids": database_ids,
+        },
+    )
+    assert response.status_code == 202, response.text
+    with Session(app.state.db) as db:
+        job = db.get_one(Job, int(response.json()["job_id"]))
+        assert len(job.params["databases"]) == 5
+
+
+@pytest.mark.parametrize("parts", ["database", "both"])
+@pytest.mark.parametrize("backup_state", ["verified", "failed", "rollback"])
+def test_site_push_captures_and_persists_backup_in_the_copy_transaction(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, parts: str, backup_state: str
+) -> None:
+    from lpanel.models import AccountBackup
+    from lpanel.services import backups, site_copy
+
+    with Session(app.state.db) as db, db.begin():
+        account = db.get_one(Account, 1)
+        account.provisioned_disk_mb = 123
+        account.database_quota = {"database_bytes": 2**40, "file_bytes": 2**40}
+        db.get_one(Plan, 1).max_databases = 4
+        db.add_all(
+            [
+                Database(id=1, account_id=1, name="alice_live", db_user="alice_live"),
+                Database(id=3, account_id=1, name="alice_stage", db_user="alice_stage"),
+                Site(
+                    id=1, account_id=1, domain="alice.example.test", php_version="8.3"
+                ),
+                Site(
+                    id=3,
+                    account_id=1,
+                    domain="staging.alice.example.test",
+                    php_version="8.3",
+                    staging_copy={
+                        "live_site_id": 1,
+                        "databases": [{"live": 1, "staging": 3}],
+                        "push_parts": ["both", "database"],
+                    },
+                ),
+            ]
+        )
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    path = f"{BASE}/sites/3/copy"
+    body = {"mode": "push", "parts": parts}
+    assert browser.post(path, json=body, headers={CSRF_HEADER: ""}).status_code == 403
+    assert browser.post(path, json=body, headers=headers("bob")).status_code == 404
+    assert (
+        browser.post(path, json={"mode": "push", "parts": "files"}).status_code == 409
+    )
+    assert browser.post(path, json=body).status_code == 202
+    assert jobs.claim_next_job(app.state.db, include_kind=backups.KIND) is None
+    push = jobs.claim_next_job(app.state.db, include_kind=site_copy.KIND)
+    assert push is not None
+    calls = []
+    confirmed = {
+        "size_bytes": 100,
+        "databases": [
+            {
+                "id": "1",
+                "name": "alice_live",
+                "db_user": "alice_live",
+                "engine": "mariadb",
+            }
+        ],
+        "site_fingerprint": "a" * 64,
+    }
+
+    async def agent_call(op, params):
+        calls.append(op)
+        if op == "site.copy_status":
+            return {
+                "state": "absent",
+                **({"backup": confirmed} if backup_state == "rollback" else {}),
+            }
+        assert op == site_copy.KIND
+        assert params["disk_bytes"] == 123 * 2**20
+        assert params["parts"] == parts
+        assert params["backup"]["snapshot_site"] == "alice.example.test"
+        assert params["backup"]["databases"][0]["name"] == "alice_live"
+        assert params["databases"][0]["live"] == "alice_live"
+        if backup_state == "verified":
+            return {"state": "installed", "backup": confirmed}
+        return {"state": "pending"}
+
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    outcome = asyncio.run(
+        site_copy.run_job(app.state.db, app.state.agent, app.state.license, push)
+    )
+    if backup_state != "verified":
+        assert outcome.reconcile
+        with Session(app.state.db) as db, db.begin():
+            job = db.get_one(Job, push.id)
+            job.params = {**job.params, "dispatch_deadline_ns": 1}
+        outcome = asyncio.run(site_copy.recover(app.state.db, app.state.agent, push))
+        assert outcome is not None
+    jobs.finish_job(app.state.db, push.id, outcome)
+    backup_ok = backup_state == "verified"
+    assert calls == (
+        [site_copy.KIND] if backup_ok else [site_copy.KIND, "site.copy_status"]
+    )
+    with Session(app.state.db) as db:
+        assert db.get_one(Job, push.id).status == ("ok" if backup_ok else "failed")
+        backup = db.get_one(Job, push.params["backup_job_id"])
+        archive = db.get_one(AccountBackup, backup.params["archive"])
+        assert backup.status == ("failed" if backup_state == "failed" else "ok")
+        assert archive.size_bytes == (None if backup_state == "failed" else 100)
+        staging = db.get_one(Site, 3)
+        assert staging.staging_copy is not None
+        link = site_copy.StagingCopy.model_validate(staging.staging_copy)
+        assert db.get_one(Database, 1).name == "alice_live"
+        if backup_ok and parts != "files":
+            assert link.databases[0].live != 1
+            assert (
+                db.get_one(Database, link.databases[0].live).pending_operation is None
+            )
+        else:
+            assert link.databases[0].live == 1
 
 
 @pytest.mark.parametrize("backup_state", ["restorable", "failed", "unrestorable"])

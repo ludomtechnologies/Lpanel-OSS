@@ -31,23 +31,30 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
     }
     prctl::set_dumpable(false)?;
     match (action, args) {
-        ("save-files", []) => {
+        ("save-files" | "save-site-copy-files", []) => {
             let home = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
             confine([(&home, ACCOUNT_FILE_READ)])?;
-            files::archive(&home, io::stdout().lock())
+            if action == "save-site-copy-files" {
+                files::archive_site_copy(&home, io::stdout().lock())
+            } else {
+                files::archive(&home, io::stdout().lock())
+            }
         }
         ("prepare-files", [limit]) => {
             let limit = limit
                 .parse()
                 .map_err(|_| io::Error::other("invalid file restore entry limit"))?;
             let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
-            confine([(&stage, ACCOUNT_FILE_ACCESS)])?;
+            confine([(&stage, ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym)])?;
             files::prepare(&stage, io::stdin().lock(), limit)
         }
         ("publish-files", []) => {
             let home = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
             let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
-            confine([(&home, ACCOUNT_FILE_ACCESS), (&stage, ACCOUNT_FILE_ACCESS)])?;
+            confine([
+                (&home, ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym),
+                (&stage, ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym),
+            ])?;
             files::apply(&home, &stage)
         }
         ("copy-wordpress", []) => {
@@ -56,12 +63,49 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
             confine([(&source, ACCOUNT_FILE_READ), (&stage, ACCOUNT_FILE_ACCESS)])?;
             crate::files::copy_wordpress(&source, &stage)
         }
+        ("copy-site" | "copy-site-wordpress", [limit]) => {
+            let limit = limit
+                .parse()
+                .map_err(|_| io::Error::other("invalid site copy size"))?;
+            let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            // The agent sets the working directory to the payload under its
+            // root-owned workspace. Keep stdout available for the byte count.
+            let stage = files::open_home(std::path::Path::new("."))?;
+            confine([
+                (&source, ACCOUNT_FILE_READ),
+                (&stage, ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym),
+            ])?;
+            let bytes =
+                crate::files::copy_site(&source, &stage, limit, action == "copy-site-wordpress")?;
+            io::stdout().lock().write_all(&bytes.to_le_bytes())
+        }
+        ("rewrite-site-config", []) => {
+            let live = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            let stage = files::open_home(std::path::Path::new("."))?;
+            crate::appinstall::site_copy::config::worker(&live, &stage)
+        }
+        ("verify-site-application", args) => {
+            let stage = files::open_home(std::path::Path::new("."))?;
+            crate::appinstall::site_copy::config::verify_worker(&stage, args)
+        }
+        ("sync-site-copy", [kind]) if matches!(kind.as_str(), "static" | "application") => {
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            confine([(&stage, ACCOUNT_FILE_READ)])?;
+            crate::files::sync_site_copy_tree(&stage, kind == "static")
+        }
         ("fingerprint-wordpress", []) => {
             let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
             confine([(&source, ACCOUNT_FILE_READ)])?;
             io::stdout()
                 .lock()
                 .write_all(crate::files::fingerprint_wordpress(&source)?.as_ref())
+        }
+        ("fingerprint-site-copy", [kind]) if matches!(kind.as_str(), "backup" | "tree") => {
+            let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            confine([(&source, ACCOUNT_FILE_READ)])?;
+            io::stdout()
+                .lock()
+                .write_all(crate::files::fingerprint_site_copy(&source, kind == "backup")?.as_ref())
         }
         ("stage-database", [provider, socket, schema]) => {
             let provider = Provider::from_name(provider)

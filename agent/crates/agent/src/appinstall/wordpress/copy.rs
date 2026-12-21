@@ -40,7 +40,7 @@ mod config;
 pub(in crate::appinstall) fn nginx_marker(id: &str) -> std::path::PathBuf {
     std::path::Path::new("/etc/nginx/lpanel").join(format!("wordpress-copy-{id}.maintenance"))
 }
-const STAGING_PLUGIN: &[u8] = br#"<?php
+pub(in crate::appinstall) const STAGING_PLUGIN: &[u8] = br#"<?php
 if (defined('DOING_CRON') && DOING_CRON) {
     http_response_code(403);
     exit;
@@ -52,7 +52,7 @@ add_filter('pre_wp_mail', '__return_false', PHP_INT_MAX);
 #[serde(deny_unknown_fields)]
 pub(in crate::appinstall) struct StagingSite {
     pub domain: String,
-    identity: Identity,
+    pub identity: Identity,
 }
 
 impl StagingSite {
@@ -310,6 +310,14 @@ echo wp_json_encode($counts);
 "#;
 
 fn url_rewrites(host: &str, destination: &str) -> [(String, String); 2] {
+    url_rewrites_for_scheme(host, destination, "https")
+}
+
+pub(in crate::appinstall) fn url_rewrites_for_scheme(
+    host: &str,
+    destination: &str,
+    scheme: &str,
+) -> [(String, String); 2] {
     let host = encoded_host_pattern(host);
     let boundary = r#"(?=$|[/?#\s"'<>()\[\]{},;&]|\\/|%2f|%3f|%23|%22|%27|%26|%20)"#;
     // Accept mixed raw/escaped and percent-encoded separators, matching only
@@ -319,13 +327,13 @@ fn url_rewrites(host: &str, destination: &str) -> [(String, String); 2] {
             format!(
                 r"(?:(?<![\w+.-])https?:|(?<![\w+.:/-]))(\\?/)(\\?/){host}(?::[0-9]+)?{boundary}"
             ),
-            format!("https:${{1}}${{2}}{destination}"),
+            format!("{scheme}:${{1}}${{2}}{destination}"),
         ),
         (
             format!(
                 r"(?:(?:(?<![\w+.-])https?:|(?<![\w+.:/-]))(?:%2f(?:%2f|/)|/%2f)|(?<![\w+.-])https?%3a(?:/|%2f){{2}}){host}(?:(?::|%3a)[0-9]+)?{boundary}"
             ),
-            format!("https%3A%2F%2F{destination}"),
+            format!("{scheme}%3A%2F%2F{destination}"),
         ),
     ]
 }
@@ -801,7 +809,7 @@ impl Prepared<'_> {
             .await
             .map_err(copy_verification)
         };
-        txn.verify_wordpress_cutover(verify_gate, verify_site);
+        txn.gate_app_publication(verify_gate, verify_site);
         Ok(())
     }
 
@@ -1021,7 +1029,7 @@ fn local_database(bytes: &[u8], user: &str) -> Result<core_database::Login, Resp
     Ok(login)
 }
 
-fn credentials(
+pub(in crate::appinstall) fn credentials(
     workspace: &Workspace,
     file: &str,
     user: &str,

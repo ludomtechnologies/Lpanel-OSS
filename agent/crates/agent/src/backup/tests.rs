@@ -61,6 +61,7 @@ fn input(owner: Owner) -> BackupCreate {
         archive: ID.into(),
         plan_id: 3,
         base_archive: None,
+        snapshot_site: None,
         disk_mb: 16,
         sites: vec![],
         databases: vec![],
@@ -236,6 +237,7 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
         owner: owner(),
         suspended: false,
         failed_databases: BTreeSet::new(),
+        site_fingerprint: None,
         account: BackupCreate {
             user: "alice".into(),
             account_uid: owner().uid,
@@ -243,6 +245,7 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
             archive: ID.into(),
             plan_id: 3,
             base_archive: None,
+            snapshot_site: None,
             disk_mb: 16,
             sites: vec![validate::BackupSite {
                 domain: "alice.example.net".into(),
@@ -397,6 +400,7 @@ fn incrementals_reference_the_full_backup_and_restore_each_selected_snapshot() {
                 owner: owner(),
                 suspended: false,
                 failed_databases: BTreeSet::new(),
+                site_fingerprint: None,
                 account,
             },
             files,
@@ -538,6 +542,7 @@ async fn incremental_verification_timeout_leaves_time_for_a_verified_full() {
             owner: owner(),
             suspended: false,
             failed_databases: BTreeSet::new(),
+            site_fingerprint: None,
             account: input(owner()),
         };
         let start = Instant::now();
@@ -555,6 +560,7 @@ async fn incremental_verification_timeout_leaves_time_for_a_verified_full() {
                 owner: owner(),
                 suspended: false,
                 failed_databases: BTreeSet::new(),
+                site_fingerprint: None,
                 account,
             },
             archive_files(),
@@ -650,6 +656,7 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
             version: 1,
             suspended: false,
             failed_databases: BTreeSet::new(),
+            site_fingerprint: None,
             owner: owner(),
             account: BackupCreate {
                 user: "alice".into(),
@@ -658,6 +665,7 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
                 archive: ID.into(),
                 plan_id: 3,
                 base_archive: None,
+                snapshot_site: None,
                 disk_mb: 16,
                 sites: vec![],
                 databases: vec![],
@@ -820,6 +828,7 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
                 owner: owner(),
                 suspended: false,
                 failed_databases: BTreeSet::new(),
+                site_fingerprint: None,
                 account: BackupCreate {
                     account_id,
                     archive: "0123456789abcdef0123456789abcdef".into(),
@@ -827,6 +836,7 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
                     account_uid: owner().uid,
                     plan_id: 3,
                     base_archive: None,
+                    snapshot_site: None,
                     disk_mb: 1,
                     sites: vec![],
                     databases: vec![],
@@ -909,6 +919,7 @@ fn mixed_backups_preserve_the_archive_engine_and_restore_only_the_matching_membe
         owner: owner(),
         suspended: false,
         failed_databases: BTreeSet::new(),
+        site_fingerprint: None,
         account,
     };
     let mut maria_dump = tempfile::tempfile().unwrap();
@@ -1076,4 +1087,8 @@ async fn failed_postgresql_dump_keeps_account_files_and_the_other_dump() {
         .unwrap();
         assert_eq!(bytes, expected);
     }
+}
+
+pub(crate) fn capture_site_copy_files(home: &File, output: &File) -> io::Result<()> {
+    super::files::archive_site_copy(home, output)
 }

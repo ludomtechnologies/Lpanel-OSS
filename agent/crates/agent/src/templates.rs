@@ -305,6 +305,7 @@ pub(crate) fn render_vhost_with_saved_state(
             },
             quota,
             wordpress_gate: None,
+            site_copy_gate: None,
         },
     )
 }
@@ -343,6 +344,7 @@ pub(crate) fn render_vhost_with_root(
             rules: VhostRules::default(),
             quota: account_quota::vhost_quota(fs, user)?,
             wordpress_gate: None,
+            site_copy_gate: None,
         },
     )
 }
@@ -368,6 +370,7 @@ pub(crate) fn render_vhost_for_quota(
             rules: VhostRules::default(),
             quota: Some(quota),
             wordpress_gate: None,
+            site_copy_gate: None,
         },
     )
 }
@@ -399,7 +402,7 @@ fn render_using_site_policy(
         suspended,
         VhostOptions {
             rules: VhostRules {
-                tools: tools.as_ref(),
+                tools: options.rules.tools.or(tools.as_ref()),
                 waf: policy.as_ref(),
                 page_cache: cache.as_ref(),
                 webp: Some(!suspended && crate::site::images::webp_enabled(fs, user, domain)?),
@@ -431,6 +434,7 @@ pub(crate) fn render_vhost_with_root_and_rules(
             rules,
             quota: None,
             wordpress_gate: None,
+            site_copy_gate: None,
         },
     )
 }
@@ -470,6 +474,43 @@ pub(crate) fn render_wordpress_cutover_vhost(
             rules,
             quota: account_quota::vhost_quota(fs, &site.user)?,
             wordpress_gate: Some((marker, worker_log, generation)),
+            site_copy_gate: None,
+        },
+    )
+}
+
+pub(crate) struct SiteCopyGate<'a> {
+    pub marker: &'a Path,
+    pub log: &'a Path,
+    pub token: &'a str,
+    pub script: &'a Path,
+    pub application: bool,
+    pub rules: Option<&'a hosting_tools::Rules>,
+}
+
+pub(crate) fn render_site_copy_vhost(
+    fs: &FsRoot,
+    site: &crate::fs_root::SiteDocroot,
+    attachments: SiteAttachments<'_>,
+    root: &str,
+    gate: SiteCopyGate<'_>,
+) -> Result<RenderedConfig, ResponseError> {
+    render_using_site_policy(
+        fs,
+        &site.user,
+        &site.domain,
+        attachments,
+        false,
+        VhostOptions {
+            root,
+            has_tls: hosted_tls(fs, &site.domain)?,
+            rules: VhostRules {
+                tools: gate.rules,
+                ..Default::default()
+            },
+            quota: account_quota::vhost_quota(fs, &site.user)?,
+            wordpress_gate: None,
+            site_copy_gate: Some(gate),
         },
     )
 }
@@ -480,6 +521,7 @@ struct VhostOptions<'a> {
     rules: VhostRules<'a>,
     quota: Option<VhostQuota>,
     wordpress_gate: Option<(&'a Path, &'a Path, &'a str)>,
+    site_copy_gate: Option<SiteCopyGate<'a>>,
 }
 
 fn render_hosted_vhost(
@@ -495,6 +537,7 @@ fn render_hosted_vhost(
         rules,
         quota,
         wordpress_gate,
+        site_copy_gate,
     } = options;
     let address = quota
         .and_then(|value| value.dedicated_ip)
@@ -572,6 +615,10 @@ fn render_hosted_vhost(
         waf_acme => waf_acme,
         waf_active => active_policy.is_some(),
         hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
+        site_copy_gate => site_copy_gate.as_ref().map(|gate| gate.marker.display().to_string()),
+        site_copy_worker_log => site_copy_gate.as_ref().map(|gate| gate.log.display().to_string()),
+        site_copy_token => site_copy_gate.as_ref().map(|gate| gate.token),
+        site_copy_script => site_copy_gate.as_ref().filter(|gate| gate.application).map(|gate| gate.script.display().to_string()),
         wordpress_gate => wordpress_gate.map(|(path, _, _)| path.display().to_string()),
         wordpress_worker_log => wordpress_gate.map(|(_, path, _)| path.display().to_string()),
         wordpress_generation => wordpress_gate.map(|(_, _, generation)| generation),

@@ -48,7 +48,10 @@ mod archive;
 #[cfg(test)]
 mod tests;
 mod tree;
-pub(crate) use tree::{copy_wordpress, fingerprint_wordpress};
+pub(crate) use tree::{
+    copy_site, copy_wordpress, create_file as create_site_config, fingerprint_site_copy,
+    fingerprint_wordpress, site_copy_link, snapshot_link, sync_site_copy_tree,
+};
 pub(crate) mod usage;
 
 static MANAGE_WORKERS: Semaphore = Semaphore::const_new(4);

@@ -56,6 +56,8 @@ pub struct BackupCreate {
     pub plan_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_archive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_site: Option<String>,
     // The current quota is an RPC input.
     #[serde(default, skip_serializing)]
     pub disk_mb: u32,
@@ -91,6 +93,14 @@ pub fn backup_create(
     params: &Map<String, Value>,
     passwd: &Path,
 ) -> Result<BackupCreate, ResponseError> {
+    backup_create_with_env(params, passwd, |name| std::env::var(name))
+}
+
+pub fn backup_create_with_env(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<BackupCreate, ResponseError> {
     let input: BackupCreate = backup_params(params)?;
     backup_key(input.account_id, &input.archive)?;
     if let Some(base) = &input.base_archive {
@@ -109,7 +119,7 @@ pub fn backup_create(
         return Err(invalid("invalid backup inventory"));
     }
     for site in &input.sites {
-        domain(&site.domain)?;
+        domain_with_env(&site.domain, &read_env)?;
         if site.aliases.len() > 256 {
             return Err(invalid("too many backup site aliases"));
         }
@@ -117,9 +127,16 @@ pub fn backup_create(
             return Err(invalid("too many backup parked domains"));
         }
         for alias in site.aliases.iter().chain(&site.pointers) {
-            domain(alias)?;
+            domain_with_env(alias, &read_env)?;
         }
         php_version_name(&site.php_version)?;
+    }
+    if let Some(site) = &input.snapshot_site
+        && !input.sites.iter().any(|entry| &entry.domain == site)
+    {
+        return Err(invalid(
+            "backup snapshot site must belong to the account inventory",
+        ));
     }
     let mut ids = std::collections::HashSet::new();
     for db in &input.databases {

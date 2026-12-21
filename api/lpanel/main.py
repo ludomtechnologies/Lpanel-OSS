@@ -55,6 +55,7 @@ from lpanel.services import (
     phpmyadmin,
     postgresql,
     runtime_jobs,
+    site_copy,
     ssh,
     ssl,
     system,
@@ -102,6 +103,7 @@ def create_app(
     )
     handlers: dict[str, JobHandler] = {
         backups.KIND: partial(backups.run_job, *backup_args),
+        site_copy.KIND: partial(site_copy.run_job, engine, agent, licensing),
         ssl.ISSUE: partial(ssl.issue, agent, engine),
         orders.PROVISION: partial(
             orders.provision, agent, engine, database_path, settings, licensing
@@ -164,6 +166,7 @@ def create_app(
                     wordpress.MANAGE: 2,
                     appinstall.INSTALL: 1,
                     phpmyadmin.CHECK: 1,
+                    site_copy.KIND: 1,
                     php_versions.MANAGE: 1,
                     dns_setup.KIND: 1,
                     app_store.KIND: 1,
@@ -204,6 +207,7 @@ def create_app(
                     ),
                     waf.ENABLE: waf_enable_job,
                     backups.KIND: partial(backups.recover, *backup_args),
+                    site_copy.KIND: partial(site_copy.recover, engine, recovery_agent),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine, settings),
                     phpmyadmin.INSTALL: partial(

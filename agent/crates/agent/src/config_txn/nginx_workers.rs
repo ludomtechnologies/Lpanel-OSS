@@ -1,5 +1,6 @@
 use std::{
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -11,6 +12,55 @@ use crate::{command::CommandRunner, site};
 
 pub(crate) fn marker(generation: &str) -> PathBuf {
     Path::new("/run/lpanel-nginx").join(format!("wordpress-{generation}.log"))
+}
+
+pub(crate) fn site_copy_log(generation: &str) -> PathBuf {
+    Path::new("/run/lpanel-nginx").join(format!("site-copy-{generation}.log"))
+}
+
+pub(crate) async fn wait_for_site_copy_gate(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    log: &Path,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let error = || {
+        ConfigError::SiteCopyVerification(
+            "Could not confirm that nginx workers from before maintenance have retired.".into(),
+        )
+    };
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+    let processes = control_group(fs, runner, deadline)
+        .await
+        .map_err(|_| error())?;
+    let log = fs
+        .open_trusted_file(log, 0o077)
+        .and_then(|file| file.metadata())
+        .map_err(|_| error())?;
+    let proc = fs.system_path("/proc");
+    loop {
+        let remaining = any_process(&proc, &processes, deadline, |descriptors| {
+            for entry in descriptors {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                match fs::metadata(entry?.path()) {
+                    Ok(fd) if fd.dev() == log.dev() && fd.ino() == log.ino() => return Ok(false),
+                    Ok(_) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(true)
+        })
+        .map_err(|_| error())?;
+        if !remaining {
+            return Ok(());
+        }
+        if !wait_for_service(deadline).await {
+            return Err(error());
+        }
+    }
 }
 
 pub(crate) async fn wait_retired(
@@ -76,6 +126,28 @@ fn has_marker(
     deadline: Instant,
     matches: impl Fn(&Path) -> io::Result<bool>,
 ) -> io::Result<bool> {
+    any_process(proc, processes, deadline, |entries| {
+        for entry in entries {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match matches(&entry?.path()) {
+                Ok(true) => return Ok(true),
+                Ok(false) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    })
+}
+
+fn any_process(
+    proc: &Path,
+    processes: &Path,
+    deadline: Instant,
+    check: impl Fn(fs::ReadDir) -> io::Result<bool>,
+) -> io::Result<bool> {
     for process in fs::read_to_string(processes)?.split_ascii_whitespace() {
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -91,16 +163,8 @@ fn has_marker(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        for entry in entries {
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            match matches(&entry?.path()) {
-                Ok(true) => return Ok(true),
-                Ok(false) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-            }
+        if check(entries)? {
+            return Ok(true);
         }
     }
     Ok(false)

@@ -332,7 +332,7 @@ def reconcile_site_tools(
             else None
         )
         if pending is not None and observed == pending:
-            _commit_site_state(site, observed)
+            commit_site_state(site, observed)
         elif saved is not None:
             if observed != saved:
                 raise AgentConflictError(
@@ -346,11 +346,11 @@ def reconcile_site_tools(
                     "Expected site tools are missing. Restore the saved rules before editing."
                 )
             # Import agent state written by earlier releases.
-            _commit_site_state(site, observed)
+            commit_site_state(site, observed)
     return observed
 
 
-def _commit_site_state(site: Site, rules: SiteToolsState) -> None:
+def commit_site_state(site: Site, rules: SiteToolsState) -> None:
     site.site_tools = rules.model_dump(mode="json")
     site.protected_paths = sorted(rule.path for rule in rules.protection) or None
     site.pending_site_tools = None
@@ -463,7 +463,7 @@ def save_site_tools(
         if result != intended:
             raise AgentProtocolError("The agent returned unexpected site rules.")
         with write_transaction(db):
-            _commit_site_state(site, result)
+            commit_site_state(site, result)
             if (
                 actor_key_id(user.id) is not None
                 and result.revision != current.revision
