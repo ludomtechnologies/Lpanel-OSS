@@ -539,13 +539,13 @@ def test_uptime_backup_quota_ssl_and_update_producers(
             bandwidth_month="2026-12",
             dedicated_ip=None,
         )
-        hosting_quota.save_reading(db, account, plan, reading, "")
+        hosting_quota.save_reading(db, account, plan, reading, "", errors={})
         reading.inodes = 90
-        hosting_quota.save_reading(db, account, plan, reading, "")
+        hosting_quota.save_reading(db, account, plan, reading, "", errors={})
         reading.inodes = None
-        hosting_quota.save_reading(db, account, plan, reading, "")
+        hosting_quota.save_reading(db, account, plan, reading, "", errors={})
         reading.inodes = 95
-        hosting_quota.save_reading(db, account, plan, reading, "")
+        hosting_quota.save_reading(db, account, plan, reading, "", errors={})
         db.add(
             Job(
                 id=4,

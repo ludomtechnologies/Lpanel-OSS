@@ -396,7 +396,7 @@ mod tests {
             ),
         ];
         for (path, uid) in pools {
-            let path = fs.system_path(&path);
+            let path = root.path().join(path.strip_prefix("/").unwrap());
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, pool_directives(uid)).unwrap();
         }
