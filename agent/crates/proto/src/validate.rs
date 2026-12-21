@@ -22,6 +22,7 @@ pub mod git;
 pub mod hosting_tools;
 pub mod images;
 pub mod page_cache;
+pub mod remote_mysql;
 pub mod waf;
 pub mod webmail;
 pub use firewall::*;

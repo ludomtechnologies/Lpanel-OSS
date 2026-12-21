@@ -396,6 +396,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async enablePostgresql(signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/databases/postgresql', { signal }))
     },
+    async remoteMysqlStatus(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/databases/remote-mysql', { signal }))
+    },
+    async setRemoteMysql(enabled: boolean, signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/databases/remote-mysql', { body: { enabled }, signal }))
+    },
     async databases(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/databases', { signal }))
     },

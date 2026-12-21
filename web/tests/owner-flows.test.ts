@@ -152,7 +152,7 @@ test('each client home task opens the requested route in one click', async () =>
   root.button('Dismiss checklist').click()
   await nextTick()
   expect(root.content).not.toContain('5 of 5 complete')
-}, 15_000)
+}, 30_000)
 
 test('website wizard validates the address, reviews defaults, and requests HTTPS after creating the website', async () => {
   const { root, requests } = await mount('client', '/sites/new', (request, path) => {

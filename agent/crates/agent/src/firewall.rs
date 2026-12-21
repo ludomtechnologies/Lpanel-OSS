@@ -4,6 +4,7 @@ mod rules;
 mod state;
 
 use std::{
+    collections::BTreeSet,
     io::{self, Read},
     net::IpAddr,
     path::Path,
@@ -12,7 +13,7 @@ use std::{
 
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{self, FirewallAccess, FirewallPolicy},
+    validate::{self, FirewallAccess, FirewallPolicy, remote_mysql::Source as MysqlSource},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -22,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::{
     command::{Command, CommandRunner},
     config_txn::{self, ServiceRecoveryError},
+    database::remote::firewall_sources,
     fs_root::FsRoot,
     operations::Operations,
     php_versions::dns_package,
@@ -230,6 +232,7 @@ impl Firewall {
                 None,
                 ftp_ports_open(&ops.fs).map_err(storage_error)?,
                 dns_package::firewall_address(&ops.fs).map_err(storage_error)?,
+                &firewall_sources(&ops.fs).map_err(storage_error)?,
             );
             if !verify(ops.runner.as_ref(), &rules).await {
                 install(ops.runner.as_ref(), &rules).await?;
@@ -361,6 +364,7 @@ impl Firewall {
             preview.map(|_| PREVIEW.as_secs()),
             ftp_ports_open(&ops.fs).map_err(storage_error)?,
             dns_package::firewall_address(&ops.fs).map_err(storage_error)?,
+            &firewall_sources(&ops.fs).map_err(storage_error)?,
         );
         check(ops.runner.as_ref(), &rules).await?;
         check_deadline(deadline)?;
@@ -415,6 +419,7 @@ impl Firewall {
                 None,
                 ftp_ports_open(&ops.fs).map_err(storage_error)?,
                 dns_package::firewall_address(&ops.fs).map_err(storage_error)?,
+                &firewall_sources(&ops.fs).map_err(storage_error)?,
             ),
         )
         .await?;
@@ -540,6 +545,12 @@ pub(crate) async fn restore_at_boot(
     runner: &dyn CommandRunner,
     now: u64,
 ) -> io::Result<()> {
+    let (mysql_bind, mysql_sources) = crate::database::remote::ingress(fs)?;
+    if mysql_bind.is_some() {
+        set_mysql_ingress(runner, mysql_bind, &mysql_sources)
+            .await
+            .map_err(response_io)?;
+    }
     let state = Journal::load(fs).map_err(response_io)?.1;
     if state.is_some() || crate::ftp::enabled(fs)? {
         // The FTP slice has not started yet. Keep its ports closed until the
@@ -550,6 +561,7 @@ pub(crate) async fn restore_at_boot(
             None,
             false,
             dns_package::firewall_address(fs)?,
+            &mysql_sources,
         );
         check(runner, &rules).await.map_err(response_io)?;
         // nft acknowledges the entire transaction. A separate read can fail
@@ -607,6 +619,7 @@ pub(crate) async fn set_dns_ports(
                 None,
                 ftp_ports_open(fs).map_err(storage_error)?,
                 address,
+                &firewall_sources(fs).map_err(storage_error)?,
             ),
         )
         .await;
@@ -633,6 +646,135 @@ pub(crate) async fn set_dns_ports(
             "Could not verify the live DNS firewall rules.",
         ))
     }
+}
+
+pub(crate) async fn set_mysql_ports(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    bind: Option<IpAddr>,
+    sources: &BTreeSet<MysqlSource>,
+) -> Result<(), ResponseError> {
+    set_host_mysql_ports(fs, runner, sources).await?;
+    set_mysql_ingress(runner, bind, sources).await
+}
+
+pub(crate) async fn set_host_mysql_ports(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    sources: &BTreeSet<MysqlSource>,
+) -> Result<(), ResponseError> {
+    let Some(state) = Journal::load(fs)?.1 else {
+        return Ok(());
+    };
+    let chain = ["inet", rules::TABLE, rules::MYSQL];
+    let list = || nft().args(["list", "chain"]).args(chain);
+    let output = runner.run(&list()).await.map_err(storage_error)?;
+    let (entries, marker) = rules::mysql_rules(sources);
+    if output.status.success() {
+        let name = chain.join(" ");
+        let mut batch = format!("flush chain {name}\n");
+        for rule in entries {
+            batch.push_str(&format!("add rule {name} {rule}\n"));
+        }
+        let rendered = rules::Rules {
+            batch,
+            marker: marker.clone(),
+        };
+        check(runner, &rendered).await?;
+        apply_batch(runner, &rendered).await?;
+    } else {
+        install(
+            runner,
+            &rules::render(
+                &confirmed(state),
+                unix_time(),
+                None,
+                ftp_ports_open(fs).map_err(storage_error)?,
+                dns_package::firewall_address(fs).map_err(storage_error)?,
+                sources,
+            ),
+        )
+        .await?;
+    }
+    let output = runner.run(&list()).await.map_err(storage_error)?;
+    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&marker) {
+        Ok(())
+    } else {
+        Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "Could not verify the live MySQL firewall rules.",
+        ))
+    }
+}
+
+pub(crate) async fn set_mysql_ingress(
+    runner: &dyn CommandRunner,
+    bind: Option<IpAddr>,
+    sources: &BTreeSet<MysqlSource>,
+) -> Result<(), ResponseError> {
+    let rules = rules::mysql_ingress(bind, sources);
+    check(runner, &rules).await?;
+    apply_batch(runner, &rules).await?;
+    verify_mysql_ingress(runner, bind, sources).await
+}
+
+#[cfg(test)]
+pub(crate) fn test_mysql_ingress_listing(bind: Option<IpAddr>) -> String {
+    rules::mysql_ingress(bind, &BTreeSet::new()).batch
+}
+
+pub(crate) async fn verify_mysql_ingress(
+    runner: &dyn CommandRunner,
+    bind: Option<IpAddr>,
+    sources: &BTreeSet<MysqlSource>,
+) -> Result<(), ResponseError> {
+    let rules = rules::mysql_ingress(bind, sources);
+    let command = if bind.is_some() {
+        nft().args(["list", "table", "inet", rules::MYSQL_INGRESS])
+    } else {
+        nft().args(["list", "tables", "inet"])
+    };
+    let output = runner.run(&command).await.map_err(storage_error)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let verified = match bind {
+        Some(bind) => {
+            let (entries, _) = rules::mysql_rules(sources);
+            let lines: Vec<_> = text.lines().map(str::trim).collect();
+            let selector = format!("daddr {bind} tcp dport 3306 jump {}", rules::MYSQL);
+            let comment = format!(r#"comment "{}""#, rules.marker);
+            let chain = format!("chain {} {{", rules::MYSQL);
+            lines
+                .iter()
+                .any(|line| line.contains(&selector) && line.ends_with(&comment))
+                && lines
+                    .iter()
+                    .any(|line| line.starts_with("type filter hook input "))
+                && lines
+                    .iter()
+                    .position(|line| *line == chain)
+                    .is_some_and(|index| {
+                        lines
+                            .get(index + 1..index + 1 + entries.len())
+                            .is_some_and(|live| {
+                                live.iter().copied().eq(entries.iter().map(String::as_str))
+                            })
+                            && lines.get(index + 1 + entries.len()) == Some(&"}")
+                    })
+        }
+        None => !text
+            .lines()
+            .any(|line| line == format!("table inet {}", rules::MYSQL_INGRESS)),
+    };
+    if !output.status.success()
+        || output.stdout.len() == crate::command::MAX_CAPTURE_BYTES
+        || !verified
+    {
+        return Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "Could not verify the remote MySQL ingress rules.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn ftps_firewall_issue(fs: &FsRoot) -> Option<ServiceRecoveryError> {
@@ -688,6 +830,7 @@ pub(crate) async fn refresh_ftp(fs: &FsRoot, runner: &dyn CommandRunner) -> io::
                 None,
                 false,
                 dns_package::firewall_address(fs)?,
+                &firewall_sources(fs)?,
             ),
         )
         .await
@@ -933,6 +1076,7 @@ pub(crate) async fn remove(
                 None,
                 ftp_ports_open(fs)?,
                 dns_package::firewall_address(fs)?,
+                &firewall_sources(fs)?,
             ),
         )
         .await

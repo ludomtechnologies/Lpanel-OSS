@@ -9,6 +9,7 @@ import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref, watchPostEffect } from 'vue'
 
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
+import RemoteMysqlAccess from '../components/RemoteMysqlAccess.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useDatabaseCredential } from '../../shared/databaseCredential'
 import { usePhpMyAdmin } from '../../shared/phpmyadmin'
@@ -43,6 +44,7 @@ const accountId = ref<number | ''>('')
 const account = computed(() => available.value.find(({ id }) => id === accountId.value))
 const suffix = ref('')
 const userSuffix = ref('')
+const remote = ref<Database>()
 
 function create() {
   const owner = account.value
@@ -73,7 +75,8 @@ function requestResetPassword(database: Database) {
   if (pending.value || locked.value || !canResetPassword(database)) return
   confirmation.value = {
     title: 'Reset password',
-    message: `Reset the password for ${database.db_user}? Applications using the current password will need the new one.`,
+    message: `Reset the password for ${database.db_user}? Applications using the current password will need the new one.`
+      + (database.engine === 'mariadb' ? ' Resetting the password also removes any remote MySQL source rules.' : ''),
     action: 'Reset password',
     run: () => resetPassword(database),
   }
@@ -84,6 +87,7 @@ function resetPassword(database: Database) {
   void runGenerate(async (signal) => {
     const { password } = await api.resetDatabasePassword(database.id, signal)
     if (signal.aborted) return
+    if (remote.value?.id === database.id) remote.value = undefined
     credential.value = { dbUser: database.db_user, password }
     void refresh()
   }, 'Could not reset the database password.', false)
@@ -106,6 +110,7 @@ function remove(database: Database) {
   void runDelete(async (signal) => {
     await api.deleteDatabase(database.id, signal)
     if (signal.aborted) return
+    if (remote.value?.id === database.id) remote.value = undefined
     toast.show('Database deleted.')
     void accounts.refresh()
     await refresh()
@@ -164,6 +169,7 @@ watchPostEffect(() => {
     </ResourceState>
 
     <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <RemoteMysqlAccess v-if="remote" :key="remote.id" :database="remote" @close="remote = undefined" />
       <DataTable v-if="data?.length" label="Databases" :rows="data" :search-text="database => `${database.name} ${database.db_user}`" :sort-text="database => database.name" v-slot="{ rows }">
         <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Database</th><th role="columnheader" scope="col">User</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">Actions</th></tr></thead>
         <tbody role="rowgroup">
@@ -176,6 +182,8 @@ watchPostEffect(() => {
             <td class="mono" role="cell" data-label="Account">{{ database.account_username }}</td>
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${database.name}`">
+                <button v-if="database.engine === 'mariadb'" type="button" :disabled="locked || !!database.pending_action"
+                  :aria-label="`Remote access for ${database.name}`" @click="remote = database">Remote access</button>
                 <button v-if="database.engine !== 'postgresql'" type="button" :disabled="locked || !database.phpmyadmin_available"
                   :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
                 <button type="button" :disabled="locked || !canResetPassword(database)"

@@ -472,6 +472,8 @@ class Plan(Base):
     max_databases: Mapped[int]
     max_cron_jobs: Mapped[int] = mapped_column(server_default="5")
     max_db_user_connections: Mapped[int] = mapped_column(server_default="20")
+    allow_remote_mysql: Mapped[bool] = mapped_column(server_default="0")
+    max_remote_mysql_sources: Mapped[int] = mapped_column(server_default="5")
     laravel_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
     )
@@ -494,6 +496,10 @@ class Plan(Base):
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+    @property
+    def remote_mysql_source_limit(self) -> int:
+        return self.max_remote_mysql_sources if self.allow_remote_mysql else 0
 
 
 class Order(Base):

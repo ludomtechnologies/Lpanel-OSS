@@ -9,6 +9,7 @@
 # lpanel-node-activation-transaction-v1
 # lpanel-panel-firewall-v1
 # lpanel-percona-v1
+# lpanel-remote-mysql-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 # lpanel-dns-db-restore-v1
 # lpanel-dns-cluster-v1
@@ -66,6 +67,55 @@ die() {
 }
 
 [[ $EUID -eq 0 ]] || die "must run as root"
+
+remote_mysql_release_compatible() {
+  local target="$1" state="$AGENT_STATE/remote-mysql"
+  local listener="${2:-/etc/mysql/mariadb.conf.d/99-lpanel-remote.cnf}"
+  if grep -Fxq '# lpanel-remote-mysql-v1' "$target/scripts/lpanel-activate" 2>/dev/null &&
+     [[ -f "$target/packaging/systemd/panel/mariadb.service.d/50-lpanel-remote-ingress.conf" ]]; then
+    return 0
+  fi
+  [[ ! -e "$state/pending.json" && ! -L "$state/pending.json" ]] || return 1
+  /usr/bin/python3 -I - "$state/state.json" "$listener" <<'PYMYSQL'
+import json
+from pathlib import Path
+import sys
+
+registry, listener = map(Path, sys.argv[1:])
+if registry.exists() or registry.is_symlink():
+    state = json.loads(registry.read_text())
+    if state["enabled"] or state["bind"] is not None or state["grants"]:
+        sys.exit(1)
+if listener.exists() or listener.is_symlink():
+    bindings = [line.partition("=")[2].strip() for line in listener.read_text().splitlines()
+                if line.partition("=")[0].strip() == "bind-address"]
+    sys.exit(bindings != ["127.0.0.1"])
+PYMYSQL
+}
+
+remote_mysql_unit_files() {
+  local action="$1" saved installed relative
+  for relative in mariadb.service.d/50-lpanel-remote-ingress.conf mysql-ingress-agent; do
+    saved="$unit_backup/$relative"
+    installed="$SYSTEMD_DIR/$relative"
+    if [[ "$relative" == mysql-ingress-agent ]]; then installed="$PREFIX/$relative"; fi
+    if [[ "$action" == snapshot ]]; then
+      if [[ -e "$installed" || -L "$installed" ]]; then
+        mkdir -p -- "${saved%/*}" && cp -a -- "$installed" "$saved" || return 1
+      fi
+    elif ! same_unit_file "$saved" "$installed"; then
+      if [[ -e "$saved" || -L "$saved" ]]; then
+        mkdir -p -- "${installed%/*}" &&
+          cp -aT --remove-destination -- "$saved" "${installed}.lpanel-restore" &&
+          { [[ -L "$saved" ]] || sync -- "${installed}.lpanel-restore"; } &&
+          mv -fT -- "${installed}.lpanel-restore" "$installed" || return 1
+      else
+        rm -f -- "$installed" || return 1
+      fi
+      sync -- "${installed%/*}" || return 1
+    fi
+  done
+}
 
 # The API is held and the config lock excludes mail publication before any
 # database replacement. Never detach existing routes from their source of truth.
@@ -1127,6 +1177,7 @@ snapshot_units() {
     done
   done
   if [[ "$ROLE" == panel ]]; then
+    remote_mysql_unit_files snapshot || return 1
     for slice in "${FTP_TENANT_SLICES[@]}"; do
       path="$slice.d/$FTP_BIND_DROPIN"
       if [[ -e "$SYSTEMD_DIR/$path" || -L "$SYSTEMD_DIR/$path" ]]; then
@@ -1197,6 +1248,7 @@ restore_unit_files() {
     restore_unit_enablement "$name" "${previous_enablement[$name]}" || return 1
   done
   if [[ "$ROLE" == panel ]]; then
+    remote_mysql_unit_files restore || return 1
     change_ftp_bind_policy "$unit_backup" restore || return 1
   fi
   sync -- "$SYSTEMD_DIR" && systemctl daemon-reload
@@ -1268,7 +1320,7 @@ realize_ftp_bind_policy() {
 }
 
 install_units() (
-  local r="$1" changed="${2:-0}" f name work unit
+  local r="$1" changed="${2:-0}" f name work unit directory ingress_work=
   if [[ "$ROLE" == panel ]] && grep -Fxq 'SupplementaryGroups=lpanel-proxy' \
       "$r/packaging/systemd/panel/lpanel-api.service" 2>/dev/null; then
     setup_api_proxy_group || return 1
@@ -1278,7 +1330,7 @@ install_units() (
     groupadd --system lpanel-pma || return 1
   fi
   work="$(mktemp -d "$SYSTEMD_DIR/.lpanel-install-units.XXXXXX")" || return 1
-  trap 'rm -rf -- "$work"' EXIT
+  trap 'rm -rf -- "$work"; if [[ -n "$ingress_work" ]]; then rm -rf -- "$ingress_work"; fi' EXIT
   for f in "$r/packaging/systemd/$ROLE"/*.{service,timer,socket,slice}; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
@@ -1305,6 +1357,34 @@ install_units() (
     fi
   done
   if [[ "$ROLE" == panel ]]; then
+    directory=mariadb.service.d
+    name=50-lpanel-remote-ingress.conf
+    f="$r/packaging/systemd/panel/$directory/$name"
+    if [[ "$MYSQL_UNIT" == mariadb.service && -f "$f" ]]; then
+      # Keep the gate executable even when a rollback prunes this release.
+      if [[ ! "$r/bin/lpanel-agent" -ef "$PREFIX/mysql-ingress-agent" ]]; then
+        ingress_work="$(mktemp -d "$PREFIX/.mysql-ingress.XXXXXX")" || return 1
+        { ln -- "$r/bin/lpanel-agent" "$ingress_work/agent" ||
+          install -m 0755 -- "$r/bin/lpanel-agent" "$ingress_work/agent"; } &&
+          sync -- "$ingress_work/agent" &&
+          mv -fT -- "$ingress_work/agent" "$PREFIX/mysql-ingress-agent" &&
+          sync -- "$PREFIX" || return 1
+      fi
+      if ! cmp -s -- "$f" "$SYSTEMD_DIR/$directory/$name"; then
+        install -d -m 0755 -- "$SYSTEMD_DIR/$directory" &&
+          install -m 0644 -- "$f" "$work/next" &&
+          sync -- "$work/next" && mv -fT -- "$work/next" "$SYSTEMD_DIR/$directory/$name" &&
+          sync -- "$SYSTEMD_DIR/$directory" || return 1
+        changed=1
+      fi
+    elif [[ -e "$SYSTEMD_DIR/$directory/$name" || -L "$SYSTEMD_DIR/$directory/$name" ||
+            -e "$PREFIX/mysql-ingress-agent" || -L "$PREFIX/mysql-ingress-agent" ]]; then
+      # Compatibility was checked before switching away from a managing release.
+      rm -f -- "$SYSTEMD_DIR/$directory/$name" "$PREFIX/mysql-ingress-agent" || return 1
+      if [[ -d "$SYSTEMD_DIR/$directory" ]]; then sync -- "$SYSTEMD_DIR/$directory" || return 1; fi
+      sync -- "$PREFIX" || return 1
+      changed=1
+    fi
     change_ftp_bind_policy "$r" install || return 1
     if [[ ! -f "$r/packaging/systemd/panel/$FTP_RESERVE_UNIT" && -f "$SYSTEMD_DIR/$FTP_RESERVE_UNIT" ]]; then
       systemctl disable --now "$FTP_RESERVE_UNIT" && rm -- "$SYSTEMD_DIR/$FTP_RESERVE_UNIT" || return 1
@@ -1620,7 +1700,9 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
        ! grep -Fxq '# lpanel-dns-cluster-v1' "$driver/scripts/lpanel-activate"; } &&
      { [[ "$ROLE" != panel ]] ||
        grep -Fxq '# lpanel-page-cache-renderer-v1' "$new/scripts/lpanel-activate" ||
-       ! grep -Fxq '# lpanel-page-cache-renderer-v1' "$driver/scripts/lpanel-activate"; }; then
+       ! grep -Fxq '# lpanel-page-cache-renderer-v1' "$driver/scripts/lpanel-activate"; } &&
+     { [[ "$ROLE" != panel ]] || grep -Fxq '# lpanel-remote-mysql-v1' "$new/scripts/lpanel-activate" ||
+       ! grep -Fxq '# lpanel-remote-mysql-v1' "$driver/scripts/lpanel-activate"; }; then
     driver="$new"
   fi
   recovery_driver="$driver"
@@ -1670,6 +1752,8 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   if [[ "$ROLE" == panel ]]; then
     mail_release_compatible "$old" "$new" ||
       die "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery"
+    remote_mysql_release_compatible "$new" ||
+      die "target release cannot manage remote MySQL. Disable remote MySQL first."
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
     check_domain_pointers_compatibility "$new" || die "target release is incompatible with parked domains"
     check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
@@ -1980,6 +2064,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       return 1
     fi
     hold_api || { rollback_now; return 1; }
+    if ! remote_mysql_release_compatible "$new"; then
+      log "target release cannot manage remote MySQL. Disable remote MySQL first."
+      rollback_now
+      return 1
+    fi
     if { release_has_terminal "$old" || release_has_terminal "$new"; } &&
         ! stop_terminal_listener; then
       log "could not stop the previous web terminal listener"

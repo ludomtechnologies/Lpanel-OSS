@@ -468,6 +468,7 @@ const starter: AdminSchema['AdminPlanView'] = {
   period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
   disk_mb: 1024, mail_quota_mb: null, bandwidth_gb: 10, inode_limit: null, dedicated_ips: 0, max_sites: 1, max_databases: 1,
   max_domain_attachments: 10, ssh_enabled: false,
+  allow_remote_mysql: false, max_remote_mysql_sources: 5,
   max_db_user_connections: 20, max_cron_jobs: 5, is_public: true, laravel_limits: null, revision: 0,
 }
 
@@ -661,7 +662,7 @@ test('the Jobs view sends the exact next-page cursor and can return to the first
   ])
 })
 
-test.each(['description', 'limits', 'disable'] as const)('a stale plan form sends only changed fields for %s and keeps the edit open on conflict', async (change) => {
+test.each(['description', 'limits', 'disable', 'remote MySQL'] as const)('a stale plan form sends only changed fields for %s and keeps the edit open on conflict', async (change) => {
   const limits = { memory_mb: 512, cpu_percent: 75, tasks_max: 20 }
   const opened = { ...starter, laravel_limits: limits, revision: 3 }
   const description = 'Updated plan description'
@@ -691,6 +692,16 @@ test.each(['description', 'limits', 'disable'] as const)('a stale plan form send
     if (!toggle) throw new Error('Missing Laravel toggle')
     const toggleLaravel = toggle.props.onChange as () => void
     toggleLaravel()
+  } else if (change === 'remote MySQL') {
+    const toggle = form.findAll('label').find((node) => node.content.includes('Allow remote MySQL access'))?.findAll('input')[0]
+    if (!toggle) throw new Error('Missing remote MySQL toggle')
+    Object.assign(toggle, { checked: true })
+    toggle.dispatchEvent(new Event('change'))
+    await nextTick()
+    const limit = form.findAll('label').find((node) => node.content.includes('Remote MySQL source rules'))?.findAll('input')[0]
+    if (!limit) throw new Error('Missing source limit')
+    limit.value = '3'
+    limit.dispatchEvent(new Event('input'))
   } else {
     const memory = form.findAll('label').find((node) => node.content.includes('Laravel memory'))?.findAll('input')[0]
     if (!memory) throw new Error('Missing Laravel memory field')
@@ -706,6 +717,8 @@ test.each(['description', 'limits', 'disable'] as const)('a stale plan form send
   const body = await patch?.json()
   if (change === 'description') {
     expect(body).toEqual({ description, revision: opened.revision })
+  } else if (change === 'remote MySQL') {
+    expect(body).toEqual({ allow_remote_mysql: true, max_remote_mysql_sources: 3, revision: opened.revision })
   } else {
     expect(body).toEqual({
       laravel_limits: change === 'disable' ? null : { ...limits, memory_mb: 768 },

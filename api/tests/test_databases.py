@@ -26,7 +26,7 @@ from lpanel.middleware import (
 from lpanel.models import Account, AuditLog, Database, PhpMyAdminToken, Plan, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import accounts, auth, databases, phpmyadmin
+from lpanel.services import accounts, auth, databases, doctor, orders, phpmyadmin
 
 DATABASES = "/api/admin/databases"
 PAIR = {"name": "tenant_store", "db_user": "tenant_app"}
@@ -1517,3 +1517,242 @@ def test_postgresql_crud_reuses_plan_limits_and_scopes_access(
         assert len(logs) == 2 and all(
             log.details == {**CREATE, "engine": "postgresql"} for log in logs
         )
+
+
+def test_remote_mysql_admin_toggle_checks_host_and_csrf(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    async def scenario() -> None:
+        path = f"{DATABASES}/remote-mysql"
+        async with fake_agent.serve(), browser(settings) as client:
+            wrong_host = await client.put(
+                f"https://{settings.panel_domain}{path}", json={"enabled": True}
+            )
+            no_csrf = await client.put(
+                path, json={"enabled": True}, headers={CSRF_HEADER: ""}
+            )
+            assert wrong_host.status_code == no_csrf.status_code == 403
+            assert not fake_agent.calls
+            fake_agent.queue_result({"supported": True, "enabled": False})
+            assert (await client.get(path)).json() == {
+                "supported": True,
+                "enabled": False,
+            }
+            for enabled in (True, False):
+                fake_agent.queue_result({"supported": True, "enabled": enabled})
+                assert (await client.put(path, json={"enabled": enabled})).json()[
+                    "enabled"
+                ] is enabled
+            assert [call["op"] for call in fake_agent.calls] == [
+                "db.remote_status",
+                "db.remote_enable",
+                "db.remote_enable",
+            ]
+
+    asyncio.run(scenario())
+    with Session(engine) as db:
+        entries = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "db.remote_enable")
+            .order_by(AuditLog.id)
+        ).all()
+        assert [entry.details for entry in entries] == [
+            {"enabled": True},
+            {"enabled": False},
+        ]
+
+
+def test_remote_mysql_sources_are_scoped_normalized_and_limited(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(Database(id=13, account_id=1, **PAIR))
+    initial = {
+        "enabled": True,
+        "sources": [],
+        "revision": 0,
+        "host": None,
+        "certificate": None,
+        "used": 0,
+    }
+
+    async def scenario() -> None:
+        path = f"https://{settings.panel_domain}/api/client/databases"
+        own = f"{path}/13/remote-mysql"
+        other = f"{path}/12/remote-mysql"
+        auth_headers = headers("client")
+        async with fake_agent.serve(), browser(settings) as client:
+            assert (await client.get(other, headers=auth_headers)).status_code == 404
+            denied = await client.put(
+                other,
+                headers=auth_headers,
+                json={"source": "198.51.100.8", "add": False, "expected_revision": 0},
+            )
+            assert denied.status_code == 404
+            for invalid in ("0.0.0.0/0", "127.0.0.1", "%", "2001:db8::/64"):
+                response = await client.put(
+                    own,
+                    headers=auth_headers,
+                    json={"source": invalid, "add": True, "expected_revision": 0},
+                )
+                assert response.status_code == 422
+            assert not fake_agent.calls
+
+            fake_agent.queue_result(initial)
+            response = await client.get(own, headers=auth_headers)
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {**initial, "limit": 0, "can_add": False}
+            fake_agent.queue_result(initial)
+            response = await client.put(
+                own,
+                headers=auth_headers,
+                json={"source": "198.51.100.8", "add": True, "expected_revision": 0},
+            )
+            assert response.status_code == 409
+
+            with Session(engine) as db, db.begin():
+                plan = db.get_one(Plan, 1)
+                plan.allow_remote_mysql = True
+                plan.max_remote_mysql_sources = 1
+                revision = plan.revision
+
+            fake_agent.queue_result({**initial, "used": 1})
+            response = await client.put(
+                own,
+                headers=auth_headers,
+                json={"source": "198.51.100.8", "add": True, "expected_revision": 0},
+            )
+            assert response.status_code == 409
+            assert "per account" in response.json()["detail"]
+
+            updated = {
+                **initial,
+                "sources": ["198.51.100.0/24"],
+                "revision": 1,
+                "host": "203.0.113.8",
+                "certificate": "test certificate",
+                "used": 1,
+            }
+            fake_agent.queue_result(initial)
+            fake_agent.queue_result(updated)
+            response = await client.put(
+                own,
+                headers=auth_headers,
+                json={
+                    "source": "::ffff:198.51.100.7/120",
+                    "add": True,
+                    "expected_revision": 0,
+                },
+            )
+            assert response.json() == {**updated, "limit": 1, "can_add": False}
+            call = fake_agent.calls[-1]
+            assert call["op"] == "db.remote_set"
+            assert call["params"] == {
+                "user": "tenant",
+                **PAIR,
+                "source": "198.51.100.0/24",
+                "add": True,
+                "expected_revision": 0,
+                "max_sources": 1,
+                "dispatch_deadline_ns": call["params"]["dispatch_deadline_ns"],
+            }
+
+            fake_agent.queue_result(
+                {"supported": True, "enabled": True, "accounts": {"tenant": 1}}
+            )
+            response = await client.patch(
+                "/api/admin/plans/1",
+                json={"revision": revision, "allow_remote_mysql": False},
+            )
+            assert response.status_code == 409
+            assert fake_agent.calls[-1]["op"] == "db.remote_status"
+
+            revoked = {**initial, "revision": 2}
+            fake_agent.queue_result(updated)
+            fake_agent.queue_result(revoked)
+            response = await client.put(
+                own,
+                headers=auth_headers,
+                json={
+                    "source": "198.51.100.0/24",
+                    "add": False,
+                    "expected_revision": 1,
+                },
+            )
+            assert response.json()["sources"] == []
+
+            # The list is back to its original contents. An edit from a tab
+            # that saw revision zero must still fail before dispatch.
+            count = len(fake_agent.calls)
+            fake_agent.queue_result(revoked)
+            response = await client.put(
+                own,
+                headers=auth_headers,
+                json={
+                    "source": "203.0.113.25",
+                    "add": True,
+                    "expected_revision": 0,
+                },
+            )
+            assert response.status_code == 409
+            assert "sources changed" in response.json()["detail"]
+            assert [call["op"] for call in fake_agent.calls[count:]] == [
+                "db.remote_get"
+            ]
+
+    asyncio.run(scenario())
+    with Session(engine) as db:
+        entries = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "db.remote_set")
+            .order_by(AuditLog.id)
+        ).all()
+        assert [entry.details for entry in entries] == [
+            {"sources": ["198.51.100.0/24"]},
+            {"sources": []},
+        ]
+        assert all(entry.user_id == 2 for entry in entries)
+
+
+def test_remote_mysql_plan_upgrade_preserves_the_source_limit() -> None:
+    terms = {
+        "disk_mb": 512,
+        "bandwidth_gb": 1,
+        "dedicated_ips": 0,
+        "max_sites": 1,
+        "max_databases": 1,
+        "is_public": True,
+        "allow_remote_mysql": True,
+        "max_remote_mysql_sources": 5,
+    }
+    current = Plan(id=1, **terms)
+    upgrade = Plan(id=2, **terms)
+    assert orders._eligible_upgrade(upgrade, current, 512, 0, 0)
+    upgrade.max_remote_mysql_sources = 4
+    assert not orders._eligible_upgrade(upgrade, current, 512, 0, 0)
+    upgrade.max_remote_mysql_sources = 5
+    upgrade.allow_remote_mysql = False
+    assert not orders._eligible_upgrade(upgrade, current, 512, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("listing", "result"),
+    [
+        ("", True),
+        ("LISTEN 0 80 127.0.0.1:3306 0.0.0.0:*", True),
+        ("LISTEN 0 80 [::1]:3306 [::]:*", True),
+        ("LISTEN 0 80 [2001:db8::1]:3306 [::]:*", None),
+        ("LISTEN 0 80 *:3306 *:*", None),
+        ("unexpected output", False),
+    ],
+)
+def test_doctor_checks_mysql_listener(
+    monkeypatch: pytest.MonkeyPatch, listing: str, result: bool | None
+) -> None:
+    def run(*argv: str) -> str:
+        assert argv[0] == "/usr/bin/ss"
+        assert argv[-1] == "sport = :3306"
+        return listing
+
+    monkeypatch.setattr(doctor, "_run", run)
+    assert doctor._mysql_listener()[1] is result

@@ -460,6 +460,39 @@ def _cgroup_v2() -> str:
     return "CPU, memory, I/O and PID controllers available."
 
 
+def _mysql_listener() -> tuple[str, bool | None, str]:
+    name = "MySQL TCP port 3306"
+
+    def listening_remotely() -> str:
+        output = _run(
+            "/usr/bin/ss",
+            "--no-header",
+            "--listening",
+            "--tcp",
+            "--numeric",
+            "sport = :3306",
+        )
+        for line in output.splitlines():
+            fields = line.split()
+            if len(fields) < 4:
+                raise ValueError("Unexpected socket listing for TCP port 3306.")
+            host = fields[3].rsplit(":", 1)[0].strip("[]")
+            if host == "*" or not _dns_ip(host.partition("%")[0]).is_loopback:
+                return host
+        return ""
+
+    _, passed, output = _check(name, listening_remotely)
+    if not passed:
+        return name, False, output
+    if output:
+        return (
+            name,
+            None,
+            "Listening beyond loopback. Review the allowed remote MySQL sources.",
+        )
+    return name, True, "No listener beyond loopback."
+
+
 def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
     agent_socket = _check("Agent socket", partial(_agent_socket, settings.agent_socket))
     yield agent_socket
@@ -472,6 +505,7 @@ def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
         yield _check("Webmail", partial(_webmail, settings.agent_socket))
     yield _database_restore_quota(settings.agent_socket)
     yield _check("Cgroup v2", _cgroup_v2)
+    yield _mysql_listener()
     yield from _check_php_fpm()
     for name, probe in _checks(settings):
         yield _check(name, probe)

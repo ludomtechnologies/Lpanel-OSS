@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0077"
+HEAD_REVISION = "0078"
 runner = CliRunner()
 
 
@@ -1031,6 +1031,9 @@ def test_doctor_reports_broken_and_healthy_services(
             assert not privileges_dropped
         else:
             assert privileges_dropped
+        if argv[0] == "/usr/bin/ss":
+            assert argv[-1] == "sport = :3306"
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if argv[1] == "list-unit-files":
             return subprocess.CompletedProcess(
                 argv, 0, stdout="php8.4-fpm.service enabled enabled\n", stderr=""

@@ -125,9 +125,12 @@ def _runnable_job() -> ColumnElement[bool]:
     return (Job.status == "queued") & ~waiting_for_backup
 
 
-def _runnable_kinds(engine: Engine) -> set[str]:
+def _runnable_lanes(
+    engine: Engine, dedicated_kinds: tuple[str, ...]
+) -> set[str | None]:
+    lane = case((Job.kind.in_(dedicated_kinds), Job.kind), else_=None)
     with Session(engine) as db:
-        return set(db.scalars(select(Job.kind).where(_runnable_job()).distinct()))
+        return set(db.scalars(select(lane).where(_runnable_job()).distinct()))
 
 
 def claim_next_job(
@@ -335,7 +338,7 @@ async def process_queue(
     poll_lock = asyncio.Lock()
     clock = asyncio.get_running_loop().time
     next_poll = 0.0
-    runnable: set[str] = set()
+    runnable: set[str | None] = set()
     dedicated_kinds = tuple(dedicated_workers)
 
     async def claim(kind: str | None = None) -> Job | None:
@@ -346,15 +349,14 @@ async def process_queue(
                 # flood SQLite and the executor with identical queue reads.
                 runnable = set()
                 try:
-                    runnable = await run_db_operation(_runnable_kinds, engine)
+                    runnable = await run_db_operation(
+                        _runnable_lanes, engine, dedicated_kinds
+                    )
                 finally:
                     next_poll = clock() + POLL_INTERVAL
             if stop.is_set():
                 return None
-            if kind is None:
-                if not runnable.difference(dedicated_kinds):
-                    return None
-            elif kind not in runnable:
+            if kind not in runnable:
                 return None
             return await run_db_operation(
                 claim_next_job,

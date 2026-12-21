@@ -157,70 +157,146 @@ async fn dispatch_with_quota(
         };
         // Take the account lock first so a database wait cannot hold the
         // configuration guard. It also serializes login unlock with deletion.
-        let _database = if matches!(action, Action::Create | Action::Suspend | Action::Delete) {
-            Some(ops.lock_account_database(&user, deadline).await?)
-        } else {
-            None
-        };
-        let mut guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
-            .await
-            .map_err(config_error)?;
-        ops.fs
-            .private_directory(Path::new(STATE_DIR))
-            .map_err(fs_error)?;
-        let mut account = read_account(&ops.fs, &path)?;
-        if matches!(action, Action::Create)
-            && account.as_ref().is_none_or(|record| {
-                matches!(record.state, State::Creating) && record.database_cleanup_lock.is_none()
-            })
-        {
-            drop(guard);
-            mariadb::check_namespace_available(&ops, &user, deadline).await?;
-            guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
-                .await
-                .map_err(config_error)?;
-            // Config recovery may have updated this record while the
-            // guard was released.
-            account = read_account(&ops.fs, &path)?;
+        let _database = ops.lock_account_database(&user, deadline).await?;
+        if matches!(action, Action::Unsuspend) {
+            mariadb::remote::settle_suspension(&ops, &user, deadline).await?;
         }
-        let operation = AccountOperation {
-            ops: &ops,
-            user: &user,
-            path: &path,
-            guard: &guard,
-            deadline,
-            set_quota,
-        };
-        match action {
-            Action::Create => {
-                let (disk_mb, inode_limit, limits) = create.ok_or_else(|| {
-                    ResponseError::new(ErrorCode::Internal, "missing account creation parameters")
-                })?;
-                operation
-                    .create(account, disk_mb, inode_limit, limits)
-                    .await
-            }
-            Action::Suspend | Action::Unsuspend => {
-                let suspended = matches!(action, Action::Suspend);
-                let result = operation
-                    .set_suspended(require_account(account)?, suspended)
-                    .await?;
-                drop(guard);
-                if !suspended {
-                    // The account commit is independent of tenant service readiness.
-                    tokio::spawn(
-                        async move { crate::hosted_runtime::restore(&ops, Some(&user)).await },
-                    );
+        if matches!(action, Action::Delete) {
+            let cleanup_lock = {
+                // Settle Unix deletion first. A resumed deletion must reach local
+                // SQL revocation even if another account's remote journal is pending.
+                let guard =
+                    ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                        .await
+                        .map_err(config_error)?;
+                let mut account = require_account(read_account(&ops.fs, &path)?)?;
+                if account.database_cleanup_lock.is_some()
+                    || matches!(
+                        account.state,
+                        State::Deleting {
+                            cleanup_pending: true,
+                            ..
+                        }
+                    )
+                {
+                    Some(
+                        AccountOperation {
+                            ops: &ops,
+                            user: &user,
+                            path: &path,
+                            guard: &guard,
+                            deadline,
+                            set_quota,
+                        }
+                        .prepare_database_cleanup(&mut account)?,
+                    )
+                } else {
+                    None
                 }
-                Ok(result)
+            };
+            if let Some(lock) = cleanup_lock {
+                return finish_deletion(&ops, &user, &path, &lock, deadline).await;
             }
-            Action::Delete => {
-                let lock = operation
-                    .prepare_delete(require_account(account)?, force)
-                    .await?;
+            let lock = mariadb::remote::with_removal(
+                &ops,
+                &user,
+                mariadb::remote::Removal::AccountDelete,
+                deadline,
+                async |removal| {
+                    let guard =
+                        ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                            .await
+                            .map_err(config_error)?;
+                    let account = require_account(read_account(&ops.fs, &path)?)?;
+                    AccountOperation {
+                        ops: &ops,
+                        user: &user,
+                        path: &path,
+                        guard: &guard,
+                        deadline,
+                        set_quota,
+                    }
+                    .prepare_delete(account, force, removal)
+                    .await
+                },
+            )
+            .await?;
+            return finish_deletion(&ops, &user, &path, &lock, deadline).await;
+        }
+        let run = async |removal| {
+            let mut guard =
+                ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                    .await
+                    .map_err(config_error)?;
+            ops.fs
+                .private_directory(Path::new(STATE_DIR))
+                .map_err(fs_error)?;
+            let mut account = read_account(&ops.fs, &path)?;
+            if matches!(action, Action::Create)
+                && account.as_ref().is_none_or(|record| {
+                    matches!(record.state, State::Creating)
+                        && record.database_cleanup_lock.is_none()
+                })
+            {
                 drop(guard);
-                finish_deletion(&ops, &user, &path, &lock, deadline).await
+                mariadb::check_namespace_available(&ops, &user, deadline).await?;
+                guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                    .await
+                    .map_err(config_error)?;
+                // Config recovery may have updated this record while the
+                // guard was released.
+                account = read_account(&ops.fs, &path)?;
             }
+            let operation = AccountOperation {
+                ops: &ops,
+                user: &user,
+                path: &path,
+                guard: &guard,
+                deadline,
+                set_quota,
+            };
+            match action {
+                Action::Create => {
+                    let (disk_mb, inode_limit, limits) = create.ok_or_else(|| {
+                        ResponseError::new(
+                            ErrorCode::Internal,
+                            "missing account creation parameters",
+                        )
+                    })?;
+                    operation
+                        .create(account, disk_mb, inode_limit, limits)
+                        .await
+                }
+                Action::Suspend | Action::Unsuspend => {
+                    let suspended = matches!(action, Action::Suspend);
+                    let result = operation
+                        .set_suspended(require_account(account)?, suspended, removal)
+                        .await?;
+                    drop(guard);
+                    if !suspended {
+                        // The account commit is independent of tenant service readiness.
+                        let ops = ops.clone();
+                        let user = user.clone();
+                        tokio::spawn(async move {
+                            crate::hosted_runtime::restore(&ops, Some(&user)).await
+                        });
+                    }
+                    Ok(result)
+                }
+                Action::Delete => unreachable!("delete handled before account update"),
+            }
+        };
+        if matches!(action, Action::Suspend) {
+            mariadb::remote::with_removal(
+                &ops,
+                &user,
+                mariadb::remote::Removal::Suspension,
+                deadline,
+                run,
+            )
+            .await
+        } else {
+            run(None).await
         }
     })
     .await
@@ -428,6 +504,7 @@ impl AccountOperation<'_> {
         &self,
         mut account: Account,
         suspended: bool,
+        removal: Option<mariadb::remote::ParentRemoval>,
     ) -> Result<Value, ResponseError> {
         let State::Ready {
             owner,
@@ -472,7 +549,11 @@ impl AccountOperation<'_> {
         if suspended {
             crate::ssh::drain(fs, self.ops.runner.as_ref(), self.user, self.deadline).await?;
         }
-        if update_expiry || config_changed || ftp_changed {
+        let revoke = removal.is_some();
+        if let Some(removal) = removal {
+            removal.attach(self.ops.clone(), &mut txn, self.deadline);
+        }
+        if update_expiry || config_changed || ftp_changed || revoke {
             self.apply(txn).await?;
         }
         self.ops.recovery.clear_suspension_error(self.user).await;
@@ -483,6 +564,7 @@ impl AccountOperation<'_> {
         &self,
         mut account: Account,
         force: bool,
+        removal: Option<mariadb::remote::ParentRemoval>,
     ) -> Result<String, ResponseError> {
         let fs = &self.ops.fs;
         if let State::Deleting {
@@ -610,6 +692,9 @@ impl AccountOperation<'_> {
             !provisioning_home && home_exists,
         ));
         crate::ssh::drain(fs, self.ops.runner.as_ref(), self.user, self.deadline).await?;
+        if let Some(removal) = removal {
+            removal.attach(self.ops.clone(), &mut txn, self.deadline);
+        }
         self.apply(txn).await?;
         Ok(lock)
     }
@@ -733,6 +818,12 @@ async fn finish_deletion(
             .await?;
             write_progress(&mut account, CleanupProgress::Revoked)?;
         }
+        mariadb::remote::remove_account_grants(
+            ops,
+            user,
+            deadline.max(Instant::now() + MIN_REVOCATION_TIME),
+        )
+        .await?;
         let home = finish_home_cleanup(ops.fs.clone(), user.to_owned(), account.state, deadline);
         let sql = async {
             match account.database_cleanup_progress {
@@ -820,6 +911,25 @@ pub(crate) fn guard_owner(fs: &FsRoot, user: &str) -> Result<Owner, ResponseErro
         State::Ready { owner, .. } if !account.deletion_pending() => Ok(owner),
         _ => Err(account_not_found()),
     }
+}
+
+pub(crate) fn remote_deletion_committed(fs: &FsRoot, user: &str) -> Result<bool, ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    Ok(read_account(fs, &path)?.is_none_or(|account| account.deletion_pending()))
+}
+
+pub(crate) fn remote_login_allowed(fs: &FsRoot, user: &str) -> Result<bool, ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    Ok(read_account(fs, &path)?.is_some_and(|account| {
+        !account.deletion_pending()
+            && matches!(
+                account.state,
+                State::Ready {
+                    suspended: false,
+                    ..
+                }
+            )
+    }))
 }
 
 fn decode_account(file: io::Result<File>) -> Result<Option<Account>, ResponseError> {

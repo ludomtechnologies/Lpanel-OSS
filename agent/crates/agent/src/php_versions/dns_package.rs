@@ -14,7 +14,7 @@ use crate::{
     fs_root::Owner,
 };
 
-mod listen;
+pub(crate) mod listen;
 
 pub(crate) const JOURNAL: &str = "/var/lib/lpanel-agent/transactions/dns-package.json";
 const RECOVERY: &str = "PowerDNS package transaction";
@@ -662,6 +662,7 @@ async fn install(
         &ops.fs,
         public,
         config.setting(LISTEN),
+        LISTEN,
         &interfaces().map_err(storage_error)?,
     )?;
     let next = config.edit(true, Some((&servers, address)));
@@ -1463,7 +1464,7 @@ mod tests {
         let (fs, _, _) = fixture(root.path(), false, false);
         let interfaces = fixture_interfaces().unwrap();
         let select = |public: &str, explicit| {
-            listen::select(&fs, public.parse().unwrap(), explicit, &interfaces)
+            listen::select(&fs, public.parse().unwrap(), explicit, LISTEN, &interfaces)
         };
         assert_eq!(select("192.0.2.53", None).unwrap().to_string(), "100.0.0.9");
         assert_eq!(select("10.0.1.53", None).unwrap().to_string(), "10.0.1.53");
@@ -1504,8 +1505,14 @@ mod tests {
             ("wan6".into(), "fe80::53".parse().unwrap()),
             ("wan6".into(), "fd01::53".parse().unwrap()),
         ]);
-        let address =
-            listen::select(&fs, "2001:db8::53".parse().unwrap(), None, &interfaces).unwrap();
+        let address = listen::select(
+            &fs,
+            "2001:db8::53".parse().unwrap(),
+            None,
+            LISTEN,
+            &interfaces,
+        )
+        .unwrap();
         assert_eq!(address.to_string(), "fd01::53");
     }
 }

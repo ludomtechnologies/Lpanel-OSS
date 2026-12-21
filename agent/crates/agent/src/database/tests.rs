@@ -61,7 +61,8 @@ async fn set_password(
     password: &str,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    set_password_with_limit(session, db, password, deadline, None).await
+    let (_root, fs) = state_dir();
+    set_password_with_limit(&fs, session, db, password, deadline, None, None).await
 }
 
 #[derive(Default)]
@@ -72,8 +73,16 @@ pub(crate) struct FakeSession {
     pub(crate) name_queries: Vec<String>,
     pub(crate) operation_locks: Vec<String>,
     pub(crate) busy_operation_lock: Option<usize>,
-    list_rows: Vec<(&'static str, &'static str)>,
+    pub(crate) list_rows: Vec<(&'static str, &'static str)>,
     pub(crate) inventory_rows: Vec<(&'static str, &'static str)>,
+    pub(crate) remote_logins: HashMap<String, bool>,
+    pub(crate) remote_auth: Option<(&'static str, &'static str)>,
+    pub(crate) remote_local_limit: Option<u32>,
+    pub(crate) remote_password_changed: bool,
+    pub(crate) remote_unlock_failure: Option<String>,
+    pub(crate) remote_connections: Vec<(&'static str, &'static str)>,
+    pub(crate) remote_definer: bool,
+    pub(crate) remote_definer_warning: bool,
     pma_logins: Vec<String>,
     pma_registry: HashMap<String, String>,
     pma_locked: HashSet<String>,
@@ -192,6 +201,22 @@ impl SqlSession for FakeSession {
             }));
         }
         match sql {
+            s if self.remote_unlock_failure.as_deref() == Some(s) => {
+                return Err(Error::Driver(DriverError::ConnectionClosed));
+            }
+            s if self.remote_auth.is_some()
+                && s.starts_with(
+                    "ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS ",
+                ) =>
+            {
+                self.remote_local_limit =
+                    Some(s.split_whitespace().last().unwrap().parse().unwrap());
+            }
+            s if self.remote_auth.is_some()
+                && s.starts_with("SET PASSWORD FOR `alice_app`@'localhost'") =>
+            {
+                self.remote_password_changed = true;
+            }
             s if self.backup_restore
                 && (s.starts_with("DELETE FROM alice_blog.")
                     || s.starts_with("INSERT INTO alice_blog.")
@@ -201,6 +226,33 @@ impl SqlSession for FakeSession {
             CREATE_USER => {
                 self.login = true;
                 self.locked = true;
+            }
+            s if self.remote_auth.is_some() && s.starts_with("KILL CONNECTION ") => {
+                let id = s.trim_start_matches("KILL CONNECTION ");
+                self.remote_connections
+                    .retain(|(connection, _)| *connection != id);
+            }
+            s if self.remote_auth.is_some() && !s.contains("@'localhost'") && s.contains("`@'") => {
+                if let Some(login) =
+                    s.strip_prefix("CREATE USER IF NOT EXISTS ")
+                        .and_then(|statement| {
+                            statement.split_once(" IDENTIFIED ").map(|(login, _)| login)
+                        })
+                {
+                    self.remote_logins.entry(login.to_owned()).or_insert(true);
+                } else if let Some(login) = s.strip_prefix("DROP USER IF EXISTS ") {
+                    self.remote_logins.remove(login);
+                } else if let Some((login, clause)) = s
+                    .strip_prefix("ALTER USER ")
+                    .map(|statement| statement.strip_prefix("IF EXISTS ").unwrap_or(statement))
+                    .and_then(|statement| statement.split_once(' '))
+                {
+                    if let Some(locked) = self.remote_logins.get_mut(login) {
+                        *locked = !clause.ends_with("ACCOUNT UNLOCK");
+                    }
+                } else if !s.starts_with("GRANT ALL PRIVILEGES ") {
+                    panic!("unexpected remote statement {s}");
+                }
             }
             s if s.starts_with("CREATE USER `alice_app`")
                 && s.contains(" WITH MAX_USER_CONNECTIONS ") =>
@@ -334,6 +386,32 @@ impl SqlSession for FakeSession {
         if self.unavailable {
             return Err(Error::Driver(DriverError::ConnectionClosed));
         }
+        if sql.starts_with("SELECT EXISTS(\n               SELECT 1 FROM information_schema.VIEWS")
+        {
+            return Ok(self.remote_definer);
+        }
+        if sql == "SELECT @@warning_count <> 0" {
+            return Ok(self.remote_definer_warning);
+        }
+        if self.remote_auth.is_some()
+            && sql.contains("BINARY User =")
+            && sql.contains("Host =")
+            && (sql.contains("account_locked")
+                || sql.contains("ssl_type = 'ANY'")
+                || sql.contains("FROM mysql.global_priv WHERE BINARY User")
+                || sql.contains("FROM mysql.db WHERE BINARY User") && !sql.contains("localhost"))
+        {
+            let login = quoted_after(sql, "User = '");
+            let host = quoted_after(sql, "Host = '");
+            if host != "localhost" {
+                let account = self.remote_logins.get(&format!("`{login}`@'{host}'"));
+                return Ok(if sql.contains("account_locked") {
+                    account == Some(&true)
+                } else {
+                    account.is_some()
+                });
+            }
+        }
         let quick_app_sql;
         let sql = if self.quick_app {
             quick_app_sql = sql
@@ -426,7 +504,10 @@ impl SqlSession for FakeSession {
                     }
                 })
             }
-            s if s.starts_with("SELECT COALESCE(GET_LOCK('lpanel.db.") => {
+            s if s.starts_with("SELECT COALESCE(GET_LOCK('lpanel.db.")
+                || s.starts_with("SELECT COALESCE(GET_LOCK('lpanel.remote.")
+                || s.starts_with("SELECT COALESCE(GET_LOCK('lpanel.remote-password.") =>
+            {
                 self.operation_locks.push(sql.to_owned());
                 if let Some(on_lock) = self.on_operation_lock.take() {
                     on_lock();
@@ -445,6 +526,7 @@ impl SqlSession for FakeSession {
                 }
                 active
             }
+            s if s.starts_with("SELECT COUNT(*) <=") => true,
             s if s.contains("PROCESSLIST WHERE BINARY USER = 'alice_extra'") => false,
             s if s.contains("PROCESSLIST WHERE BINARY USER = 'pma_")
                 || s.contains("PROCESSLIST WHERE BINARY USER = 'pma$") => {
@@ -459,6 +541,57 @@ impl SqlSession for FakeSession {
             return Err(Error::Driver(DriverError::ConnectionClosed));
         }
         self.name_queries.push(sql.to_owned());
+        if sql.starts_with("SELECT User, Host FROM mysql.global_priv WHERE Host NOT IN") {
+            return Ok(self
+                .remote_logins
+                .iter()
+                .filter(|(_, locked)| !sql.contains("account_locked") || **locked)
+                .map(|(login, _)| {
+                    let (user, host) = login.split_once("`@'").unwrap();
+                    (
+                        user.trim_start_matches('`').to_owned(),
+                        host.trim_end_matches("'").to_owned(),
+                    )
+                })
+                .collect());
+        }
+        if sql.starts_with("SELECT CAST(max_user_connections AS CHAR), '' FROM mysql.user") {
+            return Ok(self
+                .remote_auth
+                .map(|(_, limit)| {
+                    let limit = self
+                        .remote_local_limit
+                        .map_or_else(|| limit.to_owned(), |limit| limit.to_string());
+                    (limit, String::new())
+                })
+                .into_iter()
+                .collect());
+        }
+        if sql.starts_with("SELECT SHA2(authentication_string, 256), plugin FROM mysql.user") {
+            let fingerprint = if self.remote_password_changed {
+                "updated"
+            } else {
+                "original"
+            };
+            return Ok(vec![(
+                fingerprint.to_owned(),
+                "mysql_native_password".to_owned(),
+            )]);
+        }
+        if sql.starts_with("SELECT authentication_string, CAST(max_user_connections AS CHAR)") {
+            return Ok(self
+                .remote_auth
+                .map(|(hash, limit)| (hash.to_owned(), limit.to_owned()))
+                .into_iter()
+                .collect());
+        }
+        if sql.starts_with("SELECT CAST(ID AS CHAR), HOST FROM information_schema.PROCESSLIST") {
+            return Ok(self
+                .remote_connections
+                .iter()
+                .map(|(id, host)| (id.to_string(), host.to_string()))
+                .collect());
+        }
         if sql.contains("SCHEMA_NAME, '' FROM information_schema.SCHEMATA") {
             let after = quoted_after(sql, "SCHEMA_NAME > BINARY '");
             let prefix = quoted_after(sql, "= BINARY '");
@@ -595,7 +728,14 @@ impl SqlSession for FakeSession {
             }
             s if s.starts_with("SELECT s.SCHEMA_NAME, g.User") => {
                 assert!(s.contains(&format!("JOIN {}", self.provider.logins())));
-                rows.extend_from_slice(&self.list_rows);
+                rows.extend(self.list_rows.iter().copied().filter(|(schema, user)| {
+                    self.remote_logins.keys().all(|login| {
+                        let Some(host) = login.strip_prefix(&format!("`{user}`@")) else {
+                            return true;
+                        };
+                        s.contains(&format!("BINARY s.SCHEMA_NAME = '{schema}' AND BINARY g.User = '{user}' AND BINARY other.User = '{user}' AND other.Host = {host}"))
+                    })
+                }));
             }
             s if s.starts_with(&format!(
                 "SELECT 'login', User FROM {}",
@@ -774,7 +914,7 @@ async fn mysql_providers_share_the_managed_database_lifecycle() {
         .await
         .unwrap();
         assert_eq!(session.statements, [CREATE_DB, CREATE_USER, GRANT, UNLOCK]);
-        let listed = list_databases(&mut session, "alice").await.unwrap();
+        let listed = list_databases(&fs, &mut session, "alice").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].db_user, DB.db_user);
         assert_eq!(
@@ -797,7 +937,7 @@ async fn mysql_providers_share_the_managed_database_lifecycle() {
             sql.starts_with(provider.bounded_select()) && sql.contains("information_schema.TABLES")
         }));
 
-        set_password_with_limit(&mut session, &DB, PASSWORD, deadline(), Some(9))
+        set_password_with_limit(&fs, &mut session, &DB, PASSWORD, deadline(), Some(9), None)
             .await
             .unwrap();
         let password_statement = match provider {
@@ -806,7 +946,7 @@ async fn mysql_providers_share_the_managed_database_lifecycle() {
         };
         assert_eq!(session.statements.last().unwrap(), password_statement);
         session.active_sessions = 1;
-        delete_database(&fs, &mut session, &DB, None, deadline())
+        delete_database(&fs, &mut session, &DB, None, deadline(), None)
             .await
             .unwrap();
         let kill = match provider {
@@ -1256,7 +1396,10 @@ async fn create_refuses_matching_legacy_wildcards_for_another_principal() {
         grants: HashSet::from([("other_app", r"alice\%"), ("other_app", r"alice\_store")]),
         ..FakeSession::default()
     };
-    check_effective_grants(&mut session, &db).await.unwrap();
+    let (_root, fs) = state_dir();
+    check_effective_grants(&fs, &mut session, &db)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1408,6 +1551,7 @@ async fn create_ready_replay_never_unlocks_a_deleting_account() {
                 validate::DEFAULT_DB_USER_CONNECTIONS,
             ),
             deadline(),
+            None,
         )
         .await
         .unwrap();
@@ -1618,6 +1762,7 @@ async fn plan_connection_limit_is_in_create_and_reconciles_existing_local_logins
             capture_previous: false,
         }),
         deadline(),
+        None,
     )
     .await
     .unwrap();
@@ -1673,7 +1818,7 @@ async fn postgresql_limit_refusal_compensates_mariadb_changes_in_reverse() {
         limit: 22,
         capture_previous: true,
     });
-    let error = run_account_request(&ops, &mut session, "alice", change, deadline())
+    let error = run_account_request(&ops, &mut session, "alice", change, deadline(), None)
         .await
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
@@ -1720,6 +1865,7 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
         "alice",
         Request::Reconcile(Names::from(DB), Some(REQUEST_ID.to_owned())),
         deadline(),
+        None,
     )
     .await
     .unwrap();
@@ -1775,7 +1921,7 @@ async fn app_database_receipt_fences_reconciliation_and_phpmyadmin_until_publica
         Request::Reconcile(Names::from(app_db()), Some(REQUEST_ID.to_owned())),
         Request::TempUserCreate(Names::from(app_db()), BROWSER.to_owned(), false),
     ] {
-        let error = run_request(&fs, &mut session, "alice", request, deadline())
+        let error = run_request(&fs, &mut session, "alice", request, deadline(), None)
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -1852,7 +1998,7 @@ async fn reconcile_requires_a_receipt_and_a_complete_exclusive_pair() {
     assert!(matches!(error.code, ErrorCode::Conflict));
     managed.grants.remove(&("alice_app", "alice\\_other"));
 
-    delete_database(&fs, &mut managed, &DB, None, deadline())
+    delete_database(&fs, &mut managed, &DB, None, deadline(), None)
         .await
         .unwrap();
     assert!(!journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
@@ -1887,6 +2033,7 @@ async fn reconcile_clears_rolled_back_creation_as_absent() {
         "alice",
         Request::Reconcile(Names::from(DB), Some(REQUEST_ID.to_owned())),
         deadline(),
+        None,
     )
     .await
     .unwrap();
@@ -1922,6 +2069,7 @@ async fn reconcile_removes_a_proven_login_whose_schema_was_dropped() {
                 "alice",
                 Request::Reconcile(Names::from(DB), Some(REQUEST_ID.to_owned())),
                 deadline(),
+                None,
             )
             .await
             .unwrap();
@@ -2027,7 +2175,7 @@ async fn a_drop_timeout_keeps_the_login_locked_and_replays_the_delete() {
         rejected: Some((DROP_DB, 1205)),
         ..FakeSession::provisioned()
     };
-    let error = delete_database(&fs, &mut session, &DB, None, deadline())
+    let error = delete_database(&fs, &mut session, &DB, None, deadline(), None)
         .await
         .unwrap_err();
     assert_eq!(error.message, "could not delete database");
@@ -2052,7 +2200,7 @@ async fn delete_waits_for_active_sessions_before_dropping_the_schema() {
         active_sessions: 2,
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, None, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline(), None)
         .await
         .unwrap();
     assert_eq!(session.statements, FINISH_DELETE);
@@ -2067,7 +2215,7 @@ async fn a_drain_timeout_keeps_the_login_locked_without_dropping_the_schema() {
         active_sessions: 200,
         ..FakeSession::provisioned()
     };
-    let error = delete_database(&fs, &mut session, &DB, None, deadline())
+    let error = delete_database(&fs, &mut session, &DB, None, deadline(), None)
         .await
         .unwrap_err();
     assert_eq!(error.message, "database user sessions did not disconnect");
@@ -2092,7 +2240,7 @@ async fn recovery_finishes_a_drop_interrupted_after_removing_some_tables() {
         interrupt_drop: true,
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, None, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline(), None)
         .await
         .unwrap_err();
     assert!(session.schema && session.login && session.locked);
@@ -2119,7 +2267,7 @@ async fn a_delete_retry_finishes_after_a_lost_lock_or_drop_reply() {
             lose_reply: Some(sql),
             ..FakeSession::provisioned()
         };
-        delete_database(&fs, &mut session, &DB, None, deadline())
+        delete_database(&fs, &mut session, &DB, None, deadline(), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -2129,7 +2277,7 @@ async fn a_delete_retry_finishes_after_a_lost_lock_or_drop_reply() {
 
         recover(&fs, &mut session).await.unwrap();
         let completed = session.statements.clone();
-        delete_database(&fs, &mut session, &DB, None, deadline())
+        delete_database(&fs, &mut session, &DB, None, deadline(), None)
             .await
             .unwrap();
         assert_eq!(session.statements, completed);
@@ -2206,7 +2354,7 @@ async fn delete_refuses_same_account_mismatches_and_unproven_pairs() {
             grants: grants.into_iter().collect(),
             ..FakeSession::default()
         };
-        let error = delete_database(&fs, &mut session, &DB, None, deadline())
+        let error = delete_database(&fs, &mut session, &DB, None, deadline(), None)
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -2222,7 +2370,7 @@ async fn delete_handles_a_missing_schema_with_its_original_grant() {
         schema: false,
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, None, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline(), None)
         .await
         .unwrap();
     assert_eq!(session.statements, FINISH_DELETE);
@@ -2257,7 +2405,7 @@ async fn deletes_pending_creation_after_the_schema_is_gone() {
         session.lose_reply = Some(DROP_USER);
         let delete = || Request::Delete(Names::from(DB), Some(REQUEST_ID.to_owned()));
         let fs = FsRoot::new(root.path()).unwrap();
-        run_request(&fs, &mut session, "alice", delete(), deadline())
+        run_request(&fs, &mut session, "alice", delete(), deadline(), None)
             .await
             .unwrap_err();
         assert_eq!(session.statements, FINISH_DELETE);
@@ -2270,7 +2418,7 @@ async fn deletes_pending_creation_after_the_schema_is_gone() {
 
         let fs = FsRoot::new(root.path()).unwrap();
         for _ in 0..2 {
-            let result = run_request(&fs, &mut session, "alice", delete(), deadline())
+            let result = run_request(&fs, &mut session, "alice", delete(), deadline(), None)
                 .await
                 .unwrap();
             assert_eq!(result, json!({"deleted": true}));
@@ -2297,7 +2445,7 @@ async fn pending_create_delete_requires_a_matching_receipt_and_exclusive_grant()
         (REQUEST_ID, Some(("other_app", "alice%"))),
     ] {
         session.grants.extend(extra_grant);
-        let error = delete_database(&fs, &mut session, &DB, Some(id), deadline())
+        let error = delete_database(&fs, &mut session, &DB, Some(id), deadline(), None)
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -2399,7 +2547,7 @@ async fn lists_only_valid_pairs_in_the_requested_namespace() {
         ..FakeSession::default()
     };
     let (_root, fs) = state_dir();
-    let reply = run_request(&fs, &mut session, "alice", Request::List, deadline())
+    let reply = run_request(&fs, &mut session, "alice", Request::List, deadline(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -2421,7 +2569,7 @@ async fn account_cleanup_revokes_all_logins_before_retrying_a_blocked_schema_dro
         rejected: Some((DROP_DB, 1205)),
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, None, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline(), None)
         .await
         .unwrap_err();
     let pending = Pending::load(&fs, "alice").unwrap().unwrap();

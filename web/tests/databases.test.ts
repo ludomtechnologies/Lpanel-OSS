@@ -48,6 +48,105 @@ test.each(['admin', 'client'] as const)('the %s database list disables controls 
   if (role === 'admin') expect(root.button('Reset password').props.disabled).toBe(true)
 })
 
+test.each(['admin', 'client'] as const)('the %s database page manages remote MySQL access', async (role) => {
+  const base = `/api/${role}/databases`
+  const database = { id: 42, id_exact: '42', name: 'alice_store', db_user: 'alice_app',
+    account_id: 1, account_username: 'alice', engine: 'mariadb' }
+  const updates: unknown[] = []
+  let enabled = false
+  let sources: string[] = []
+  let revision = 0
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    if (path === `/api/${role === 'admin' ? 'admin' : 'auth'}/me`) return Response.json({ role })
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'token' })
+    if (path === `/api/${role}/accounts`) return Response.json([])
+    if (path === `${base}/postgresql`) return Response.json({ enabled: false })
+    if (path === base) return Response.json([database])
+    if (path === `${base}/remote-mysql`) {
+      if (request.method === 'PUT') {
+        const update = await request.json() as { enabled: boolean }
+        updates.push(update)
+        enabled = update.enabled
+      }
+      return Response.json({ supported: true, enabled })
+    }
+    if (path === `${base}/42/remote-mysql`) {
+      if (request.method === 'PUT') {
+        const update = await request.json() as { source: string; add: boolean; expected_revision: number }
+        updates.push(update)
+        if (update.expected_revision !== revision) {
+          return Response.json({ detail: 'Remote MySQL sources changed.' }, { status: 409 })
+        }
+        sources = update.add ? [...sources, update.source] : sources.filter((source) => source !== update.source)
+        revision += 1
+      }
+      return Response.json({
+        enabled: true, revision, limit: 1, can_add: sources.length === 0, sources, used: sources.length,
+        host: sources.length ? '203.0.113.8' : null,
+        certificate: sources.length ? 'test certificate' : null,
+      })
+    }
+    throw new Error(`Unexpected request: ${request.method} ${path}`)
+  })
+  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
+  const pinia = createPinia()
+  const api = createPanelApi(role, `https://${role}.example.test`)
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
+    { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
+    { path: '/databases', name: 'databases', component: role === 'admin' ? DatabasesView : ClientDatabasesView },
+  ])
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push('/databases')
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  if (role === 'admin') {
+    await vi.waitFor(() => root.button('Allow remote access').click())
+    await nextTick()
+    root.button('Allow remote MySQL access').click()
+    await vi.waitFor(() => expect(root.content).toContain('Allowed for plans with remote MySQL access.'))
+    expect(updates).toEqual([{ enabled: true }])
+  } else {
+    await vi.waitFor(() => root.button('Remote access').click())
+    await vi.waitFor(() => expect(root.content).toContain('No remote sources are allowed'))
+    const form = root.findAll('form').find((item) => item.content.includes('Source IP or IPv4 CIDR'))!
+    const source = form.findAll('input')[0]!
+    source.value = '198.51.100.8'
+    source.dispatchEvent(new Event('input'))
+    await nextTick()
+    const submit = form.props.onSubmit as (event: Event) => void
+    submit(new Event('submit', { cancelable: true }))
+    await vi.waitFor(() => expect(root.content).toContain('1 of 1 source rules'))
+    expect(root.content).toContain('Require TLS')
+    expect(root.content).toContain('203.0.113.8')
+    expect(root.button('Download TLS certificate')).toBeDefined()
+    expect(root.content).not.toContain('Add source')
+    root.button('Remove').click()
+    await vi.waitFor(() => expect(root.content).toContain('No remote sources are allowed'))
+    expect(updates).toEqual([
+      { source: '198.51.100.8', add: true, expected_revision: 0 },
+      { source: '198.51.100.8', add: false, expected_revision: 1 },
+    ])
+
+    // A second session changed the sources while this form was open.
+    sources = ['203.0.113.80']
+    revision += 1
+    const staleForm = root.findAll('form').find((item) => item.content.includes('Source IP or IPv4 CIDR'))!
+    const staleInput = staleForm.findAll('input')[0]!
+    staleInput.value = '198.51.100.8'
+    staleInput.dispatchEvent(new Event('input'))
+    await nextTick()
+    const submitStale = staleForm.props.onSubmit as (event: Event) => void
+    submitStale(new Event('submit', { cancelable: true }))
+    await vi.waitFor(() => expect(root.content).toContain('203.0.113.80'))
+    expect(root.content).toContain('Remote MySQL sources changed.')
+    expect(sources).toEqual(['203.0.113.80'])
+  }
+})
+
 test.each([
   ['creation', '/api/admin/databases'],
   ['reset', '/api/admin/databases/42/reset-password'],

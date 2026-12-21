@@ -4,9 +4,9 @@ use nix::{ifaddrs::getifaddrs, libc};
 
 use super::{FsRoot, ResponseError, conflict, storage_error};
 
-pub(super) type InterfaceAddresses = Vec<(String, IpAddr)>;
+pub(crate) type InterfaceAddresses = Vec<(String, IpAddr)>;
 
-pub(super) fn interfaces() -> io::Result<InterfaceAddresses> {
+pub(crate) fn interfaces() -> io::Result<InterfaceAddresses> {
     Ok(getifaddrs()?
         .filter_map(|interface| {
             let socket = interface.address?;
@@ -20,7 +20,7 @@ pub(super) fn interfaces() -> io::Result<InterfaceAddresses> {
         .collect())
 }
 
-pub(super) fn usable(address: IpAddr) -> bool {
+pub(crate) fn usable(address: IpAddr) -> bool {
     !address.is_unspecified()
         && !address.is_loopback()
         && !address.is_multicast()
@@ -32,24 +32,25 @@ pub(super) fn usable(address: IpAddr) -> bool {
         }
 }
 
-pub(super) fn select(
+pub(crate) fn select(
     fs: &FsRoot,
     public: IpAddr,
     explicit: Option<&str>,
+    setting: &str,
     interfaces: &[(String, IpAddr)],
 ) -> Result<IpAddr, ResponseError> {
     let is_local = |ip| interfaces.iter().any(|(_, address)| *address == ip);
     if let Some(value) = explicit {
         let address =
             value.parse().ok().filter(|ip| usable(*ip)).ok_or_else(|| {
-                conflict("LPANEL_DNS_LISTEN must be a usable unicast IP address.")
+                conflict(&format!("{setting} must be a usable unicast IP address."))
             })?;
         return if is_local(address) {
             Ok(address)
         } else {
-            Err(conflict(
-                "LPANEL_DNS_LISTEN must be assigned to a local interface.",
-            ))
+            Err(conflict(&format!(
+                "{setting} must be assigned to a local interface."
+            )))
         };
     }
     if usable(public) && is_local(public) {
@@ -79,7 +80,7 @@ pub(super) fn select(
         .min_by_key(|&(metric, _)| metric)
         .map(|(_, address)| address)
         .ok_or_else(|| {
-            conflict("No usable local DNS address on a default route for the panel IP's address family. Set LPANEL_DNS_LISTEN to a local IP address.")
+            conflict(&format!("No usable local address on a default route for the panel IP's address family. Set {setting} to a local IP address."))
         })
 }
 

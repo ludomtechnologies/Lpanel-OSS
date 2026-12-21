@@ -63,6 +63,7 @@ struct ShadowRunner {
     worker_probe_status: Mutex<i32>,
     worker_calls: Mutex<Vec<(String, String, String)>>,
     worker_running: Mutex<bool>,
+    mysql_ingress: Mutex<Vec<u8>>,
 }
 
 impl CommandRunner for ShadowRunner {
@@ -71,6 +72,23 @@ impl CommandRunner for ShadowRunner {
         command: &'a Command,
     ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
         Box::pin(async move {
+            if command.program == "/usr/sbin/nft" {
+                let mut rules = self.mysql_ingress.lock().unwrap();
+                let stdout = match command.args[0].to_str().unwrap() {
+                    "--check" => Vec::new(),
+                    "--file" => {
+                        *rules = command.stdin_bytes().unwrap().to_vec();
+                        Vec::new()
+                    }
+                    "list" => rules.clone(),
+                    other => panic!("unexpected nft operation {other}"),
+                };
+                return Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
             if matches!(
                 command.program.to_str(),
                 Some("/usr/bin/pgrep" | "/usr/bin/pkill")
@@ -264,6 +282,7 @@ impl Fixture {
             worker_probe_status: Mutex::new(1),
             worker_calls: Mutex::new(Vec::new()),
             worker_running: Mutex::new(false),
+            mysql_ingress: Mutex::new(Vec::new()),
             fake: FakeRunner::new(codes.into_iter().map(|code| {
                 Ok(Output {
                     status: ExitStatus::from_raw(code << 8),
@@ -829,6 +848,39 @@ async fn failed_nginx_apply_restores_all_normal_vhosts_pool_and_account() {
     fs::write(&second, second_config).unwrap();
     let record = fs::read(fixture.path(RECORD)).unwrap();
 
+    let user = "`alice_app`@'198.51.100.8'";
+    let database = fixture.ops.database_session.as_ref().unwrap();
+    {
+        let mut session = database.lock().await;
+        *session = mariadb::tests::FakeSession::provisioned();
+        session.remote_auth = Some(("*0123456789ABCDEF0123456789ABCDEF01234567", "6"));
+        session.remote_logins.insert(user.to_owned(), false);
+    }
+    let remote = json!({
+        "enabled": true,
+        "bind": "203.0.113.8",
+        "grants": [{"name": "alice_store", "db_user": "alice_app", "source": "198.51.100.8"}],
+        "partitioned": ["alice_app"]
+    });
+    let remote_dir = Path::new("/var/lib/lpanel-agent/remote-mysql");
+    fixture
+        .ops
+        .fs
+        .durable_private_directory(remote_dir)
+        .unwrap();
+    fs::create_dir_all(fixture.path("/etc/mysql")).unwrap();
+    let registry = remote_dir.join("state.json");
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            &registry,
+            &serde_json::to_vec(&remote).unwrap(),
+            0o600,
+            agent_owner(),
+        )
+        .unwrap();
+
     let reply = fixture
         .call("account.suspend", json!({"user": "alice"}))
         .await;
@@ -844,6 +896,27 @@ async fn failed_nginx_apply_restores_all_normal_vhosts_pool_and_account() {
     assert!(!second.with_extension("off").exists());
     assert!(!fixture.path(SAVED_POOL).exists());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    let session = database.lock().await;
+    assert!(
+        session
+            .statements
+            .contains(&format!("ALTER USER IF EXISTS {user} ACCOUNT LOCK"))
+    );
+    assert_eq!(session.remote_logins.get(user), Some(&false));
+    assert!(
+        session
+            .statements
+            .contains(&format!("ALTER USER {user} ACCOUNT UNLOCK"))
+    );
+    assert_eq!(
+        fs::read(fixture.path(registry.to_str().unwrap())).unwrap(),
+        serde_json::to_vec(&remote).unwrap()
+    );
+    assert!(
+        !fixture
+            .path("/var/lib/lpanel-agent/remote-mysql/pending.json")
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -1696,6 +1769,91 @@ async fn account_delete_retries_mariadb_cleanup_after_the_unix_deletion_commits(
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn remote_recovery_cannot_precede_local_login_revocation_after_account_delete() {
+    use crate::database::tests::FakeSession;
+
+    for deleting_account_has_remote_access in [false, true] {
+        let fixture = Fixture::new([0; 29]);
+        fixture.create().await;
+        let database = fixture.ops.database_session.as_ref().unwrap();
+        {
+            let mut session = database.lock().await;
+            *session = FakeSession::provisioned();
+            session.unavailable = deleting_account_has_remote_access;
+        }
+        if deleting_account_has_remote_access {
+            let reply = fixture
+                .call("account.delete", json!({"user": "alice", "force": true}))
+                .await;
+            assert!(reply.get("error").is_some(), "{reply}");
+            assert!(
+                crate::account::passwd_entry(&fixture.ops.fs, "alice")
+                    .unwrap()
+                    .is_none()
+            );
+            let mut session = database.lock().await;
+            session.unavailable = false;
+            // The first advisory lock belongs to local revocation.
+            session.busy_operation_lock = Some(2);
+        }
+        let configure = |grants| json!({"enabled": true, "bind": "203.0.113.8", "grants": grants});
+        let alice =
+            json!({"name": "alice_store", "db_user": "alice_app", "source": "198.51.100.8"});
+        let bob = json!({"name": "bob_store", "db_user": "bob_app", "source": "198.51.100.9"});
+        let mut grants = Vec::new();
+        if deleting_account_has_remote_access {
+            grants.push(alice);
+        }
+        let previous = configure(grants.clone());
+        grants.push(bob);
+        let pending = json!({"previous": previous, "next": configure(grants)});
+        let dir = Path::new("/var/lib/lpanel-agent/remote-mysql");
+        fixture.ops.fs.durable_private_directory(dir).unwrap();
+        for (name, value) in [("state.json", previous), ("pending.json", pending)] {
+            fixture
+                .ops
+                .fs
+                .write_atomic(
+                    dir.join(name),
+                    &serde_json::to_vec(&value).unwrap(),
+                    0o600,
+                    agent_owner(),
+                )
+                .unwrap();
+        }
+
+        let reply = fixture
+            .call("account.delete", json!({"user": "alice", "force": true}))
+            .await;
+        let session = database.lock().await;
+        if deleting_account_has_remote_access {
+            assert_eq!(reply["error"]["code"], "conflict", "{reply}");
+            assert!(session.login && session.locked);
+            let record = read_account(&fixture.ops.fs, Path::new(RECORD))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                record.database_cleanup_progress,
+                mariadb::CleanupProgress::Revoked
+            ));
+        } else {
+            assert_eq!(reply["result"]["deleted"], true, "{reply}");
+            assert!(!session.login);
+        }
+        assert!(
+            fixture
+                .path("/var/lib/lpanel-agent/remote-mysql/pending.json")
+                .exists()
+        );
+        assert!(
+            crate::account::passwd_entry(&fixture.ops.fs, "alice")
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]

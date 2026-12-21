@@ -131,6 +131,14 @@ pub async fn serve_with_recovery(
         Arc::new(RealRunner),
         recovery,
     ));
+    database::remote::recover(&ops).await;
+    let remote_mysql = ops.clone();
+    let remote_mysql = tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_secs(15)).await;
+            database::remote::recover(&remote_mysql).await;
+        }
+    });
     let retry = ops.clone();
     let retry = tokio::spawn(async move {
         retry
@@ -169,6 +177,7 @@ pub async fn serve_with_recovery(
     )
     .await;
     retry.abort();
+    remote_mysql.abort();
     installs.abort();
     workers.abort();
     schedules.abort();
@@ -696,6 +705,10 @@ pub async fn retire_firewall(fs: &FsRoot) -> io::Result<()> {
 pub async fn restore_firewall(fs: &FsRoot) -> io::Result<()> {
     let _state_lock = fs.lock_agent_state()?;
     firewall::restore_at_boot(fs, &RealRunner, firewall::unix_time()).await
+}
+
+pub async fn gate_mysql_listener(fs: &FsRoot) -> io::Result<()> {
+    database::remote::gate_listener(fs, &RealRunner).await
 }
 
 pub use ftp::ports::{check_tenant_bind, reserve_ftp_ports};
