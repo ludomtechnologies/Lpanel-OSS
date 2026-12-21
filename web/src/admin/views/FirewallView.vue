@@ -107,13 +107,13 @@ function expiry(seconds: number) {
           </div>
         </section>
         <form class="admin-surface admin-form" @submit.prevent="stage">
-          <h3>Traffic rules</h3>
+          <h3 id="firewall-rules">Traffic rules</h3>
           <fieldset :disabled="locked || !!data.pending">
             <label class="field">
-              <span><input v-model="enabled" type="checkbox"> Enable firewall</span>
+              <span><input id="firewall-enabled" v-model="enabled" type="checkbox"> Enable firewall</span>
             </label>
             <label class="field">Default policy
-              <select v-model="defaultDrop">
+              <select id="firewall-default-policy" v-model="defaultDrop">
                 <option :value="true">Drop incoming traffic outside the rules below</option>
                 <option :value="false">Accept incoming traffic outside the rules below</option>
               </select>

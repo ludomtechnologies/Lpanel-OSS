@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
+import { routerKey } from 'vue-router'
 
 import EmptyState from '../../shared/components/EmptyState.vue'
 import OpenWebmail from '../components/OpenWebmail.vue'
@@ -10,10 +11,12 @@ import MailEditor from '../components/MailEditor.vue'
 import MailDns from '../components/MailDns.vue'
 import MailLists from '../components/MailLists.vue'
 import MailTracking from '../components/MailTracking.vue'
-import { useClientApi } from '../api'
+import { useClientApi, type ClientSchema } from '../api'
 import { smtpSettings } from '../email-flow'
 
+const props = defineProps<{ openDns?: boolean }>()
 const api = useClientApi()
+const router = inject(routerKey, null)
 const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mail domains.', { keepDataOnError: true })
 const selection = ref<number>()
 const showTracking = ref(false)
@@ -21,7 +24,34 @@ const showDns = ref(false)
 const trackingKey = ref(0)
 const domain = computed(() => data.value?.domains.find(({ site_id }) => site_id === selection.value) ?? data.value?.domains[0])
 const canTrack = computed(() => domain.value?.authorized && domain.value.state === 'applied' && domain.value.mailboxes.length > 0)
-const canCheckDns = computed(() => domain.value?.authorized && domain.value.can_clear && domain.value.state === 'applied')
+const canCheckDns = computed(() => domain.value && canCheckDomainDns(domain.value))
+
+function canCheckDomainDns(item: ClientSchema['MailView']) {
+  return item.authorized && item.can_clear && item.state === 'applied'
+}
+
+watch([() => props.openDns, data], ([open, mail]) => {
+  if (!open || !mail?.enabled) return
+  const eligible = canCheckDns.value ? domain.value : mail.domains.find(canCheckDomainDns)
+  if (eligible) {
+    selection.value = eligible.site_id
+    showDns.value = true
+  }
+}, { immediate: true })
+
+function clearDnsTarget() {
+  if (props.openDns && router) void router.replace({ query: router.currentRoute.value.query, hash: '' })
+}
+
+function selectDomain(event: globalThis.Event) {
+  selection.value = Number((event.target as globalThis.HTMLSelectElement).value)
+  clearDnsTarget()
+}
+
+function toggleDns() {
+  showDns.value = !showDns.value
+  if (!showDns.value) clearDnsTarget()
+}
 
 watch(domain, () => { trackingKey.value += 1 })
 
@@ -52,11 +82,11 @@ watch(
       <template v-else>
         <div class="client-surface client-form">
           <label class="field">Domain
-            <select :value="domain.site_id" @change="selection = Number(($event.target as HTMLSelectElement).value)">
+            <select :value="domain.site_id" @change="selectDomain">
               <option v-for="item in data.domains" :key="item.site_id" :value="item.site_id">{{ item.domain }}</option>
             </select>
           </label>
-          <p>Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
+          <p id="mail-server-settings">Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
           <dl v-if="data.submission">
             <template v-for="setting in smtpSettings(data.host, data.submission)" :key="setting.label">
               <dt>{{ setting.label }}</dt>
@@ -67,7 +97,7 @@ watch(
           <button v-if="canTrack" type="button" :aria-expanded="showTracking" @click="showTracking = !showTracking">
             {{ showTracking ? 'Hide delivery tracking' : 'Delivery tracking' }}
           </button>
-          <button v-if="canCheckDns" type="button" :aria-expanded="showDns" @click="showDns = !showDns">
+          <button v-if="canCheckDns" id="mail-dns" type="button" :aria-expanded="showDns" @click="toggleDns">
             {{ showDns ? 'Hide mail DNS' : 'Mail DNS and deliverability' }}
           </button>
         </div>

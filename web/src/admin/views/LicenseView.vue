@@ -88,7 +88,7 @@ function copyKey() {
       <ResourceState :pending="pending && !license" :error="license ? '' : error" @retry="refresh">
         <template v-if="license">
           <dl class="admin-details">
-            <dt>License key</dt>
+            <dt id="license-key-status">License key</dt>
             <dd class="actions">
               <code v-if="license.masked_key">{{ license.masked_key }}</code>
               <span v-else>—</span>

@@ -167,7 +167,7 @@ function removeTarget() {
     </p>
     <ResourceState :pending="false" :error="restoreStatus.error.value" @retry="restoreStatus.refresh" />
     <section class="admin-surface">
-      <h2>Account schedules</h2>
+      <h2 id="backup-schedules">Account schedules</h2>
       <ResourceState :pending="schedules.pending.value" :error="schedules.error.value" @retry="schedules.refresh">
         <form v-if="selected" method="post" @submit.prevent="saveSchedule">
           <fieldset class="backup-fields" :disabled="scheduleAction.busy.value">

@@ -1,34 +1,57 @@
-import type { RouteRecordRaw } from 'vue-router'
+import type { RouteLocationNormalized, RouteRecordRaw } from 'vue-router'
 
+import { dnsKeywords, notificationKeywords, notificationSettings, twoFactorKeywords, twoFactorSettings } from '../shared/settings-search'
+import { siteToolsSettings, wafSettings } from './site-settings'
 import { siteTabs } from './site-tabs'
+
+function siteSettingsQuery(route: RouteLocationNormalized) {
+  const site = route.name === 'site-detail' || route.name === 'site-tab'
+    ? route.params.id
+    : route.name === 'site-tools' || route.name === 'waf' ? route.query.site : undefined
+  return { site }
+}
+
+function siteSettingsProps(route: RouteLocationNormalized) {
+  const site = route.query.site
+  if (site === undefined) return { chooseSite: Boolean(route.hash) }
+  const id = typeof site === 'string' && /^\d+$/.test(site) ? Number(site) : NaN
+  return { siteId: Number.isSafeInteger(id) && id > 0 ? id : null }
+}
 
 export const clientRoutes = [
   { path: '/', name: 'home', meta: { label: 'Overview' }, component: () => import('./views/OverviewView.vue') },
-  { path: '/sites', name: 'sites', meta: { label: 'Websites' }, component: () => import('./views/SitesView.vue') },
+  { path: '/sites', name: 'sites', meta: { label: 'Websites', keywords: 'site php fpm domain app cache error logs' }, component: () => import('./views/SitesView.vue') },
   { path: '/traffic', name: 'traffic', meta: { nav: 'sites', label: 'Traffic reports' }, component: () => import('../shared/views/TrafficView.vue') },
   { path: '/resource-usage', name: 'resource-usage', meta: { label: 'Resource usage' }, component: () => import('./views/ResourceUsageView.vue') },
-  { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
+  { path: '/files', name: 'files', meta: { label: 'Files', keywords: 'file manager' }, component: () => import('../shared/components/FileManager.vue') },
   { path: '/disk-usage', name: 'disk-usage', meta: { label: 'Disk usage' }, component: () => import('../shared/views/DiskUsageView.vue') },
   { path: '/ssh', name: 'ssh', meta: { label: 'SSH keys' }, component: () => import('./views/SshKeysView.vue') },
   { path: '/terminal', name: 'terminal', sensitive: true, strict: true, meta: { label: 'Web terminal', documentPolicy: 'terminal' }, component: () => import('./views/TerminalView.vue') },
-  { path: '/dns', name: 'dns', meta: { nav: 'sites', label: 'Domain settings' }, component: () => import('../shared/views/DnsView.vue') },
+  { path: '/dns', name: 'dns', meta: { nav: 'sites', label: 'Domain settings', keywords: dnsKeywords }, component: () => import('../shared/views/DnsView.vue') },
   { path: '/apps', name: 'apps', meta: { nav: 'sites', label: 'Installed apps' }, component: () => import('./views/AppsView.vue') },
   { path: '/databases', name: 'databases', meta: { label: 'Databases' }, component: () => import('./views/DatabasesView.vue') },
-  { path: '/ssl', name: 'ssl', meta: { nav: 'sites', label: 'Security certificate (HTTPS)' }, component: () => import('./views/SslView.vue') },
+  { path: '/ssl', name: 'ssl', meta: { nav: 'sites', label: 'Security certificate (HTTPS)', keywords: 'ssl tls acme lets encrypt renew' }, component: () => import('./views/SslView.vue') },
   { path: '/ftp', name: 'ftp', meta: { label: 'FTP accounts' }, component: () => import('./views/FtpView.vue') },
   { path: '/webdav', name: 'webdav', meta: { label: 'WebDAV accounts' }, component: () => import('./views/WebdavView.vue') },
   { path: '/cron-jobs', name: 'cron-jobs', meta: { label: 'Scheduled tasks' }, component: () => import('./views/CronJobsView.vue') },
-  { path: '/site-tools', name: 'site-tools', meta: { nav: 'sites', label: 'Site tools' }, component: () => import('./views/SiteToolsView.vue') },
-  { path: '/waf', name: 'waf', meta: { nav: 'sites', label: 'Web firewall' }, component: () => import('./views/WafView.vue') },
+  { path: '/site-tools', name: 'site-tools', props: siteSettingsProps, meta: { nav: 'sites', label: 'Site tools', settingsQuery: siteSettingsQuery, settings: siteToolsSettings },
+    component: () => import('./views/SiteToolsView.vue') },
+  { path: '/waf', name: 'waf', props: siteSettingsProps, meta: { nav: 'sites', label: 'Web firewall', keywords: 'waf modsecurity owasp crs', searchRequires: 'waf',
+    settingsQuery: siteSettingsQuery, settings: wafSettings }, component: () => import('./views/WafView.vue') },
   { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
-  { path: '/mail', name: 'mail', meta: { label: 'Email' }, component: () => import('./views/MailView.vue') },
+  { path: '/mail', name: 'mail', props: (route: RouteLocationNormalized) => ({ openDns: route.hash === '#mail-dns' }),
+    meta: { label: 'Email', keywords: 'mailbox forwarders aliases webmail', settings: [
+    ['Mail server settings', 'mail-server-settings', 'smtp imap pop3 ports'], ['Mail DNS and deliverability', 'mail-dns', 'spf dkim dmarc mx'],
+  ] }, component: () => import('./views/MailView.vue') },
   { path: '/git', name: 'git', meta: { nav: 'sites', label: 'Git repositories' }, component: () => import('./views/GitRepositoriesView.vue') },
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
-  { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
-  { path: '/notifications', name: 'notifications', meta: { label: 'Notifications' }, component: () => import('../shared/views/NotificationSettings.vue') },
+  { path: '/profile', name: 'profile', meta: { label: 'Profile', keywords: 'account personal details', settings: [
+    ['Name', 'profile-name', 'display name personal details'],
+  ] }, component: () => import('./views/ProfileView.vue') },
+  { path: '/notifications', name: 'notifications', meta: { label: 'Notifications', keywords: notificationKeywords, settings: notificationSettings }, component: () => import('../shared/views/NotificationSettings.vue') },
   { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
   { path: '/api-keys', name: 'api-keys', meta: { label: 'API keys' }, component: () => import('../shared/views/ApiKeysView.vue') },
-  { path: '/two-factor', name: 'two-factor', meta: { label: 'Two-factor sign-in' }, component: () => import('../shared/views/TwoFactorView.vue') },
+  { path: '/two-factor', name: 'two-factor', meta: { label: 'Two-factor sign-in', keywords: twoFactorKeywords, settings: twoFactorSettings }, component: () => import('../shared/views/TwoFactorView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
   { path: '/billing', name: 'billing', meta: { label: 'Billing' }, component: () => import('./views/BillingView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]

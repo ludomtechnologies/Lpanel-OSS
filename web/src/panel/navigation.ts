@@ -52,15 +52,10 @@ export const groups = [
   group('Account', ['profile', 'notifications', 'api-keys', 'upgrade', 'billing']),
 ]
 
-export const extraCommands: Command[] = [
-  ...pages,
-  { label: 'Site uptime', to: { name: 'site-uptime' }, icon: Activity },
-]
-
 export const actions: Command[] = [
   ...clientTasks.map(({ label, to, icon }) => ({ label, to, icon, action: true })),
-  { label: 'Manage site certificates', to: { name: 'ssl' }, icon: ShieldCheck, action: true },
-  { label: 'Change password', to: { name: 'profile', hash: '#change-password' }, icon: UserRound, action: true },
+  { label: 'Manage site certificates', to: { name: 'ssl', hash: '#ssl-title' }, icon: ShieldCheck, action: true, keywords: 'ssl tls https' },
+  { label: 'Change password', to: { name: 'profile', hash: '#current-password' }, icon: UserRound, action: true },
 ]
 
 export const resellerGroups: NavigationGroup[] = [{

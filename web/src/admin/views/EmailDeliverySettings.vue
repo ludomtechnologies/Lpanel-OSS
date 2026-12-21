@@ -72,16 +72,16 @@ function sendTest() {
         <form class="admin-form" method="post" @submit.prevent="saveRelay">
           <div>
             <SettingsField label="Relay host">
-              <input v-model.trim="host" required maxlength="253" :disabled="busy">
+              <input id="smtp-relay-host" v-model.trim="host" required maxlength="253" :disabled="busy">
             </SettingsField>
             <SettingsField label="Port">
-              <input v-model.number="port" type="number" min="1" max="65535" required :disabled="busy">
+              <input id="smtp-relay-port" v-model.number="port" type="number" min="1" max="65535" required :disabled="busy">
             </SettingsField>
             <SettingsField label="Username">
-              <input v-model="username" required maxlength="512" :disabled="busy">
+              <input id="smtp-relay-username" v-model="username" required maxlength="512" :disabled="busy">
             </SettingsField>
             <SettingsField label="Password" :help="data.password_set ? 'Leave empty to keep the saved password.' : undefined">
-              <input v-model="password" type="password" autocomplete="new-password" maxlength="512" :required="!data.password_set" :disabled="busy">
+              <input id="smtp-relay-password" v-model="password" type="password" autocomplete="new-password" maxlength="512" :required="!data.password_set" :disabled="busy">
             </SettingsField>
           </div>
           <label v-if="data.unmanaged_relay_detected" class="actions">
@@ -95,7 +95,7 @@ function sendTest() {
         <form class="admin-form smtp-test" method="post" @submit.prevent="sendTest">
           <h3>Test delivery</h3>
           <SettingsField label="Test recipient">
-            <input v-model.trim="recipient" type="email" required maxlength="254" :disabled="busy">
+            <input id="smtp-test-recipient" v-model.trim="recipient" type="email" required maxlength="254" :disabled="busy">
           </SettingsField>
           <div class="actions">
             <button type="submit" :disabled="busy">Send test email</button>

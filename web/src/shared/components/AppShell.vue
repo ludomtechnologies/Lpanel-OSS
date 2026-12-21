@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { PanelLeftClose, PanelLeftOpen, Terminal } from '@lucide/vue'
+import { ListChecks, PanelLeftClose, PanelLeftOpen, Terminal } from '@lucide/vue'
 import { computed, inject, nextTick, onMounted, onScopeDispose, ref, watch, watchEffect } from 'vue'
-import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
+import { isNavigationFailure, NavigationFailureType, RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 
 import { apiErrorMessage, usePanelApi } from '../api/panel'
 import { DEFAULT_BRAND_NAME, panelBrandingKey, sameOriginLogo } from '../branding'
-import type { Command, NavigationGroup } from '../navigation'
+import { panelCommands, provideContextCommands, type CommandSources } from '../command-search'
+import { useCommandTarget } from '../command-target'
+import type { Command, CommandFeature, NavigationGroup } from '../navigation'
 import { useNavigationPreference, useSidebarPreference, useTheme } from '../preferences'
 import { useSessionStore } from '../session'
 import { useToasts } from '../toasts'
@@ -21,10 +23,17 @@ import ToastRegion from './ToastRegion.vue'
 import TopBar from './TopBar.vue'
 import UserMenu from './UserMenu.vue'
 
-const props = withDefaults(defineProps<{ title: string; pageLabel?: string; groups?: NavigationGroup[]; actions?: Command[]; extraCommands?: Command[]; loadUpdate?: UpdateLoader; keepTerminalId?: string }>(), {
+const props = withDefaults(defineProps<{
+  title: string
+  pageLabel?: string
+  groups?: NavigationGroup[]
+  actions?: Command[]
+  useCommandSources?: () => CommandSources
+  loadUpdate?: UpdateLoader
+  keepTerminalId?: string
+}>(), {
   groups: () => [],
   actions: () => [],
-  extraCommands: () => [],
 })
 
 const api = usePanelApi()
@@ -64,10 +73,18 @@ const activeName = computed(() => {
 })
 const activeGroup = computed(() => props.groups.find(({ items }) => items.some(({ name }) => name === activeName.value))?.label)
 const { expanded, setExpanded } = useNavigationPreference(userKey, () => activeGroup.value, () => route.path, api.role === 'admin')
-const commands = computed(() => {
-  const pages = new Map([...groupsItems.value, ...props.extraCommands].map((command) => [router.resolve(command.to).fullPath, command]))
-  return [...pages.values(), ...props.actions]
-})
+const contextualCommands = provideContextCommands(userKey)
+const trackedJobs = computed(() => [...terminalEntries.values()].flatMap(({ snapshot, unavailable }) => {
+  const job = snapshot?.job
+  return !job || unavailable ? [] : [{
+    label: `Job #${job.id}`, to: { name: 'job', params: { id: job.id } }, icon: ListChecks, keywords: 'job progress',
+  }]
+}))
+function commands(loaded: Command[], features: readonly CommandFeature[]) {
+  if (!session.user || authPage.value) return []
+  return panelCommands(router, session.user.role, groupsItems.value,
+    [...contextualCommands.value, ...trackedJobs.value, ...loaded], props.actions, features)
+}
 
 function expandFromRail(label: string) {
   setExpanded(label, true)
@@ -81,14 +98,15 @@ function expandFromRail(label: string) {
 const drawerOpen = ref(false)
 const commandOpen = ref(false)
 const main = ref<globalThis.HTMLElement>()
+const focusCommand = useCommandTarget(main, route, computed(() => !authPage.value))
 const desktop = globalThis.matchMedia?.('(min-width: 900px)')
 
 watch(() => route.fullPath, () => {
   drawerOpen.value = false
   commandOpen.value = false
 })
-watch(loggedIn, (signedIn) => {
-  if (signedIn) return
+watch(authPage, (requiresSignIn) => {
+  if (!requiresSignIn) return
   drawerOpen.value = false
   commandOpen.value = false
 })
@@ -98,7 +116,7 @@ function onDesktop(event: globalThis.MediaQueryListEvent) {
 }
 
 function onShortcut(event: globalThis.KeyboardEvent) {
-  if (!loggedIn.value || drawerOpen.value || event.defaultPrevented || event.altKey
+  if (authPage.value || drawerOpen.value || event.defaultPrevented || event.altKey
     || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return
   if (!commandOpen.value && globalThis.document?.querySelector('dialog[open]')) return
   event.preventDefault()
@@ -118,16 +136,9 @@ onScopeDispose(() => {
 
 async function runCommand(command: Command) {
   commandOpen.value = false
-  await router.push(command.to)
+  const failure = await router.push(command.to)
   await nextTick()
-  const id = route.hash.slice(1)
-  const target = id && globalThis.document?.getElementById(id)
-  if (target) {
-    target.focus()
-    target.scrollIntoView({ block: 'start' })
-  } else {
-    main.value?.focus?.()
-  }
+  if (!authPage.value && ((!failure && !route.hash) || isNavigationFailure(failure, NavigationFailureType.duplicated))) focusCommand()
 }
 
 async function signOut() {
@@ -183,6 +194,7 @@ async function signOut() {
         : route.meta.nav === 'sites' ? { label: 'Sites', to: { name: 'sites' } } : undefined"
       :home="route.name === 'home'"
       :show-settings="router.hasRoute('settings-general')"
+      :show-search="!authPage"
       :user-name="userName"
       :signing-out="session.signingOut"
       :sign-out-blocked="session.signOutBlocked"
@@ -218,7 +230,8 @@ async function signOut() {
       </div>
     </AppDialog>
 
-    <CommandPalette v-if="commandOpen" :commands="commands" @select="runCommand" @close="commandOpen = false" />
+    <CommandPalette v-if="commandOpen && !authPage" :key="userKey() ?? undefined" :commands="commands" :use-command-sources="useCommandSources"
+      @select="runCommand" @close="commandOpen = false" />
   </div>
   <template v-if="!authPage && terminalEntries.size">
     <aside v-if="!selectedTerminal" class="terminal-chips" aria-label="Tracked operations">

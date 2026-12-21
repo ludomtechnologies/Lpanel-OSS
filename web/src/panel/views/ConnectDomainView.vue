@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import CopyText from '../../shared/components/CopyText.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
@@ -13,9 +13,17 @@ import { siteRoute } from '../site-tabs'
 
 const api = useClientApi()
 const route = useRoute()
+const router = useRouter()
 const sites = useResource(api.sites, 'Could not load your websites. Try again in a moment.')
-const id = ref(Number(route.query.site) || undefined)
-const site = computed(() => sites.data.value?.find(({ id: siteId }) => siteId === id.value) ?? sites.data.value?.[0])
+const site = computed(() => {
+  const id = route.query.site
+  return sites.data.value?.find((site) => String(site.id) === id) ?? sites.data.value?.[0]
+})
+
+function selectSite(event: globalThis.Event) {
+  const site = (event.target as globalThis.HTMLSelectElement).value
+  void router.replace({ query: { ...route.query, site } })
+}
 const check = useResource(async (signal) => {
   const current = site.value
   return current ? { id: current.id, info: await api.domainConnection(current.id, signal) } : null
@@ -44,7 +52,7 @@ const nameservers = computed(() => zone.data.value?.domain === site.value?.domai
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
       <section v-if="site" class="card guided-card">
         <label class="field">Website address
-          <select :value="site.id" @change="id = Number(($event.target as HTMLSelectElement).value)">
+          <select :value="site.id" @change="selectSite">
             <option v-for="item in sites.data.value" :key="item.id" :value="item.id">{{ item.domain }}</option>
           </select>
         </label>

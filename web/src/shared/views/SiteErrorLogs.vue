@@ -22,8 +22,7 @@ const levels = [
 
 const { data, pending, error, refresh } = useResource(async (signal) => responseData(await client.GET(path, {
   params: { path: { id: props.siteId }, query: { source: source.value, kib: kib.value, level: level.value || undefined, search: search.value || undefined } },
-  cache: 'no-store',
-  signal,
+  cache: 'no-store', signal,
 })), 'Could not load the site error log.')
 watch([() => props.siteId, source, kib], refresh)
 const download = computed(() => {

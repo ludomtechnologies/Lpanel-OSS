@@ -3,11 +3,13 @@ import { ArrowUpRight, ChevronDown } from '@lucide/vue'
 import { computed, defineAsyncComponent, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
+import { useContextCommands } from '../../shared/command-search'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
 import { useClientApi } from '../api'
+import { siteCommands } from '../site-settings'
 import { siteRoute, siteTabGroups, siteTabs, type SiteTab } from '../site-tabs'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
 import SiteOverview from './SiteOverview.vue'
@@ -42,6 +44,10 @@ const site = computed(() => data.value?.sites.find((site) => site.id === id.valu
 const account = computed(() => data.value?.accounts.find(({ id }) => id === site.value?.account_id))
 const active = computed(() => account.value?.status === 'active')
 const ready = computed(() => site.value?.pending_action === null)
+useContextCommands(() => {
+  const current = site.value
+  return current && active.value && !error.value ? siteCommands(current, true) : []
+})
 const visitUrl = computed(() => {
   if (!site.value || !globalThis.location?.origin) return undefined
   const url = new globalThis.URL(globalThis.location.origin)
@@ -103,7 +109,7 @@ function installerClosed() {
           <template v-else-if="tab.id === 'domains'">
             <SiteEditing :scope="{ id: site.id, editor: 'domains' }" @changed="refresh" />
             <RouterLink class="button-link primary" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>
-            <details class="easy-advanced"><summary>Advanced domain settings</summary>
+            <details class="easy-advanced" :open="route.hash === '#dns-title' || undefined"><summary>Advanced domain settings</summary>
               <Dns :domain="site.domain" />
               <Tools :site-id="site.id" />
             </details>

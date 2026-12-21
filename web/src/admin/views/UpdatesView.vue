@@ -97,8 +97,8 @@ function resume() {
           <dl class="admin-details">
             <dt>Current release</dt><dd>{{ data.current_version }}</dd>
             <dt>Latest release</dt><dd>{{ status?.latest || '—' }}</dd>
-            <dt>Channel</dt><dd>{{ status?.channel || '—' }}</dd>
-            <dt>Automatic updates</dt><dd>{{ status ? (status.auto_update ? 'On' : 'Off') : '—' }}</dd>
+            <dt>Channel</dt><dd id="update-channel">{{ status?.channel || '—' }}</dd>
+            <dt>Automatic updates</dt><dd id="automatic-updates-state">{{ status ? (status.auto_update ? 'On' : 'Off') : '—' }}</dd>
             <dt>Last checked</dt><dd>{{ formatDate(status?.checked_at ?? null) }}</dd>
             <dt>Status</dt><dd>{{ interrupted ? 'The updater stopped before reporting a result. Check again for updates.' : status?.message || status?.state || 'Update status is unavailable.' }}</dd>
           </dl>

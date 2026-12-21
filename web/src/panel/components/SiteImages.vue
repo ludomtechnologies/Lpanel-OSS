@@ -51,7 +51,7 @@ function settled() {
 </script>
 
 <template>
-  <PanelCard :aria-labelledby="title">
+  <PanelCard id="site-image-optimization" :aria-labelledby="title">
     <h2 :id="title">Image optimization</h2>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">

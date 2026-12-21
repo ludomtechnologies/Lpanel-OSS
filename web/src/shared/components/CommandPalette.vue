@@ -1,32 +1,50 @@
 <script setup lang="ts">
 import { ArrowUpRight, Search, X } from '@lucide/vue'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 
-import type { Command } from '../navigation'
+import { commandKey, searchCommands, type CommandSources } from '../command-search'
+import type { Command, CommandFeature } from '../navigation'
 import AppDialog from './AppDialog.vue'
 
-const props = defineProps<{ commands: Command[] }>()
+const props = defineProps<{
+  commands: (loaded: Command[], features: readonly CommandFeature[]) => Command[]
+  useCommandSources?: () => CommandSources
+}>()
 const emit = defineEmits<{ select: [command: Command]; close: [] }>()
+const router = useRouter()
 const query = ref('')
 const active = ref(0)
-const results = computed(() => {
-  const words = query.value.toLowerCase().trim().split(/\s+/)
-  return props.commands.filter(({ label, keywords }) => words.every((word) => `${label} ${keywords ?? ''}`.toLowerCase().includes(word)))
-})
+const list = ref<globalThis.HTMLElement>()
+const loaded = props.useCommandSources?.()
+const loading = computed(() => loaded?.pending.value ?? false)
+const commands = computed(() => props.commands(loaded?.commands.value ?? [], loaded?.features.value ?? []))
+const results = computed(() => searchCommands(commands.value, query.value).map((command) => ({
+  command, key: commandKey(command, router.resolve(command.to).fullPath),
+})))
+const activeResult = computed(() => results.value[active.value])
 const optionId = (index: number) => `command-option-${index}`
-watch([query, results], () => { active.value = 0 }, { flush: 'sync' })
+watch([query, results], ([value, next], [previous, old]) => {
+  active.value = value !== previous || !old.length ? 0
+    : next.findIndex(({ key }) => key === old[active.value]?.key)
+}, { flush: 'sync' })
+watch(query, () => { if (list.value) list.value.scrollTop = 0 }, { flush: 'post' })
+watch([results, active], () => {
+  if (activeResult.value) globalThis.document?.getElementById(optionId(active.value))?.scrollIntoView?.({ block: 'nearest' })
+}, { flush: 'post' })
 
 function navigate(event: globalThis.KeyboardEvent) {
+  if (event.isComposing) return
   const count = results.value.length
   if (!count) return
   if (event.key === 'Enter') {
     event.preventDefault()
-    emit('select', results.value[active.value])
+    if (activeResult.value) emit('select', activeResult.value.command)
   } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault()
     const step = event.key === 'ArrowDown' ? 1 : -1
-    active.value = (active.value + step + count) % count
-    void nextTick(() => globalThis.document?.getElementById(optionId(active.value))?.scrollIntoView?.({ block: 'nearest' }))
+    const start = active.value < 0 && step < 0 ? 0 : active.value
+    active.value = (start + step + count) % count
   }
 }
 </script>
@@ -38,12 +56,12 @@ function navigate(event: globalThis.KeyboardEvent) {
       <input
         v-model="query"
         role="combobox"
-        aria-label="Find a page or action"
+        aria-label="Find pages, settings, and actions"
         aria-autocomplete="list"
         aria-controls="command-results"
         aria-expanded="true"
-        :aria-activedescendant="results.length ? optionId(active) : undefined"
-        placeholder="Find a page or action…"
+        :aria-activedescendant="activeResult ? optionId(active) : undefined"
+        placeholder="Find pages, settings, and actions…"
         autofocus
         @keydown="navigate"
       >
@@ -52,11 +70,11 @@ function navigate(event: globalThis.KeyboardEvent) {
         <X :size="18" aria-hidden="true" />
       </button>
     </div>
-    <div id="command-results" class="command-results" role="listbox" aria-label="Pages and actions">
+    <div id="command-results" ref="list" class="command-results" role="listbox" aria-label="Pages, settings, and actions">
       <button
-        v-for="(command, index) in results"
+        v-for="({ command, key }, index) in results"
         :id="optionId(index)"
-        :key="optionId(index)"
+        :key="key"
         type="button"
         class="command-option"
         role="option"
@@ -65,11 +83,13 @@ function navigate(event: globalThis.KeyboardEvent) {
         @click="$emit('select', command)"
       >
         <component :is="command.icon" :size="17" aria-hidden="true" />
-        {{ command.label }}
+        <span>{{ command.label }}<small v-if="command.context" class="command-context">{{ command.context }}</small></span>
         <ArrowUpRight v-if="command.action" class="command-action" :size="15" aria-hidden="true" />
       </button>
     </div>
-    <p v-if="!results.length" class="command-empty" role="status">No matching pages or actions.</p>
+    <p v-if="query && loading" class="command-empty" role="status">Loading site settings…</p>
+    <p v-else-if="query && loaded?.error.value" class="command-empty" role="status">Site settings are unavailable.</p>
+    <p v-else-if="!results.length" class="command-empty" role="status">No matching pages, settings, or actions.</p>
     <footer class="command-footer"><span><kbd>↑</kbd> <kbd>↓</kbd> to move</span><span><kbd>↵</kbd> to open</span></footer>
   </AppDialog>
 </template>

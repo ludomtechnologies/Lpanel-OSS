@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { ListChecks } from '@lucide/vue'
 import Badge from './StatusPill.vue'
 import Card from './PanelCard.vue'
 import { computed, ref, useId, watch } from 'vue'
 
 import { apiErrorMessage, type Job, type PanelApi } from '../api/panel'
+import { useContextCommands } from '../command-search'
 import { validJobId } from '../validation'
 
 const props = defineProps<{ jobId: string; loadJob: PanelApi['job'] }>()
@@ -12,6 +14,12 @@ const titleId = useId()
 const pollInterval = 1_000
 const job = ref<Job | null>(null)
 const loadError = ref('')
+useContextCommands(() => {
+  const current = job.value
+  return !loadError.value && current && String(current.id) === props.jobId ? [{
+    label: `Job #${current.id}`, to: { name: 'job', params: { id: current.id } }, icon: ListChecks, keywords: 'job progress',
+  }] : []
+})
 const retry = ref(0)
 const labels: Record<Job['status'], string> = {
   queued: 'Queued',

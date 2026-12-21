@@ -81,7 +81,7 @@ function submit() {
 
 <template>
   <section class="client-surface">
-    <h3>Staging and cloning</h3>
+    <h3 id="site-copy">Staging and cloning</h3>
     <div class="client-heading">
       <template v-if="!site.staging_for_site_id">
         <button type="button" :disabled="busy" @click="openCopy('staging')">Create staging copy</button>

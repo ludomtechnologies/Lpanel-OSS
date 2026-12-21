@@ -185,7 +185,7 @@ function remove(site: ClientSchema['SiteView']) {
     <InstallAppWizard v-if="installing" :site="installing" @close="closeInstaller" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <section v-if="scope && scopedSite" class="client-surface">
-        <h3>{{ scope.editor === 'domains' ? 'Domain names' : 'PHP version' }}</h3>
+        <h3 :id="scope.editor === 'domains' ? 'site-domain-names' : 'site-php-version'">{{ scope.editor === 'domains' ? 'Domain names' : 'PHP version' }}</h3>
         <p v-if="scope.editor === 'domains'">Aliases: {{ scopedSite.aliases.join(', ') || 'None' }} · Parked domains: {{ scopedSite.pointers.join(', ') || 'None' }}</p>
         <template v-else>
           <p>Current version: {{ scopedSite.php_version }}</p>

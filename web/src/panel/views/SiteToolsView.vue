@@ -7,23 +7,17 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
+import { useSiteSettings, type SiteSettingsScope } from '../site-settings'
 
-const props = defineProps<{ siteId?: number }>()
+const props = defineProps<SiteSettingsScope>()
 const api = useClientApi()
 const toast = useToasts()
-const sites = useResource(async (signal) => {
-  const [sites, accounts] = await Promise.all([api.sites(signal), api.accounts(signal)])
-  const active = new Set(accounts.filter((account) => account.status === 'active').map(({ id }) => id))
-  return sites.filter((site) => site.pending_action === null)
-    .map((site) => ({ ...site, editable: active.has(site.account_id) }))
-}, 'Could not load your sites.')
-const chosenId = ref<number>()
-const site = computed(() => props.siteId === undefined
-  ? sites.data.value?.find(({ id }) => id === chosenId.value) ?? sites.data.value?.[0]
-  : sites.data.value?.find(({ id }) => id === props.siteId))
+const { sites, site, chosenId } = useSiteSettings(api, props)
 const { data, pending, error, refresh } = useResource(async (signal) => {
-  return site.value ? api.siteTools(site.value.id, signal) : null
+  const id = site.value?.id
+  return id === undefined ? null : { id, view: await api.siteTools(id, signal) }
 }, 'Could not load site tools.')
+const view = computed(() => data.value?.id === site.value?.id ? data.value?.view ?? null : null)
 const { busy, run } = useAction()
 const form = ref<ClientSchema['SiteToolsUpdate']>()
 
@@ -36,7 +30,7 @@ function load(value: ClientSchema['SiteToolsView'] | null) {
   } : undefined
 }
 
-watch(data, load)
+watch(view, load)
 watch(() => site.value?.id, () => {
   load(null)
   void refresh()
@@ -44,7 +38,7 @@ watch(() => site.value?.id, () => {
 
 function save() {
   const current = site.value
-  if (!current?.editable || !form.value || busy.value) return
+  if (!current?.editable || !view.value || !form.value || busy.value) return
   const body = {
     ...form.value,
     protection: form.value.protection.map(({ password, ...rule }) => ({ ...rule, password: password || null })),
@@ -52,7 +46,7 @@ function save() {
   void run(async (signal) => {
     const saved = await api.saveSiteTools(current.id, body, signal)
     if (signal.aborted) return
-    load(saved)
+    if (site.value?.id === current.id) load(saved)
     toast.show('Site tools saved.')
   }, 'Could not save site tools.')
 }
@@ -62,19 +56,22 @@ function save() {
   <section aria-labelledby="site-tools-title">
     <PageHeader title="Site tools" description="Manage redirects, error pages, and directory access." heading-id="site-tools-title" />
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
-      <EmptyState v-if="!site" title="You have no sites ready to configure." />
-      <template v-else>
-        <label v-if="props.siteId === undefined" class="field">Site
-          <select :value="site.id" :disabled="busy" @change="chosenId = Number(($event.target as HTMLSelectElement).value)">
-            <option v-for="row in sites.data.value" :key="row.id" :value="row.id">{{ row.domain }}</option>
-          </select>
-        </label>
+      <label v-if="props.siteId === undefined && sites.data.value?.length" class="field">Site
+        <select :value="site?.id ?? ''" :disabled="busy" @change="chosenId = Number(($event.target as HTMLSelectElement).value)">
+          <option v-if="!site" value="" disabled>Choose a site</option>
+          <option v-for="row in sites.data.value" :key="row.id" :value="row.id">{{ row.domain }}</option>
+        </select>
+      </label>
+      <EmptyState v-if="!site && props.siteId !== undefined" title="This site is unavailable for configuration." />
+      <EmptyState v-else-if="!site && !sites.data.value?.length" title="You have no sites ready to configure." />
+      <template v-if="site">
+        <p v-if="props.siteId !== undefined">Site: {{ site.domain }}</p>
         <ResourceState :pending="pending" :error="error" @retry="refresh">
           <form v-if="form" class="client-surface client-form" @submit.prevent="save">
             <p v-if="!site.editable">Changes require an active hosting account.</p>
             <fieldset :disabled="busy || !site.editable">
               <div class="form-scroll-area">
-                <fieldset>
+                <fieldset id="site-redirects">
                   <legend>Redirects</legend>
                   <p>Prefix rules match the path and its descendants. Every match goes to the URL you enter.</p>
                   <div v-for="(rule, index) in form.redirects" :key="index" class="form-grid">
@@ -90,7 +87,7 @@ function save() {
                   </div>
                   <button type="button" :disabled="form.redirects.length >= 10" @click="form.redirects.push({ path: '', mode: 'exact', status: 302, target: '' })">Add redirect</button>
                 </fieldset>
-                <fieldset>
+                <fieldset id="site-error-pages">
                   <legend>Custom error pages</legend>
                   <p>Use an HTML or text file in your site’s document root.</p>
                   <div v-for="(rule, index) in form.errors" :key="index" class="form-grid">
@@ -100,7 +97,7 @@ function save() {
                   </div>
                   <button type="button" :disabled="form.errors.length >= 10" @click="form.errors.push({ status: 404, path: '' })">Add error page</button>
                 </fieldset>
-                <fieldset>
+                <fieldset id="site-directory-protection">
                   <legend>Directory protection</legend>
                   <p>Visitors need the directory login over HTTPS. Leave an existing password blank to keep it.</p>
                   <div v-for="(rule, index) in form.protection" :key="index" class="form-grid">

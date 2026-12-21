@@ -65,10 +65,6 @@ export const groups = [
   group('System', ['settings', 'updates', 'license', 'audit-log']),
 ]
 
-export const settingsCommands: Command[] = settingsSections.map(({ label, id }) => ({
-  label, to: { name: settingsName(id) }, icon: Settings, keywords: 'settings tools',
-}))
-
 export const actions: Command[] = [
   { label: 'New customer', to: { name: 'new-customer' }, icon: Users, action: true },
   { label: 'Create website', to: { name: 'admin-new-website' }, icon: Globe, action: true },
@@ -77,5 +73,5 @@ export const actions: Command[] = [
   { label: 'Create a database', to: { name: 'databases', hash: '#new-database' }, icon: Database, action: true },
   { label: 'Check for panel updates', to: { name: 'updates', hash: '#check-updates' }, icon: ArrowUpCircle, action: true },
   { label: 'Manage quick app settings', to: { name: 'settings-quick-apps' }, icon: Wrench, action: true },
-  { label: 'Configure SMTP', to: { name: 'settings-email' }, icon: Settings, action: true },
+  { label: 'Configure SMTP', to: { name: 'settings-email', hash: '#smtp-relay-host' }, icon: Settings, action: true },
 ]
