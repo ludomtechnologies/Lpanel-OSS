@@ -54,12 +54,12 @@ function save() {
     <h3 id="policy-title">Panel-wide requirements</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <form v-if="data" method="post" @submit.prevent="save">
-        <label class="checkbox"><input v-model="admins" type="checkbox"> Require two-factor sign-in for admins</label>
+        <label class="checkbox"><input id="require-admin-2fa" v-model="admins" type="checkbox"> Require two-factor sign-in for admins</label>
         <p v-if="data.admin_deadline">Admin enrollment deadline {{ formatDate(data.admin_deadline) }}</p>
-        <label class="checkbox"><input v-model="clients" type="checkbox"> Require two-factor sign-in for clients</label>
+        <label class="checkbox"><input id="require-client-2fa" v-model="clients" type="checkbox"> Require two-factor sign-in for clients</label>
         <p v-if="data.client_deadline">Client enrollment deadline {{ formatDate(data.client_deadline) }}</p>
         <label class="field">Grace period for newly enabled requirements (days)
-          <input v-model.number="graceDays" type="number" min="0" max="90" step="1" required>
+          <input id="two-factor-grace-period" v-model.number="graceDays" type="number" min="0" max="90" step="1" required>
         </label>
         <label class="field">Your password
           <input v-model="password" type="password" autocomplete="current-password" required maxlength="1024">

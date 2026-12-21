@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { Activity } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 
 import { responseData, usePanelApi } from '../api/panel'
 import type { paths } from '../api/schema'
+import { useContextCommands } from '../command-search'
 import EmptyState from '../components/EmptyState.vue'
 import ResourceState from '../components/PanelResourceState.vue'
 import { useResource } from '../resource'
@@ -20,11 +22,18 @@ const levels = [
   ['warn', 'Warning'], ['notice', 'Notice'], ['info', 'Info'], ['debug', 'Debug'],
 ] as const
 
-const { data, pending, error, refresh } = useResource(async (signal) => responseData(await client.GET(path, {
-  params: { path: { id: props.siteId }, query: { source: source.value, kib: kib.value, level: level.value || undefined, search: search.value || undefined } },
-  cache: 'no-store',
-  signal,
-})), 'Could not load the site error log.')
+const { data, pending, error, refresh } = useResource(async (signal) => {
+  const siteId = props.siteId
+  const log = responseData(await client.GET(path, {
+    params: { path: { id: siteId }, query: { source: source.value, kib: kib.value, level: level.value || undefined, search: search.value || undefined } },
+    cache: 'no-store', signal,
+  }))
+  return { ...log, siteId }
+}, 'Could not load the site error log.')
+useContextCommands(() => role === 'admin' && data.value?.siteId === props.siteId ? [{
+  label: 'Error logs (current site)', to: { name: 'admin-site-error-logs', params: { id: data.value.siteId } },
+  icon: Activity, keywords: 'nginx php-fpm fastcgi',
+}] : [])
 watch([() => props.siteId, source, kib], refresh)
 const download = computed(() => {
   const query = new globalThis.URLSearchParams({ source: source.value, kib: String(kib.value) })

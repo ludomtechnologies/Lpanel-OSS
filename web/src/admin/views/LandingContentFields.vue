@@ -28,13 +28,13 @@ function openInvalidDetails(event: globalThis.Event) {
     <h3 id="landing-page-heading">Landing page</h3>
     <div>
       <SettingsField label="Promo bar">
-        <input v-model.trim="draft.promo_text" maxlength="160">
+        <input id="promo-bar" v-model.trim="draft.promo_text" maxlength="160">
       </SettingsField>
       <SettingsField label="Hero headline">
-        <input v-model.trim="draft.hero_headline" maxlength="100">
+        <input id="hero-headline" v-model.trim="draft.hero_headline" maxlength="100">
       </SettingsField>
       <SettingsField label="Featured plan">
-        <select v-model="draft.featured_plan_slug" :disabled="pending || !!error">
+        <select id="featured-plan" v-model="draft.featured_plan_slug" :disabled="pending || !!error">
           <option :value="null">No featured plan</option>
           <option
             v-if="draft.featured_plan_slug && !published.some((plan) => plan.slug === draft.featured_plan_slug)"
@@ -47,21 +47,21 @@ function openInvalidDetails(event: globalThis.Event) {
         {{ error }} <button type="button" @click="refresh">Retry plans</button>
       </p>
       <SettingsField label="Hero description" help="Leave hero fields blank to use the default copy.">
-        <textarea v-model.trim="draft.hero_subheadline" maxlength="320" rows="3" />
+        <textarea id="hero-description" v-model.trim="draft.hero_subheadline" maxlength="320" rows="3" />
       </SettingsField>
       <SettingsField label="Public contact email">
-        <input v-model.trim="draft.contact_email" type="email" maxlength="254">
+        <input id="public-contact-email" v-model.trim="draft.contact_email" type="email" maxlength="254">
       </SettingsField>
       <SettingsField label="Terms URL">
-        <input v-model.trim="draft.terms_url" type="url" maxlength="2083">
+        <input id="terms-url" v-model.trim="draft.terms_url" type="url" maxlength="2083">
       </SettingsField>
       <SettingsField label="Privacy URL">
-        <input v-model.trim="draft.privacy_url" type="url" maxlength="2083">
+        <input id="privacy-url" v-model.trim="draft.privacy_url" type="url" maxlength="2083">
       </SettingsField>
     </div>
 
     <details class="content-editor" @invalid.capture="openInvalidDetails">
-      <summary>Hosting features</summary>
+      <summary id="hosting-features">Hosting features</summary>
       <p>Remove every feature to hide this section.</p>
       <template v-if="draft.features">
         <fieldset v-for="(feature, index) in draft.features" :key="index" class="form-grid content-entry">
@@ -90,7 +90,7 @@ function openInvalidDetails(event: globalThis.Event) {
     </details>
 
     <details class="content-editor" @invalid.capture="openInvalidDetails">
-      <summary>Frequently asked questions</summary>
+      <summary id="landing-faq">Frequently asked questions</summary>
       <p>Remove every question to hide this section.</p>
       <template v-if="draft.faq">
         <fieldset v-for="(item, index) in draft.faq" :key="index" class="content-entry">

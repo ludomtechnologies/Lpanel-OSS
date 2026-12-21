@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RefreshCw } from '@lucide/vue'
+import { Activity, RefreshCw } from '@lucide/vue'
 import PageCache from '../../shared/components/PageCacheSettings.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
@@ -9,6 +9,7 @@ import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
+import { useContextCommands } from '../../shared/command-search'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { formatDate, splitLines, useAction, useResource } from '../resource'
@@ -32,6 +33,10 @@ const filteredSites = computed(() => (data.value ?? []).filter(
       && (typeof route?.query.certificate !== 'string' || route.query.certificate === 'all' || route.query.certificate === site.domain)
     : site.ssl_enabled === (certificateFilter.value === 'enabled'))),
 ))
+useContextCommands(() => (error.value ? [] : filteredSites.value).map(({ id, domain }) => ({
+  label: 'Error logs', context: domain, to: { name: 'admin-site-error-logs', params: { id } },
+  icon: Activity, keywords: 'nginx php-fpm fastcgi',
+})))
 const siteSearch = (site: { domain: string; aliases: string[]; pointers: string[] }) => [site.domain, ...site.aliases, ...site.pointers].join(' ')
 const editing = ref<{ site: AdminSchema['AdminSiteView']; php: string; aliases: string; pointers: string } | null>(null)
 const job = ref<string | null>(null)

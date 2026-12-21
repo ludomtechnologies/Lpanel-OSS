@@ -4,6 +4,7 @@ import { createRouter, type RouteRecordRaw, type Router, type RouterHistory } fr
 import { responseTwoFactorStep, type PanelApi, type TwoFactorStep } from './api/panel'
 import JobProgress from './components/JobProgress.vue'
 import PanelHome from './components/PanelHome.vue'
+import { panelRouteAllowed } from './route-access'
 import type { useSessionStore } from './session'
 
 export function isTwoFactorRoute(name: unknown) {
@@ -84,11 +85,8 @@ export function createPanelRouter(
       return { name: destination, query: { next: challenge ? to.query.next : to.fullPath }, replace: true }
     }
     if (challenge) return loginDestination(router, to.query.next)
-    if (session.user?.role === 'reseller' && to.meta.reseller !== true) {
-      return { name: 'reseller-clients', replace: true }
-    }
-    if (session.user?.role !== 'reseller' && to.meta.reseller === true) {
-      return { name: 'home', replace: true }
+    if (!panelRouteAllowed(to.meta, session.user?.role)) {
+      return { name: session.user?.role === 'reseller' ? 'reseller-clients' : 'home', replace: true }
     }
     return true
   })

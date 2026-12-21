@@ -97,13 +97,13 @@ function remove(version: string) {
         <p v-else-if="data.third_party_name && !data.versions.some(version => version.third_party)">
           The local APT indexes list no PHP-FPM packages from {{ data.third_party_name }} for this distribution.
         </p>
-        <div class="actions">
+        <div id="php-repository" class="actions">
           <button v-if="data.os && (!data.third_party_enabled || data.third_party_needs_update || canCheckRepository)" type="button" :disabled="disabled" @click="apply({ action: 'enable_source' })">
             {{ repositoryAction }}
           </button>
           <button type="button" :disabled="disabled" @click="refresh">Refresh PHP versions</button>
         </div>
-        <DataTable v-if="data.versions.length" label="PHP versions">
+        <DataTable v-if="data.versions.length" id="php-version-list" label="PHP versions">
           <thead role="rowgroup">
             <tr role="row">
               <th scope="col" role="columnheader">PHP</th>

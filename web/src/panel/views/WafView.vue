@@ -8,20 +8,12 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
+import { useSiteSettings, type SiteSettingsScope } from '../site-settings'
 
-const props = defineProps<{ siteId?: number }>()
+const props = defineProps<SiteSettingsScope>()
 const api = useClientApi()
 const toast = useToasts()
-const sites = useResource(async (signal) => {
-  const [sites, accounts] = await Promise.all([api.sites(signal), api.accounts(signal)])
-  const active = new Set(accounts.filter(({ status }) => status === 'active').map(({ id }) => id))
-  return sites.filter(({ pending_action }) => pending_action === null)
-    .map((site) => ({ ...site, editable: active.has(site.account_id) }))
-}, 'Could not load your sites.')
-const chosenId = ref<number>()
-const site = computed(() => props.siteId === undefined
-  ? sites.data.value?.find(({ id }) => id === chosenId.value) ?? sites.data.value?.[0]
-  : sites.data.value?.find(({ id }) => id === props.siteId))
+const { sites, site, chosenId } = useSiteSettings(api, props)
 const settings = useResource(async (signal) => {
   const id = site.value?.id
   return id === undefined ? null : { id, view: await api.waf(id, signal) }
@@ -80,13 +72,16 @@ function save() {
   <section>
     <PageHeader title="Web firewall" description="Configure ModSecurity with the OWASP Core Rule Set and view recent audit events." />
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
-      <EmptyState v-if="!site" title="You have no sites ready to configure." />
-      <template v-else>
-        <label v-if="props.siteId === undefined" class="field">Site
-          <select :value="site.id" :disabled="busy" @change="chosenId = Number(($event.target as HTMLSelectElement).value)">
-            <option v-for="row in sites.data.value" :key="row.id" :value="row.id">{{ row.domain }}</option>
-          </select>
-        </label>
+      <label v-if="props.siteId === undefined && sites.data.value?.length" class="field">Site
+        <select :value="site?.id ?? ''" :disabled="busy" @change="chosenId = Number(($event.target as HTMLSelectElement).value)">
+          <option v-if="!site" value="" disabled>Choose a site</option>
+          <option v-for="row in sites.data.value" :key="row.id" :value="row.id">{{ row.domain }}</option>
+        </select>
+      </label>
+      <EmptyState v-if="!site && props.siteId !== undefined" title="This site is unavailable for configuration." />
+      <EmptyState v-else-if="!site && !sites.data.value?.length" title="You have no sites ready to configure." />
+      <template v-if="site">
+        <p v-if="props.siteId !== undefined">Site: {{ site.domain }}</p>
         <ResourceState :pending="settings.pending.value" :error="settings.error.value" @retry="settings.refresh">
           <p v-if="view?.inactive_reason" class="error" role="alert">{{ view.inactive_reason }}</p>
           <p v-if="view && !view.enabled">Your server administrator needs to enable ModSecurity.</p>
@@ -95,19 +90,19 @@ function save() {
             <fieldset :disabled="busy || !site.editable">
               <legend>Firewall settings</legend>
               <label class="field">Mode
-                <select v-model="form.mode">
+                <select id="waf-mode" v-model="form.mode">
                   <option value="off">Off</option>
                   <option value="detection_only">Detection only</option>
                   <option value="on">On</option>
                 </select>
               </label>
               <label class="field">Paranoia level
-                <select v-model="form.paranoia_level">
+                <select id="waf-paranoia" v-model="form.paranoia_level">
                   <option v-for="level in 4" :key="level" :value="level">{{ level }}</option>
                 </select>
               </label>
               <label class="field">Excluded rule IDs
-                <textarea v-model="excludedRules" maxlength="500" aria-describedby="waf-exclusion-help" />
+                <textarea id="waf-exclusions" v-model="excludedRules" maxlength="500" aria-describedby="waf-exclusion-help" />
               </label>
               <p id="waf-exclusion-help">Separate CRS rule IDs with commas or spaces.</p>
               <p v-if="formError" role="alert" class="error">{{ formError }}</p>

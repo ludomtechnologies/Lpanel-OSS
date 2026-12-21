@@ -110,7 +110,7 @@ function savePassword() {
             <template v-if="profile.user.username"><dt>Username</dt><dd>{{ profile.user.username }}</dd></template>
           </dl>
           <fieldset :disabled="busy">
-            <label class="field">Name<input v-model.trim="name" required autocomplete="name"></label>
+            <label class="field">Name<input id="profile-name" v-model.trim="name" required autocomplete="name"></label>
             <button class="primary" type="submit" :disabled="name === profile.user.name">Save profile</button>
           </fieldset>
         </form>

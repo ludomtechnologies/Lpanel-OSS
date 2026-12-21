@@ -7,6 +7,7 @@ export interface Command {
   icon: Component
   action?: boolean
   keywords?: string
+  context?: string
 }
 
 export interface NavigationItem extends Command {

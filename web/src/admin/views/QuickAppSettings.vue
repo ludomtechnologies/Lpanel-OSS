@@ -75,7 +75,7 @@ function save() {
         <fieldset v-for="app in drafts" :key="app.app" :disabled="busy">
             <legend>{{ appLabels[app.app] }}</legend>
             <SettingsField :label="`Offer ${appLabels[app.app]} for new installs`">
-              <input v-model="app.enabled" type="checkbox" role="switch">
+              <input :id="`${app.app}-installer`" v-model="app.enabled" type="checkbox" role="switch">
               <StatusPill :tone="app.enabled ? 'success' : undefined">{{ app.enabled ? 'Enabled' : 'Disabled' }}</StatusPill>
             </SettingsField>
             <SettingsField label="Default version">

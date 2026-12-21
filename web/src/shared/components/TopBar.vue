@@ -12,6 +12,7 @@ defineProps<{
   userName: string
   home: boolean
   showSettings?: boolean
+  showSearch: boolean
   signingOut: boolean
   signOutBlocked: boolean
 }>()
@@ -35,7 +36,7 @@ defineEmits<{ menu: []; search: []; signOut: [] }>()
       <span class="breadcrumb-page" aria-current="page">{{ title }}</span>
     </nav>
     <div class="top-bar-actions">
-      <button class="search-trigger" type="button" aria-keyshortcuts="Meta+K Control+K" @click="$emit('search')">
+      <button v-if="showSearch" class="search-trigger" type="button" aria-keyshortcuts="Meta+K Control+K" @click="$emit('search')">
         <Search :size="16" aria-hidden="true" />
         <span class="search-label">Search commands</span><kbd aria-hidden="true">⌘K</kbd>
       </button>

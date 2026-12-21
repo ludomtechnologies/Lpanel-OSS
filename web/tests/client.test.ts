@@ -85,6 +85,21 @@ function fillInput(input: TestNode, value: string) {
   input.dispatchEvent(new Event('input'))
 }
 
+async function searchPalette(root: TestNode, query: string) {
+  root.findAll('button').find(({ props }) => props['aria-keyshortcuts'] === 'Meta+K Control+K')!.click()
+  await nextTick()
+  const dialog = root.findAll('dialog').find(({ props }) => props['aria-label'] === 'Command palette')!
+  const [input] = dialog.findAll('input')
+  fillInput(input, query)
+  await nextTick()
+  const options = () => dialog.findAll('button').filter(({ props }) => props.role === 'option')
+  const press = (key: string) => {
+    const onKeydown = input.props.onKeydown as (event: Event) => void
+    onKeydown(Object.assign(new Event('keydown', { cancelable: true }), { key }))
+  }
+  return { dialog, options, press }
+}
+
 test('Sites creates a subdomain under the selected site and saves separate alias and parked domain lists', async () => {
   const site = { id: 9, account_id: 7, domain: 'parent.test', aliases: ['alias.test'], pointers: ['parked.test'], php_version: '8.3', ssl_enabled: true, pending_action: null }
   const { root, requests } = await mountPanel('/sites', (request) => {
@@ -1083,6 +1098,144 @@ test.each([
   submit(form)
   await vi.waitFor(() => expect(root.content).toContain('Site copy queued.'))
   expect(await requests.find(({ method }) => method === 'POST')!.json()).toEqual({ mode: 'push', parts })
+})
+
+test.each([
+  { query: 'php version', label: 'PHP version', anchor: 'site-php-version' },
+  { query: 'image optimization', label: 'Image optimization', anchor: 'site-image-optimization' },
+  { query: 'page cache', label: 'Page cache', anchor: 'site-page-cache' },
+])('$label can be opened for a chosen site directly from the overview palette', async ({ query, label, anchor }) => {
+  const first = { id: 1, account_id: 7, domain: 'first.example.test', pending_action: null, aliases: [], pointers: [], php_version: '8.4', ssl_enabled: false }
+  const second = { ...first, id: 2, domain: 'second.example.test' }
+  const sites = [
+    first, second,
+    { ...first, id: 3, domain: 'creating.example.test', pending_action: 'create' },
+    { ...first, id: 4, domain: 'inactive.example.test', account_id: 8 },
+    { ...first, id: 5, domain: 'unknown.example.test', account_id: 9 },
+    { ...first, id: Number.MAX_SAFE_INTEGER + 1, domain: 'unsupported-id.example.test' },
+    { ...first, id: 6, domain: 'cache-pending.example.test', pending_action: 'configure_page_cache' },
+  ]
+  let delaySearch = false
+  let finishSearch!: (response: Response) => void
+  const { root, router } = await mountPanel('/', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/sites': return delaySearch ? new Promise<Response>((resolve) => { finishSearch = resolve }) : Response.json(sites)
+      case '/api/client/accounts': return Response.json([account, { ...account, id: 8, status: 'suspended' }])
+      case '/api/client/sites/php-versions': return Response.json({ versions: ['8.4'], default_version: '8.4' })
+      default: return new Response(null, { status: 404 })
+    }
+  })
+  await vi.waitFor(() => expect(root.content).toContain(second.domain))
+  delaySearch = true
+  const { dialog, options, press } = await searchPalette(root, query)
+  expect(dialog.content).toContain('Loading site settings')
+  expect(options()).toHaveLength(0)
+  delaySearch = false
+  finishSearch(Response.json(sites))
+  const expectedDomains = anchor === 'site-image-optimization' ? [first.domain, second.domain]
+    : [first.domain, second.domain, 'cache-pending.example.test']
+  await vi.waitFor(() => expect(options().map(({ content }) => content.trim())).toEqual(expectedDomains.map((domain) => label + domain)))
+  expect(options()[0].props['aria-selected']).toBe(true)
+  press('ArrowDown')
+  await nextTick()
+  expect(options()[1].props['aria-selected']).toBe(true)
+  press('Enter')
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(`/sites/2/runtime#${anchor}`))
+  await vi.waitFor(() => {
+    const headings = [...root.findAll('h3'), ...root.findAll('h2').map(({ parent }) => parent)]
+    expect(headings.some((node) => node?.props.id === anchor)).toBe(true)
+  })
+})
+
+test('site search discards previous results when an ownership lookup fails', async () => {
+  let denyAccounts = false
+  const site = { id: 1, account_id: 7, domain: 'first.example.test', pending_action: null }
+  const { root, requests } = await mountPanel('/profile', (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/sites') return Response.json([site])
+    if (path === '/api/client/accounts') return denyAccounts ? new Response(null, { status: 403 }) : Response.json([account])
+    return new Response(null, { status: 404 })
+  })
+  expect(requests.some(({ url }) => url.endsWith('/api/client/sites'))).toBe(false)
+  const first = await searchPalette(root, 'page cache')
+  await vi.waitFor(() => expect(first.options()).toHaveLength(1))
+  const dismiss = first.dialog.props.onCancel as (event: Event) => void
+  dismiss(new Event('cancel', { cancelable: true }))
+  await nextTick()
+
+  denyAccounts = true
+  const second = await searchPalette(root, 'page cache')
+  await vi.waitFor(() => expect(second.dialog.content).toContain('Site settings are unavailable.'))
+  expect(second.options()).toHaveLength(0)
+})
+
+test('the reseller palette does not request client site settings', async () => {
+  const { root, requests } = await mountPanel('/', (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/reseller/privileges') return Response.json({ can_manage_clients: true, max_clients: 2 })
+    return Response.json([])
+  }, () => ({ ...clientSession, user: { ...user, role: 'reseller' } }))
+  const { options } = await searchPalette(root, 'page cache')
+  expect(options()).toHaveLength(0)
+  expect(requests.some(({ url }) => /\/api\/client\/(sites|accounts)$/.test(url))).toBe(false)
+})
+
+test.each([
+  { label: 'Firewall mode', start: '/sites/2/ssl', page: 'waf', anchor: 'waf-mode', endpoint: 'waf',
+    settings: { enabled: true, settings: { mode: 'off', paranoia_level: 1, exclusions: [] } } },
+  { label: 'Redirects', start: '/sites/2', page: 'site-tools', anchor: 'site-redirects', endpoint: 'tools',
+    settings: { revision: 0, redirects: [], errors: [], protection: [] } },
+])('$label from the palette is scoped to the current site and requires a site when unscoped', async ({ label, start, page, anchor, endpoint, settings }) => {
+  const site = { id: 2, account_id: 7, domain: 'selected.example.test', pending_action: null, aliases: [], pointers: [], php_version: '8.4', ssl_enabled: false }
+  const first = { ...site, id: 1, domain: 'first.example.test' }
+  const { root, requests, router } = await mountPanel(start, (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/accounts') return Response.json([account])
+    if (path === '/api/client/sites') return Response.json([first, site])
+    if (path.endsWith(`/${endpoint}`)) return Response.json(settings)
+    if (path.endsWith('/waf/audit')) return Response.json({ entries: [] })
+    return new Response(null, { status: 404 })
+  })
+  const settingsRequests = () => requests.filter(({ url }) => new URL(url).pathname.endsWith(`/${endpoint}`))
+    .map(({ method, url }) => `${method} ${new URL(url).pathname}`)
+  const selectSetting = async () => {
+    root.findAll('button').find(({ props }) => props['aria-keyshortcuts'] === 'Meta+K Control+K')!.click()
+    await nextTick()
+    const dialog = root.findAll('dialog').find(({ props }) => props['aria-label'] === 'Command palette')!
+    const [input] = dialog.findAll('input')
+    fillInput(input, label)
+    await nextTick()
+    expect(dialog.findAll('button')[0].content).toContain(label)
+    const press = input.props.onKeydown as (event: Event) => void
+    press(Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter' }))
+  }
+  await vi.waitFor(() => expect(root.content).toContain(site.domain))
+  await selectSetting()
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(`/${page}?site=2#${anchor}`))
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
+  expect(root.content).toContain(site.domain)
+  expect(root.content).not.toContain(first.domain)
+  submit(root.findAll('form')[0])
+  await vi.waitFor(() => expect(settingsRequests()).toContain(`PUT /api/client/sites/2/${endpoint}`))
+  expect(settingsRequests().every((request) => request.includes('/sites/2/'))).toBe(true)
+
+  for (const query of ['site=99', 'site=1&site=2']) {
+    await router.push(`/${page}?${query}#${anchor}`)
+    await vi.waitFor(() => expect(root.content).toContain('This site is unavailable for configuration.'))
+    expect(root.findAll('form')).toHaveLength(0)
+  }
+  await router.push('/sites')
+  await selectSetting()
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(`/${page}#${anchor}`))
+  await vi.waitFor(() => expect(root.content).toContain('Choose a site'))
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(settingsRequests().every((request) => request.includes('/sites/2/'))).toBe(true)
+  const [select] = root.findAll('select')
+  select.value = '1'
+  const changeSite = select.props.onChange as (event: { target: TestNode }) => void
+  changeSite({ target: select })
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
+  expect(settingsRequests()).toContain(`GET /api/client/sites/1/${endpoint}`)
 })
 
 test('site tools submit redirects, error pages and protection and clear the password field', async () => {

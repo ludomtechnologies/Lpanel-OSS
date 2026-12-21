@@ -350,7 +350,7 @@ a.breadcrumb-home:hover { text-decoration: underline; }
   border-bottom: 1px solid var(--border);
 }
 .command-search > svg { flex: none; }
-.command-search > input { flex: 1; border-color: transparent; background: transparent; }
+.command-search > input { flex: 1; min-width: 0; border-color: transparent; background: transparent; }
 .command-results { max-height: min(48dvh, 21rem); overflow: auto; padding: var(--space-2); }
 .command-results:empty { display: none; }
 .command-option {
@@ -362,7 +362,10 @@ a.breadcrumb-home:hover { text-decoration: underline; }
   text-align: left;
 }
 .command-option[aria-selected='true'], .command-option:hover { background: var(--accent-bg); color: var(--accent-text); }
+.command-option > svg { flex: none; }
+.command-context { display: block; font-size: var(--text-xs); }
 .command-action { margin-inline-start: auto; }
+.command-target { outline: 2px solid var(--accent-text); outline-offset: 3px; }
 .command-empty { color: var(--muted); padding: var(--space-3) var(--space-4); margin: 0; }
 .command-footer { display: flex; gap: var(--space-4); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border); color: var(--muted); font-size: var(--text-xs); }
 

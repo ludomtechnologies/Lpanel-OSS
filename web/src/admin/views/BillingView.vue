@@ -204,13 +204,13 @@ function cancelSubscription(invoice: Invoice) {
             <p v-if="summary.test_mode">Billing test mode is active.</p>
             <p v-if="summary.webhook_url">Stripe webhook endpoint <code>{{ summary.webhook_url }}</code></p>
             <p v-if="summary.paypal_webhook_url">PayPal webhook endpoint <code>{{ summary.paypal_webhook_url }}</code></p>
-            <label><input v-model="form.enabled" type="checkbox" :disabled="busy || (!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready && !form.enabled)"> Issue invoices</label>
+            <label><input id="issue-invoices" v-model="form.enabled" type="checkbox" :disabled="busy || (!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready && !form.enabled)"> Issue invoices</label>
             <label class="field">Tax rate (%)
-              <input v-model.number="form.tax" type="number" min="0" max="100" step="0.01" required :disabled="busy">
+              <input id="billing-tax-rate" v-model.number="form.tax" type="number" min="0" max="100" step="0.01" required :disabled="busy">
             </label>
-            <label><input v-model="form.requireApproval" type="checkbox" :disabled="busy"> Require admin approval for paid orders</label>
-            <label><input v-model="form.reminders" type="checkbox" :disabled="busy"> Email renewal reminders before, on and after the due date</label>
-            <label><input v-model="form.suspend" type="checkbox" :disabled="busy"> Suspend hosting after the payment grace period</label>
+            <label><input id="paid-order-approval" v-model="form.requireApproval" type="checkbox" :disabled="busy"> Require admin approval for paid orders</label>
+            <label><input id="renewal-reminders" v-model="form.reminders" type="checkbox" :disabled="busy"> Email renewal reminders before, on and after the due date</label>
+            <label><input id="suspend-overdue-hosting" v-model="form.suspend" type="checkbox" :disabled="busy"> Suspend hosting after the payment grace period</label>
             <label v-if="form.suspend" class="field">Grace period in days
               <input v-model.number="form.grace" type="number" min="1" max="90" step="1" required :disabled="busy">
             </label>

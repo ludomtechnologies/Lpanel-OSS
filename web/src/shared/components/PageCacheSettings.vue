@@ -43,7 +43,7 @@ function purge(requested: string | null) {
 
 <template>
   <section :class="role === 'admin' ? 'admin-surface' : 'client-surface'">
-    <h3>Page cache</h3>
+    <h3 id="site-page-cache">Page cache</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <div v-if="data">
         <p v-if="!data.available">Page cache requires an active site on nginx with PHP-FPM.</p>

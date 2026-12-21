@@ -151,7 +151,7 @@ onScopeDispose(() => controller.abort())
           <legend>Channels</legend>
           <label class="field">
             Email
-            <select v-model="email">
+            <select id="notification-email" v-model="email">
               <option value="default">Use default ({{ preferences.email_default ? 'on' : 'off' }})</option>
               <option value="enabled">On</option>
               <option value="disabled">Off</option>
@@ -163,11 +163,11 @@ onScopeDispose(() => controller.abort())
             <p v-if="preferences.telegram_configured">Telegram is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending Telegram deliveries.</p>
             <label class="field">
               Bot token
-              <input v-model.trim="botToken" type="password" autocomplete="new-password" maxlength="128" :required="!!chatId && !removeTelegram" :disabled="removeTelegram">
+              <input id="notification-telegram-token" v-model.trim="botToken" type="password" autocomplete="new-password" maxlength="128" :required="!!chatId && !removeTelegram" :disabled="removeTelegram">
             </label>
             <label class="field">
               Chat ID
-              <input v-model.trim="chatId" type="text" pattern="-?[1-9][0-9]{0,18}" maxlength="20" autocomplete="off" :required="!!botToken && !removeTelegram" :disabled="removeTelegram">
+              <input id="notification-telegram-chat" v-model.trim="chatId" type="text" pattern="-?[1-9][0-9]{0,18}" maxlength="20" autocomplete="off" :required="!!botToken && !removeTelegram" :disabled="removeTelegram">
             </label>
             <label v-if="preferences.telegram_configured">
               <input v-model="removeTelegram" type="checkbox"> Remove Telegram credentials
@@ -178,11 +178,11 @@ onScopeDispose(() => controller.abort())
             <p v-if="preferences.webhook_configured">A webhook is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending webhook deliveries.</p>
             <label class="field">
               HTTPS URL
-              <input v-model.trim="webhookUrl" type="url" autocomplete="off" maxlength="2048" :required="!!webhookSecret && !removeWebhook" :disabled="removeWebhook">
+              <input id="notification-webhook-url" v-model.trim="webhookUrl" type="url" autocomplete="off" maxlength="2048" :required="!!webhookSecret && !removeWebhook" :disabled="removeWebhook">
             </label>
             <label class="field">
               Signing secret
-              <input v-model="webhookSecret" type="password" autocomplete="new-password" minlength="16" maxlength="256" :required="!!webhookUrl && !removeWebhook" :disabled="removeWebhook">
+              <input id="notification-webhook-secret" v-model="webhookSecret" type="password" autocomplete="new-password" minlength="16" maxlength="256" :required="!!webhookUrl && !removeWebhook" :disabled="removeWebhook">
               <small>Use at least 16 characters. The <code>X-Lpanel-Signature</code> header contains <code>sha256=</code> followed by the hex HMAC-SHA256 of the raw JSON body.</small>
             </label>
             <label v-if="preferences.webhook_configured">
@@ -190,7 +190,7 @@ onScopeDispose(() => controller.abort())
             </label>
           </fieldset>
         </fieldset>
-        <fieldset :disabled="saving">
+        <fieldset id="notification-events" :disabled="saving">
           <legend>Events</legend>
           <label v-for="event in preferences.events" :key="event.kind" class="field">
             {{ event.label }}
@@ -210,9 +210,9 @@ onScopeDispose(() => controller.abort())
         <p>These settings apply to users who choose “Use default”.</p>
         <fieldset :disabled="savingDefaults">
           <legend>Default delivery</legend>
-          <label><input v-model="emailDefault" type="checkbox"> Enable email by default</label>
+          <label><input id="notification-default-email" v-model="emailDefault" type="checkbox"> Enable email by default</label>
         </fieldset>
-        <fieldset :disabled="savingDefaults">
+        <fieldset id="notification-default-events" :disabled="savingDefaults">
           <legend>Default events</legend>
           <label v-for="event in preferences.events" :key="event.kind">
             <input v-model="defaultEvents[event.kind]" type="checkbox"> {{ event.label }}

@@ -3,11 +3,13 @@ import { ArrowUpRight, ChevronDown } from '@lucide/vue'
 import { computed, defineAsyncComponent, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
+import { useContextCommands } from '../../shared/command-search'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
 import { useClientApi } from '../api'
+import { siteSettingCommands } from '../site-settings'
 import { siteRoute, siteTabGroups, siteTabs, type SiteTab } from '../site-tabs'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
 import SiteOverview from './SiteOverview.vue'
@@ -42,6 +44,15 @@ const site = computed(() => data.value?.sites.find((site) => site.id === id.valu
 const account = computed(() => data.value?.accounts.find(({ id }) => id === site.value?.account_id))
 const active = computed(() => account.value?.status === 'active')
 const ready = computed(() => site.value?.pending_action === null)
+useContextCommands(() => {
+  const current = site.value
+  if (!current || !account.value || error.value) return []
+  return [
+    ...siteTabs.map((tab) => ({ label: `${tab.label} (current site)`, to: siteRoute(current.id, tab.id), icon: tab.icon,
+      keywords: `${current.domain} ${'keywords' in tab ? tab.keywords : ''}` })),
+    ...siteSettingCommands(current, `${current.domain} (current site)`),
+  ]
+})
 const visitUrl = computed(() => {
   if (!site.value || !globalThis.location?.origin) return undefined
   const url = new globalThis.URL(globalThis.location.origin)

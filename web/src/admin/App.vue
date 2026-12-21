@@ -9,7 +9,7 @@ import { guardFindingsKey } from '../shared/api/guard'
 import { useAdminApi } from './api'
 import { licenseKey, licenseStateLabel } from './license'
 import { useResource } from './resource'
-import { actions, groups, settingsCommands } from './navigation'
+import { actions, groups } from './navigation'
 import { updateProgress } from './update'
 import './styles.css'
 
@@ -66,7 +66,7 @@ onScopeDispose(() => globalThis.clearInterval(poll))
 
 <template>
   <div class="admin">
-    <AppShell title="LUDOM PANEL Admin" :groups="navGroups" :actions="actions" :extra-commands="settingsCommands" :load-update="loadUpdate">
+    <AppShell title="LUDOM PANEL Admin" :groups="navGroups" :actions="actions" :load-update="loadUpdate">
       <template #terminal-actions="{ entry }">
         <button v-if="entry.snapshot?.reload" type="button" @click="reloadPanel">Reload panel</button>
       </template>

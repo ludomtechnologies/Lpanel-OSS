@@ -2,18 +2,18 @@ import { Activity, Boxes, Clock, Folder, GitBranch, Globe, HardDrive, LayoutDash
 
 export const siteTabs = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'domains', label: 'Website address', icon: Globe, legacy: 'dns' },
-  { id: 'ssl', label: 'Secure browsing', icon: LockKeyhole, legacy: 'ssl' },
-  { id: 'runtime', label: 'PHP and apps', icon: Settings2 },
-  { id: 'apps', label: 'Apps & WordPress', icon: Boxes, legacy: 'apps' },
+  { id: 'domains', label: 'Website address', icon: Globe, legacy: 'dns', keywords: 'dns domain names records aliases parked' },
+  { id: 'ssl', label: 'Secure browsing', icon: LockKeyhole, legacy: 'ssl', keywords: 'ssl tls https certificate renew' },
+  { id: 'runtime', label: 'PHP and apps', icon: Settings2, keywords: 'php-fpm php version fastcgi cache images' },
+  { id: 'apps', label: 'Apps & WordPress', icon: Boxes, legacy: 'apps', keywords: 'hosted apps nodejs python redis object cache' },
   { id: 'files', label: 'Files', icon: Folder },
   { id: 'git', label: 'Git', icon: GitBranch, legacy: 'git' },
   { id: 'cron', label: 'Scheduled tasks', icon: Clock, legacy: 'cron-jobs' },
   { id: 'backups', label: 'Backups', icon: HardDrive },
-  { id: 'security', label: 'Website security', icon: ShieldCheck, legacy: 'waf' },
+  { id: 'security', label: 'Website security', icon: ShieldCheck, legacy: 'waf', keywords: 'waf modsecurity firewall' },
   { id: 'uptime', label: 'Uptime', icon: Activity, legacy: 'site-uptime' },
   { id: 'traffic', label: 'Traffic', icon: Activity, legacy: 'traffic' },
-  { id: 'error-logs', label: 'Error logs', icon: Activity },
+  { id: 'error-logs', label: 'Error logs', icon: Activity, keywords: 'nginx php-fpm fastcgi' },
 ] as const
 
 export type SiteTab = typeof siteTabs[number]['id']

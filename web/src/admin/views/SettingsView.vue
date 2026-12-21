@@ -88,16 +88,16 @@ async function reloadSettings() {
           <section v-if="section === 'general'" id="branding" class="admin-surface">
             <h3>Branding and signups</h3>
             <SettingsField label="Brand name" help="Shown in the panel and public storefront.">
-              <input v-model.trim="brandName" required maxlength="100">
+              <input id="brand-name" v-model.trim="brandName" required maxlength="100">
             </SettingsField>
             <SettingsField label="Logo URL" help="Use a logo hosted on the same domain as the panel or storefront.">
-              <input v-model.trim="logoUrl" type="url" maxlength="2083">
+              <input id="logo-url" v-model.trim="logoUrl" type="url" maxlength="2083">
             </SettingsField>
             <SettingsField label="Webmail accent color" help="Used on the Roundcube sign-in page and mail toolbar.">
-              <input v-model="brandColor" type="color">
+              <input id="webmail-accent-color" v-model="brandColor" type="color">
             </SettingsField>
             <SettingsField label="Client signups" help="Let new clients register from the public landing page.">
-              <input v-model="signupsOpen" type="checkbox" role="switch" aria-label="Open signups to clients">
+              <input id="client-signups" v-model="signupsOpen" type="checkbox" role="switch" aria-label="Open signups to clients">
             </SettingsField>
           </section>
           <LandingContentFields v-else v-model="landing" />

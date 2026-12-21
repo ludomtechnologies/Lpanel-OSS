@@ -56,7 +56,7 @@ watch(
               <option v-for="item in data.domains" :key="item.site_id" :value="item.site_id">{{ item.domain }}</option>
             </select>
           </label>
-          <p>Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
+          <p id="mail-server-settings">Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
           <dl v-if="data.submission">
             <template v-for="setting in smtpSettings(data.host, data.submission)" :key="setting.label">
               <dt>{{ setting.label }}</dt>
@@ -67,7 +67,7 @@ watch(
           <button v-if="canTrack" type="button" :aria-expanded="showTracking" @click="showTracking = !showTracking">
             {{ showTracking ? 'Hide delivery tracking' : 'Delivery tracking' }}
           </button>
-          <button v-if="canCheckDns" type="button" :aria-expanded="showDns" @click="showDns = !showDns">
+          <button v-if="canCheckDns" id="mail-dns" type="button" :aria-expanded="showDns" @click="showDns = !showDns">
             {{ showDns ? 'Hide mail DNS' : 'Mail DNS and deliverability' }}
           </button>
         </div>

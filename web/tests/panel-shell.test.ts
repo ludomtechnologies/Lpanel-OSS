@@ -55,8 +55,10 @@ async function mount(branding = { brand_name: 'LUDOM PANEL', logo_url: null as s
       { path: '/', name: 'home', component, meta: { label: 'Dashboard' } },
       { path: '/clients', name: 'clients', component, meta: { label: 'Clients' } },
       { path: '/clients/new', name: 'new-client', component, meta: { label: 'New client', nav: 'clients' } },
-      { path: '/settings', name: 'settings', component, meta: { label: 'Settings' } },
+      { path: '/settings', name: 'settings', component, meta: { label: 'Settings', settings: [['Relay host', 'smtp-relay-host', 'smtp outbound']] } },
       { path: '/advanced', name: 'advanced', component, meta: { label: 'Advanced' } },
+      { path: '/jobs/:id', name: 'job', component },
+      { path: '/verify-email', name: 'verify-email', component, meta: { public: true, label: 'Verify email' } },
     ],
   })
   const app = renderer.createApp({
@@ -186,7 +188,7 @@ test.each([{ ctrlKey: true }, { metaKey: true }])('command palette supports the 
   search.value = 'smtp'
   search.dispatchEvent(new Event('input'))
   await nextTick()
-  expect(reopened.findAll('button')).toHaveLength(1)
+  expect(reopened.findAll('button')).toHaveLength(2)
   expect(reopened.findAll('button')[0].props['aria-selected']).toBe(true)
   expect(reopened.findAll('button')[0].content.trim()).toBe('Configure SMTP')
   const cancel = new Event('cancel', { cancelable: true })
@@ -195,6 +197,118 @@ test.each([{ ctrlKey: true }, { metaKey: true }])('command palette supports the 
   await nextTick()
   expect(root.findAll('dialog')).toHaveLength(0)
   expect(router.currentRoute.value.path).toBe('/clients')
+})
+
+test('job polling preserves the selected command and requires a new selection when it disappears', async () => {
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  const { events } = browser()
+  const startedAt = '2026-12-20T12:00:00Z'
+  const jobs = ['41', '42', '43'].map((id) => ({ id, source: 'job', title: `Job #${id}`, href: `/jobs/${id}`, startedAt }))
+  vi.stubGlobal('sessionStorage', { getItem: () => JSON.stringify(jobs) })
+  const unavailable = new Set<string>()
+  const fetch = vi.fn(async (request: Request) => {
+    const id = new URL(request.url).pathname.split('/').at(-1)!
+    return unavailable.has(id) ? new Response(null, { status: 404 })
+      : Response.json({ id, kind: 'site.create', status: 'running', created_at: startedAt })
+  })
+  vi.stubGlobal('fetch', fetch)
+  const { root, router } = await mount()
+  await vi.advanceTimersByTimeAsync(0)
+  events.dispatchEvent(keydown('k', { ctrlKey: true }))
+  await nextTick()
+  const [dialog] = root.findAll('dialog')
+  const [input] = dialog.findAll('input')
+  input.value = 'job'
+  input.dispatchEvent(new Event('input'))
+  await nextTick()
+  const press = input.props.onKeydown as (event: Event) => void
+  const selected = () => dialog.findAll('button').find(({ props }) => props['aria-selected'])?.content.trim()
+  press(keydown('ArrowDown'))
+  await nextTick()
+  expect(selected()).toBe('Job #42')
+
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(fetch).toHaveBeenCalledTimes(6)
+  expect(selected()).toBe('Job #42')
+  unavailable.add('41')
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(input.props['aria-activedescendant']).toBe('command-option-0')
+  expect(selected()).toBe('Job #42')
+
+  unavailable.add('42')
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(input.props['aria-activedescendant']).toBeUndefined()
+  press(keydown('Enter'))
+  await nextTick()
+  expect(router.currentRoute.value.path).toBe('/')
+  press(keydown('ArrowDown'))
+  await nextTick()
+  expect(selected()).toBe('Job #43')
+  press(keydown('Enter'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(router.currentRoute.value.path).toBe('/jobs/43')
+})
+
+test('selecting a setting focuses and highlights its field after asynchronous content arrives', async () => {
+  const { events } = browser()
+  const { root, router } = await mount()
+  const main = root.findAll('main')[0]
+  const focus = vi.fn()
+  const scrollIntoView = vi.fn()
+  const classList = new Set<string>()
+  const field = { focus, scrollIntoView, matches: () => true, classList: { add: classList.add.bind(classList), remove: classList.delete.bind(classList) } }
+  const getElementById = vi.fn<(id: string) => typeof field | null>(() => null)
+  const observe = vi.fn()
+  const disconnect = vi.fn()
+  let notify = () => {}
+  vi.stubGlobal('MutationObserver', class {
+    constructor(callback: () => void) { notify = callback }
+    observe = observe
+    disconnect = disconnect
+  })
+  Object.assign(main, { ownerDocument: { getElementById, activeElement: main }, contains: (element: unknown) => element === field })
+
+  async function selectSetting() {
+    events.dispatchEvent(keydown('k', { ctrlKey: true }))
+    await nextTick()
+    const [dialog] = root.findAll('dialog')
+    const [input] = dialog.findAll('input')
+    input.value = 'outbound relay host'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(dialog.findAll('button')[0].content).toContain('Relay host')
+    const press = input.props.onKeydown as (event: Event) => void
+    press(keydown('Enter'))
+  }
+
+  await selectSetting()
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/settings#smtp-relay-host'))
+  expect(observe).toHaveBeenCalledWith(main, { childList: true, subtree: true })
+  expect(focus).not.toHaveBeenCalled()
+  getElementById.mockImplementation((id) => id === 'smtp-relay-host' ? field : null)
+  notify()
+  expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' })
+  expect(classList.has('command-target')).toBe(true)
+  expect(disconnect).toHaveBeenCalledOnce()
+
+  await selectSetting()
+  await vi.waitFor(() => expect(focus).toHaveBeenCalledTimes(2))
+  await router.push('/clients')
+  expect(classList.has('command-target')).toBe(false)
+})
+
+test('public pages offer no command palette even when a panel session exists', async () => {
+  const { events } = browser()
+  const { root, router } = await mount()
+  await router.push('/verify-email')
+  const shortcut = keydown('k', { ctrlKey: true })
+  events.dispatchEvent(shortcut)
+  await nextTick()
+  expect(shortcut.defaultPrevented).toBe(false)
+  expect(root.findAll('button').some(({ props }) => props['aria-keyshortcuts'])).toBe(false)
+  expect(root.findAll('dialog')).toHaveLength(0)
 })
 
 test('sidebar collapse is remembered across mounts for each signed-in user', async () => {
