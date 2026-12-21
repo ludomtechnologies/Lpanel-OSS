@@ -37,7 +37,7 @@ test('the client can add mailboxes and forwarders and check quota usage', async 
     const request = input as Request
     const path = new URL(request.url).pathname
     if (path === '/api/client/mail') {
-      return Response.json({ enabled: true, host: 'mail.example.org', domains: [domain] })
+      return Response.json({ enabled: true, host: 'mail.example.org', domains: [domain], submission: { starttls_port: 587, implicit_tls_port: 465 } })
     }
     if (path === '/api/client/mail/7/usage/hello') return Response.json({ used_kib: 14 })
     throw new Error(`Unexpected request: ${request.method} ${path}`)
@@ -50,6 +50,8 @@ test('the client can add mailboxes and forwarders and check quota usage', async 
   onTestFinished(() => app.unmount())
   await vi.waitFor(() => expect(root.content).toContain('hello@customer.example.net'))
   expect(root.content).toContain('mail.example.org')
+  expect(root.content).toContain('mail.example.org, port 587, STARTTLS')
+  expect(root.content).toContain('mail.example.org, port 465, SSL/TLS')
   root.button('Add mailbox').click()
   root.button('Add forwarder').click()
   root.button('Check usage').click()

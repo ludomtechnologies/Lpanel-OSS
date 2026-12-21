@@ -70,6 +70,12 @@ mail_release_compatible() {
   local capability=packaging/mail-publication-v1
   local published="$AGENT_STATE/mail.json"
   local result
+  if [[ -f "$source/packaging/mail-submission-v1" && ! -f "$target/packaging/mail-submission-v1" ]]; then
+    [[ ! -e /etc/postfix/lpanel-submission-active && ! -L /etc/postfix/lpanel-submission-active &&
+       ! -e "$AGENT_STATE/transactions/mail.json" && ! -L "$AGENT_STATE/transactions/mail.json" &&
+       ! -e "$AGENT_STATE/transactions/mail-credentials.json" &&
+       ! -L "$AGENT_STATE/transactions/mail-credentials.json" ]] || return 1
+  fi
   if [[ -f "$source/packaging/mail-spam-policy-v1" ]] &&
      { [[ ! -f "$target/packaging/mail-spam-policy-v1" ]] || (( RESTORE_DB != 0 )); }; then
     [[ ! -e "$AGENT_STATE/spam-policy.json" && ! -L "$AGENT_STATE/spam-policy.json" &&
@@ -1597,7 +1603,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
   if [[ "$ROLE" == panel ]]; then
     mail_release_compatible "$old" "$new" ||
-      die "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery"
+      die "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery, or SMTP submission"
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
     check_domain_pointers_compatibility "$new" || die "target release is incompatible with parked domains"
     check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
@@ -1911,7 +1917,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       return 1
     fi
     if ! mail_release_compatible "$old" "$new" "$rollback_backup"; then
-      log "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery"
+      log "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery, or SMTP submission"
       rollback_now
       return 1
     fi

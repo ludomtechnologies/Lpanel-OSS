@@ -43,6 +43,7 @@ from lpanel.services import (
     mail,
     mail_lists,
     mail_spam,
+    mail_submission,
     mailer,
     node_health,
     orders,
@@ -210,6 +211,9 @@ def create_app(
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
         mail_list_cleanup = asyncio.create_task(mail_lists.run_cleanup(engine, stop))
+        submission_worker = asyncio.create_task(
+            mail_submission.run(engine, recovery_agent, stop)
+        )
         credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
         login_event_worker = asyncio.create_task(
             login_events.run(engine, recovery_agent, stop)
@@ -268,6 +272,7 @@ def create_app(
                 if not grace.expired():
                     raise
             finally:
+                submission_worker.cancel()
                 guard_schedule.cancel()
                 login_event_worker.cancel()
                 guard_uploads.cancel()
@@ -291,6 +296,7 @@ def create_app(
                     backup_schedule,
                 )
                 await asyncio.gather(
+                    submission_worker,
                     guard_schedule,
                     guard_uploads,
                     guard_audits,

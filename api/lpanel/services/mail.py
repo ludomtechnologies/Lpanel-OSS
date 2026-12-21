@@ -181,9 +181,7 @@ class MailboxEdit(MailboxSettings):
         cls, value: MailboxSpam | None
     ) -> MailboxSpam | None:
         if value is not None and value.allow:
-            raise ValueError(
-                "Sender allow lists require SMTP AUTH. Hosted mail does not configure it."
-            )
+            raise ValueError("Sender allow lists are unavailable for incoming mail.")
         return value
 
     @field_validator("password")

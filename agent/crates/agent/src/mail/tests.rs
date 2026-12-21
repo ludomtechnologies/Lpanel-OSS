@@ -88,6 +88,11 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     assert!(v24.starts_with("dovecot_config_version = 2.4.0\n"));
     assert!(v24.contains("ssl_server_key_file = /key.pem\n"));
     assert!(v24.contains("sieve = yes"));
+    for config in [&v23, &v24] {
+        assert!(config.contains(
+            "unix_listener /var/spool/postfix/private/lpanel-auth {\n    mode = 0600\n    user = postfix\n"
+        ));
+    }
     let original = "myorigin = /etc/mailname\ninet_interfaces = loopback-only\n";
     let generation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let postfix = render::postfix_config(original, generation, 2, false, false).unwrap();
@@ -101,7 +106,7 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
 
     # BEGIN LPANEL MAIL HOSTING
     inet_interfaces = all
-    mynetworks = 127.0.0.0/8, [::1]/128
+    mynetworks = 127.0.0.1/32, [::1]/128
     smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
     smtpd_reject_unlisted_recipient = yes
     message_drop_headers = bcc, content-length, resent-bcc, return-path, x-lpanel-spam-score, x-lpanel-authenticated-sender
@@ -111,6 +116,7 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     virtual_mailbox_maps = proxy:texthash:/etc/postfix/lpanel-mailboxes.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     virtual_alias_maps = proxy:texthash:/etc/postfix/lpanel-aliases.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     authorized_mailq_users = root
+    authorized_submit_users = root, lpanel, postfix, lpanel-account
     enable_long_queue_ids = yes
     syslog_name = postfix/lpanel-track-2
     virtual_alias_domains =
@@ -260,11 +266,14 @@ struct MailRunner {
     fail_prepared_probe: AtomicBool,
     fail_rollback_reload: AtomicBool,
     fail_live_master: AtomicBool,
+    fail_submission_probe: AtomicBool,
+    foreign_submission_listener: AtomicBool,
     rollback_sieve: Mutex<Option<(PathBuf, Vec<String>)>>,
     verified_addresses: Mutex<BTreeSet<String>>,
 }
 
 const MAIL_JOURNAL: &str = "/var/lib/lpanel-agent/transactions/mail.json";
+const CREDENTIAL_JOURNAL: &str = "/var/lib/lpanel-agent/transactions/mail-credentials.json";
 const BOOT: &str = "11111111-2222-4333-8444-555555555555";
 const REBOOT: &str = "66666666-2222-4333-8444-555555555555";
 const LIST_SOCKET: &str = "/var/spool/postfix/private/lpanel-list";
@@ -410,6 +419,49 @@ impl CommandRunner for MailRunner {
             let action = command.args[0].to_str().unwrap();
             let mut stdout = Vec::new();
             let status = match (program, action) {
+                ("/usr/bin/python3", "-I") if command.args[3] == "--listeners" => {
+                    let master = fs::read_to_string(self.local(POSTFIX_MASTER)).unwrap();
+                    stdout = if self.foreign_submission_listener.load(Ordering::Relaxed) {
+                        br#"{"465 (tcp 00000000:01D1)":"999:1000"}"#.to_vec()
+                    } else if master.lines().any(|line| line == submission::BEGIN) {
+                        br#"{"465 (tcp 00000000:01D1)":"postfix","587 (tcp 00000000:024B)":"postfix"}"#.to_vec()
+                    } else {
+                        b"{}".to_vec()
+                    };
+                    0
+                }
+                ("/usr/bin/python3", "-I") => {
+                    assert_eq!(command.args[2], include_str!("submission_probe.py"));
+                    assert_eq!(command.args[3], HOST);
+                    assert_eq!(command.args[5], submission::PROBE_LOGIN);
+                    let secret = command.stdin_bytes().unwrap();
+                    assert_eq!(secret.len(), 64);
+                    assert!(
+                        command
+                            .args
+                            .iter()
+                            .all(|arg| arg.as_encoded_bytes() != secret)
+                    );
+                    let main = fs::read_to_string(self.local(POSTFIX)).unwrap();
+                    let map = submission::active_map(&main).unwrap().unwrap();
+                    assert_eq!(command.args[4], submission::generation(&map).unwrap());
+                    let passdb = fs::read_to_string(self.local(PASSWD)).unwrap();
+                    let hash = ring::digest::digest(&ring::digest::SHA256, secret);
+                    assert!(passdb.contains(&format!(
+                        "{}:{{SHA256}}{}",
+                        submission::PROBE_LOGIN,
+                        data_encoding::BASE64.encode(hash.as_ref())
+                    )));
+                    assert!(
+                        !fs::read_to_string(self.local(USERDB))
+                            .unwrap()
+                            .contains(submission::PROBE_LOGIN)
+                    );
+                    i32::from(
+                        self.local(MAIL_JOURNAL).exists()
+                            && self.fail_submission_probe.swap(false, Ordering::Relaxed),
+                    )
+                }
                 ("/usr/sbin/postmap", "-q") => {
                     let map = command.args[2].to_str().unwrap();
                     let (kind, path) = map.rsplit_once(':').unwrap();
@@ -479,6 +531,10 @@ impl CommandRunner for MailRunner {
                 (DOVEADM, "pw") => {
                     stdout = b"SHA512-CRYPT ARGON2ID\n".to_vec();
                     0
+                }
+                ("/usr/bin/doveconf", "-c") if command.args[1] == DOVECOT => {
+                    assert!(self.local(DOVECOT).is_file());
+                    i32::from(self.fail_validation.swap(false, Ordering::Relaxed))
                 }
                 ("/usr/bin/doveconf", "-c") => {
                     let config =
@@ -654,14 +710,29 @@ impl CommandRunner for MailRunner {
                         stdout.extend_from_slice(b"\n\n\n\n");
                     } else {
                         assert_eq!(command.args[2], "-P");
+                        let master = fs::read_to_string(preview.join("master.cf")).unwrap();
+                        let mut service = "";
+                        for line in master.lines() {
+                            if let Some(option) = line.trim().strip_prefix("-o {") {
+                                let option = option.strip_suffix('}').unwrap();
+                                stdout.extend_from_slice(
+                                    format!("{service}/inet/{option}\n").as_bytes(),
+                                );
+                            } else if !line.starts_with(char::is_whitespace) {
+                                service = line.split_whitespace().next().unwrap_or("");
+                            }
+                        }
                         if self.bypass_admission.load(Ordering::Relaxed) {
-                            stdout = b"smtp/inet/smtpd_milters = \n".to_vec();
+                            stdout.extend_from_slice(b"smtp/inet/smtpd_milters = \n");
                         }
                     }
                     0
                 }
                 (DOVEADM, "reload") => {
-                    assert!(self.local(MAIL_JOURNAL).exists());
+                    assert!(
+                        self.local(MAIL_JOURNAL).exists()
+                            || self.local(CREDENTIAL_JOURNAL).exists()
+                    );
                     self.lmtp_stopped.store(false, Ordering::Relaxed);
                     0
                 }
@@ -687,7 +758,10 @@ impl CommandRunner for MailRunner {
                     0
                 }
                 (DOVEADM, "auth") => {
-                    assert!(self.local(MAIL_JOURNAL).exists());
+                    assert!(
+                        self.local(MAIL_JOURNAL).exists()
+                            || self.local(CREDENTIAL_JOURNAL).exists()
+                    );
                     let address = command.args.last().unwrap().to_str().unwrap();
                     let gated = fs::read_to_string(self.local(PASSWD)).unwrap();
                     assert!(
@@ -699,7 +773,10 @@ impl CommandRunner for MailRunner {
                 }
                 (DOVEADM, "kick") => {
                     assert_eq!(command.args[1], "hello@example.net");
-                    assert!(self.local(MAIL_JOURNAL).exists());
+                    assert!(
+                        self.local(MAIL_JOURNAL).exists()
+                            || self.local(CREDENTIAL_JOURNAL).exists()
+                    );
                     assert!(
                         !fs::read_to_string(self.local(PASSWD))
                             .unwrap()
@@ -808,6 +885,8 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
         fail_prepared_probe: AtomicBool::new(false),
         fail_rollback_reload: AtomicBool::new(false),
         fail_live_master: AtomicBool::new(false),
+        fail_submission_probe: AtomicBool::new(false),
+        foreign_submission_listener: AtomicBool::new(false),
         rollback_sieve: Mutex::new(None),
         verified_addresses: Mutex::default(),
     });
@@ -820,7 +899,7 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
 }
 
 #[tokio::test]
-async fn mailbox_publication_restores_map_and_credentials_when_rspamd_has_the_old_map() {
+async fn mailbox_publication_restores_spam_map_without_restoring_revoked_credentials() {
     let (_temp, ops, runner) = fixture();
     let passwd_path = runner.local("/etc/passwd");
     let mut passwd = fs::read_to_string(&passwd_path).unwrap();
@@ -861,8 +940,6 @@ async fn mailbox_publication_restores_map_and_credentials_when_rspamd_has_the_ol
     };
     apply(settings()).await.unwrap();
     let previous_map = fs::read(&map).unwrap();
-    let previous_state = fs::read(runner.local(STATE)).unwrap();
-    let previous_creds = fs::read(runner.local(PASSWD)).unwrap();
     runner.calls.lock().unwrap().clear();
     runner.stale_spam_accounts.store(true, Ordering::Relaxed);
     let mut candidate = settings();
@@ -872,8 +949,14 @@ async fn mailbox_publication_restores_map_and_credentials_when_rspamd_has_the_ol
     candidate.catch_all = None;
     assert!(apply(candidate.clone()).await.is_err());
     assert_eq!(fs::read(&map).unwrap(), previous_map);
-    assert_eq!(fs::read(runner.local(STATE)).unwrap(), previous_state);
-    assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), previous_creds);
+    let state = read_state(&ops.fs).unwrap();
+    assert_eq!(state[DOMAIN].settings.revision, 1);
+    assert_eq!(state[DOMAIN].revoked, ["hello@example.net"]);
+    assert!(
+        !fs::read_to_string(runner.local(PASSWD))
+            .unwrap()
+            .contains("hashed-fixture")
+    );
     assert!(!runner.local(MAIL_JOURNAL).exists());
     let calls = runner.calls.lock().unwrap().clone();
     let probes: Vec<_> = calls
@@ -1333,8 +1416,6 @@ async fn validation_and_postfix_apply_failures_restore_the_published_files() {
     assert!(apply(settings()).await.is_err());
     assert!(!installed(STATE).exists());
     apply(settings()).await.unwrap();
-    let original = fs::read(installed(STATE)).unwrap();
-    let original_passwd = fs::read(installed(PASSWD)).unwrap();
     assert_eq!(
         fs::metadata(installed(&runner.active_routes().unwrap()[2]))
             .unwrap()
@@ -1370,8 +1451,12 @@ async fn validation_and_postfix_apply_failures_restore_the_published_files() {
     cleared.catch_all = None;
     runner.fail_postfix_apply.store(true, Ordering::Relaxed);
     assert!(apply(cleared.clone()).await.is_err());
-    assert_eq!(fs::read(installed(STATE)).unwrap(), original);
-    assert_eq!(fs::read(installed(PASSWD)).unwrap(), original_passwd);
+    assert_eq!(read_state(&ops.fs).unwrap()[DOMAIN].settings.revision, 1);
+    assert!(
+        !fs::read_to_string(installed(PASSWD))
+            .unwrap()
+            .contains("hashed-fixture")
+    );
     assert!(
         !runner
             .calls
@@ -1385,27 +1470,30 @@ async fn validation_and_postfix_apply_failures_restore_the_published_files() {
     updated.revision = 2;
     updated.mailboxes[0].password_hash = "candidate-hash".into();
     updated.forwarders[0].destination = "updated@elsewhere.test".into();
-    runner.stale_postfix_route.store(true, Ordering::Relaxed);
-    assert!(apply(updated.clone()).await.is_err());
-    runner.stale_postfix_route.store(false, Ordering::Relaxed);
-    assert_eq!(fs::read(installed(STATE)).unwrap(), original);
-    assert_eq!(fs::read(installed(PASSWD)).unwrap(), original_passwd);
     let recover = |input| Box::pin(publish(&ops, input, None, deadline(), true, test_storage));
-    assert!(matches!(
-        recover(updated.clone()).await.unwrap_err().code,
-        ErrorCode::NotFound
-    ));
-
     let mut replaced = updated.clone();
     replaced.mailboxes[0].id = "f".repeat(32);
     assert!(matches!(
         apply(replaced).await.unwrap_err().code,
         ErrorCode::Conflict
     ));
+
+    let revoked_state = fs::read(installed(STATE)).unwrap();
+    let revoked_passdb = fs::read(installed(PASSWD)).unwrap();
     runner.fail_revocation.store(true, Ordering::Relaxed);
     assert!(apply(updated.clone()).await.is_err());
-    assert_eq!(fs::read(installed(STATE)).unwrap(), original);
-    assert_eq!(fs::read(installed(PASSWD)).unwrap(), original_passwd);
+    assert_eq!(fs::read(installed(STATE)).unwrap(), revoked_state);
+    assert_eq!(fs::read(installed(PASSWD)).unwrap(), revoked_passdb);
+
+    runner.stale_postfix_route.store(true, Ordering::Relaxed);
+    assert!(apply(updated.clone()).await.is_err());
+    runner.stale_postfix_route.store(false, Ordering::Relaxed);
+    assert_eq!(read_state(&ops.fs).unwrap()[DOMAIN].settings.revision, 1);
+    assert!(
+        fs::read_to_string(installed(PASSWD))
+            .unwrap()
+            .contains("candidate-hash")
+    );
     assert!(matches!(
         recover(updated.clone()).await.unwrap_err().code,
         ErrorCode::NotFound
@@ -1714,10 +1802,9 @@ async fn adding_a_forwarder_and_removing_discard_switches_sieve_before_routes_an
 }
 
 #[tokio::test]
-async fn password_failure_rollback_stays_armed_and_boot_restores_original_state() {
+async fn failed_credential_commit_restores_dovecot_without_postfix() {
     use crate::fs_root::TransactionWrite;
-
-    let (temp, ops, runner) = fixture();
+    let (_temp, ops, runner) = fixture();
     let apply = |input| {
         Box::pin(publish(
             &ops,
@@ -1729,68 +1816,37 @@ async fn password_failure_rollback_stays_armed_and_boot_restores_original_state(
         ))
     };
     apply(settings()).await.unwrap();
-    let previous_passwords = fs::read(runner.local(PASSWD)).unwrap();
-    let original_state = fs::read(runner.local(STATE)).unwrap();
-    let sieve = runner.local(&format!("{SIEVE_CURRENT}/{DOMAIN}/hello.sieve"));
-    let original_sieve = fs::read(&sieve).unwrap();
-    let sieve_at_commit = sieve.clone();
+    let files = [STATE, PASSWD, DOVECOT, POSTFIX, submission::ACTIVE];
+    let old = files.map(|path| fs::read(runner.local(path)).unwrap());
     let mut changed = settings();
     changed.revision = 2;
     changed.mailboxes[0].password_hash = "candidate-hash".into();
-    changed.mailboxes[0].filters = vec![serde_json::from_value(json!({
-        "header": "subject", "comparison": "contains", "value": "urgent", "action": {"kind": "discard"}
-    })).unwrap()];
-
-    // Fail the commit journal write after live probes and kick. Fail the
-    // ensuing rollback kick so recovery must retain the journal.
     let mut writes = 0;
-    let rollback = runner.clone();
+    let fake = runner.clone();
     ops.fs.on_transaction_write(move |path, write| {
-        if path == Path::new(MAIL_JOURNAL) && matches!(write, TransactionWrite::Write) {
+        if path == Path::new(CREDENTIAL_JOURNAL) && write == TransactionWrite::Write {
             writes += 1;
             if writes == 3 {
-                assert!(rollback.local(MAIL_JOURNAL).exists());
-                assert!(
-                    fs::read_to_string(&sieve_at_commit)
-                        .unwrap()
-                        .contains("discard;")
-                );
-                assert!(sieve_at_commit.with_extension("svbin").is_file());
-                assert!(
-                    !fs::read_to_string(rollback.local(DOVECOT))
-                        .unwrap()
-                        .contains("protocols = imap pop3 lmtp")
-                );
-                assert!(
-                    !fs::read_to_string(rollback.local(PASSWD))
-                        .unwrap()
-                        .contains("candidate-hash")
-                );
-                rollback.fail_revocation.store(true, Ordering::Relaxed);
-                return Err(io::Error::other("injected commit failure"));
+                let gated = fs::read_to_string(fake.local(PASSWD)).unwrap();
+                assert!(!gated.contains("candidate-hash"));
+                assert!(!gated.contains("hashed-fixture"));
+                return Err(io::Error::other("injected credential commit failure"));
             }
         }
         Ok(())
     });
-    assert!(apply(changed).await.is_err());
-    assert!(runner.local(MAIL_JOURNAL).exists());
-    assert!(!ops.recovery.report().await.service_errors.is_empty());
-    assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), previous_passwords);
-    assert!(
-        crate::config_txn::recover_mail_on_start(&ops.fs)
-            .await
-            .is_err()
-    );
-    fs::write(temp.path().join("proc/sys/kernel/random/boot_id"), REBOOT).unwrap();
     runner.calls.lock().unwrap().clear();
-    crate::config_txn::recover_mail_on_start(&ops.fs)
-        .await
-        .unwrap();
-    assert!(!runner.local(MAIL_JOURNAL).exists());
-    assert!(runner.calls.lock().unwrap().is_empty());
-    assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), previous_passwords);
-    assert_eq!(fs::read(runner.local(STATE)).unwrap(), original_state);
-    assert_eq!(fs::read(sieve).unwrap(), original_sieve);
+    assert!(apply(changed).await.is_err());
+    assert_eq!(old, files.map(|path| fs::read(runner.local(path)).unwrap()));
+    assert!(!runner.local(CREDENTIAL_JOURNAL).exists());
+    assert!(
+        !runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.program == "/usr/sbin/postfix")
+    );
 }
 
 #[tokio::test]
@@ -1815,7 +1871,6 @@ async fn reboot_finishes_durable_mail_commit_without_service_commands() {
     assert!(legacy.is_file());
     let mut changed = settings();
     changed.revision = 2;
-    changed.mailboxes[0].password_hash = "candidate-hash".into();
     changed.mailboxes[0].vacation = None;
     let mut failed = false;
     let state = runner.clone();
@@ -1836,9 +1891,9 @@ async fn reboot_finishes_durable_mail_commit_without_service_commands() {
                     .contains("\"phase\":\"committed\"")
             );
             assert!(
-                !fs::read_to_string(state.local(PASSWD))
+                fs::read_to_string(state.local(PASSWD))
                     .unwrap()
-                    .contains("candidate-hash")
+                    .contains("hashed-fixture")
             );
             return Err(io::Error::other("interrupted committed publication"));
         }
@@ -1856,7 +1911,7 @@ async fn reboot_finishes_durable_mail_commit_without_service_commands() {
     assert!(
         fs::read_to_string(runner.local(PASSWD))
             .unwrap()
-            .contains("candidate-hash")
+            .contains("hashed-fixture")
     );
     assert!(!runner.local(MAIL_JOURNAL).exists());
 
@@ -1881,8 +1936,7 @@ async fn reboot_mid_route_probe_restores_the_committed_generation() {
     .unwrap();
     let committed = runner.active_routes().unwrap();
     let old_master = fs::read(runner.local(POSTFIX_MASTER)).unwrap();
-    let state = fs::read(runner.local(STATE)).unwrap();
-    let passwords = fs::read(runner.local(PASSWD)).unwrap();
+    let old_senders = fs::read(runner.local(submission::ACTIVE)).unwrap();
     let mut candidate = settings();
     candidate.revision = 2;
     candidate.catch_all = None;
@@ -1915,7 +1969,12 @@ async fn reboot_mid_route_probe_restores_the_committed_generation() {
     assert_ne!(partial, committed);
     assert_ne!(fs::read(runner.local(POSTFIX_MASTER)).unwrap(), old_master);
     assert!(runner.local(MAIL_JOURNAL).exists());
-    assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), passwords);
+    assert!(
+        fs::read_to_string(runner.local(PASSWD))
+            .unwrap()
+            .contains("candidate-hash")
+    );
+    assert!(submission_configured(&ops.fs).unwrap());
     assert!(
         !fs::read_to_string(runner.local(DOVECOT))
             .unwrap()
@@ -1930,8 +1989,21 @@ async fn reboot_mid_route_probe_restores_the_committed_generation() {
     assert_eq!(runner.active_routes().unwrap(), committed);
     assert_eq!(fs::read(runner.local(POSTFIX_MASTER)).unwrap(), old_master);
     assert!(partial.iter().all(|path| !runner.local(path).exists()));
-    assert_eq!(fs::read(runner.local(STATE)).unwrap(), state);
-    assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), passwords);
+    assert_ne!(
+        fs::read(runner.local(submission::ACTIVE)).unwrap(),
+        old_senders
+    );
+    let restored = read_state(&ops.fs).unwrap();
+    assert_eq!(restored[DOMAIN].settings.revision, 1);
+    assert_eq!(
+        restored[DOMAIN].settings.mailboxes[0].password_hash,
+        "candidate-hash"
+    );
+    assert!(
+        fs::read_to_string(runner.local(PASSWD))
+            .unwrap()
+            .contains("candidate-hash")
+    );
     assert!(
         fs::read_to_string(runner.local(DOVECOT))
             .unwrap()
@@ -1994,6 +2066,7 @@ async fn publishing_and_clearing_hosted_mail_preserves_the_outbound_relay() {
         .await
         .unwrap();
         let published = fs::read_to_string(&main).unwrap();
+        assert!(submission::active_map(&published).unwrap().is_some());
         assert!(published.contains(relay));
         let policy = validate::SpamPolicy {
             enabled: true,
@@ -2005,5 +2078,212 @@ async fn publishing_and_clearing_hosted_mail_preserves_the_outbound_relay() {
         assert!(filtered.contains(relay) && reset.contains(relay));
         assert_eq!(fs::read(&sasl).unwrap(), b"fake credential source");
         assert_eq!(fs::read(&database).unwrap(), b"fake compiled credential");
+    }
+}
+
+#[test]
+fn submission_sender_permissions_follow_explicit_aliases_within_the_account() {
+    let original = settings();
+    let mut other_domain = settings();
+    other_domain.domain = "second.example.net".into();
+    other_domain.mailboxes.clear();
+    let mut other_account = settings();
+    other_account.user = "bobby".into();
+    other_account.domain = "third.example.net".into();
+    other_account.mailboxes.clear();
+    let senders = submission::senders([&original, &other_domain, &other_account].into_iter());
+    assert_eq!(
+        senders
+            .iter()
+            .map(|(address, sender)| (address.as_str(), sender.login.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("hello@example.net", "hello@example.net"),
+            ("info@example.net", "hello@example.net"),
+            ("info@second.example.net", "hello@example.net"),
+        ]
+    );
+}
+
+#[test]
+fn submission_master_preserves_inbound_smtp_and_refuses_conflicting_listeners() {
+    let existing = "smtp inet n - y - - smtpd\n#submission inet n - y - - smtpd\n";
+    let master = submission::master(existing, "/cert.pem", "/key.pem").unwrap();
+    assert!(master.starts_with(existing));
+    assert_eq!(
+        submission::master(&master, "/cert.pem", "/key.pem"),
+        Some(master.clone())
+    );
+    for (service, wrapper) in [(587, "no"), (465, "yes")] {
+        let (_, config) = master
+            .split_once(&format!("0.0.0.0:{service} inet n - y - 32 smtpd\n"))
+            .unwrap();
+        let stanza = config
+            .lines()
+            .take_while(|line| line.starts_with("  -o "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for option in [
+            "smtpd_tls_security_level = encrypt",
+            &format!("smtpd_tls_wrappermode = {wrapper}"),
+            "smtpd_sasl_type = dovecot",
+            "smtpd_sasl_path = private/lpanel-auth",
+            "smtpd_relay_restrictions = permit_sasl_authenticated, reject",
+            "smtpd_timeout = 20s",
+            "smtpd_starttls_timeout = 10s",
+            "smtpd_per_request_deadline = yes",
+            "smtpd_client_auth_rate_limit = 10",
+            "smtpd_client_connection_count_limit = 8",
+            "smtpd_client_event_limit_exceptions = }",
+            "smtpd_recipient_limit = 100",
+            "smtpd_milters = $lpanel_submission_milters",
+            "milter_macro_daemon_name = $lpanel_submission_context",
+        ] {
+            assert!(stanza.contains(option), "{option}");
+        }
+    }
+    for service in ["submission", "submissions", "smtps", "127.0.0.1:587", "465"] {
+        assert!(
+            submission::master(
+                &format!("{service} inet n - y - - smtpd"),
+                "/cert.pem",
+                "/key.pem"
+            )
+            .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn submission_port_conflict_changes_no_listener_configuration_and_leaves_no_journal() {
+    let (_temp, ops, runner) = fixture();
+    let deadline = || Instant::now() + Duration::from_secs(20);
+    runner
+        .foreign_submission_listener
+        .store(true, Ordering::Relaxed);
+    publish(
+        &ops,
+        settings(),
+        Some(HOST),
+        deadline(),
+        false,
+        test_storage,
+    )
+    .await
+    .unwrap();
+    let files = [POSTFIX, POSTFIX_MASTER, PASSWD, submission::ACTIVE];
+    let live = files.map(|path| fs::read(runner.local(path)).unwrap());
+    let error = publish_submission(&ops, HOST, deadline())
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("465") && error.message.contains("owned by another process"));
+    assert_eq!(
+        live,
+        files.map(|path| fs::read(runner.local(path)).unwrap())
+    );
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+    runner
+        .foreign_submission_listener
+        .store(false, Ordering::Relaxed);
+    publish_submission(&ops, HOST, deadline()).await.unwrap();
+    assert!(submission_configured(&ops.fs).unwrap());
+}
+
+#[tokio::test]
+async fn submission_probe_failure_verifies_restored_ports_and_live_previous_generation() {
+    let (_temp, ops, runner) = fixture();
+    let deadline = || Instant::now() + Duration::from_secs(20);
+    runner.fail_submission_probe.store(true, Ordering::Relaxed);
+    publish(
+        &ops,
+        settings(),
+        Some(HOST),
+        deadline(),
+        false,
+        test_storage,
+    )
+    .await
+    .unwrap();
+    assert!(!submission_configured(&ops.fs).unwrap());
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+    publish_submission(&ops, HOST, deadline()).await.unwrap();
+    let files = [POSTFIX, POSTFIX_MASTER, PASSWD, submission::ACTIVE];
+    let live = files.map(|path| fs::read(runner.local(path)).unwrap());
+    runner.calls.lock().unwrap().clear();
+    runner.fail_submission_probe.store(true, Ordering::Relaxed);
+    assert!(publish_submission(&ops, HOST, deadline()).await.is_err());
+    assert_eq!(
+        live,
+        files.map(|path| fs::read(runner.local(path)).unwrap())
+    );
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.program == "/usr/bin/python3" && call.args[3] == HOST)
+            .count(),
+        3
+    );
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+}
+
+#[tokio::test]
+async fn submission_outage_keeps_password_reset_and_removal_effective() {
+    for remove in [false, true] {
+        let (_temp, ops, runner) = fixture();
+        let apply = |input| {
+            Box::pin(publish(
+                &ops,
+                input,
+                Some(HOST),
+                Instant::now() + Duration::from_secs(20),
+                false,
+                test_storage,
+            ))
+        };
+        apply(settings()).await.unwrap();
+        runner.calls.lock().unwrap().clear();
+
+        let mut updated = settings();
+        updated.revision += 1;
+        if remove {
+            updated.mailboxes.clear();
+            updated.forwarders.clear();
+            updated.catch_all = None;
+        } else {
+            updated.mailboxes[0].password_hash = "updated-fixture".into();
+        }
+        runner.fail_submission_probe.store(true, Ordering::Relaxed);
+        apply(updated.clone()).await.unwrap();
+
+        let passdb = fs::read_to_string(runner.local(PASSWD)).unwrap();
+        assert!(!passdb.contains("hashed-fixture"));
+        assert!(passdb.contains(submission::PROBE_LOGIN));
+        if remove {
+            assert_eq!(passdb.lines().count(), 1);
+            assert!(fs::read_to_string(runner.local(USERDB)).unwrap().is_empty());
+        } else {
+            assert!(passdb.contains("updated-fixture"));
+        }
+        assert!(runner.calls.lock().unwrap().iter().any(|call| {
+            call.program == DOVEADM && call.args.as_slice() == ["kick", "hello@example.net"]
+        }));
+        assert_eq!(
+            read_state(&ops.fs).unwrap()[DOMAIN].settings.revision,
+            updated.revision
+        );
+        assert!(submission_configured(&ops.fs).unwrap());
+        assert!(runner.fail_submission_probe.load(Ordering::Relaxed));
+        assert!(!runner.local(MAIL_JOURNAL).exists());
+
+        if !remove {
+            apply(updated).await.unwrap();
+            assert!(submission_configured(&ops.fs).unwrap());
+            assert!(
+                fs::read_to_string(runner.local(POSTFIX_MASTER))
+                    .unwrap()
+                    .contains(submission::BEGIN)
+            );
+        }
     }
 }

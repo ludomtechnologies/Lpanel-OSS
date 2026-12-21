@@ -425,7 +425,7 @@ impl ConfigTxn {
                 }
             }
             reload_postfix(runner, deadline).await?;
-            verify_live_policy(fs, runner, scanner, deadline).await?;
+            verify_live_policy(fs, runner, scanner, true, deadline).await?;
             if managed && !scanner {
                 reconcile_unit(runner, RSPAMD, false, deadline).await?;
             }
@@ -545,6 +545,7 @@ async fn recover(
         fs,
         runner,
         crate::mail::spam::scanner_enabled(fs)?,
+        true,
         deadline,
     )
     .await?;

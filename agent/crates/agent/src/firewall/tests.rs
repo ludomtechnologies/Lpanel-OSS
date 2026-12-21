@@ -73,6 +73,71 @@ fn persist(fs: &FsRoot, state: &State) -> Journal {
 }
 
 #[test]
+fn submission_requires_both_ports_in_a_default_drop_firewall() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    assert!(submission_ports_allowed(&fs).unwrap());
+
+    let mut state = State {
+        config: Configuration {
+            policy: FirewallPolicy {
+                default_drop: true,
+                ..policy()
+            },
+            ..Configuration::default()
+        },
+        ..State::default()
+    };
+    persist(&fs, &state);
+    assert!(submission_ports_allowed(&fs).unwrap());
+
+    state.config.policy.tcp_ports.retain(|port| *port != 465);
+    persist(&fs, &state);
+    assert!(!submission_ports_allowed(&fs).unwrap());
+}
+
+#[tokio::test]
+async fn loopback_smtp_trusts_only_panel_system_uids_and_reserves_the_probe_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    std::fs::create_dir(dir.path().join("etc")).unwrap();
+    std::fs::write(
+        dir.path().join("etc/passwd"),
+        concat!(
+            "lpanel:x:980:980::/var/lib/lpanel:/usr/sbin/nologin\n",
+            "postfix:x:981:981::/var/spool/postfix:/usr/sbin/nologin\n",
+            "tenant:x:1001:1001::/home/tenant:/usr/sbin/nologin\n",
+        ),
+    )
+    .unwrap();
+    let runner = FakeRunner::new((0..3).map(|_| Ok(output(0, "", ""))));
+    restore_smtp_network(&fs, &runner).await.unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls[0].args, ["-c", "-f", "-"]);
+    assert_eq!(calls[1].args, ["-f", "-"]);
+    assert_eq!(calls[0].stdin_bytes(), calls[1].stdin_bytes());
+    let rules = std::str::from_utf8(calls[1].stdin_bytes().unwrap()).unwrap();
+    assert!(rules.contains("oifname \"lo\" tcp dport 25 meta skuid != { 0, 980, 981 } reject"));
+    assert!(
+        rules.contains("ip saddr 127.255.0.0/16 tcp dport { 465, 587 } meta skuid != 0 reject")
+    );
+    assert!(rules.contains("fd6c:7061:6e65:0:3e9::1 . 1001"));
+    assert!(rules.contains("ip6 saddr . meta skuid != @relay_uids reject"));
+    assert_eq!(
+        calls[2].args,
+        [
+            "-6",
+            "route",
+            "replace",
+            "local",
+            "fd6c:7061:6e65::/48",
+            "dev",
+            "lo"
+        ]
+    );
+}
+
+#[test]
 fn rules_render_independent_ipv4_and_ipv6_lists_and_timed_preview() {
     let mut state = preview();
     state.bans = vec![
@@ -854,6 +919,22 @@ fn authentication_log_fixtures_only_use_addresses_from_trusted_records() {
             count,
         })
     );
+}
+
+#[test]
+fn submission_failures_reuse_the_postfix_ban_source() {
+    let submission = include_str!("fixtures/auth.jsonl")
+        .lines()
+        .find(|line| line.contains("postfix/submission/smtpd"))
+        .unwrap();
+    let expected = logs::parse(submission.as_bytes()).unwrap();
+    for port in [465, 587] {
+        let line = submission.replace(
+            "postfix/submission/",
+            &format!("postfix/submission-{port}/"),
+        );
+        assert_eq!(logs::parse(line.as_bytes()).as_ref(), Some(&expected));
+    }
 }
 
 #[tokio::test]

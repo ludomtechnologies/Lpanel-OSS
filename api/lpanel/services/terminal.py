@@ -3,7 +3,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from anyio import from_thread
+from anyio import CancelScope, from_thread
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 from starlette.websockets import WebSocket
@@ -214,7 +214,9 @@ async def relay(
     finally:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # Wait for both socket directions to stop before releasing the slot.
+        with CancelScope(shield=True):
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def valid_input(frame: bytes) -> bool:

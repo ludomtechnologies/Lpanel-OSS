@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from lpanel.agent import AgentError
 from lpanel.models import User
 from lpanel.routers.admin.accounts import AccountId
 from lpanel.routers.admin.sites import SiteId
@@ -40,13 +41,39 @@ class MailOverview(BaseModel):
     domains: list[mail.MailView]
 
 
+class SubmissionSettings(BaseModel):
+    starttls_port: Literal[587]
+    implicit_tls_port: Literal[465]
+
+
+class ClientMailOverview(MailOverview):
+    submission: SubmissionSettings | None
+
+
 @client_router.get("")
-def client_domains(request: Request, user: Client, db: Db) -> MailOverview:
+async def client_domains(
+    request: Request, user: Client, db: Db, agent: Agent
+) -> ClientMailOverview:
     settings = get_settings(request)
-    return MailOverview(
+    ready = False
+    if settings.mail_hosting and settings.mail_host:
+        try:
+            async with asyncio.timeout(2):
+                result = await agent.call("mail.submission", {}, response_timeout=2)
+            ready = (
+                isinstance(result, dict) and result.get("host") == settings.mail_host
+            )
+        except (AgentError, TimeoutError):
+            pass
+    return ClientMailOverview(
         enabled=settings.mail_hosting,
         host=settings.mail_host,
         domains=mail.list_domains(db, user.id),
+        submission=(
+            SubmissionSettings(starttls_port=587, implicit_tls_port=465)
+            if ready
+            else None
+        ),
     )
 
 
@@ -88,7 +115,12 @@ def change_queue(
     db: Db,
     agent: Agent,
 ) -> None:
-    mail_delivery.change_queue(db, agent, queue_id, data, user.id, client_ip(request))
+    try:
+        mail_delivery.change_queue(
+            db, agent, queue_id, data, user.id, client_ip(request)
+        )
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
 
 
 @admin_router.put("/spam-policy", status_code=202)

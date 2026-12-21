@@ -308,6 +308,8 @@ pub enum ConfigError {
     DovecotCredentialsUnconfirmed,
     #[error("mail transaction startup guard is missing from {0}")]
     MailStartupGuardMissing(String),
+    #[error("SMTP submission port {0} is already owned by another process")]
+    SubmissionPortOccupied(String),
     #[error("Dovecot session revocation failed: {0}")]
     MailRevocation(Box<ConfigError>),
     #[error("PHP {0} is uninstalled but still running")]
@@ -1343,6 +1345,40 @@ impl ConfigGuard {
         })
         .await
         .map_err(|_| ConfigError::TimedOut)?
+    }
+
+    /// Recover Dovecot credentials even if the independent listener or SMTP
+    /// policy journal is waiting for Postfix to become available.
+    pub(crate) async fn acquire_mail_credentials(
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+        deadline: Instant,
+    ) -> Result<Self, ConfigError> {
+        timeout_at(deadline, async {
+            let lock = fs.lock_local_configuration().await;
+            let activation_lock = Arc::new(lock_configuration(fs).await?);
+            if !mail::allows_credential_recovery(fs)? {
+                return Err(ConfigError::ServiceRecoveryPending(mail::JOURNAL.into()));
+            }
+            let path = Path::new(mail::CREDENTIAL_JOURNAL);
+            if fs
+                .path_exists(path)
+                .map_err(|source| journal_error(path, source))?
+            {
+                Box::pin(mail::recover_locked(fs, runner, path)).await?;
+            }
+            Ok(Self {
+                activation_lock,
+                _lock: lock,
+            })
+        })
+        .await
+        .map_err(|_| ConfigError::TimedOut)?
+    }
+
+    pub(crate) fn is_smtp_recovery(error: &ConfigError) -> bool {
+        matches!(error, ConfigError::ServiceRecoveryPending(path)
+            if path == Path::new(crate::mail::SMTP_POLICY_JOURNAL) || path == Path::new(mail::JOURNAL))
     }
 
     pub(crate) async fn acquire(
@@ -3838,8 +3874,8 @@ async fn recover_inner(
             }
             continue;
         }
-        if path == Path::new(mail::JOURNAL) {
-            if let Err(error) = mail::recover_locked(fs, runner).await {
+        if path == Path::new(mail::JOURNAL) || path == Path::new(mail::CREDENTIAL_JOURNAL) {
+            if let Err(error) = Box::pin(mail::recover_locked(fs, runner, path)).await {
                 record_service_error(report, "mail publication", error.to_string());
                 return Err(ConfigError::ServiceRecoveryPending(path.clone()));
             }

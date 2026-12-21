@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0072"
+HEAD_REVISION = "0073"
 runner = CliRunner()
 
 
@@ -173,6 +173,8 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "mail_list_posts",
             "mail_settings",
             "mail_spam_settings",
+            "mail_submission_usage",
+            "mail_submission_reservations",
             "mail_tracking_ownership",
             "site_id_sequence",
             "site_names",

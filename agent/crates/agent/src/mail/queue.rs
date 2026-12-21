@@ -500,6 +500,26 @@ pub(crate) async fn dispatch(
                 "next_cursor": next_cursor
             }))
         }
+        MailQueue::SubmissionPending { id } => {
+            let location = capture(
+                ops,
+                Command::new("/usr/sbin/postcat", TIMEOUT)
+                    .args(["-q", "-e", &id])
+                    .stdout_limit(LOCATION_BYTES)
+                    .stop_after_stdout_limit(),
+                deadline,
+                "Could not verify the submission queue file",
+            )
+            .await?;
+            let absent = format!("postcat: fatal: open queue file {id}: No such file or directory");
+            // postcat searches the incoming directory too, including unfinished
+            // cleanup files that the showq service intentionally skips.
+            let missing = location.stdout.is_empty()
+                && String::from_utf8_lossy(&location.stderr)
+                    .lines()
+                    .any(|line| line == absent);
+            Ok(json!({"missing": missing}))
+        }
         MailQueue::Headers { id, token } => {
             let (file, _) = select_message(ops, &id, &token, deadline).await?;
             headers(ops, file, deadline).await

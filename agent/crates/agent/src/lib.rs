@@ -113,6 +113,25 @@ pub async fn serve_with_recovery(
     let ftp = tokio::spawn(async move { ftp::restore(&ftp).await });
     let php = ops.clone();
     let php = tokio::spawn(async move { php_versions::migrate_repository(&php).await });
+    let submission = ops.clone();
+    let submission = tokio::spawn(async move {
+        loop {
+            if let Err(error) = mail::restore_submission(&submission).await {
+                tracing::warn!(message = %error.message, "could not configure SMTP submission for existing mailboxes");
+            }
+            let ready = mail::submission_health(&submission.fs).is_ok_and(|host| host.is_some())
+                && mail::submission::verify_published(
+                    &submission.fs,
+                    submission.runner.as_ref(),
+                    None,
+                    Instant::now() + Duration::from_secs(9),
+                )
+                .await
+                .is_ok();
+            *submission.submission_ready.write().await = ready.then_some(Instant::now());
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    });
     let uploads = tokio::spawn(guard::watch_uploads(ops.clone()));
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let traffic = tokio::spawn(traffic::run(ops.clone()));
@@ -130,6 +149,7 @@ pub async fn serve_with_recovery(
     firewall.abort();
     ftp.abort();
     php.abort();
+    submission.abort();
     metrics.abort();
     traffic.abort();
     uploads.abort();
@@ -620,7 +640,16 @@ pub async fn retire_firewall(fs: &FsRoot) -> io::Result<()> {
 
 pub async fn restore_firewall(fs: &FsRoot) -> io::Result<()> {
     let _state_lock = fs.lock_agent_state()?;
+    restore_smtp_network(fs).await?;
     firewall::restore_at_boot(fs, &RealRunner, firewall::unix_time()).await
+}
+
+pub async fn restore_smtp_network(fs: &FsRoot) -> io::Result<()> {
+    // nftables and the routing socket cannot be redirected by FsRoot.
+    if fs.system_path("/").canonicalize()? == std::path::Path::new("/") {
+        firewall::restore_smtp_network(fs, &RealRunner).await?;
+    }
+    Ok(())
 }
 
 pub use ftp::ports::{check_tenant_bind, reserve_ftp_ports};

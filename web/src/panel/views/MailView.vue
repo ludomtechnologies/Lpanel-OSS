@@ -9,6 +9,7 @@ import MailEditor from '../components/MailEditor.vue'
 import MailLists from '../components/MailLists.vue'
 import MailTracking from '../components/MailTracking.vue'
 import { useClientApi } from '../api'
+import { smtpSettings } from '../email-flow'
 
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mail domains.', { keepDataOnError: true })
@@ -49,6 +50,13 @@ watch(
             </select>
           </label>
           <p>Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
+          <dl v-if="data.submission">
+            <template v-for="setting in smtpSettings(data.host, data.submission)" :key="setting.label">
+              <dt>{{ setting.label }}</dt>
+              <dd>{{ setting.value }}</dd>
+            </template>
+          </dl>
+          <p v-if="data.submission">Sign in with your full email address and mailbox password.</p>
           <button v-if="canTrack" type="button" :aria-expanded="showTracking" @click="showTracking = !showTracking">
             {{ showTracking ? 'Hide delivery tracking' : 'Delivery tracking' }}
           </button>

@@ -13,7 +13,11 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentProtocolError
 from lpanel.db import write_transaction
-from lpanel.models import MailDomainAuthorization, MailSettings
+from lpanel.models import (
+    MailDomainAuthorization,
+    MailSettings,
+    MailSubmissionReservation,
+)
 from lpanel.services import client_budgets, mail
 from lpanel.services.audit import audit
 
@@ -150,6 +154,10 @@ def change_queue(
     # occur after Postfix has already processed the command.
     db.rollback()
     with write_transaction(db):
+        if db.get(MailSubmissionReservation, queue_id) is not None:
+            raise mail.MailConflict(
+                "Postfix is finishing admission for this message. Refresh the queue."
+            )
         audit(
             db,
             f"mail.queue.{change.operation}",

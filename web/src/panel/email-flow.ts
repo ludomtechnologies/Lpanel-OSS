@@ -26,11 +26,20 @@ export function mailboxChange(domain: ClientSchema['MailView'], local: string, p
   }
 }
 
-export function mailAppSettings(address: string, host: string) {
+export function smtpSettings(host: string, submission: ClientSchema['ClientMailOverview']['submission']) {
+  if (!submission) return []
+  return [
+    { label: 'Outgoing mail (SMTP)', value: `${host}, port ${submission.starttls_port}, STARTTLS` },
+    { label: 'Outgoing mail (SMTP over TLS)', value: `${host}, port ${submission.implicit_tls_port}, SSL/TLS` },
+  ]
+}
+
+export function mailAppSettings(address: string, mail: ClientSchema['ClientMailOverview']) {
+  const { host, submission } = mail
   return [
     { label: 'Username', value: address },
     { label: 'Incoming mail (IMAP)', value: `${host}, port 993, SSL/TLS` },
     { label: 'Incoming mail (POP3)', value: `${host}, port 995, SSL/TLS` },
-    { label: 'Outgoing mail (SMTP)', value: 'Use the outgoing server and secure settings supplied by your email provider.' },
+    ...smtpSettings(host, submission),
   ]
 }

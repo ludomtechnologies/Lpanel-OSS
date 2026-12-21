@@ -140,6 +140,25 @@ pub(super) fn suppress_hosted_duplicates(config: String) -> String {
     result
 }
 
+pub(super) fn submission_config(config: &str, map: &str, host: &str) -> Option<String> {
+    let routes = active_routes(config)?.unwrap_or_default();
+    let filters = submission_milters(
+        config,
+        admission_generation(&routes),
+        super::spam::has_probe_routes(config),
+    )?;
+    let generation = super::submission::generation(map)?;
+    let context = match admission_generation(&routes) {
+        Some(routes) => format!("{generation}.{routes}"),
+        None => generation.to_owned(),
+    };
+    let (before, after) = config.split_once(END)?;
+    let before = restore_hosted_assignments(before);
+    Some(suppress_hosted_duplicates(format!(
+        "{before}# lpanel-submission-host = {host}\nsmtpd_sasl_auth_enable = no\nsmtpd_sender_login_maps = proxy:texthash:{map}\nlpanel_submission_milters = {filters}\nlpanel_submission_context = {context}\n{END}{after}"
+    )))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum DovecotVersion {
     V23,
@@ -224,7 +243,7 @@ pub(super) fn postfix_config(
         config,
         "\n\n{BEGIN}\n\
         inet_interfaces = all\n\
-        mynetworks = 127.0.0.0/8, [::1]/128\n\
+        mynetworks = 127.0.0.1/32, [::1]/128\n\
         smtpd_relay_restrictions = {verify}permit_mynetworks, reject_unauth_destination\n\
         smtpd_reject_unlisted_recipient = yes\n\
         {DROP_HEADERS}\n\
@@ -235,6 +254,7 @@ pub(super) fn postfix_config(
         virtual_alias_maps = proxy:texthash:{ALIASES}.{generation}\n\
         {transport}{admission}{split}{list_limit}\
         authorized_mailq_users = root\n\
+        authorized_submit_users = root, lpanel, postfix, lpanel-account\n\
         enable_long_queue_ids = yes\n\
         {tracking}\
         virtual_alias_domains =\n\
@@ -294,12 +314,32 @@ fn admission_milter(generation: &str) -> String {
 }
 
 pub(super) fn smtpd_milters(config: &str, generation: Option<&str>, spam: bool) -> Option<String> {
-    let operator = remove_block(config, MANAGED_POSTFIX, END)?;
+    smtpd_filter_chain(config, generation, spam, false)
+}
+
+pub(super) fn submission_milters(
+    config: &str,
+    generation: Option<&str>,
+    spam: bool,
+) -> Option<String> {
+    smtpd_filter_chain(config, generation, spam, true)
+}
+
+fn smtpd_filter_chain(
+    config: &str,
+    generation: Option<&str>,
+    spam: bool,
+    submission: bool,
+) -> Option<String> {
+    let operator = restore_hosted_assignments(&remove_block(config, MANAGED_POSTFIX, END)?);
     let mut filters = super::spam::operator_milters(&operator)?;
     if spam {
         write!(filters, " unix:{}", super::spam::MILTER).ok()?;
     }
-    if let Some(generation) = generation {
+    if submission {
+        // The last filter owns both authorization and list admission.
+        write!(filters, " {}", super::submission::MILTER).ok()?;
+    } else if let Some(generation) = generation {
         write!(filters, " {}", admission_milter(generation)).ok()?;
     }
     Some(filters.trim_start().to_owned())
@@ -497,6 +537,10 @@ auth_mechanisms = plain login
 recipient_delimiter = +
 service auth {{
   vsz_limit = 2G
+  unix_listener /var/spool/postfix/private/lpanel-auth {{
+    mode = 0600
+    user = postfix
+  }}
 }}
 service auth-worker {{
   process_limit = 4

@@ -35,6 +35,20 @@ pub(crate) use deletion::{AccountDeletion, drain_workers};
 pub(crate) use login::{ExpiryWrite, LoginExpiry};
 pub(crate) use rebuild::verify_rebuild_accounts;
 
+// The installed Account portal worker uses this stable host UID for SMTP.
+pub(crate) const ACCOUNT_PORTAL_WORKER_UID: u32 = 10001;
+
+pub(crate) fn account_portal_installed(fs: &FsRoot) -> bool {
+    fs.trusted_directory(Path::new("/etc/lpanel-account"))
+        .is_ok()
+}
+
+pub(crate) fn account_portal_worker_has_subuid_conflict(fs: &FsRoot) -> io::Result<bool> {
+    Ok(database::subordinate_ranges(fs, "/etc/subuid")?
+        .iter()
+        .any(|range| range.contains(&ACCOUNT_PORTAL_WORKER_UID)))
+}
+
 const STATE_DIR: &str = "/var/lib/lpanel-agent/accounts";
 const NOLOGIN: &str = "/usr/sbin/nologin";
 const ACCOUNT_COMMENT: &str = "Lpanel hosting account";

@@ -86,7 +86,7 @@ function getData(path: string) {
     [domainConnection]: { address: '192.0.2.4', status: 'connected' },
     '/api/client/dns/zones': [],
     '/api/client/apps': [{ app: 'wordpress', default_version: '6.8' }],
-    '/api/client/mail': { domains: [mailDomain], enabled: true, host: 'mail.example.test' },
+    '/api/client/mail': { domains: [mailDomain], enabled: true, host: 'mail.example.test', submission: { starttls_port: 587, implicit_tls_port: 465 } },
     '/api/client/databases': [],
     '/api/client/backups': [{ id: '7', username: 'avery', backups: [{ status: 'ok', size_bytes: 3, id: 'aaa', job_id: '5', created_at: null, databases: [] }] }],
   }
@@ -211,7 +211,8 @@ test('email wizard checks for duplicates, preserves existing mailbox settings an
   await vi.waitFor(() => expect(root.content).toContain('Copy settings to send'))
   expect(root.content).toContain('port 993, SSL/TLS')
   expect(root.content).toContain('port 995, SSL/TLS')
-  expect(root.content).toContain('supplied by your email provider')
+  expect(root.content).toContain('mail.example.test, port 587, STARTTLS')
+  expect(root.content).toContain('mail.example.test, port 465, SSL/TLS')
   const write = requests.filter(({ method }) => method === 'PUT').at(-1)!
   const body = await write.json()
   expect(body.revision).toBe(7)

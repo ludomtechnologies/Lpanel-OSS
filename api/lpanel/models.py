@@ -698,6 +698,26 @@ class MonitorIncident(Base):
     reason: Mapped[str]
 
 
+class MailSubmissionUsage(Base):
+    __tablename__ = "mail_submission_usage"
+
+    scope: Mapped[str] = mapped_column(primary_key=True)
+    identity: Mapped[str] = mapped_column(primary_key=True)
+    second: Mapped[int] = mapped_column(primary_key=True, index=True)
+    recipients: Mapped[int]
+
+
+class MailSubmissionReservation(Base):
+    __tablename__ = "mail_submission_reservations"
+
+    queue_id: Mapped[str] = mapped_column(primary_key=True)
+    login: Mapped[str] = mapped_column(index=True)
+    account: Mapped[str] = mapped_column(index=True)
+    second: Mapped[int]
+    recipients: Mapped[int]
+    confirmed: Mapped[bool]
+
+
 class MailDomainAuthorization(Base):
     __tablename__ = "mail_domain_authorizations"
 

@@ -303,7 +303,9 @@ async fn require_startup_recovery(
     ops: &Operations,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    if read_file(&ops.fs, RECOVERY_HOOK, 8192).as_deref().ok() != Some(RECOVERY_PROGRAM) {
+    if !read_file(&ops.fs, RECOVERY_HOOK, 8192).is_ok_and(|contents| {
+        contents == RECOVERY_PROGRAM || super::legacy_recovery_hook(contents.as_bytes())
+    }) {
         return Err(conflict(
             "install the current LUDOM PANEL mail recovery hook first",
         ));
@@ -467,6 +469,8 @@ pub(super) fn postfix_policy(
         .and_then(super::render::admission_generation);
     if mail_routes.is_some() {
         let milters = super::render::smtpd_milters(&config, admission, policy.enabled)?;
+        let submission_milters =
+            super::render::submission_milters(&config, admission, policy.enabled)?;
         let mut hosted = false;
         let mut updated = String::new();
         for line in config.lines() {
@@ -475,7 +479,9 @@ pub(super) fn postfix_policy(
             } else if line == "# END LPANEL MAIL HOSTING" {
                 hosted = false;
             }
-            if hosted && line.starts_with("smtpd_milters = ") {
+            if hosted && line.starts_with("lpanel_submission_milters = ") {
+                writeln!(updated, "lpanel_submission_milters = {submission_milters}").ok()?;
+            } else if hosted && line.starts_with("smtpd_milters = ") {
                 if admission.is_some() {
                     writeln!(updated, "smtpd_milters = {milters}").ok()?;
                 }
@@ -917,13 +923,21 @@ pub(crate) async fn reload_spam_accounts(
 ) -> Result<(), ConfigError> {
     // Rspamd's watched file map observes the atomic rename. An SMTP probe
     // requires the new map generation and both outcomes of a Redis charge.
-    verify_live_policy(fs, runner, true, deadline).await
+    verify_live_policy(fs, runner, true, false, deadline).await
+}
+
+pub(crate) struct ScannerProbe<'a> {
+    pub recipient: &'a str,
+    pub generation: &'a str,
+    pub map: &'a str,
+    pub key: &'a str,
 }
 
 pub(crate) async fn verify_live_policy(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     scanner: bool,
+    submission: bool,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     let output = run_before_deadline(
@@ -943,14 +957,18 @@ pub(crate) async fn verify_live_policy(
             "invalid expected SMTP greeting",
         ))?;
     if !scanner {
-        return verify_probe(
+        verify_probe(
             runner,
             &[banner],
             None,
             "verify the live Postfix policy generation",
             deadline,
         )
-        .await;
+        .await?;
+        if submission {
+            super::submission::verify_published(fs, runner, Some((banner, None)), deadline).await?;
+        }
+        return Ok(());
     }
     let generation = banner
         .rsplit_once(" (Lpanel ")
@@ -988,7 +1006,18 @@ pub(crate) async fn verify_live_policy(
         "verify scanner and account policy through the Postfix SMTP listener",
         deadline,
     )
-    .await
+    .await?;
+    if submission {
+        let scanner = ScannerProbe {
+            recipient: PROBE_RECIPIENT,
+            generation,
+            map: &map,
+            key: probe_key,
+        };
+        super::submission::verify_published(fs, runner, Some((banner, Some(scanner))), deadline)
+            .await?;
+    }
+    Ok(())
 }
 
 fn valid_generation(value: &str) -> bool {
@@ -1117,6 +1146,81 @@ mod tests {
         assert!(!disabled.contains("reject_rbl_client"));
     }
 
+    #[test]
+    fn spam_policy_keeps_submission_filters_in_sync() {
+        let generation = "a".repeat(64);
+        let main = crate::mail::render::postfix_config(
+            "smtpd_milters = unix:private/operator-filter\n",
+            &generation,
+            0,
+            false,
+            false,
+        )
+        .unwrap();
+        let main = crate::mail::render::submission_config(
+            &main,
+            &format!("{}.{generation}", crate::mail::submission::SENDERS),
+            "mail.example.test",
+        )
+        .unwrap();
+        let policy = SpamPolicy {
+            enabled: true,
+            ..SpamPolicy::default()
+        };
+        let enabled = postfix_policy(&main, &policy, "generation").unwrap();
+        let disabled = postfix_policy(&enabled, &SpamPolicy::default(), "reset").unwrap();
+        for (config, expected) in [
+            (&enabled, "unix:lpanel-rspamd/milter.sock"),
+            (&disabled, "unix:private/operator-filter"),
+        ] {
+            assert_eq!(postfix_value(config, "smtpd_milters", ""), expected);
+            assert_eq!(
+                postfix_value(config, "lpanel_submission_milters", ""),
+                format!(
+                    "unix:private/operator-filter{} {}",
+                    if expected.starts_with("unix:lpanel-rspamd") {
+                        " unix:lpanel-rspamd/milter.sock"
+                    } else {
+                        ""
+                    },
+                    crate::mail::submission::MILTER
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn submission_uses_one_admission_milter_with_or_without_scanning() {
+        let generation = "a".repeat(64);
+        let main = super::super::render::postfix_config(
+            "smtpd_milters = unix:private/operator-filter\n",
+            &generation,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        let main = super::super::render::submission_config(
+            &main,
+            &format!("{}.{generation}", super::super::submission::SENDERS),
+            "mail.example.test",
+        )
+        .unwrap();
+        let enabled = postfix_policy(&main, &rated(1).policy, "enable").unwrap();
+        let reset = postfix_policy(&enabled, &SpamPolicy::default(), "reset").unwrap();
+        for (config, scanner) in [(&main, false), (&enabled, true), (&reset, false)] {
+            let chain = postfix_value(config, "lpanel_submission_milters", "");
+            assert!(chain.starts_with("unix:private/operator-filter "));
+            assert_eq!(chain.contains(MILTER), scanner);
+            assert!(chain.ends_with(super::super::submission::MILTER));
+            assert!(!chain.contains("unix:private/lpanel-admit-"));
+            assert!(
+                !postfix_value(config, "smtpd_milters", "")
+                    .contains(super::super::submission::MILTER)
+            );
+        }
+    }
+
     #[derive(Default)]
     struct Live {
         active: BTreeSet<String>,
@@ -1184,6 +1288,44 @@ mod tests {
                         assert!(path(SMTP_POLICY_JOURNAL).is_file());
                         live.postfix = Some(self.banner());
                         "postfix reload"
+                    }
+                    (
+                        "/usr/bin/python3",
+                        ["-I", "-c", _, host, generation, login, banner, scanner @ ..],
+                    ) => {
+                        use crate::mail::submission;
+                        assert_eq!(*host, "mail.example.net");
+                        assert_eq!(*generation, "a".repeat(64));
+                        assert_eq!(*login, submission::PROBE_LOGIN);
+                        assert_eq!(live.postfix.as_deref(), Some(*banner));
+                        assert!(
+                            !fs::read_to_string(path(SMTP_POLICY_JOURNAL))
+                                .unwrap()
+                                .contains("\"phase\":\"committed\"")
+                        );
+                        let input = command.stdin_bytes().unwrap();
+                        if scanner.is_empty() {
+                            assert_eq!(input.len(), 64);
+                        } else {
+                            let [recipient, revision, map] = scanner else {
+                                panic!("missing scanner policy expectations");
+                            };
+                            assert_eq!(*recipient, PROBE_RECIPIENT);
+                            assert!(banner.ends_with(&format!(" (Lpanel {revision})")));
+                            assert_eq!(
+                                *map,
+                                map_generation(
+                                    fs::read_to_string(path(SPAM_ACCOUNTS))
+                                        .unwrap()
+                                        .rsplit_once("_lpanel_generation ")
+                                        .unwrap()
+                                        .0
+                                )
+                            );
+                            assert!(live.active.contains(RSPAMD));
+                            assert_eq!(input.len(), 97);
+                        }
+                        "submission verification"
                     }
                     ("/usr/bin/unshare", [_, _, _, _, _, _, _, mode, ..]) => {
                         assert!(path(SMTP_POLICY_JOURNAL).is_file());
@@ -1471,6 +1613,53 @@ mod tests {
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    #[tokio::test]
+    async fn smtp_policy_rolls_back_when_submission_verification_fails() {
+        use crate::mail::{POSTFIX_MASTER, render, submission};
+        let (_temp, ops, runner) = policy_fixture();
+        let path = |name| ops.fs.system_path(name);
+        let generation = "a".repeat(64);
+        let main = render::postfix_config(ORIGINAL, &generation, 0, false, false).unwrap();
+        let main = render::submission_config(
+            &main,
+            &format!("{}.{generation}", submission::SENDERS),
+            "mail.example.net",
+        )
+        .unwrap();
+        fs::write(path(POSTFIX), &main).unwrap();
+        fs::write(path(POSTFIX_MASTER), submission::BEGIN).unwrap();
+        fs::write(
+            path(submission::ACTIVE),
+            serde_json::to_vec(&(&generation, json!({}), true)).unwrap(),
+        )
+        .unwrap();
+        submission::ProbePassword::load_or_create(&ops.fs, root_owner()).unwrap();
+
+        for (make_policy, revision) in [(rated as fn(u64) -> SpamPolicyRevision, 1), (reset, 2)] {
+            let previous = fs::read(path(POSTFIX)).unwrap();
+            runner.calls.lock().unwrap().clear();
+            *runner.fail.lock().unwrap() = Some("submission verification");
+            assert!(
+                apply_policy(&ops, make_policy(revision), deadline())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(path(POSTFIX)).unwrap(), previous);
+            assert!(!path(SMTP_POLICY_JOURNAL).exists());
+            let submission_checks = runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.program == "/usr/bin/python3")
+                .count();
+            assert_eq!(submission_checks, 2, "candidate and restored policy");
+            apply_policy(&ops, make_policy(revision), deadline())
+                .await
+                .unwrap();
+        }
     }
 
     fn rated(revision: u64) -> SpamPolicyRevision {

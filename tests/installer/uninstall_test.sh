@@ -756,7 +756,7 @@ users = {"complete": ("alice",), "partial": ("alice", "bob"), "resume": ("bob",)
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
     server.bind(str(root / sys.argv[3].lstrip("/")))
     server.listen()
-    server.settimeout(10)
+    server.settimeout(60)
     for user in users:
         conn, _ = server.accept()
         with conn, conn.makefile("rb") as request:

@@ -254,6 +254,9 @@ pub enum MailQueue {
         id: String,
         token: String,
     },
+    SubmissionPending {
+        id: String,
+    },
     Change {
         id: String,
         token: String,
@@ -271,6 +274,11 @@ pub fn mail_queue_params(params: &Map<String, Value>) -> Result<MailQueue, Respo
         MailQueue::List { after } => {
             if after.as_deref().is_some_and(|id| !valid_postfix_id(id)) {
                 return Err(invalid("invalid Postfix queue cursor"));
+            }
+        }
+        MailQueue::SubmissionPending { id } => {
+            if !valid_postfix_id(id) {
+                return Err(invalid("invalid Postfix queue ID"));
             }
         }
         MailQueue::Headers { id, token } | MailQueue::Change { id, token, .. } => {

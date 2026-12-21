@@ -11,7 +11,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 from struct import Struct
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 LIST_DOMAIN = "lpanel-list.invalid"
 MAX_MESSAGE = 256 * 1024
@@ -265,7 +265,13 @@ class Admission:
         return CONTINUE
 
 
-def serve(client: BinaryIO, response: BinaryIO, admission: Admission) -> None:
+class Milter(Protocol):
+    def event(
+        self, command: bytes, data: bytes
+    ) -> bytes | tuple[bytes, ...] | None: ...
+
+
+def serve(client: BinaryIO, response: BinaryIO, admission: Milter) -> None:
     while header := client.read(LENGTH.size):
         (size,) = LENGTH.unpack(header)
         if not 0 < size <= MAX_FRAME:
@@ -276,7 +282,10 @@ def serve(client: BinaryIO, response: BinaryIO, admission: Admission) -> None:
         if request[:1] == b"Q":
             return
         if (reply := admission.event(request[:1], request[1:])) is not None:
-            response.write(LENGTH.pack(len(reply)) + reply)
+            response.writelines(
+                LENGTH.pack(len(packet)) + packet
+                for packet in ((reply,) if isinstance(reply, bytes) else reply)
+            )
             response.flush()
 
 

@@ -4868,6 +4868,16 @@ export interface components {
              */
             status: "queued" | "running" | "ok" | "failed";
         };
+        /** ClientMailOverview */
+        ClientMailOverview: {
+            /** Domains */
+            domains: components["schemas"]["MailView"][];
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string;
+            submission: components["schemas"]["SubmissionSettings"] | null;
+        };
         /** ClientOrderReceipt */
         ClientOrderReceipt: {
             /** Id */
@@ -6662,15 +6672,6 @@ export interface components {
              * @enum {string}
              */
             kind: "discard" | "keep";
-        };
-        /** MailOverview */
-        MailOverview: {
-            /** Domains */
-            domains: components["schemas"]["MailView"][];
-            /** Enabled */
-            enabled: boolean;
-            /** Host */
-            host: string;
         };
         /** MailUsage */
         MailUsage: {
@@ -8533,6 +8534,19 @@ export interface components {
             host: string;
             /** Port */
             port: number;
+        };
+        /** SubmissionSettings */
+        SubmissionSettings: {
+            /**
+             * Implicit Tls Port
+             * @constant
+             */
+            implicit_tls_port: 465;
+            /**
+             * Starttls Port
+             * @constant
+             */
+            starttls_port: 587;
         };
         /** SystemHealth */
         SystemHealth: {
@@ -15023,7 +15037,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MailOverview"];
+                    "application/json": components["schemas"]["ClientMailOverview"];
                 };
             };
         };

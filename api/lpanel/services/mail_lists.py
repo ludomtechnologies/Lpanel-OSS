@@ -422,34 +422,40 @@ def _check_loop(headers: EmailMessage, site: Site, item: mail.MailingList) -> No
 
 
 def reserve(db: Session, recipients: set[str], queue_id: str, raw: bytes) -> None:
+    with write_transaction(db, busy_timeout_ms=1000):
+        reserve_in_transaction(db, recipients, queue_id, raw)
+
+
+def reserve_in_transaction(
+    db: Session, recipients: set[str], queue_id: str, raw: bytes
+) -> None:
     if len(raw) > MAX_MESSAGE or QUEUE_ID.fullmatch(queue_id) is None:
         raise BadPost("Invalid list message size or identity.")
     headers, _, subject = _message_parts(raw)
     identities = {_delivery_identity(address) for address in recipients}
     now = int(time())
-    with write_transaction(db, busy_timeout_ms=1000):
-        for generation, list_id in sorted(identities):
-            if db.get(MailListPost, (generation, list_id, queue_id)) is not None:
-                continue
-            delivery = _delivery_list(db, generation, list_id)
-            if delivery is None:
-                raise DeliveryDeferred
-            site, item = delivery
-            _check_loop(headers, site, item)
-            _check_capacity(db, site.account_id, generation, list_id, now)
-            db.add(
-                MailListPost(
-                    generation=generation,
-                    list_id=list_id,
-                    queue_id=queue_id,
-                    received_at=now,
-                    subject=subject,
-                    state="reserved",
-                    message=raw,
-                )
+    for generation, list_id in sorted(identities):
+        if db.get(MailListPost, (generation, list_id, queue_id)) is not None:
+            continue
+        delivery = _delivery_list(db, generation, list_id)
+        if delivery is None:
+            raise DeliveryDeferred
+        site, item = delivery
+        _check_loop(headers, site, item)
+        _check_capacity(db, site.account_id, generation, list_id, now)
+        db.add(
+            MailListPost(
+                generation=generation,
+                list_id=list_id,
+                queue_id=queue_id,
+                received_at=now,
+                subject=subject,
+                state="reserved",
+                message=raw,
             )
-            # Subsequent recipients in this transaction must see this reservation.
-            db.flush()
+        )
+        # Subsequent recipients in this transaction must see this reservation.
+        db.flush()
 
 
 def receive(db: Session, recipient: str, queue_id: str) -> None:

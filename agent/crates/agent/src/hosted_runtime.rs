@@ -741,7 +741,7 @@ impl App {
         let slice = self.unit("slice");
         let user = &self.user;
         format!(
-            "[Unit]\nPartOf={service}\nWants=network-online.target\nAfter=network-online.target\n\
+            "[Unit]\nDescription=Hosted app network and account SMTP relay\nPartOf={service}\nWants=network-online.target\nAfter=network-online.target\n\
             [Service]\nType=notify\nNotifyAccess=main\nSlice={slice}\nPrivateNetwork=yes\n\
             ExecStart={LAUNCHER} run-hosted-network {user}\n\
             NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nUMask=0077\n\
@@ -1284,10 +1284,22 @@ async fn restore_record(
             let mut network_current = true;
             if app.spec.port.is_some() {
                 network::require(fs)?;
-                network_current = queue::state(runner, &app.network_service(), deadline)
+                let network = app.network_service();
+                network_current = queue::state(runner, &network, deadline)
                     .await
                     .map_err(config_error)?
                     == ServiceState::Active;
+                if network_current {
+                    // Reconcile already running helpers from releases that used
+                    // a common SMTP source. Restart the app with its helper so
+                    // it joins the replacement network namespace.
+                    let mut installed = String::new();
+                    network_current = fs
+                        .open_trusted_file(&queue::unit_path(&network), 0o022)
+                        .and_then(|file| file.take(MAX_RECORD).read_to_string(&mut installed))
+                        .is_ok()
+                        && installed == app.network_unit();
+                }
             }
             if service == ServiceState::Active && socket == ServiceState::Active && network_current
             {

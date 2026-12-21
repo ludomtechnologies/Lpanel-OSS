@@ -19,7 +19,7 @@ MAINTENANCE = CONFIG_DIR / "activation-maintenance.env"
 
 
 @contextmanager
-def delivery_session() -> Iterator[Session]:
+def delivery_session(*, allow_disabled: bool = False) -> Iterator[Session]:
     lock = os.open(CONFIG_DIR, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -27,7 +27,7 @@ def delivery_session() -> Iterator[Session]:
         if MAINTENANCE.exists(follow_symlinks=False):
             raise mail_lists.DeliveryDeferred
         settings = ProvisioningSettings()
-        if not settings.mail_hosting:
+        if not settings.mail_hosting and not allow_disabled:
             raise mail_lists.DeliveryDeferred
         engine = create_db_engine(settings.db_url)
         try:
