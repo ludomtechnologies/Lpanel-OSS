@@ -24,6 +24,7 @@ use crate::{
     templates::docroot,
 };
 
+mod page_cache;
 mod ssl;
 mod waf;
 

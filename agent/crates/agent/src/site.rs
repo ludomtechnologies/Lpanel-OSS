@@ -31,6 +31,7 @@ use crate::{
 mod tests;
 
 pub(crate) mod hosting_tools;
+pub(crate) mod page_cache;
 pub(crate) mod ssl;
 pub(crate) mod waf;
 
@@ -530,6 +531,9 @@ fn inspect(
     });
     if !attachments.pointers.is_empty() {
         observed["pointers"] = json!(attachments.pointers);
+    }
+    if let Some(policy) = page_cache::read(fs, user, domain)? {
+        observed["page_cache_mb"] = json!(policy.size_mb);
     }
     if let Some(expiry) = ssl::reported_expiry(fs, domain)? {
         observed["expires_at"] = json!(expiry);

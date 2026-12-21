@@ -3,6 +3,9 @@
 {% if waf_policy %}
 # lpanel-waf: {{ waf_policy }}
 {% endif %}
+{% if cache_marker %}
+{{ cache_marker }}
+{% endif %}
 {% if suspended %}
 {{ suspended }}
 {% endif %}
@@ -52,6 +55,104 @@ map $lpanel_auth_{{ tools.key }} $lpanel_auth_source_{{ tools.key }} {
 }
 {% endif %}
 {% endif %}
+{% if cache %}
+fastcgi_cache_path {{ cache.directory }} levels=1:2 keys_zone={{ cache.key }}:{{ cache.zone_mb }}m max_size={{ cache.target_kb }}k min_free=256m inactive=5m use_temp_path=off;
+# Keep older binaries fail-closed if the installed nginx changes.
+map $nginx_version ${{ cache.key }}_legacy {
+    "~^1[.](?:[0-9]|1[0-9]|2[0-3])[.]" 1;
+    default 0;
+}
+map $host ${{ cache.key }}_site {
+    default {{ cache.key }};
+}
+limit_conn_zone ${{ cache.key }}_site zone={{ cache.key }}_fills:512k;
+map $request_uri ${{ cache.key }}_generation {
+    default {{ cache.generation }};
+{% for entry in cache.paths %}
+    "{{ entry.pattern }}" {{ entry.generation }};
+{% endfor %}
+}
+# Cache only raw paths the purge operation can address. The query allowlist is empty.
+map $request_uri ${{ cache.key }}_unaddressable {
+    "~^(?=.{1,{{ cache.max_path }}}$)/(?!/)(?:[-a-zA-Z0-9/_.~!&()*+,;=:@]|%[a-fA-F0-9]{2})*$" 0;
+    default 1;
+}
+{% if cache.wordpress %}
+map $uri ${{ cache.key }}_private {
+    ~*(?:^|/)(?:wp-admin|wp-json|cart|checkout|my-account|wc-api|wc-ajax|wc-auth|order-pay|order-received)(?:/|$) 1;
+    ~*(?:^|/)(?:wp-login|wp-cron|wp-comments-post|wp-trackback|wp-signup|wp-activate|xmlrpc)[.]php(?:/|$) 1;
+    default 0;
+}
+{% endif %}
+map "$http_cookie$http_authorization$http_range$http_cache_control$http_pragma$http_x_lpanel_health$http_x_original_url$http_x_rewrite_url$http_x_forwarded_host$http_transfer_encoding$http_origin$http_x_http_method_override$http_content_type" ${{ cache.key }}_headers {
+    "" 0;
+    default 1;
+}
+# FastCGI reads the whole request body before looking up the cache. $content_length
+# then reports nginx's measured length when HTTP/1.1 or HTTP/2 omitted the header.
+map $uri ${{ cache.key }}_unsafe_script {
+    volatile;
+    "~*^/[-a-zA-Z0-9/_.~]+[.]php$" 0;
+    default 1;
+}
+map "$request_method:$content_length" ${{ cache.key }}_method_body {
+    volatile;
+    "GET:" 0;
+    "GET:0" 0;
+    "HEAD:" 0;
+    "HEAD:0" 0;
+    default 1;
+}
+map "$upstream_status:$upstream_http_content_length" ${{ cache.key }}_unbounded {
+    "~^(?:200|301|404):(?:0|[1-9][0-9]{0,4})$" 0;
+    default 1;
+}
+map $upstream_http_cache_control ${{ cache.key }}_opt_in {
+    "~*^[[:blank:]]*(?:[-a-z0-9_]+(?:=[0-9]+)?[[:blank:]]*,[[:blank:]]*)*(?:public|s-maxage=[1-9][0-9]*)(?:[[:blank:]]*,[[:blank:]]*[-a-z0-9_]+(?:=[0-9]+)?)*[[:blank:]]*$" 1;
+    default 0;
+}
+map $upstream_http_x_accel_expires ${{ cache.key }}_accel_opt_in {
+    "~^@?[1-9][0-9]*$" 1;
+    default 0;
+}
+map $upstream_http_content_type ${{ cache.key }}_profile_opt_in {
+{% if cache.wordpress %}
+    "~*^text/html(?:[;]|$)" 1;
+{% endif %}
+    default 0;
+}
+map "${{ cache.key }}_opt_in${{ cache.key }}_accel_opt_in${{ cache.key }}_profile_opt_in" ${{ cache.key }}_no_opt_in {
+    000 1;
+    default 0;
+}
+map $upstream_http_cache_control ${{ cache.key }}_private_response {
+    "~*(?:private|no-store|no-cache)" 1;
+    default 0;
+}
+# Limit variation to headers that pass unchanged to the private fill listener.
+map $upstream_http_vary ${{ cache.key }}_unsafe_vary {
+    "" 0;
+    "~*^[[:blank:]]*(?:accept|accept-language|accept-encoding)(?:[[:blank:]]*,[[:blank:]]*(?:accept|accept-language|accept-encoding))*[[:blank:]]*$" 0;
+    default 1;
+}
+map "$upstream_http_set_cookie$upstream_http_x_accel_redirect" ${{ cache.key }}_session_response {
+    "" 0;
+    default 1;
+}
+map "$request_completion:$request_method:$upstream_cache_status:${{ cache.key }}_unaddressable${{ cache.key }}_headers${{ cache.key }}_method_body${{ cache.key }}_unsafe_script{% if cache.wordpress %}$lpanel_cache_private{% endif %}${{ cache.key }}_unbounded${{ cache.key }}_no_opt_in${{ cache.key }}_private_response${{ cache.key }}_unsafe_vary${{ cache.key }}_session_response" ${{ cache.key }}_fill {
+    ~^OK:GET:(?:MISS|EXPIRED):0+$ 1;
+    default 0;
+}
+map ${{ cache.key }}_sent_status ${{ cache.key }}_log_status {
+    "" $status;
+    default ${{ cache.key }}_sent_status;
+}
+map ${{ cache.key }}_sent_status ${{ cache.key }}_log_content_type {
+    "" $sent_http_content_type;
+    default ${{ cache.key }}_sent_content_type;
+}
+log_format {{ cache.key }} '$remote_addr - $remote_user [$time_local] "$request" ${{ cache.key }}_log_status $body_bytes_sent "$http_referer" "$http_user_agent"';
+{% endif %}
 {% if quota_log %}
 log_format {{ quota_format }} '$msec $body_bytes_sent';
 {% endif %}
@@ -75,7 +176,7 @@ server {
 {% endif %}
     server_name {{ domain }}{% for alias in aliases %} {{ alias }}{% endfor %};
 
-    access_log {{ access_log }};
+    access_log {{ access_log }}{% if cache %} {{ cache.key }}{% endif %};
 {% if quota_log %}
     access_log {{ quota_log }} {{ quota_format }}{% if bandwidth_marker and not suspended %} if=$lpanel_log_bandwidth{% endif %};
 {% endif %}
@@ -86,6 +187,15 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     disable_symlinks on;
+{% if cache %}
+    set ${{ cache.key }}_sent_status "";
+    set ${{ cache.key }}_sent_content_type "";
+    add_header X-Lpanel-Cache $upstream_cache_status always;
+    # Evaluate the path map before any internal redirect to index.php.
+{% if cache.wordpress %}
+    set $lpanel_cache_private ${{ cache.key }}_private;
+{% endif %}
+{% endif %}
 {% if (bandwidth_marker and not suspended) or wordpress_gate %}
     open_file_cache off;
 {% endif %}
@@ -245,11 +355,121 @@ server {
 {% if tools and tools.errors %}
         fastcgi_intercept_errors on;
 {% endif %}
+{% if cache %}
+        open_file_cache off;
+        fastcgi_request_buffering on;
+        fastcgi_buffering off;
+        fastcgi_max_temp_file_size 0;
+        fastcgi_store off;
+        fastcgi_cache {{ cache.key }};
+        fastcgi_cache_background_update off;
+        fastcgi_buffer_size 16k;
+        fastcgi_cache_key "${{ cache.key }}_generation|$scheme|$host|$http_host|$request_uri";
+        fastcgi_cache_bypass ${{ cache.key }}_legacy ${{ cache.key }}_unaddressable ${{ cache.key }}_headers ${{ cache.key }}_method_body ${{ cache.key }}_unsafe_script{% if cache.wordpress %} $lpanel_cache_private{% endif %};
+        fastcgi_no_cache 1;
+        fastcgi_hide_header X-Lpanel-Cache;
+        post_action @{{ cache.key }}_fill;
+{% endif %}
         include fastcgi.conf;
         fastcgi_pass unix:{{ socket }};
     }
+{% if cache %}
+    location @{{ cache.key }}_fill {
+        # Check the completed client response before opening an independent fill connection.
+        set ${{ cache.key }}_sent_status $status;
+        set ${{ cache.key }}_sent_content_type $sent_http_content_type;
+        if (${{ cache.key }}_fill = 0) { return 204; }
+        proxy_cache off;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_buffering off;
+        proxy_ignore_client_abort on;
+        proxy_intercept_errors off;
+        {{ cache.fill_error_page }}
+        proxy_next_upstream off;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 5s;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Lpanel-Fill-Key "${{ cache.key }}_generation|$scheme|$host|$http_host|$request_uri";
+        proxy_set_header X-Lpanel-Fill-Script $uri;
+        proxy_set_header X-Lpanel-Fill-Uri $request_uri;
+        proxy_set_header X-Lpanel-Fill-Length $content_length;
+        proxy_set_header X-Lpanel-Fill-Scheme $scheme;
+        proxy_set_header X-Lpanel-Fill-Https $https;
+        proxy_set_header X-Lpanel-Fill-Protocol $server_protocol;
+        proxy_set_header X-Lpanel-Fill-Remote $remote_addr;
+        proxy_set_header X-Lpanel-Fill-Remote-Port $remote_port;
+        proxy_set_header X-Lpanel-Fill-Local $server_addr;
+        proxy_set_header X-Lpanel-Fill-Local-Port $server_port;
+        proxy_pass http://unix:{{ cache.fill_socket }};
+    }
+
+    location @{{ cache.key }}_fill_done {
+        return 204;
+    }
+{% endif %}
 {% endblock %}
 }
+{% if cache %}
+# nginx workers alone can connect to this socket, inside a 0700 directory.
+server {
+    listen unix:{{ cache.fill_socket }};
+    access_log off;
+    error_log {{ error_log }};
+    disable_symlinks on;
+
+    location / {
+        if (!-f "{{ docroot }}$http_x_lpanel_fill_script") { return 404; }
+        limit_conn {{ cache.key }}_fills 8;
+        fastcgi_cache {{ cache.key }};
+        fastcgi_cache_key $http_x_lpanel_fill_key;
+        fastcgi_cache_lock on;
+        fastcgi_cache_lock_timeout 0s;
+        fastcgi_cache_valid 200 301 404 60s;
+        fastcgi_no_cache ${{ cache.key }}_legacy ${{ cache.key }}_unbounded ${{ cache.key }}_no_opt_in ${{ cache.key }}_private_response ${{ cache.key }}_unsafe_vary ${{ cache.key }}_session_response;
+        fastcgi_buffering on;
+        fastcgi_ignore_headers X-Accel-Buffering X-Accel-Redirect;
+        fastcgi_ignore_client_abort on;
+        fastcgi_max_temp_file_size 0;
+        fastcgi_buffer_size 16k;
+        fastcgi_read_timeout 5s;
+        fastcgi_pass_request_body off;
+        fastcgi_param SCRIPT_FILENAME {{ docroot }}$http_x_lpanel_fill_script;
+        fastcgi_param SCRIPT_NAME $http_x_lpanel_fill_script;
+        fastcgi_param DOCUMENT_URI $http_x_lpanel_fill_script;
+        fastcgi_param DOCUMENT_ROOT {{ docroot }};
+        fastcgi_param REQUEST_URI $http_x_lpanel_fill_uri;
+        fastcgi_param REQUEST_METHOD GET;
+        fastcgi_param QUERY_STRING "";
+        fastcgi_param CONTENT_LENGTH $http_x_lpanel_fill_length;
+        fastcgi_param CONTENT_TYPE "";
+        fastcgi_param SERVER_PROTOCOL $http_x_lpanel_fill_protocol;
+        fastcgi_param REQUEST_SCHEME $http_x_lpanel_fill_scheme;
+        fastcgi_param HTTPS $http_x_lpanel_fill_https if_not_empty;
+        fastcgi_param REMOTE_ADDR $http_x_lpanel_fill_remote;
+        fastcgi_param REMOTE_PORT $http_x_lpanel_fill_remote_port;
+        fastcgi_param SERVER_ADDR $http_x_lpanel_fill_local;
+        fastcgi_param SERVER_PORT $http_x_lpanel_fill_local_port;
+        fastcgi_param SERVER_NAME {{ domain }};
+        fastcgi_param GATEWAY_INTERFACE CGI/1.1;
+        fastcgi_param SERVER_SOFTWARE nginx/$nginx_version;
+        fastcgi_param REDIRECT_STATUS 200;
+        fastcgi_param HTTP_X_LPANEL_FILL_KEY "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_SCRIPT "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_URI "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_LENGTH "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_SCHEME "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_HTTPS "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_PROTOCOL "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_REMOTE "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_REMOTE_PORT "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_LOCAL "" if_not_empty;
+        fastcgi_param HTTP_X_LPANEL_FILL_LOCAL_PORT "" if_not_empty;
+        fastcgi_pass unix:{{ socket }};
+    }
+}
+{% endif %}
 {% if pointers %}
 # lpanel-domain-pointers
 server {
@@ -277,6 +497,10 @@ server {
 {% endif %}
     error_log {{ error_log }};
     server_tokens off;
+{% if cache %}
+    set ${{ cache.key }}_sent_status "";
+    set ${{ cache.key }}_sent_content_type "";
+{% endif %}
 {% if bandwidth_marker and not suspended %}
     open_file_cache off;
     set $lpanel_log_bandwidth 1;

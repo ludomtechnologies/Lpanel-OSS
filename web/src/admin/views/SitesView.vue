@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { RefreshCw } from '@lucide/vue'
+import PageCache from '../../shared/components/PageCacheSettings.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
@@ -113,6 +114,8 @@ function issue(site: AdminSchema['AdminSiteView']) {
         </div>
       </fieldset>
     </form>
+    <PageCache v-if="editing && (editing.site.pending_action === null || editing.site.pending_action === 'configure_page_cache')"
+      :key="editing.site.id" :site-id="editing.site.id" @changed="refresh" />
     <p v-if="selectedSite" class="actions">Website #{{ selectedSite }} <RouterLink :to="{ name: 'sites' }">Show all websites</RouterLink></p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <DataTable v-if="data?.length" label="Sites" :rows="filteredSites" :search-text="siteSearch" :sort-text="site => site.domain">

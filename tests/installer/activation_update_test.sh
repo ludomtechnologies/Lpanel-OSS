@@ -1739,7 +1739,17 @@ activate "$new"
 cmp "$new_units/$cleanup" "$test_root/systemd/$cleanup"
 cmp "$new_units/$cleanup" "$test_root/loaded-phpmyadmin-cleanup.service"
 [[ -f "$test_root/active/$cleanup_timer" && -f "$test_root/enabled/$cleanup_timer" ]]
+# The previous renderer predates the local WordPress purge listener.
+cp "$old/scripts/lpanel-activate" "$test_root/old-activation-with-page-cache"
+cp "$old/scripts/lpanel-system" "$test_root/old-renderer-with-page-cache"
+sed -i '/^# lpanel-page-cache-renderer-v1$/d' "$old/scripts/lpanel-activate"
+sed -i '/^    listen unix:\/run\/lpanel-page-cache.sock;$/d' "$old/scripts/lpanel-system"
 activate --rollback
+grep -Fxq '    listen unix:/run/lpanel-page-cache.sock;' \
+  "$test_root/etc/nginx/conf.d/lpanel-panel.conf"
+[[ "$(readlink "$test_root/usr/local/sbin/lpanel-system")" == "$new/scripts/lpanel-system" ]]
+cp "$test_root/old-activation-with-page-cache" "$old/scripts/lpanel-activate"
+cp "$test_root/old-renderer-with-page-cache" "$old/scripts/lpanel-system"
 cmp "$old_units/$cleanup" "$test_root/loaded-phpmyadmin-cleanup.service"
 rm "$old_units/$cleanup" "$old_units/$cleanup_timer" "$test_root/systemd/$cleanup" "$test_root/systemd/$cleanup_timer"
 rm "$test_root/"{active,enabled}/"$cleanup_timer"

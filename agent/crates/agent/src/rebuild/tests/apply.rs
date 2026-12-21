@@ -596,6 +596,35 @@ async fn startup_restores_an_interrupted_rebuild_after_php_started() {
 }
 
 #[tokio::test]
+async fn rebuild_page_cache_quota_is_restored_on_reload_failure_and_startup() {
+    for fault in [Fault::Reload, Fault::Interrupt] {
+        let (mut fixture, runner, mut ops, mut input) = setup(fault);
+        let quotas = Arc::new(page_cache::FakeQuotas::default());
+        fixture.fs.page_cache_quotas = Some(quotas.clone());
+        ops.fs = fixture.fs.clone();
+        let id = page_cache::cache_id("alice", "example.com");
+        let new_site = page_cache::cache_id("alice", "new.example.com");
+        quotas.set(&id, 32);
+        input["sites"][0]["page_cache_mb"] = json!(10);
+        input["sites"][1]["page_cache_mb"] = json!(20);
+        let original = fs::read(fixture.path(VHOST)).unwrap();
+
+        run(&ops, &input).await.unwrap_err();
+        if fault == Fault::Interrupt {
+            assert!(quotas.has_size(&id, 10));
+            assert!(quotas.has_size(&new_site, 20));
+            assert_eq!(fixture.fs.journals().unwrap().len(), 1);
+            let report = recover(fixture.fs.clone(), runner).await;
+            assert!(report.service_errors.is_empty(), "{report:?}");
+        }
+        assert!(quotas.has_size(&id, 32));
+        assert!(quotas.has_size(&new_site, 1));
+        assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), original);
+        assert!(fixture.fs.journals().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn startup_restores_php_even_when_restored_nginx_config_is_invalid() {
     for candidate_loaded in [false, true] {
         let (fixture, runner, ops, input) = setup(Fault::Interrupt);

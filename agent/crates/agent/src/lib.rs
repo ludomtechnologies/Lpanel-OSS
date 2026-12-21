@@ -116,6 +116,7 @@ pub async fn serve_with_recovery(
     let uploads = tokio::spawn(guard::watch_uploads(ops.clone()));
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let traffic = tokio::spawn(traffic::run(ops.clone()));
+    let page_cache = tokio::spawn(site::page_cache::maintain(ops.clone()));
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -132,6 +133,7 @@ pub async fn serve_with_recovery(
     php.abort();
     metrics.abort();
     traffic.abort();
+    page_cache.abort();
     uploads.abort();
     result
 }

@@ -19,6 +19,7 @@ pub mod files;
 mod firewall;
 pub mod git;
 pub mod hosting_tools;
+pub mod page_cache;
 pub mod waf;
 pub use firewall::*;
 mod mail;
@@ -99,6 +100,10 @@ pub struct RebuildSite {
     pub site_tools: Option<hosting_tools::SiteRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf: Option<waf::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_cache_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_cache_wordpress: bool,
 }
 
 pub enum RebuildInput<'a> {

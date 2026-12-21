@@ -1537,6 +1537,58 @@ export interface paths {
         patch: operations["set_aliases_api_admin_sites__id__aliases_patch"];
         trace?: never;
     };
+    "/api/admin/sites/{id}/page-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Status */
+        get: operations["admin_status_api_admin_sites__id__page_cache_get"];
+        /** Admin Configure */
+        put: operations["admin_configure_api_admin_sites__id__page_cache_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/page-cache/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Admin Purge */
+        post: operations["admin_purge_api_admin_sites__id__page_cache_purge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/page-cache/wordpress-helper": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Helper */
+        get: operations["admin_helper_api_admin_sites__id__page_cache_wordpress_helper_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/sites/{id}/php": {
         parameters: {
             query?: never;
@@ -3322,6 +3374,58 @@ export interface paths {
         patch: operations["set_site_domains_api_client_sites__id__domains_patch"];
         trace?: never;
     };
+    "/api/client/sites/{id}/page-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Status */
+        get: operations["client_status_api_client_sites__id__page_cache_get"];
+        /** Client Configure */
+        put: operations["client_configure_api_client_sites__id__page_cache_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/page-cache/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Client Purge */
+        post: operations["client_purge_api_client_sites__id__page_cache_purge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/page-cache/wordpress-helper": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Helper */
+        get: operations["client_helper_api_client_sites__id__page_cache_wordpress_helper_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{id}/php": {
         parameters: {
             query?: never;
@@ -4379,7 +4483,7 @@ export interface components {
              * Pending Action
              * @description Repeat the pending operation with the same values or reconcile it.
              */
-            pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
+            pending_action: ("create" | "delete" | "set_php" | "set_aliases" | "configure_page_cache") | null;
             /** Php Version */
             php_version: string;
             /** Pointers */
@@ -7074,6 +7178,40 @@ export interface components {
             /** Next Cursor */
             readonly next_cursor: string | null;
         };
+        /** PageCachePurge */
+        PageCachePurge: {
+            /** Url */
+            url?: string | null;
+        };
+        /** PageCacheSettings */
+        PageCacheSettings: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Wordpress
+             * @default false
+             */
+            wordpress?: boolean;
+        };
+        /** PageCacheView */
+        PageCacheView: {
+            /** Available */
+            available: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Error */
+            error: string | null;
+            /** Paused For Protection */
+            paused_for_protection: boolean;
+            /** Pending */
+            pending: boolean;
+            /** Plan Size Mb */
+            plan_size_mb: number;
+            /** Size Mb */
+            size_mb: number;
+            /** Wordpress */
+            wordpress: boolean;
+        };
         /** PasswordResetRequest */
         PasswordResetRequest: {
             /**
@@ -8446,7 +8584,7 @@ export interface components {
             /** Id */
             id: number;
             /** Pending Action */
-            pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
+            pending_action: ("create" | "delete" | "set_php" | "set_aliases" | "configure_page_cache") | null;
             /** Php Version */
             php_version: string;
             /** Pointers */
@@ -12314,6 +12452,134 @@ export interface operations {
             };
         };
     };
+    admin_status_api_admin_sites__id__page_cache_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_configure_api_admin_sites__id__page_cache_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCacheSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_purge_api_admin_sites__id__page_cache_purge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCachePurge"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_helper_api_admin_sites__id__page_cache_wordpress_helper_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     set_php_api_admin_sites__id__php_patch: {
         parameters: {
             query?: never;
@@ -15923,6 +16189,134 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    client_status_api_client_sites__id__page_cache_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_configure_api_client_sites__id__page_cache_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCacheSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_purge_api_client_sites__id__page_cache_purge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCachePurge"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_helper_api_client_sites__id__page_cache_wordpress_helper_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

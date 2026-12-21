@@ -13,6 +13,7 @@
 # lpanel-dns-db-restore-v1
 # lpanel-dns-cluster-v1
 # lpanel-jailed-ssh-component-v1
+# lpanel-page-cache-renderer-v1
 #
 #   lpanel-activate [--first-install] [--node-install-dir DIR] [--force] /opt/lpanel/releases/X.Y.Z
 #   lpanel-activate --rollback [--restore-db]
@@ -1542,13 +1543,17 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
   driver="$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")"
-  # Keep the current driver if the target lacks its panel migration support.
+  # Keep the current driver if the target lacks its panel migration support
+  # or the shared nginx zone that existing cached vhosts reference.
   if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate" &&
      { [[ "$ROLE" != panel ]] || grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$new/scripts/lpanel-activate"; } &&
      { grep -Fxq '# lpanel-dns-db-restore-v1' "$new/scripts/lpanel-activate" ||
        ! grep -Fxq '# lpanel-dns-db-restore-v1' "$driver/scripts/lpanel-activate"; } &&
      { grep -Fxq '# lpanel-dns-cluster-v1' "$new/scripts/lpanel-activate" ||
-       ! grep -Fxq '# lpanel-dns-cluster-v1' "$driver/scripts/lpanel-activate"; }; then
+       ! grep -Fxq '# lpanel-dns-cluster-v1' "$driver/scripts/lpanel-activate"; } &&
+     { [[ "$ROLE" != panel ]] ||
+       grep -Fxq '# lpanel-page-cache-renderer-v1' "$new/scripts/lpanel-activate" ||
+       ! grep -Fxq '# lpanel-page-cache-renderer-v1' "$driver/scripts/lpanel-activate"; }; then
     driver="$new"
   fi
   recovery_driver="$driver"

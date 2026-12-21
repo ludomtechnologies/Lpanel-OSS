@@ -195,6 +195,8 @@ fn vhost_has_rules(fs: &FsRoot, user: &str, domain: &str) -> Result<bool, Respon
                     if markers
                         .iter()
                         .any(|marker| line.windows(marker.len()).any(|part| part == *marker))
+                        && line.trim_ascii()
+                            != super::page_cache::fill_error_page(user, domain).as_bytes()
                     {
                         return Ok(true);
                     }

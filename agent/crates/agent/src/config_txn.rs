@@ -716,6 +716,10 @@ struct Journal {
     rebuild_progress: Option<rebuild_php::Progress>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     queue_workers: Vec<queue::Worker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    page_cache_quotas: Vec<crate::site::page_cache::QuotaChange>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    page_cache_quotas_started: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     queue_workers_touched: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -749,6 +753,7 @@ impl Journal {
         self.version == JOURNAL_VERSION
             && self.reloads.is_empty()
             && (self.rebuild
+                || (self.backups.is_empty() && !self.page_cache_quotas.is_empty())
                 || match self.backups.as_slice() {
                     [file] => {
                         is_disabled_vhost(file.path())
@@ -846,6 +851,15 @@ impl Journal {
         failures
             .iter()
             .all(|failure| match (&command.paths, failure) {
+                (_, ConfigError::File { path, .. })
+                    if path == Path::new(crate::site::page_cache::QUOTA_ROOT) =>
+                {
+                    !self
+                        .services
+                        .iter()
+                        .flatten()
+                        .any(|service| service.is_nginx() && command.affects_service(service))
+                }
                 (Some(paths), ConfigError::File { path, .. }) => {
                     !AccountDeletion::is_database(path)
                         && home.as_ref() != Some(path)
@@ -1022,6 +1036,17 @@ impl Journal {
         }
         if let Some(expiry) = &self.login_expiry {
             expiry.validate()?;
+        }
+        if self.page_cache_quotas_started
+            && (!self.backups_ready || self.page_cache_quotas.is_empty())
+        {
+            return Err(io::Error::other("invalid page cache quota progress"));
+        }
+        let mut projects = HashSet::new();
+        for change in &self.page_cache_quotas {
+            if !projects.insert(change.validate()?) {
+                return Err(io::Error::other("repeated page cache quota project"));
+            }
         }
         if let Some(site) = &self.site_docroot {
             site.validate()?;
@@ -1313,6 +1338,7 @@ pub struct ConfigTxn {
     site_tools_update: bool,
     rebuild: bool,
     queue_workers: Vec<queue::Worker>,
+    page_cache_quotas: Vec<crate::site::page_cache::QuotaChange>,
 }
 
 pub(crate) struct ConfigGuard {
@@ -1391,6 +1417,7 @@ impl ConfigTxn {
             site_tools_update: false,
             rebuild: false,
             queue_workers: Vec::new(),
+            page_cache_quotas: Vec::new(),
         }
     }
 
@@ -1409,7 +1436,11 @@ impl ConfigTxn {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.page_cache_quotas.is_empty()
+    }
+
+    pub(crate) fn stage_page_cache_quota(&mut self, change: crate::site::page_cache::QuotaChange) {
+        self.page_cache_quotas.push(change);
     }
 
     pub(crate) fn append_quota_files(&mut self, other: Self) -> io::Result<()> {
@@ -1699,7 +1730,10 @@ impl ConfigTxn {
     }
 
     fn check_commands(&self) -> Result<(), ConfigError> {
-        if self.rebuild && self.tests.is_empty() && self.reloads.is_empty() {
+        if self.tests.is_empty()
+            && self.reloads.is_empty()
+            && (self.rebuild || (self.files.is_empty() && !self.page_cache_quotas.is_empty()))
+        {
             return Ok(());
         }
         if self.disabled_vhost().is_some()
@@ -1959,6 +1993,7 @@ impl ConfigTxn {
             site_tools_update,
             rebuild,
             mut queue_workers,
+            page_cache_quotas,
         } = self;
         for (user, version) in uninstalled_php_pools {
             match php_socket_listening(&fs, &user, deadline).await? {
@@ -1990,6 +2025,7 @@ impl ConfigTxn {
                     phpmyadmin,
                     rebuild,
                     queue_workers,
+                    page_cache_quotas,
                     php_host: None,
                 },
                 deadline,
@@ -2111,6 +2147,23 @@ impl ConfigTxn {
                 )
             })
             .await??;
+            if !journal.page_cache_quotas.is_empty() {
+                let quota_fs = fs.clone();
+                let quota_path = path.clone();
+                journal = spawn_blocking(move || {
+                    check_deadline(deadline)?;
+                    journal.page_cache_quotas_started = true;
+                    journal.store(&quota_fs, &quota_path)?;
+                    for change in &journal.page_cache_quotas {
+                        check_deadline(deadline)?;
+                        change.write(&quota_fs, false).map_err(|source| {
+                            page_cache_quota_error("apply page cache quota", source)
+                        })?;
+                    }
+                    Ok::<_, ConfigError>(journal)
+                })
+                .await??;
+            }
             for saved in saved_vhosts_with_live_dependencies {
                 check_deadline(deadline)?;
                 let mut contents = Vec::new();
@@ -2741,6 +2794,7 @@ struct JournalEffects {
     phpmyadmin: Option<PhpMyAdminActivation>,
     rebuild: bool,
     queue_workers: Vec<queue::Worker>,
+    page_cache_quotas: Vec<crate::site::page_cache::QuotaChange>,
     php_host: Option<crate::php_versions::Snapshot>,
 }
 
@@ -2758,6 +2812,7 @@ fn plan_journal(
         phpmyadmin,
         rebuild,
         queue_workers,
+        page_cache_quotas,
         php_host,
     } = effects;
     let directory = Path::new(JOURNAL_DIR);
@@ -2855,6 +2910,8 @@ fn plan_journal(
         rebuild,
         rebuild_progress,
         queue_workers,
+        page_cache_quotas,
+        page_cache_quotas_started: false,
         queue_workers_touched: false,
         mail_services_touched: false,
     };
@@ -2983,6 +3040,14 @@ async fn persist(fs: &FsRoot, path: &Path, journal: Journal) -> Result<Journal, 
     .await?
 }
 
+fn page_cache_quota_error(action: &'static str, source: io::Error) -> ConfigError {
+    ConfigError::File {
+        action,
+        path: crate::site::page_cache::QUOTA_ROOT.into(),
+        source,
+    }
+}
+
 fn restore(
     fs: &FsRoot,
     path: &Path,
@@ -2998,6 +3063,13 @@ fn restore(
             .collect());
     }
     let mut failures = Vec::new();
+    if journal.page_cache_quotas_started {
+        for change in journal.page_cache_quotas.iter().rev() {
+            if let Err(source) = change.write(fs, true) {
+                failures.push(page_cache_quota_error("restore page cache quota", source));
+            }
+        }
+    }
     if let Some(activation) = &journal.phpmyadmin {
         failures.extend(activation.restore(fs));
     }
@@ -3085,6 +3157,7 @@ fn restore(
             && failures.iter().any(|error| {
                 matches!(error,
                     ConfigError::File { path, .. } if path.starts_with("/etc/nginx")
+                        || path == Path::new(crate::site::page_cache::QUOTA_ROOT)
                 )
             })
         {
@@ -4568,6 +4641,14 @@ async fn check_disabled_vhost(
             scratch.path().join("fastcgi.conf"),
         )?;
         let mut config = std::fs::File::create_new(scratch.path().join("nginx.conf"))?;
+        if contents
+            .split(|&byte| byte == b'\n')
+            .any(|line| line.trim_ascii_start().starts_with(b"fastcgi_cache_path "))
+        {
+            // nginx -t prepares cache directories using its configured UID.
+            // Match the live service so a saved-vhost test leaves ownership intact.
+            config.write_all(b"user lpanel-nginx www-data;\n")?;
+        }
         config.write_all(
             b"pid nginx.pid;
 lock_file nginx.lock;
@@ -4589,18 +4670,33 @@ limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_r
     uwsgi_temp_path uwsgi;
 ",
         )?;
-        // A saved vhost is checked independently of the optional module and
-        // its runtime mounts. Unsuspension prepares and validates live WAF.
+        let host_path = std::fs::canonicalize(scratch.path())?;
+        // The saved vhost test must not bind or unlink a live fill socket.
         for line in contents.split_inclusive(|&byte| byte == b'\n') {
-            if !line
-                .trim_ascii_start()
-                .starts_with(b"include /etc/nginx/lpanel/waf-enabled/")
-            {
+            let directive = line.trim_ascii_start();
+            if let Some(cache) = directive.strip_prefix(b"fastcgi_cache_path ") {
+                if let Some(space) = cache.iter().position(|&byte| byte == b' ') {
+                    let args = &cache[space + 1..];
+                    write!(
+                        config,
+                        "fastcgi_cache_path {} ",
+                        host_path.join("cache").display()
+                    )?;
+                    config.write_all(args)?;
+                } else {
+                    config.write_all(line)?;
+                }
+            } else if directive.starts_with(b"listen unix:/var/cache/lpanel-page-cache/site-") {
+                writeln!(
+                    config,
+                    "    listen unix:{};",
+                    host_path.join("fill.sock").display()
+                )?;
+            } else if !directive.starts_with(b"include /etc/nginx/lpanel/waf-enabled/") {
                 config.write_all(line)?;
             }
         }
         config.write_all(b"\n}\n")?;
-        let host_path = std::fs::canonicalize(scratch.path())?;
         Ok::<_, io::Error>((scratch, host_path))
     };
     check_deadline(deadline)?;

@@ -39,6 +39,7 @@ SIGNUP_PATH = "/api/public/signup"
 PMA_EXCHANGE_LIMIT = 1024
 PMA_EXCHANGE_PATH = "/api/internal/phpmyadmin/exchange"
 PMA_EXCHANGE_SOCKET = "/run/lpanel-pma/exchange.sock"
+PAGE_CACHE_PURGE_PATH = "/api/internal/page-cache/purge"
 
 
 def from_panel_proxy(scope: Scope, path: Path) -> bool:
@@ -91,6 +92,7 @@ class PanelApiHeaders:
                 "/api/reseller/",
                 "/api/public/",
                 "/api/internal/phpmyadmin/",
+                "/api/internal/page-cache/",
                 "/api/nodes/",
             )
         ):
@@ -169,6 +171,15 @@ class PanelIngress:
                     await self.reject(scope, receive, send, 400, "Invalid proxy IP.")
                     return
                 scope = {**scope, "client": (address, 0), "scheme": "https"}
+                if (
+                    path == PAGE_CACHE_PURGE_PATH
+                    and address == "127.0.0.1"
+                    and headers.getlist("x-lpanel-page-cache-local") == ["1"]
+                ):
+                    scope = {
+                        **scope,
+                        "state": {**scope.get("state", {}), "page_cache_local": True},
+                    }
                 if path.startswith("/api/admin/firewall"):
                     peers = headers.getlist("x-lpanel-ingress-ip")
                     if len(peers) == 1 and "%" not in peers[0]:
@@ -240,6 +251,8 @@ class PanelIngress:
             limit, too_large = DATABASE_BODY_LIMIT, "Database request too large."
         elif method == "PUT" and route_path.rpartition("/")[0] == "/api/client/mail":
             limit, too_large = MAIL_BODY_LIMIT, "Mail settings request too large."
+        elif route_path == PAGE_CACHE_PURGE_PATH:
+            limit, too_large = 4096, "Page cache purge request too large."
         elif route_path == REBUILD_PATH:
             limit, too_large = REBUILD_BODY_LIMIT, "Rebuild request too large."
         elif method == "POST" and file_route and file_route[1] == "changes":

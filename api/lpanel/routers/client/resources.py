@@ -143,7 +143,9 @@ class ClientSslJob(BaseModel):
     pending: bool
 
 
-SiteAction = Literal["create", "delete", "set_php", "set_aliases"]
+SiteAction = Literal[
+    "create", "delete", "set_php", "set_aliases", "configure_page_cache"
+]
 
 
 class SiteView(BaseModel):

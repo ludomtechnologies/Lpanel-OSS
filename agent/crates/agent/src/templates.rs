@@ -16,7 +16,7 @@ use crate::{
     modsecurity,
     site::{
         hosting_tools::{self, Rules},
-        waf,
+        page_cache, waf,
     },
     system_info::PHP_ROOT,
 };
@@ -217,9 +217,35 @@ pub(crate) struct VhostRules<'a> {
     pub tools: Option<&'a Rules>,
     pub waf: Option<&'a validate::waf::Policy>,
     pub waf_enabled: bool,
+    pub page_cache: Option<&'a page_cache::Policy>,
 }
 
 pub(crate) fn render_vhost_with_saved_rules(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    attachments: SiteAttachments<'_>,
+    suspended: bool,
+    rules: VhostRules<'_>,
+) -> Result<RenderedConfig, ResponseError> {
+    let cache = (!suspended)
+        .then(|| page_cache::read(fs, user, domain))
+        .transpose()?
+        .flatten();
+    render_vhost_with_saved_policy(
+        fs,
+        user,
+        domain,
+        attachments,
+        suspended,
+        VhostRules {
+            page_cache: cache.as_ref(),
+            ..rules
+        },
+    )
+}
+
+pub(crate) fn render_vhost_with_saved_policy(
     fs: &FsRoot,
     user: &str,
     domain: &str,
@@ -325,6 +351,10 @@ fn render_using_site_policy(
     } else {
         waf::read_policy(fs, user, domain)?
     };
+    let cache = (!suspended)
+        .then(|| page_cache::read(fs, user, domain))
+        .transpose()?
+        .flatten();
     render_hosted_vhost(
         user,
         domain,
@@ -334,6 +364,7 @@ fn render_using_site_policy(
             rules: VhostRules {
                 tools: tools.as_ref(),
                 waf: policy.as_ref(),
+                page_cache: cache.as_ref(),
                 waf_enabled: modsecurity::enabled(fs)?,
             },
             ..options
@@ -376,9 +407,13 @@ pub(crate) fn render_wordpress_cutover_vhost(
 ) -> Result<RenderedConfig, ResponseError> {
     let tools = hosting_tools::read(fs, &site.user, &site.domain)?;
     let policy = waf::read_policy(fs, &site.user, &site.domain)?;
+    let cache = page_cache::read(fs, &site.user, &site.domain)?
+        .map(|policy| page_cache::Policy::new(policy.size_mb, policy.wordpress))
+        .transpose()?;
     let rules = VhostRules {
         tools: Some(&tools),
         waf: policy.as_ref(),
+        page_cache: cache.as_ref(),
         waf_enabled: modsecurity::enabled(fs)?,
     };
     render_hosted_vhost(
@@ -464,7 +499,14 @@ fn render_hosted_vhost(
             None,
         ),
     };
+    let cache = rules.page_cache.filter(|_| !suspended);
+    let cache_active = cache.filter(|_| {
+        !matches!(env::var("LPANEL_WEB_STACK").as_deref(), Ok("ols"))
+            && rules.tools.is_none_or(|tools| tools.protection.is_empty())
+    });
     let context = context! {
+        cache_marker => cache.map(page_cache::Policy::marker).transpose()?,
+        cache => cache_active.map(|policy| page_cache::nginx_policy(user, domain, policy)),
         user => user,
         suspended => suspended.then_some(SUSPENDED_MARKER),
         domain => domain,
