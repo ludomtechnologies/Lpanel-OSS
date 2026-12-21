@@ -197,13 +197,13 @@ test('resource usage updates with account selection and distinguishes missing me
       { id: 3, username: 'pending', status: 'deleting' },
     ])
     if (path.includes('/1/')) return Response.json({ supported: true, groups: [
-      { label: 'alice.example.test/app', cpu_usec: 500_000, memory_bytes: 2048, read_bytes: 0, write_bytes: null },
+      { label: 'alice.example.test/app', cpu_usec: 500_000, memory_bytes: 2048, read_bytes: 0, write_bytes: null, tasks: 6 },
     ] })
     return Response.json({ supported: false, groups: [] })
   })
   const root = mount(ResourceUsageView, 'client')
   await vi.waitFor(() => expect(root.content).toContain('alice.example.test/app'))
-  expect(root.content).toContain('0.5 s2 KiB0 B—')
+  expect(root.content).toContain('0.5 s2 KiB0 B—6')
   const [select] = root.findAll('select')
   expect(select.options.map((option) => option.content)).toEqual(['alice', 'bob'])
   for (const option of select.options) option.selected = option.value === '9007199254740993'

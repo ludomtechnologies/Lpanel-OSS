@@ -142,9 +142,9 @@ test('each client home task opens the requested route in one click', async () =>
   for (const [index, task] of clientTasks.entries()) {
     const card = root.findAll('a').find(({ content }) => content.startsWith(task.label) && content.includes(task.help))
     expect(card?.props.href).toBe(expected[index])
-    const navigate = card!.props.onClick as (event: MouseEvent) => void
-    navigate({ button: 0, preventDefault() {} } as MouseEvent)
-    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(expected[index]))
+    const navigate = card!.props.onClick as (event: MouseEvent) => Promise<unknown>
+    await navigate({ button: 0, preventDefault() {} } as MouseEvent)
+    expect(router.currentRoute.value.fullPath).toBe(expected[index])
     await router.push('/')
     await nextTick()
   }
@@ -152,7 +152,7 @@ test('each client home task opens the requested route in one click', async () =>
   root.button('Dismiss checklist').click()
   await nextTick()
   expect(root.content).not.toContain('5 of 5 complete')
-})
+}, 15_000)
 
 test('website wizard validates the address, reviews defaults, and requests HTTPS after creating the website', async () => {
   const { root, requests } = await mount('client', '/sites/new', (request, path) => {

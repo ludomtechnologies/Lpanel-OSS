@@ -18,9 +18,9 @@ from lpanel.routers.dependencies import (
     require_license_active,
 )
 from lpanel.routers.user_ids import UserId
-from lpanel.services import accounts, database_quota
+from lpanel.services import accounts, database_quota, resource_usage
 from lpanel.services.database_quota import DatabaseQuotaView
-from lpanel.services.hosting_quota import QuotaView as HostingQuotaView
+from lpanel.services.hosting_quota import AdminQuotaView as HostingQuotaView
 
 router = APIRouter(prefix="/accounts")
 AccountId = Annotated[int, Path(ge=1, le=2**63 - 1)]
@@ -93,6 +93,14 @@ def disk_quota_summary(db: Db) -> DiskQuotaSummary:
 def get_account(id: AccountId, db: Db) -> AccountView:
     with account_errors():
         return AccountView.model_validate(accounts.get(db, id))
+
+
+@router.get("/{id}/resource-usage")
+async def account_resource_usage(
+    id: AccountId, db: Db, agent: Agent, user: Admin
+) -> resource_usage.ResourceUsage:
+    with account_errors():
+        return await resource_usage.report(db, agent, id, user.id, admin=True)
 
 
 @router.post("/{id}/database-quota/refresh")

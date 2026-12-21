@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::LazyLock,
     time::Duration,
 };
@@ -69,8 +69,7 @@ pub(crate) fn configured(config: &str, id: &str) -> bool {
         && (!config.contains(FASTCGI) || config.lines().any(|line| line == php))
 }
 
-pub(crate) fn preserve_pool_logging(fs: &FsRoot, contents: &mut String, user: &str, php: &str) {
-    let live = super::pool_path(user, php);
+pub(crate) fn preserve_pool_logging(fs: &FsRoot, contents: &mut String, user: &str, live: PathBuf) {
     let previous = [live.with_extension("off"), live]
         .into_iter()
         .find_map(|path| {
@@ -252,7 +251,11 @@ pub(crate) async fn migrate_pools(
             txn.stage(&pool.path, contents, 0o644, super::agent_owner())
                 .map_err(super::fs_error)?;
             if !pool.disabled() {
-                reloads.entry(pool.version).or_default().push(pool.path);
+                if pool.dedicated {
+                    super::account_php::stage_unit(&fs, &mut txn, &user, &pool.version, true)?;
+                } else {
+                    reloads.entry(pool.version).or_default().push(pool.path);
+                }
             }
         }
         if txn.is_empty() {

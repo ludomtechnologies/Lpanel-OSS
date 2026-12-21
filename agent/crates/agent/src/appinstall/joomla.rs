@@ -418,6 +418,7 @@ impl Update<'_> {
             .run_scoped(
                 self.ops,
                 ScopedCommand {
+                    slice: crate::account_slice::name(&self.pending.site.user),
                     workdir: &workdir,
                     home: &home,
                     owner: self.pending.site.owner,
@@ -509,6 +510,7 @@ pub(super) async fn restore_database(
         .run_recovery_scope(
             ops,
             ScopedCommand {
+                slice: crate::account_slice::name(&pending.site.user),
                 workdir: Path::new("/"),
                 home: Path::new("/nonexistent"),
                 owner: pending.site.owner,

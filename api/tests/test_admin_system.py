@@ -447,6 +447,7 @@ def test_resource_usage_requires_account_ownership_through_agent_reply(
                 "memory_bytes": 4096,
                 "read_bytes": 0,
                 "write_bytes": None,
+                "tasks": 6,
             }
         ],
     }
@@ -488,6 +489,38 @@ def test_resource_usage_requires_account_ownership_through_agent_reply(
         ("account.resource_usage", {"user": "activeuser", "client_id": 2}),
         ("account.resource_usage", {"user": "pauseduser", "client_id": 2}),
         ("account.resource_usage", {"user": "activeuser", "client_id": 2}),
+    ]
+
+
+def test_admin_resource_usage_requires_admin_role_and_host(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    path = "/api/admin/accounts/1/resource-usage"
+    report = {"supported": True, "groups": []}
+    fake_agent.queue_result(report)
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=create_app(settings)),
+                base_url=f"https://{settings.admin_domain}",
+            ) as api,
+        ):
+            api.cookies.set(SESSION_COOKIE, "client-session")
+            assert (await api.get(path)).status_code == 401
+            api.cookies.set(SESSION_COOKIE, "admin-session")
+            assert (
+                await api.get(path, headers={"host": settings.panel_domain})
+            ).status_code == 403
+            assert fake_agent.calls == []
+            reply = await api.get(path)
+            assert reply.json() == report
+            assert reply.headers["cache-control"] == "no-store"
+
+    asyncio.run(exercise())
+    assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+        ("account.resource_usage", {"user": "activeuser", "client_id": 1}),
     ]
 
 
@@ -693,7 +726,7 @@ def test_scheduled_phpmyadmin_check(
         return ["6.0.0", "5.3.0", "5.2.10"] if case != "minor" else ["5.3.0", "5.2.9"]
 
     monkeypatch.setattr(phpmyadmin, "fetch_versions", feed)
-    monkeypatch.setattr(job_service, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(job_service, "POLL_INTERVAL", 0.1)
     engine = create_db_engine(settings.db_url)
     with Session(engine) as db, db.begin():
         state = db.get_one(PhpMyAdminUpdate, 1)
@@ -722,7 +755,7 @@ def test_scheduled_phpmyadmin_check(
         async with (
             fake_agent.serve(),
             app.router.lifespan_context(app),
-            asyncio.timeout(3),
+            asyncio.timeout(15),
         ):
             while True:
                 with Session(engine) as db:

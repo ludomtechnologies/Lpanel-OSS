@@ -17,13 +17,14 @@ use super::{
 };
 use crate::{fs_root::FsRoot, rebuild::run_plan_workers};
 
-pub(crate) fn verify_rebuild_accounts(
+pub(crate) fn verify_rebuild_accounts<'a>(
     fs: &FsRoot,
-    accounts: &[RebuildAccount],
+    accounts: &'a [RebuildAccount],
     deadline: Instant,
-) -> Result<(), ResponseError> {
+) -> Result<HashMap<&'a str, u32>, ResponseError> {
+    let mut uids = HashMap::with_capacity(accounts.len());
     if accounts.is_empty() {
-        return Ok(());
+        return Ok(uids);
     }
 
     let mut users = HashSet::with_capacity(accounts.len());
@@ -51,7 +52,8 @@ pub(crate) fn verify_rebuild_accounts(
                 fs_error(error)
             }
         })?;
-    run_plan_workers(accounts.len(), |index, workers| {
+    let verified = run_plan_workers(accounts.len(), |index, workers| {
+        let mut batch = Vec::with_capacity(accounts.len().div_ceil(workers));
         for account in accounts.iter().skip(index).step_by(workers) {
             check_deadline(deadline)?;
             let user = account.user.as_str();
@@ -67,10 +69,12 @@ pub(crate) fn verify_rebuild_accounts(
             if suspended != account.suspended {
                 return Err(conflict("hosting account suspension state does not match"));
             }
+            batch.push((user, owner.uid));
         }
-        Ok(())
+        Ok(batch)
     })?;
-    Ok(())
+    uids.extend(verified.into_iter().flatten());
+    Ok(uids)
 }
 
 fn index_local_db<'a>(

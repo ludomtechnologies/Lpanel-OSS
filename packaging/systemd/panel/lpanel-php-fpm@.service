@@ -1,0 +1,19 @@
+[Unit]
+Description=LUDOM PANEL dedicated PHP-FPM (%i)
+After=local-fs.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/false
+ExecReload=/usr/bin/kill -USR2 $MAINPID
+ProtectSystem=full
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+KillMode=control-group
+TimeoutStopSec=10s
+Restart=on-failure

@@ -5,3 +5,8 @@ resolver = "3"
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
+
+
+# Exercise production template throughput in the rebuild deadline test.
+[profile.test.package.minijinja]
+opt-level = 2

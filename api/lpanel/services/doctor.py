@@ -451,6 +451,15 @@ def _webmail(path: Path) -> str:
     return f"Roundcube is running at https://{status.host}/."
 
 
+def _cgroup_v2() -> str:
+    path = Path("/sys/fs/cgroup/cgroup.controllers")
+    available = set(path.read_text().split())
+    missing = {"cpu", "memory", "io", "pids"} - available
+    if missing:
+        raise ValueError(f"Unavailable controllers: {', '.join(sorted(missing))}.")
+    return "CPU, memory, I/O and PID controllers available."
+
+
 def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
     agent_socket = _check("Agent socket", partial(_agent_socket, settings.agent_socket))
     yield agent_socket
@@ -462,6 +471,7 @@ def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
         yield _check("Mail storage", partial(_mail_storage, settings.agent_socket))
         yield _check("Webmail", partial(_webmail, settings.agent_socket))
     yield _database_restore_quota(settings.agent_socket)
+    yield _check("Cgroup v2", _cgroup_v2)
     yield from _check_php_fpm()
     for name, probe in _checks(settings):
         yield _check(name, probe)

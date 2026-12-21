@@ -156,45 +156,49 @@ fn diagnostic_pools(fs: &FsRoot) -> io::Result<HashSet<u32>> {
         if lpanel_proto::validate::php_version_name(version).is_err() {
             continue;
         }
-        let directory = pool_directory(version);
-        let pools = match fs.protected_names(&directory) {
-            Ok(pools) => pools,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for name in pools {
-            let Some(user) = Path::new(&name)
-                .file_stem()
-                .and_then(|name| name.to_str()?.strip_prefix("lp-"))
-            else {
-                continue;
+        for (directory, prefix) in [
+            (pool_directory(version), "lp-"),
+            (crate::site::account_php::directory(version), "lpanel-pool-"),
+        ] {
+            let pools = match fs.protected_names(&directory) {
+                Ok(pools) => pools,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
-            if lpanel_proto::validate::account_name(user).is_err()
-                || !matches!(
-                    Path::new(&name).extension().and_then(|ext| ext.to_str()),
-                    Some("conf" | "off")
-                )
-            {
-                continue;
-            }
-            let mut contents = String::new();
-            fs.open_trusted_file(&directory.join(&name), 0o022)?
-                .take(64 * 1024)
-                .read_to_string(&mut contents)?;
-            if !contents.contains(&log_prefix) {
-                continue;
-            }
-            // The UID is part of the root-rendered path and survives a
-            // boot between publishing a pool and rolling it back.
-            if let Some(uid) = contents.lines().find_map(|line| {
-                let uid = line
-                    .strip_prefix(&log_prefix)?
-                    .strip_suffix("/slow.log")?
-                    .parse::<u32>()
-                    .ok()?;
-                (uid != 0 && pool_enabled(&contents, uid)).then_some(uid)
-            }) {
-                uids.insert(uid);
+            for name in pools {
+                let Some(user) = Path::new(&name)
+                    .file_stem()
+                    .and_then(|name| name.to_str()?.strip_prefix(prefix))
+                else {
+                    continue;
+                };
+                if lpanel_proto::validate::account_name(user).is_err()
+                    || !matches!(
+                        Path::new(&name).extension().and_then(|ext| ext.to_str()),
+                        Some("conf" | "off")
+                    )
+                {
+                    continue;
+                }
+                let mut contents = String::new();
+                fs.open_trusted_file(&directory.join(&name), 0o022)?
+                    .take(64 * 1024)
+                    .read_to_string(&mut contents)?;
+                if !contents.contains(&log_prefix) {
+                    continue;
+                }
+                // The UID is part of the root-rendered path and survives a
+                // boot between publishing a pool and rolling it back.
+                if let Some(uid) = contents.lines().find_map(|line| {
+                    let uid = line
+                        .strip_prefix(&log_prefix)?
+                        .strip_suffix("/slow.log")?
+                        .parse::<u32>()
+                        .ok()?;
+                    (uid != 0 && pool_enabled(&contents, uid)).then_some(uid)
+                }) {
+                    uids.insert(uid);
+                }
             }
         }
     }
@@ -379,6 +383,25 @@ mod tests {
     use std::{fs, fs::OpenOptions};
 
     use super::*;
+
+    #[test]
+    fn diagnostics_find_shared_and_suspended_dedicated_pools() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        let pools = [
+            (crate::templates::pool_path("alice", "8.3"), 1201),
+            (
+                crate::site::account_php::pool_path("bob", "8.3").with_extension("off"),
+                1202,
+            ),
+        ];
+        for (path, uid) in pools {
+            let path = fs.system_path(&path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, pool_directives(uid)).unwrap();
+        }
+        assert_eq!(diagnostic_pools(&fs).unwrap(), HashSet::from([1201, 1202]));
+    }
 
     #[test]
     fn rotation_keeps_append_descriptors_on_the_active_file_and_caps_the_archive() {

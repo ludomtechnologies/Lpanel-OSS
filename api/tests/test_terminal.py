@@ -110,6 +110,7 @@ class TerminalWorker:
         self.launches: list[bytes] = []
         self.input: list[bytes] = []
         self.active: set[bytes] = set()
+        self.launch_status = b"\x00"
 
     async def serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -128,6 +129,10 @@ class TerminalWorker:
                 if await reader.read(1) != b"\x01":
                     return
                 self.launches.append(name)
+                if self.launch_status != b"\x00":
+                    writer.write(self.launch_status)
+                    await writer.drain()
+                    return
                 writer.write(b"\x00prompt$ ")
                 await writer.drain()
                 try:
@@ -256,6 +261,24 @@ def test_open_budget_limits_accounts_and_owners_without_auditing_denials(
 
     now += 61
     open_and_exit(client, 1, "alice")
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "reason"),
+    [
+        (b"\x03", 4503, "The hosting account has reached its task limit."),
+        (b"\x04", 4429, "SSH and terminal session capacity is full."),
+    ],
+)
+def test_shell_admission_reports_the_resource_that_refused_the_session(
+    transport: tuple[TestClient, TerminalWorker],
+    status: bytes,
+    code: int,
+    reason: str,
+) -> None:
+    client, worker = transport
+    worker.launch_status = status
+    expect_terminal_denial(client, 1, code, reason)
 
 
 def test_owner_concurrency_limit_leaves_slots_for_other_clients(

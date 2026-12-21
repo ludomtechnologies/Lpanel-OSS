@@ -495,6 +495,7 @@ def create(
             account_id = pending.account_id
             disk_mb = pending.disk_mb
             inode_limit = pending.inode_limit
+            resource_limits = _get_plan(db, plan_id).resource_limits
             if job is not None:
                 # Keep the reservation even if the host changes but the reply is lost.
                 job.params = {**job.params, "account_id": account_id}
@@ -523,6 +524,11 @@ def create(
                         **(
                             {"inode_limit": inode_limit}
                             if inode_limit is not None
+                            else {}
+                        ),
+                        **(
+                            {"resource_limits": resource_limits}
+                            if resource_limits
                             else {}
                         ),
                     },

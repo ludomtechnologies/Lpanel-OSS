@@ -1,5 +1,6 @@
 mod account;
 mod account_quota;
+mod account_slice;
 pub mod acme;
 mod app_store;
 mod appinstall;
@@ -51,6 +52,36 @@ mod site;
 pub use site::error_logs::{
     detach as detach_site_logs, prepare as prepare_site_logs, rotate as rotate_site_logs,
 };
+
+pub async fn account_limits_command(action: &str) -> std::io::Result<()> {
+    let fs = fs_root::FsRoot::from_env()?;
+    let ops = operations::Operations::new(
+        fs.clone(),
+        std::sync::Arc::new(command::RealRunner),
+        config_txn::RecoveryHealth::default(),
+    );
+    let result = match action {
+        "refresh-account-php" => {
+            site::account_php::restore(&ops, site::account_php::Reconcile::PackageUpdate).await;
+            Ok(())
+        }
+        "retire-account-limits" => site::account_php::retire_all(&ops).await,
+        "resume-account-limits" => {
+            let _guard = config_txn::ConfigGuard::acquire(
+                &fs,
+                ops.runner.as_ref(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                &ops.recovery,
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+            account_slice::set_retired(&fs, false)
+        }
+        _ => return Err(std::io::Error::other("unknown account limit command")),
+    };
+    result.map_err(|error| std::io::Error::other(error.message))
+}
+
 pub mod ssh;
 mod system_info;
 pub mod templates;
@@ -119,6 +150,11 @@ pub async fn serve_with_recovery(
     let ftp = tokio::spawn(async move { ftp::restore(&ftp).await });
     let php = ops.clone();
     let php = tokio::spawn(async move { php_versions::migrate_repository(&php).await });
+    let pools = ops.clone();
+    let pools = tokio::spawn(async move {
+        site::account_php::restore(&pools, site::account_php::Reconcile::Startup).await
+    });
+    let sessions = tokio::spawn(ssh::place_sessions(ops.clone()));
     let uploads = tokio::spawn(guard::watch_uploads(ops.clone()));
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let traffic = tokio::spawn(traffic::run(ops.clone()));
@@ -138,6 +174,8 @@ pub async fn serve_with_recovery(
     firewall.abort();
     ftp.abort();
     php.abort();
+    pools.abort();
+    sessions.abort();
     metrics.abort();
     traffic.abort();
     store.abort();

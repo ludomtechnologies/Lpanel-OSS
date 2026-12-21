@@ -1,0 +1,9 @@
+{
+  "cpu_percent": [1, 6400],
+  "memory_max_mb": [128, 1048576],
+  "memory_high_mb": [64, 1048576],
+  "io_weight": [1, 10000],
+  "io_read_mib_s": [1, 65536],
+  "io_write_mib_s": [1, 65536],
+  "tasks_max": [32, 1048576]
+}

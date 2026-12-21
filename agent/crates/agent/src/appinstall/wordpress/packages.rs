@@ -359,6 +359,7 @@ impl<'a> Vendor<'a> {
         let archive = self.workspace.path("source.zip").map_err(fs_error)?;
         let payload = self.workspace.path("payload").map_err(fs_error)?;
         let command = ScopedCommand {
+            slice: "system.slice".to_owned(),
             workdir: &payload,
             home: Path::new("/nonexistent"),
             owner: VENDOR_DOWNLOAD_OWNER,
@@ -439,6 +440,7 @@ impl<'a> Vendor<'a> {
         .chain(arguments[1..].iter().map(OsString::from))
         .collect();
         let command = ScopedCommand {
+            slice: "system.slice".to_owned(),
             workdir: Path::new("/"),
             home: Path::new("/nonexistent"),
             owner: VENDOR_DOWNLOAD_OWNER,

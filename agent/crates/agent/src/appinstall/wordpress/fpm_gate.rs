@@ -102,7 +102,10 @@ pub(super) async fn install_and_drain(
     let deadline = deadline.min(Instant::now() + DRAIN_TIMEOUT);
     validate::php_version_name(version)?;
     let fs = &ops.fs;
-    let pool = pool_path(user, version);
+    let dedicated = site::dedicated_php_pool(fs, user)?;
+    let pool = dedicated
+        .clone()
+        .unwrap_or_else(|| pool_path(user, version));
     let guard = guard_path(version, user);
     let marker = marker_path(version, user);
     let prepend = format!("php_admin_value[auto_prepend_file] = {}", guard.display());
@@ -167,25 +170,35 @@ pub(super) async fn install_and_drain(
         // The reload must also recover after an interrupted guard-script upgrade.
         txn.stage(&pool, pool_contents, 0o644, site::agent_owner())
             .map_err(fs_error)?;
-        txn.test(site::php_test(version));
-        txn.apply_php_pool(site::php_command("reload", version), &pool, [&*guard])
-            .map_err(fs_error)?;
+        if dedicated.is_some() {
+            site::account_php::stage_unit(fs, &mut txn, user, version, true)?;
+        } else {
+            txn.test(site::php_test(version));
+            txn.apply_php_pool(site::php_command("reload", version), &pool, [&*guard])
+                .map_err(fs_error)?;
+        }
         txn.apply_locked(config, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)?;
     }
-    drain(ops, version, deadline).await
+    drain(ops, user, version, deadline).await
 }
 
 pub(in crate::appinstall) async fn drain(
     ops: &Operations,
+    user: &str,
     version: &str,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
+    let unit = if site::dedicated_php_pool(&ops.fs, user)?.is_some() {
+        site::account_php::unit(user, version)
+    } else {
+        format!("php{version}-fpm.service")
+    };
     drain_php(
         &ops.fs,
         ops.runner.as_ref(),
-        version,
+        &unit,
         deadline.min(Instant::now() + DRAIN_TIMEOUT),
     )
     .await

@@ -33,6 +33,8 @@ pub(super) struct Worker {
     was_running: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     transient_stop: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    implicit_slice: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -40,7 +42,12 @@ fn is_false(value: &bool) -> bool {
 }
 
 pub(crate) fn unit_path(unit: &str) -> PathBuf {
-    PathBuf::from("/etc/systemd/system").join(unit)
+    let directory = Path::new("/etc/systemd/system");
+    if crate::site::account_php::unit_identity(unit).is_some() {
+        directory.join(format!("{unit}.d/50-lpanel.conf"))
+    } else {
+        directory.join(unit)
+    }
 }
 
 fn valid_queue_unit(unit: &str) -> bool {
@@ -50,7 +57,10 @@ fn valid_queue_unit(unit: &str) -> bool {
 }
 
 fn valid_unit(unit: &str) -> bool {
-    valid_queue_unit(unit) || crate::hosted_runtime::valid_unit(unit)
+    valid_queue_unit(unit)
+        || crate::hosted_runtime::valid_unit(unit)
+        || crate::account_slice::user(unit).is_some()
+        || crate::site::account_php::unit_identity(unit).is_some()
 }
 
 impl ConfigTxn {
@@ -85,9 +95,25 @@ impl ConfigTxn {
             start,
             was_running: false,
             transient_stop: false,
+            implicit_slice: false,
         });
         Ok(())
     }
+    pub(crate) fn stage_implicit_slice(&mut self, unit: String) -> io::Result<()> {
+        if crate::account_slice::user(&unit).is_none() {
+            return Err(io::Error::other("invalid account slice"));
+        }
+        self.stage_removal(unit_path(&unit))?;
+        self.queue_workers.push(Worker {
+            unit,
+            start: false,
+            was_running: false,
+            transient_stop: false,
+            implicit_slice: true,
+        });
+        Ok(())
+    }
+
     pub(crate) fn stage_hosted_build_stop(&mut self, unit: String) -> io::Result<()> {
         if !hosted_runtime::valid_build_unit(&unit) {
             return Err(io::Error::other("invalid hosted build unit"));
@@ -97,6 +123,7 @@ impl ConfigTxn {
             start: false,
             was_running: false,
             transient_stop: true,
+            implicit_slice: false,
         });
         Ok(())
     }
@@ -105,7 +132,11 @@ impl ConfigTxn {
 pub(super) fn valid_workers(workers: &[Worker], backups: &[crate::fs_root::Backup]) -> bool {
     let mut seen = std::collections::HashSet::new();
     workers.iter().all(|worker| {
-        seen.insert(&worker.unit)
+        (!worker.implicit_slice
+            || (!worker.start
+                && !worker.transient_stop
+                && crate::account_slice::user(&worker.unit).is_some()))
+            && seen.insert(&worker.unit)
             && if worker.transient_stop {
                 hosted_runtime::valid_build_unit(&worker.unit)
                     && !worker.start
@@ -137,12 +168,20 @@ pub(crate) async fn state(
 }
 
 pub(super) async fn snapshot(
+    fs: &FsRoot,
     runner: &dyn CommandRunner,
     workers: &mut [Worker],
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     for worker in workers {
         if worker.transient_stop {
+            continue;
+        }
+        if let Some((_, version)) = crate::site::account_php::unit_identity(&worker.unit)
+            && crate::site::account_php::intentionally_stopped(fs, version)?
+        {
+            // An admin stop can still be settling. Recovery must preserve
+            // the requested stop even if systemd has a running process now.
             continue;
         }
         worker.was_running = matches!(
@@ -200,7 +239,7 @@ pub(super) async fn restore(
                         _ => (),
                     }
                 }
-                ensure_started(runner, &worker.unit, deadline).await?;
+                start_worker(fs, runner, &worker.unit, deadline).await?;
             }
         } else {
             ensure_stopped(runner, &worker.unit, deadline).await?;
@@ -232,7 +271,14 @@ pub(super) async fn stop(
     workers: &[Worker],
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    let units: Vec<_> = workers.iter().map(|worker| worker.unit.as_str()).collect();
+    let units: Vec<_> = workers
+        .iter()
+        .filter(|worker| {
+            !(worker.implicit_slice
+                || worker.start && crate::account_slice::user(&worker.unit).is_some())
+        })
+        .map(|worker| worker.unit.as_str())
+        .collect();
     stop_units(runner, &units, deadline).await
 }
 
@@ -272,6 +318,14 @@ async fn ensure_stopped(
     }
 }
 
+fn verify_path(unit: &str, path: PathBuf) -> PathBuf {
+    if crate::site::account_php::unit_identity(unit).is_some() {
+        PathBuf::from(unit)
+    } else {
+        path
+    }
+}
+
 pub(super) async fn validate(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
@@ -287,8 +341,11 @@ pub(super) async fn validate(
         let path = unit_path(&worker.unit);
         if restored {
             match fs.open_trusted_file(&path, 0o022) {
-                Ok(_) => paths.push(path),
-                Err(error) if error.kind() == io::ErrorKind::NotFound && !worker.was_running => (),
+                Ok(_) => paths.push(verify_path(&worker.unit, path)),
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && (!worker.was_running
+                            || crate::account_slice::user(&worker.unit).is_some()) => {}
                 Err(source) => {
                     return Err(ConfigError::File {
                         action: "read restored managed unit",
@@ -298,7 +355,7 @@ pub(super) async fn validate(
                 }
             }
         } else if worker.start {
-            paths.push(path);
+            paths.push(verify_path(&worker.unit, path));
         }
     }
     if !paths.is_empty() {
@@ -306,6 +363,17 @@ pub(super) async fn validate(
             .args(["verify", "--"])
             .args(paths);
         run_before_deadline(runner, &command, "validate managed units", deadline).await?;
+    }
+    for worker in workers {
+        if let Some((user, _)) = crate::site::account_php::unit_identity(&worker.unit)
+            && if restored {
+                worker.was_running
+            } else {
+                worker.start
+            }
+        {
+            crate::site::account_php::validate_config(fs, runner, user, deadline).await?;
+        }
     }
     Ok(())
 }
@@ -321,10 +389,22 @@ pub(super) async fn apply(
     }
     reload(runner, deadline).await?;
     for worker in workers {
-        if worker.start {
+        if worker.implicit_slice {
+            if let Some(user) = crate::account_slice::user(&worker.unit) {
+                crate::account_slice::apply_live(fs, runner, user, deadline).await?;
+            }
+        } else if worker.start {
+            if let Some((_, version)) = crate::site::account_php::unit_identity(&worker.unit)
+                && crate::site::account_php::intentionally_stopped(fs, version)?
+            {
+                continue;
+            }
             start_worker(fs, runner, &worker.unit, deadline).await?;
         } else {
             ensure_stopped(runner, &worker.unit, deadline).await?;
+            if let Some(user) = crate::account_slice::user(&worker.unit) {
+                crate::account_slice::verify_removed(fs, user)?;
+            }
         }
     }
     Ok(())
@@ -343,6 +423,12 @@ async fn start_worker(
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     ensure_started(runner, unit, deadline).await?;
+    if let Some(user) = crate::account_slice::user(unit) {
+        crate::account_slice::apply_live(fs, runner, user, deadline).await?;
+    }
+    if let Some((user, _)) = crate::site::account_php::unit_identity(unit) {
+        super::php_switch::verify_dedicated_php(fs, runner, unit, user, deadline).await?;
+    }
     if let Some(id) = hosted_runtime::service_id(unit) {
         if !hosted_runtime::wait_for_http(fs, id, deadline).await {
             return Err(ConfigError::HostedAppNotReady(unit.to_owned()));
@@ -366,7 +452,11 @@ async fn stop_hosted_worker(
         let slice = format!("lpanel-hosted-{id}.slice");
         let mut units = vec![socket.as_str(), unit];
         units.extend(workers.iter().filter_map(|worker| {
-            (worker.unit == network || worker.unit == slice).then_some(worker.unit.as_str())
+            (worker.unit == network
+                || worker.unit == slice
+                || (worker.unit.starts_with("lpanel-acct-")
+                    && worker.unit.ends_with(&format!("-{id}.slice"))))
+            .then_some(worker.unit.as_str())
         }));
         stop_units(runner, &units, deadline).await
     } else {
@@ -387,4 +477,97 @@ pub(crate) async fn ensure_started(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::process::ExitStatusExt,
+        process::{ExitStatus, Output},
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
+
+    use super::*;
+    use crate::{command::test_support::FakeRunner, site::account_php};
+
+    #[tokio::test]
+    async fn rollback_pings_the_restored_pool_with_a_wordpress_prepend_directive() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        let unit = account_php::unit("alice", "8.4");
+        let unit_path = unit_path(&unit);
+        for dir in ["/etc/php/8.4/fpm", "/run/php"] {
+            fs::create_dir_all(root.path().join(dir.trim_start_matches('/'))).unwrap();
+        }
+        fs::create_dir_all(
+            root.path()
+                .join(unit_path.parent().unwrap().strip_prefix("/").unwrap()),
+        )
+        .unwrap();
+        fs.write_atomic(unit_path, b"# managed-by: lpanel\n", 0o644, agent_owner())
+            .unwrap();
+        let pool = crate::templates::render_php_pool("alice", "8.4").unwrap();
+        let pool = format!(
+            "{}php_admin_value[auto_prepend_file] = /var/lib/lpanel-agent/wordpress.php\n",
+            account_php::config(&pool.contents).unwrap()
+        );
+        fs.write_atomic(
+            account_php::pool_path("alice", "8.4"),
+            pool.as_bytes(),
+            0o644,
+            agent_owner(),
+        )
+        .unwrap();
+        let listener = UnixListener::bind(root.path().join("run/php/lp-alice.sock")).unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = vec![0; super::super::PHP_PROBE_REQUEST.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, super::super::PHP_PROBE_REQUEST);
+            let body = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nlpanel-ready";
+            socket
+                .write_all(&[1, 6, 0, 1, 0, body.len().try_into().unwrap(), 0, 0])
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+            socket
+                .write_all(&[1, 3, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+        let active = format!(
+            "Job=\nActiveState=active\nLoadState=loaded\nMainPID={}\nType=notify\nNotifyAccess=main\n",
+            std::process::id()
+        );
+        let runner = FakeRunner::new(["", "", "", &active, &active, &active].map(|stdout| {
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        }));
+        let worker = Worker {
+            unit,
+            start: true,
+            was_running: true,
+            transient_stop: false,
+            implicit_slice: false,
+        };
+        restore(
+            &fs,
+            &runner,
+            &[worker],
+            false,
+            Instant::now() + Duration::from_secs(3),
+            &mut RecoveryReport::default(),
+        )
+        .await
+        .unwrap();
+        peer.await.unwrap();
+    }
 }

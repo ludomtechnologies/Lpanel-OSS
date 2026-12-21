@@ -20,6 +20,7 @@ PMA_SOCKET="$ROOT/run/php/lpanel-pma.sock"
 WEBMAIL_SOCKET="$ROOT/run/php/lp-lpanel-webmail.sock"
 CREDENTIALS="$ROOT/root/lpanel-credentials.txt"
 UPDATE_LOCK="$ROOT/run/lpanel-update.lock"
+PHP_PACKAGE_HOOK="$ROOT/etc/apt/apt.conf.d/99-lpanel-php-fpm"
 
 die() { printf '[lpanel-uninstall] ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -124,8 +125,26 @@ unit_paths() {
   local directory child path target unit dropin_dir guard
   unit_files=()
   dropin_dirs=()
+  if [[ "$role" == panel ]] && exists "$PHP_PACKAGE_HOOK"; then
+    for directory in "$ROOT/etc/apt" "${PHP_PACKAGE_HOOK%/*}"; do
+      [[ -d "$directory" && ! -L "$directory" && "$(stat -c %u -- "$directory")" == "$EUID" ]] &&
+        (( (8#$(stat -c %a -- "$directory") & 022) == 0 )) ||
+        die "untrusted PHP package hook directory: $directory"
+    done
+    [[ -f "$PHP_PACKAGE_HOOK" && ! -L "$PHP_PACKAGE_HOOK" &&
+       "$(stat -c '%u:%a' -- "$PHP_PACKAGE_HOOK")" == "$EUID:644" ]] &&
+      grep -Fxq '// Managed by Lpanel' "$PHP_PACKAGE_HOOK" ||
+      die "unmanaged PHP package hook: $PHP_PACKAGE_HOOK"
+    unit_files+=("$PHP_PACKAGE_HOOK")
+  fi
   for directory in "$SYSTEMD_DIR" "$ROOT/run/systemd/system"; do
     if [[ "$role" == panel ]]; then
+      for dropin_dir in "$directory"/lpanel-php-fpm@*.service.d; do
+        if [[ "${dropin_dir##*/}" =~ ^lpanel-php-fpm@[a-z][a-z0-9]{2,31}-[0-9]+\.[0-9]+\.service\.d$ &&
+              -d "$dropin_dir" && ! -L "$dropin_dir" ]]; then
+          dropin_dirs+=("$dropin_dir")
+        fi
+      done
       for unit in system.slice user.slice lpanel.slice; do
         path="$directory/$unit.d/50-lpanel-ftp-bind.conf"
         if exists "$path"; then unit_files+=("$path"); fi
@@ -714,6 +733,20 @@ remove_units() {
   systemctl daemon-reload
 }
 
+retire_resource_limits() {
+  local path
+  local paths=("$ROOT"/etc/php/*/fpm/lpanel-pool-*.{conf,off})
+  for path in "$SYSTEMD_DIR"/lpanel-acct-*.slice; do
+    if [[ -f "$path" && ! -L "$path" ]] && grep -Fxq '# managed-by: lpanel' "$path"; then
+      paths+=("$path")
+    fi
+  done
+  (( ${#paths[@]} > 0 )) || return 0
+  check_mounts strict "${paths[@]}"
+  LPANEL_ROOT="${ROOT:-/}" "$PREFIX/current/bin/lpanel-agent" retire-account-limits ||
+    die "could not migrate hosted PHP pools and account limits before removing the panel units"
+}
+
 revoke_pma_logins() {
   local release="$PREFIX/current" agent="$AGENT_STATE/phpmyadmin-recovery/agent"
   if [[ -f "$release/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" ]]; then
@@ -915,7 +948,7 @@ main() {
         lpanel-api.service lpanel-ftp.service lpanelftp.slice
         lpanel-ftp-reserve-ports.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
-        lpanel-phpmyadmin-update.service)
+        lpanel-phpmyadmin-update.service lpanel-php-fpm-refresh.service)
       # Configured mail services require this unit even after the panel is removed.
       if exists "$ETC/mail-recover-on-start.py"; then
         if [[ "$purge_config" == 1 ]]; then
@@ -925,7 +958,7 @@ main() {
         services+=(lpanel-smtp-policy-recovery.service)
       fi
       terminal_units=(lpanel-terminal.socket lpanel-terminal.slice)
-      unit_templates=(lpanel-ssh@.service lpanel-ssh-verify@.service lpanel-terminal@.service)
+      unit_templates=(lpanel-ssh@.service lpanel-ssh-verify@.service lpanel-terminal@.service lpanel-php-fpm@.service)
       agent_unit=(lpanel-agent.service)
       post_nginx_services=(lpanel-phpmyadmin-storage-rollback.service lpanel-waf-audit-retention.timer
         lpanel-waf-audit-retention.service lpanel-waf-audit.service)
@@ -1023,6 +1056,10 @@ main() {
   fi
   if [[ "$role" == panel && ! -f "$STATE/units.done" ]]; then
     stop_units "${agent_unit[@]}"
+    if [[ ! -f "$STATE/account-limits.done" ]]; then
+      retire_resource_limits
+      mark_phase account-limits
+    fi
     check_mail_recovery
     if grep -Fxq '# lpanel-panel-firewall-v1' "$PREFIX/current/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null; then
       for entry in "$AGENT_STATE/firewall/"{generation-0,generation-1,state,rollback,commit-guard}.json; do

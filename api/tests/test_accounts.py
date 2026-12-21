@@ -980,7 +980,15 @@ def test_dedicated_ip_reassignment_waits_for_agent_release(
     fake_agent.queue_result({**reading, "dedicated_ip": first_ip})
     fake_agent.queue_result({**reading, "dedicated_ip": second_ip})
     fake_agent.queue_result({})  # The third address could have been applied.
-    fake_agent.queue_result({**reading, "dedicated_ip": None})
+    fake_agent.queue_result(
+        {
+            **reading,
+            "dedicated_ip": None,
+            "file_bytes": 123,
+            "bandwidth_bytes": 456,
+            "resource_limits_error": "account slice: configured limits did not take effect",
+        }
+    )
     fake_agent.queue_result({**reading, "dedicated_ip": first_ip})
 
     def refresh(account_id: int) -> None:
@@ -1027,6 +1035,15 @@ def test_dedicated_ip_reassignment_waits_for_agent_release(
                     "deadline_ns": 1,
                 }
             await asyncio.to_thread(refresh, 1)
+            with Session(engine) as db:
+                account = db.get_one(Account, 1)
+                assert account.hosting_quota_dispatch is None
+                assert account.hosting_quota is not None
+                assert account.hosting_quota["file_bytes"] == 123
+                assert account.hosting_quota["bandwidth_bytes"] == 456
+                assert account.hosting_quota["resource_errors"] == {
+                    "limits": "account slice: configured limits did not take effect"
+                }
             assert await assign(2, first_ip) == 200
             assert await assign(1, second_ip) == 409
             await asyncio.to_thread(refresh, 2)

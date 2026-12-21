@@ -58,6 +58,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/accounts/{id}/resource-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Account Resource Usage */
+        get: operations["account_resource_usage_api_admin_accounts__id__resource_usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/accounts/{id}/suspend": {
         parameters: {
             query?: never;
@@ -4509,6 +4526,23 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** AccountResourceLimits */
+        AccountResourceLimits: {
+            /** Cpu Percent */
+            cpu_percent?: number | null;
+            /** Io Read Mib S */
+            io_read_mib_s?: number | null;
+            /** Io Weight */
+            io_weight?: number | null;
+            /** Io Write Mib S */
+            io_write_mib_s?: number | null;
+            /** Memory High Mb */
+            memory_high_mb?: number | null;
+            /** Memory Max Mb */
+            memory_max_mb?: number | null;
+            /** Tasks Max */
+            tasks_max?: number | null;
+        };
         /** AccountUpdate */
         AccountUpdate: {
             /** Dedicated Ip */
@@ -4526,7 +4560,7 @@ export interface components {
             database_quota?: components["schemas"]["DatabaseQuotaView"] | null;
             /** Dedicated Ip */
             dedicated_ip?: string | null;
-            hosting_quota?: components["schemas"]["QuotaView"] | null;
+            hosting_quota?: components["schemas"]["AdminQuotaView"] | null;
             /** Id */
             id: number;
             /** Owner User Id */
@@ -4645,6 +4679,7 @@ export interface components {
             price_cents: number;
             /** Reseller Id */
             reseller_id: number | null;
+            resource_limits?: components["schemas"]["AccountResourceLimits"] | null;
             /** Revision */
             revision: number;
             runtime_limits?: components["schemas"]["RuntimeLimits"] | null;
@@ -4654,6 +4689,40 @@ export interface components {
             sort_order: number;
             /** Ssh Enabled */
             ssh_enabled: boolean;
+        };
+        /** AdminQuotaView */
+        AdminQuotaView: {
+            /** Bandwidth Blocked */
+            bandwidth_blocked: boolean;
+            /** Bandwidth Bytes */
+            bandwidth_bytes: number;
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Bandwidth Month */
+            bandwidth_month: string;
+            /** Bandwidth Pending */
+            bandwidth_pending: boolean;
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /** Dedicated Ip */
+            dedicated_ip: string | null;
+            /** Disk Mb */
+            disk_mb: number;
+            /** File Bytes */
+            file_bytes: number | null;
+            /** Filesystem Enforced */
+            filesystem_enforced: boolean;
+            /** Inode Limit */
+            inode_limit: number | null;
+            /** Inodes */
+            inodes: number | null;
+            /** Resource Errors */
+            resource_errors?: {
+                [key: string]: string;
+            };
         };
         /** AdminRuntimeVersion */
         AdminRuntimeVersion: {
@@ -7852,6 +7921,7 @@ export interface components {
             php_default_version?: string | null;
             /** Price Cents */
             price_cents: number;
+            resource_limits?: components["schemas"]["AccountResourceLimits"] | null;
             runtime_limits?: components["schemas"]["RuntimeLimits"] | null;
             /** Slug */
             slug: string;
@@ -7963,6 +8033,7 @@ export interface components {
             php_default_version?: string | null;
             /** Price Cents */
             price_cents?: number;
+            resource_limits?: components["schemas"]["AccountResourceLimits"] | null;
             /** Revision */
             revision: number;
             runtime_limits?: components["schemas"]["RuntimeLimits"] | null;
@@ -8612,6 +8683,8 @@ export interface components {
             memory_bytes: number | null;
             /** Read Bytes */
             read_bytes: number | null;
+            /** Tasks */
+            tasks?: number | null;
             /** Write Bytes */
             write_bytes: number | null;
         };
@@ -9962,6 +10035,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DatabaseQuotaView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    account_resource_usage_api_admin_accounts__id__resource_usage_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceUsage"];
                 };
             };
             /** @description Validation Error */

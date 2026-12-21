@@ -134,6 +134,7 @@ impl Backup {
 
     pub(super) fn restore<'a>(
         &self,
+        account: &str,
         workspace: &Workspace,
         owner: Owner,
         provider: Provider,
@@ -142,18 +143,19 @@ impl Backup {
         if !(1..=DUMP_LIMIT).contains(&dump.metadata().map_err(fs_error)?.len()) {
             return Err(update_conflict("Invalid WordPress database backup size"));
         }
-        let mut command = self.client(workspace, owner, provider)?;
+        let mut command = self.client(account, workspace, owner, provider)?;
         command.input_file = Some(dump);
         Ok(command)
     }
 
     pub(super) fn verify<'a>(
         &self,
+        account: &str,
         workspace: &Workspace,
         owner: Owner,
         provider: Provider,
     ) -> Result<ScopedCommand<'a>, ResponseError> {
-        let mut command = self.client(workspace, owner, provider)?;
+        let mut command = self.client(account, workspace, owner, provider)?;
         command.argv.extend([
             "--batch".into(),
             "--skip-column-names".into(),
@@ -179,6 +181,7 @@ impl Backup {
 
     fn client<'a>(
         &self,
+        account: &str,
         workspace: &Workspace,
         owner: Owner,
         provider: Provider,
@@ -189,6 +192,7 @@ impl Backup {
         argv.extend(flags.iter().copied().map(OsString::from));
         argv.extend(["--binary-mode".into(), "--skip-reconnect".into()]);
         Ok(wp_command(
+            account,
             Path::new("/"),
             Path::new("/nonexistent"),
             owner,
@@ -257,6 +261,7 @@ impl Update<'_> {
             OsString::from(&backup.name),
         ]);
         let mut command = wp_command(
+            &self.site.user,
             Path::new("/"),
             Path::new("/nonexistent"),
             self.site.owner,

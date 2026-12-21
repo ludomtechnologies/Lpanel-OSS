@@ -49,6 +49,7 @@ for release in "$old" "$new"; do
       >"$release/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
   sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
+      -e "s|^APT_CONF_DIR=.*|APT_CONF_DIR=$test_root/etc/apt/apt.conf.d|" \
       -e "s|^PHP_DIR=.*|PHP_DIR=$test_root/etc/php|" \
       -e "s|^PHP_FPM_BIN_DIR=.*|PHP_FPM_BIN_DIR=$test_root/bin|" \
       -e "s|^DNS_DIRECTORY=.*|DNS_DIRECTORY=$test_root/etc/powerdns/lpanel|" \
@@ -130,6 +131,9 @@ STUB
 done
 install -m 0755 /dev/null "$test_root/bin/nft"
 sed -i '/^# lpanel-panel-firewall-v1$/d; /lpanel-panel-firewall.service$/d' "$old/packaging/systemd/panel/lpanel-agent.service"
+mkdir -p "$test_root/etc/apt/apt.conf.d"
+cp "$ROOT/packaging/apt-php-fpm.conf" "$new/packaging/"
+cp "$ROOT/packaging/systemd/panel/"lpanel-php-fpm{-refresh,@}.service "$new/packaging/systemd/panel/"
 cp "$ROOT/packaging/systemd/panel/lpanel-panel-firewall.service" "$new/packaging/systemd/panel/"
 cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
 cp "$ROOT/packaging/systemd/panel/"lpanel-ssh{.slice,.socket,@.service,-verify.socket} "$new/packaging/systemd/panel/"
@@ -1392,6 +1396,13 @@ touch "$hosted_record"
 assert_rollback_blocked 'target release is incompatible with hosted runtimes'
 rm "$hosted_record"
 
+sed -i '/^# lpanel-account-slices-v1$/d' "$old/scripts/lpanel-activate"
+cmp "$new/packaging/apt-php-fpm.conf" "$test_root/etc/apt/apt.conf.d/99-lpanel-php-fpm"
+resource_config="$test_root/systemd/lpanel-acct-alice.slice"
+printf '# managed-by: lpanel\n[Slice]\nMemoryMax=128M\n' >"$resource_config"
+assert_rollback_blocked 'target release is incompatible with account resource slices'
+rm "$resource_config"
+
 mv "$marker" "$marker.save"
 if activate --rollback --restore-db; then
   echo "rollback accepted a missing protected backup marker" >&2
@@ -1501,7 +1512,17 @@ cmp "$test_root/waf-expected-vhost" "$sites/waf.example.com.conf"
 test -f "$test_root/systemd/lpanel-waf-audit.service"
 rm "$test_root/fail-api-start"
 
+# An unlimited account kept the legacy pool while the previous release
+# lacked account slice support. Its pool remains readable after rollback.
+legacy_pool="$pools/lp-alice.conf"
+printf '; managed-by: lpanel\n[lp-alice]\n' >"$legacy_pool"
+resource_config="$test_root/systemd/lpanel-acct-alice.slice"
+printf '# managed-by: lpanel\n[Slice]\nMemoryMax=infinity\nTasksMax=infinity\n' >"$resource_config"
+
 activate --rollback --restore-db
+[[ ! -e "$test_root/etc/apt/apt.conf.d/99-lpanel-php-fpm" ]]
+grep -Fxq '[lp-alice]' "$legacy_pool"
+rm "$legacy_pool" "$resource_config"
 [[ ! -L "$link" && -f "$runtime/server.conf" ]]
 [[ ! -e "$test_root/systemd/lpanel-waf-audit.service" &&
    ! -e "$test_root/systemd/lpanel-waf-audit-retention.timer" ]]

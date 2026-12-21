@@ -18,7 +18,18 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 type Plan = AdminSchema['AdminPlanView']
 type PlanId = Plan['id']
-type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order' | 'mail_quota_mb' | 'inode_limit'>> & { featureLines: string; mail_quota_mb: number | string; inode_limit: number | string }
+const resourceFields = [
+  { key: 'cpu_percent', label: 'CPU (%)', min: 1, max: 6400 },
+  { key: 'memory_max_mb', label: 'Memory max (MiB)', min: 128, max: 1048576 },
+  { key: 'memory_high_mb', label: 'Memory high (MiB)', min: 64, max: 1048576 },
+  { key: 'io_weight', label: 'Relative disk I/O weight', min: 1, max: 10000 },
+  { key: 'io_read_mib_s', label: 'Disk read limit (MiB/s)', min: 1, max: 65536 },
+  { key: 'io_write_mib_s', label: 'Disk write limit (MiB/s)', min: 1, max: 65536 },
+  { key: 'tasks_max', label: 'Maximum tasks', min: 32, max: 1048576 },
+] as const
+type ResourceField = typeof resourceFields[number]['key']
+type ResourceForm = Partial<Record<ResourceField, number | string | null>>
+type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order' | 'mail_quota_mb' | 'inode_limit' | 'resource_limits'>> & { featureLines: string; mail_quota_mb: number | string; inode_limit: number | string; resourceLimits: ResourceForm }
 
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
@@ -62,6 +73,7 @@ function edit(plan?: Plan) {
         ...permissions,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
         runtime_limits: runtimeLimits ? { ...runtimeLimits } : null,
+        resourceLimits: { ...plan.resource_limits },
         featureLines: plan.features.join('\n'),
       },
     }
@@ -77,6 +89,7 @@ function edit(plan?: Plan) {
       php_allowed_versions: [], php_default_version: null,
       laravel_limits: null,
       runtime_limits: null,
+      resourceLimits: {},
     },
   }
 }
@@ -106,11 +119,17 @@ function sameLimits(left: AdminSchema['RuntimeLimits'] | null | undefined, right
 
 function save() {
   if (!editing.value) return
-  const { original, form: { featureLines, laravel_limits, runtime_limits, php_allowed_versions, ...fields } } = editing.value
+  const { original, form: { featureLines, laravel_limits, runtime_limits, resourceLimits, php_allowed_versions, ...fields } } = editing.value
+  const limits: AdminSchema['AccountResourceLimits'] = {}
+  for (const { key } of resourceFields) {
+    const value = resourceLimits[key]
+    if (typeof value === 'number') limits[key] = value
+  }
+  const resource_limits = Object.keys(limits).length ? limits : null
   const body = { ...fields, mail_quota_mb: fields.mail_quota_mb === '' ? null : Number(fields.mail_quota_mb), inode_limit: fields.inode_limit === '' ? null : Number(fields.inode_limit), name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
   void run(async (signal) => {
     if (!original) {
-      await api.createPlan({ ...body, laravel_limits, runtime_limits, php_allowed_versions })
+      await api.createPlan({ ...body, laravel_limits, runtime_limits, php_allowed_versions, ...(resource_limits ? { resource_limits } : {}) })
     } else {
       const patch: AdminSchema['PlanUpdate'] = { revision: original.revision }
       for (const field of Object.keys(fields) as (keyof typeof fields)[]) {
@@ -127,6 +146,7 @@ function save() {
       }
       if (!sameLimits(laravel_limits, original.laravel_limits)) patch.laravel_limits = laravel_limits
       if (!sameLimits(runtime_limits, original.runtime_limits) || runtime_limits?.build_minutes !== original.runtime_limits?.build_minutes) patch.runtime_limits = runtime_limits
+      if (resourceFields.some(({ key }) => (original.resource_limits?.[key] ?? null) !== (limits[key] ?? null))) patch.resource_limits = resource_limits
       if (Object.keys(patch).length > 1) await api.updatePlan(original.id, patch, signal)
     }
     if (signal.aborted) return
@@ -244,6 +264,15 @@ function saveOrder() {
           <label class="field">Cron jobs per account<input v-model.number="editing.form.max_cron_jobs" type="number" min="0" max="20" required></label>
           <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
         </div>
+        <fieldset>
+          <legend>Account resource limits</legend>
+          <p>Blank limits are unlimited. A blank I/O weight uses the system default. Disk bandwidth applies to the device backing /home.</p>
+          <div class="form-grid">
+            <label v-for="{ key, label, min, max } in resourceFields" :key="key" class="field">{{ label }}
+              <input v-model.number="editing.form.resourceLimits[key]" type="number" :min="min" :max="max">
+            </label>
+          </div>
+        </fieldset>
         <label class="actions">
           <input type="checkbox" :checked="editing.form.laravel_limits !== null" @change="toggleLaravel">
           Allow new Laravel installations

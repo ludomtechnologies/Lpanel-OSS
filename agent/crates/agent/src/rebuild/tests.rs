@@ -105,6 +105,25 @@ impl Fixture {
     }
 }
 
+#[test]
+fn rebuild_stages_a_missing_instance_for_a_retained_pool() {
+    let fixture = Fixture::new(false);
+    let php = &crate::site::account_php::pool_path("alice", "8.3");
+    let contents = crate::templates::render_php_pool("alice", "8.3")
+        .unwrap()
+        .contents;
+    fixture.write(
+        php.to_str().unwrap(),
+        crate::site::account_php::config(&contents).unwrap(),
+    );
+    let plan = Plan {
+        dedicated_live: BTreeMap::from([("alice".to_owned(), "8.3".to_owned())]),
+        ..Plan::default()
+    };
+    fs::create_dir_all(fixture.path("/etc/systemd/system")).unwrap();
+    assert!(plan.prepare(&fixture.fs, deadline()).unwrap().is_some());
+}
+
 fn system_domains(key: &str) -> Result<String, env::VarError> {
     match key {
         "LPANEL_ADMIN_DOMAIN" => Ok("admin.example.net".into()),

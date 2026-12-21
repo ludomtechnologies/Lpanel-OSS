@@ -66,7 +66,7 @@ fn build_command(
             format!("--unit={}", unit(&app.id)),
             format!("--uid={}", owner.uid),
             format!("--gid={}", owner.gid),
-            format!("--slice={}", crate::appinstall::laravel_slice(owner.uid)),
+            format!("--slice={}", crate::account_slice::name(&app.user)),
             "--property=Type=exec".into(),
             "--property=RemainAfterExit=yes".into(),
             "--property=BindsTo=lpanel-agent.service".into(),

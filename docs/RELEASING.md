@@ -113,6 +113,22 @@ Panel updates require a valid signed token for the configured server fingerprint
 
 Panel DB backups are stored in `/var/lib/lpanel-agent/update-backups/`. The single-line `last-switch-db` marker remains readable by earlier releases. The `last-switch-db-releases` marker binds that backup to both release paths, including builds with the same version. If only the legacy marker exists, activation verifies the restored Alembic revision before allowing the switch to commit. The installed updater retains the maintenance-capable driver when selecting a legacy release.
 
+### Rolling back account resource limits
+
+A release without account resource limits can be selected directly when plans
+are unlimited. When limits have been applied, run
+`sudo lpanel-activate --remove-account-limits` on the panel before rolling back.
+It pauses limit reconciliation, moves PHP pools back to their distro masters,
+returns port-mode apps to their original app slices, and removes account slice
+settings and dedicated unit drop-ins. Active PHP and app workers restart during
+the migration. Suspended pools stay disabled, and an intentional Services stop
+remains in effect. Plan settings stay in SQLite until the release switch.
+
+If the command stops on an account, fix the reported problem and rerun it.
+After it succeeds, use the usual `lpanel-activate --rollback` flow. To keep the
+current release and resume applying plan limits, run
+`sudo lpanel-activate --resume-account-limits`.
+
 If a switch is interrupted with the systemd drop-in `50-lpanel-db-rollback.conf` present, inspect the nginx recovery journal's `decision` before handling the database. A committed decision retains the selected database. With the selected configuration and units verified, remove the drop-in, run `systemctl daemon-reload`, and start the API normally. Verify nginx health before clearing pending update state.
 
 Preflight failures report `blocked` and leave the updater ready for another attempt. If a release switch is interrupted after the marker is written or rollback cannot be verified, `/opt/lpanel/releases/.pending-update` points to the retained target and blocks new switches. The updater clears the marker before discarding a candidate after verified recovery. To resolve a pending switch, inspect the update logs and the `current` and `previous` links, recover the host if necessary, and verify service health before removing the pending-update symlink. Keep any release referenced by `current` or `previous`.

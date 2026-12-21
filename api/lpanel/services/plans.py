@@ -3,11 +3,13 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from hmac import digest
+from importlib.resources import files
+from json import loads
 from pathlib import Path
 from re import fullmatch
 from secrets import token_hex
 from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_UNIQUE
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
@@ -18,6 +20,7 @@ from pydantic import (
     StringConstraints,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import select, update
@@ -116,6 +119,38 @@ MailQuotaMb = Annotated[int, Field(ge=0, le=1_048_576)]
 DomainAttachmentLimit = Annotated[int, Field(ge=0, le=50)]
 
 
+_ACCOUNT_LIMIT_BOUNDS: dict[str, tuple[int, int]] = loads(
+    files("lpanel").joinpath("account_resource_limits.json").read_text()
+)
+
+
+def _account_limit(name: str) -> Any:
+    minimum, maximum = _ACCOUNT_LIMIT_BOUNDS[name]
+    return Field(default=None, ge=minimum, le=maximum)
+
+
+class AccountResourceLimits(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    cpu_percent: int | None = _account_limit("cpu_percent")
+    memory_max_mb: int | None = _account_limit("memory_max_mb")
+    memory_high_mb: int | None = _account_limit("memory_high_mb")
+    io_weight: int | None = _account_limit("io_weight")
+    io_read_mib_s: int | None = _account_limit("io_read_mib_s")
+    io_write_mib_s: int | None = _account_limit("io_write_mib_s")
+    tasks_max: int | None = _account_limit("tasks_max")
+
+    @model_validator(mode="after")
+    def check_memory_limits(self) -> "AccountResourceLimits":
+        if (
+            self.memory_max_mb is not None
+            and self.memory_high_mb is not None
+            and self.memory_high_mb > self.memory_max_mb
+        ):
+            raise ValueError("Memory high must be at most memory max.")
+        return self
+
+
 class PlanCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -137,6 +172,7 @@ class PlanCreate(BaseModel):
     max_db_user_connections: DatabaseUserConnections = 20
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
+    resource_limits: AccountResourceLimits | None = None
     allow_node: bool = True
     allow_python: bool = True
     allow_redis: bool = True
@@ -169,6 +205,7 @@ class PlanUpdate(BaseModel):
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
+    resource_limits: AccountResourceLimits | None = None
     allow_node: bool | SkipJsonSchema[None] = None
     allow_python: bool | SkipJsonSchema[None] = None
     allow_redis: bool | SkipJsonSchema[None] = None
@@ -186,6 +223,7 @@ class PlanUpdate(BaseModel):
         if value is None and info.field_name not in {
             "laravel_limits",
             "runtime_limits",
+            "resource_limits",
             "mail_quota_mb",
             "inode_limit",
             "php_default_version",
@@ -339,7 +377,8 @@ def update_plan(
         if update_limits
         or policy_change
         or (isinstance(data, PlanUpdate) and data.max_cron_jobs is not None)
-        or changes.keys() & {"disk_mb", "bandwidth_gb", "inode_limit", "dedicated_ips"}
+        or changes.keys()
+        & {"disk_mb", "bandwidth_gb", "inode_limit", "dedicated_ips", "resource_limits"}
         else nullcontext()
     ):
         with db.begin():

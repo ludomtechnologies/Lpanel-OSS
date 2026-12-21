@@ -104,6 +104,55 @@ def test_restricted_license_blocks_plan_creation(
         assert db.scalars(select(Plan)).first() is None
 
 
+def test_account_resource_limits_round_trip_and_clear(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    limits = {
+        "cpu_percent": 150,
+        "memory_max_mb": 512,
+        "memory_high_mb": 384,
+        "io_weight": 250,
+        "io_read_mib_s": 12,
+        "io_write_mib_s": 5,
+        "tasks_max": 96,
+    }
+    created = browser.post(
+        ADMIN_PLANS,
+        headers=ADMIN,
+        json={**PLAN_FIELDS, "is_public": True, "resource_limits": limits},
+    )
+    assert created.status_code == 201
+    plan = created.json()
+    assert plan["resource_limits"] == limits
+    path = f"{ADMIN_PLANS}/{plan['id']}"
+    for invalid in (
+        {"cpu_percent": True},
+        {"io_weight": 10_001},
+        {"tasks_max": 31},
+        {"memory_max_mb": 127},
+        {"memory_high_mb": 63},
+        {"io_write_mib_s": "5"},
+        {"memory_max_mb": 256, "memory_high_mb": 384},
+        {"device": "/dev/sda"},
+    ):
+        response = browser.patch(
+            path,
+            headers=ADMIN,
+            json={"revision": plan["revision"], "resource_limits": invalid},
+        )
+        assert response.status_code == 422
+    with TestClient(app, base_url="https://example.test") as landing:
+        assert "resource_limits" not in landing.get(PUBLIC_PLANS).json()[0]
+    response = browser.patch(
+        path,
+        headers=ADMIN,
+        json={"revision": plan["revision"], "resource_limits": None},
+    )
+    assert response.status_code == 200
+    assert response.json()["resource_limits"] is None
+
+
 @pytest.mark.parametrize(
     ("method", "path"), [("POST", ADMIN_PLANS), ("PATCH", f"{ADMIN_PLANS}/1")]
 )
@@ -205,6 +254,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "mail_quota_mb": None,
             "laravel_limits": None,
             "runtime_limits": None,
+            "resource_limits": None,
             "allow_node": True,
             "allow_python": True,
             "allow_redis": True,

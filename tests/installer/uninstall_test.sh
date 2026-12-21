@@ -328,7 +328,8 @@ assert_removed() {
   local conf unit
   [[ ! -e "$release" && ! -e "$uninstall_root/opt/lpanel" &&
      ! -L "$uninstall_root/usr/local/sbin/lpanel-update" &&
-     ! -L "$uninstall_root/usr/local/sbin/lpanel-system" ]]
+     ! -L "$uninstall_root/usr/local/sbin/lpanel-system" &&
+     ! -e "$uninstall_root/etc/apt/apt.conf.d/99-lpanel-php-fpm" ]]
   for conf in lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account; do
     [[ ! -e "$uninstall_root/etc/nginx/conf.d/$conf.conf" ]]
   done
@@ -409,6 +410,12 @@ cp "$repo/packaging/systemd/panel/lpanel-agent.service" "$release/packaging/syst
 mkdir "$uninstall_root/var/lib/lpanel-agent/firewall"
 touch "$uninstall_root/var/lib/lpanel-agent/firewall/rollback.json" \
   "$uninstall_root/active/lpanel-panel-firewall.service"
+mkdir -p "$uninstall_root/etc/apt/apt.conf.d" "$uninstall_root/etc/systemd/system/lpanel-php-fpm@alice-8.3.service.d"
+install -m 0644 "$repo/packaging/apt-php-fpm.conf" "$uninstall_root/etc/apt/apt.conf.d/99-lpanel-php-fpm"
+mv "$uninstall_root/etc/php/8.3/fpm/"{pool.d/lp-alice.conf,lpanel-pool-alice.conf}
+printf '# managed-by: lpanel\n[Slice]\nMemoryMax=512M\n' >"$uninstall_root/etc/systemd/system/lpanel-acct-alice.slice"
+touch "$uninstall_root/"{active/lpanel-php-fpm-refresh.service,active/lpanel-php-fpm@alice-8.3.service}
+touch "$uninstall_root/etc/systemd/system/lpanel-php-fpm@alice-8.3.service.d/50-lpanel.conf"
 cat >"$release/bin/lpanel-agent" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -425,6 +432,11 @@ case "$*" in
     [[ -L "$uninstall_root/etc/systemd/system/sysinit.target.requires/lpanel-panel-firewall.service" ]]
     touch "$uninstall_root/firewall-retired" ;;
   revoke-phpmyadmin-logins) rm -f "$uninstall_root/temporary-logins" ;;
+  retire-account-limits)
+    [[ ! -e "$uninstall_root/active/lpanel-php-fpm-refresh.service" ]]
+    mv "$uninstall_root/etc/php/8.3/fpm/"{lpanel-pool-alice.conf,pool.d/lp-alice.conf}
+    rm "$uninstall_root/"{active/lpanel-php-fpm@alice-8.3.service,etc/systemd/system/lpanel-acct-alice.slice}
+    rm "$uninstall_root/etc/systemd/system/lpanel-php-fpm@alice-8.3.service.d/50-lpanel.conf" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -449,6 +461,10 @@ cp "$repo/packaging/systemd/panel/"lpanel-waf-audit{.service,-retention.service,
 touch "$uninstall_root/active/"{lpanelftp.slice,lpanel-terminal.socket,lpanel-terminal.slice}
 (cd "$test_tmp/caller" && PYTHONPATH="$PWD" bash "../default/opt/lpanel/current/uninstall.sh") >"$test_tmp/default.log"
 assert_removed
+[[ -f "$uninstall_root/etc/php/8.3/fpm/pool.d/lp-alice.conf" &&
+   ! -e "$uninstall_root/etc/php/8.3/fpm/lpanel-pool-alice.conf" &&
+   ! -e "$uninstall_root/etc/systemd/system/lpanel-acct-alice.slice" &&
+   ! -e "$uninstall_root/etc/systemd/system/lpanel-php-fpm@alice-8.3.service.d" ]]
 [[ ! -L "$waf_link" && -f "$waf_runtime/server.conf" ]]
 [[ ! -e "$uninstall_root/etc/systemd/system/lpanel-waf-audit.service" ]]
 cmp "$test_tmp/waf-site" "$waf_site"
@@ -772,8 +788,8 @@ users = {"complete": ("alice",), "partial": ("alice", "bob"), "resume": ("bob",)
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
     server.bind(str(root / sys.argv[3].lstrip("/")))
     server.listen()
-    # The shell fixtures can take time to reach agent startup on a busy runner.
-    server.settimeout(60)
+    # The uninstall guards are published and fsynced before the agent call.
+    server.settimeout(90)
     for user in users:
         conn, _ = server.accept()
         with conn, conn.makefile("rb") as request:

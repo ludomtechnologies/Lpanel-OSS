@@ -111,23 +111,26 @@ async fn dispatch_with_quota(
     set_quota: SetQuota,
 ) -> Result<Value, ResponseError> {
     let passwd = ops.fs.system_path("/etc/passwd");
-    let (user, disk_mb, inode_limit, force) = match action {
+    let (user, create, force) = match action {
         Action::Create => {
-            let (user, disk_mb, inode_limit) = validate::account_create_params(params, &passwd)?;
+            let create = validate::account_create_params(params, &passwd)?;
             if ops.mysql_provider == mariadb::Provider::Percona {
-                validate::percona_account_name(user)?;
+                validate::percona_account_name(create.user)?;
             }
-            (user, disk_mb, inode_limit, false)
+            (
+                create.user,
+                Some((create.disk_mb, create.inode_limit, create.resource_limits)),
+                false,
+            )
         }
         Action::Suspend | Action::Unsuspend => (
             validate::account_state_params(params, &passwd)?,
-            None,
             None,
             false,
         ),
         Action::Delete => {
             let (user, force) = validate::account_delete_params(params, &passwd)?;
-            (user, None, None, force)
+            (user, None, force)
         }
     };
     let user = user.to_owned();
@@ -189,7 +192,14 @@ async fn dispatch_with_quota(
             set_quota,
         };
         match action {
-            Action::Create => operation.create(account, disk_mb, inode_limit).await,
+            Action::Create => {
+                let (disk_mb, inode_limit, limits) = create.ok_or_else(|| {
+                    ResponseError::new(ErrorCode::Internal, "missing account creation parameters")
+                })?;
+                operation
+                    .create(account, disk_mb, inode_limit, limits)
+                    .await
+            }
             Action::Suspend | Action::Unsuspend => {
                 let suspended = matches!(action, Action::Suspend);
                 let result = operation
@@ -232,6 +242,7 @@ impl AccountOperation<'_> {
         account: Option<Account>,
         disk_mb: Option<u32>,
         inode_limit: Option<u32>,
+        limits: validate::AccountResourceLimits,
     ) -> Result<Value, ResponseError> {
         let fs = &self.ops.fs;
         let user = self.user;
@@ -252,6 +263,14 @@ impl AccountOperation<'_> {
                 } => {
                     verify_owner(owned_entry(entry, &home)?, owner)?;
                     identity::verify(fs, user, owner)?;
+                    site::account_php::reconcile(
+                        self.ops,
+                        self.guard,
+                        user,
+                        site::account_php::Reconcile::Plan(limits),
+                        self.deadline,
+                    )
+                    .await?;
                     return Ok(created(user, disk_mb, quota_enforced));
                 }
                 State::Deleting { .. } => return Err(conflict("account deletion is pending")),
@@ -394,7 +413,14 @@ impl AccountOperation<'_> {
             pre_suspend_expiry: None,
         };
         account.pending_owner = None;
-        self.write_record(&account)?;
+        let mut txn = ConfigTxn::new(self.ops.fs.clone());
+        crate::account_slice::stage(&self.ops.fs, &mut txn, self.user, limits)?;
+        if txn.is_empty() {
+            self.write_record(&account)?;
+        } else {
+            self.stage_record(&mut txn, &account)?;
+            self.apply(txn).await?;
+        }
         Ok(created(self.user, disk_mb, quota_enforced))
     }
 
@@ -529,6 +555,7 @@ impl AccountOperation<'_> {
         }
         let mut txn = ConfigTxn::new(fs.clone());
         crate::appinstall::stage_account_removal(fs, &mut txn, self.user)?;
+        crate::account_slice::stage_removal(fs, &mut txn, self.user)?;
         crate::cron::stage_removal(fs, &mut txn, self.user)?;
         crate::ftp::stage_removal(fs, &mut txn, self.user, None)?;
         let mut dependencies = site_paths.clone();
@@ -539,6 +566,8 @@ impl AccountOperation<'_> {
             &mut dependencies,
         )?;
         crate::hosted_runtime::stage_account_removal(fs, &mut txn, self.user, &mut dependencies)?;
+        crate::site::account_php::stage_account_removal(fs, &mut txn, self.user)
+            .map_err(classify_refusal)?;
         if !site_paths.is_empty() {
             for site in &site_paths {
                 txn.stage_removal(site).map_err(fs_error)?;

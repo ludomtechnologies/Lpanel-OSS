@@ -2,7 +2,8 @@
 Description=LUDOM PANEL jailed SSH connection resources
 
 [Slice]
-CPUQuota=50%
-MemoryHigh=160M
-MemoryMax=192M
+# The agent reserves the rest of this listener's budget for account scopes.
+CPUQuota=25%
+MemoryHigh=48M
+MemoryMax=64M
 MemorySwapMax=0

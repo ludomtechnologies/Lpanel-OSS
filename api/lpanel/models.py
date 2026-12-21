@@ -478,6 +478,9 @@ class Plan(Base):
     runtime_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
     )
+    resource_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     allow_node: Mapped[bool] = mapped_column(server_default="1")
     allow_python: Mapped[bool] = mapped_column(server_default="1")
     allow_redis: Mapped[bool] = mapped_column(server_default="1")

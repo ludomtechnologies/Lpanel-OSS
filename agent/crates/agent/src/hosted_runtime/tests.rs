@@ -548,7 +548,7 @@ async fn app_uses_an_isolated_socket_and_limits_and_survives_stop_restart_and_re
     let unit = fs::read_to_string(&unit_path).unwrap();
     for text in [
         "User=alice",
-        "Slice=system.slice",
+        "Slice=lpanel-acct-alice.slice",
         "MemoryMax=128M",
         "MemorySwapMax=0",
         "CPUQuota=25%",
@@ -1203,7 +1203,11 @@ async fn startup_waits_for_the_config_lock_and_restores_only_enabled_services() 
     let id = running["id"].as_str().unwrap();
     let cache_unit =
         fs::read_to_string(fixture.path(queue::unit_path("lpanel-cache-alice.service"))).unwrap();
-    assert!(cache_unit.lines().any(|line| line == "Slice=system.slice"));
+    assert!(
+        cache_unit
+            .lines()
+            .any(|line| line == "Slice=lpanel-acct-alice.slice")
+    );
     assert!(
         cache_unit
             .lines()
@@ -1246,6 +1250,17 @@ async fn port_apps_publish_only_after_starting_and_use_a_private_loopback() {
             .exists()
     );
 
+    let account_slice = queue::unit_path(&crate::account_slice::name("alice"));
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            account_slice,
+            b"# managed-by: lpanel\n[Slice]\nMemoryMax=512M\n",
+            0o644,
+            agent_owner(),
+        )
+        .unwrap();
     let view = fixture
         .call(
             "alice",
@@ -1260,7 +1275,7 @@ async fn port_apps_publish_only_after_starting_and_use_a_private_loopback() {
     assert!(service.contains("SocketBindDeny=1-65535\n"));
     assert!(service.contains(&format!("SocketBindAllow=ipv4:tcp:{port}\n")));
     let network = app.network_service();
-    let slice = app.unit("slice");
+    let slice = app.slice();
     assert!(service.contains(&format!(
         "BindsTo={network}\nAfter={network}\nJoinsNamespaceOf={network}\n"
     )));
@@ -1287,6 +1302,32 @@ async fn port_apps_publish_only_after_starting_and_use_a_private_loopback() {
     assert!(proxy.contains(&format!(
         "proxy_pass http://unix:/run/lpanel-hosted/{id}.sock;"
     )));
+}
+
+#[tokio::test]
+async fn port_app_preserves_the_legacy_slice_for_release_rollback() {
+    let fixture = Fixture::new();
+    install_network_fixture(&fixture.ops.fs);
+    let release = "/opt/lpanel/releases/1.2.3";
+    let dir = fixture.path(format!("{release}/scripts"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lpanel-activate"), "#!/bin/bash\n").unwrap();
+    std::os::unix::fs::symlink(release, fixture.path("/opt/lpanel/previous")).unwrap();
+    let mut input = app_input();
+    input["app"]["listening_mode"] = json!("port");
+    input["app"]["start"] = json!(true);
+    let view = fixture.call("alice", input).await.unwrap();
+    let id = view["id"].as_str().unwrap();
+    let app = read_record::<App>(&fixture.ops.fs, &app_path("alice", id))
+        .unwrap()
+        .unwrap();
+    let legacy_slice = app.unit("slice");
+    assert!(!fixture.path(queue::unit_path(&app.slice())).exists());
+    assert!(fixture.path(queue::unit_path(&legacy_slice)).exists());
+    for unit in [app.unit("service"), app.network_service()] {
+        let contents = fs::read_to_string(fixture.path(queue::unit_path(&unit))).unwrap();
+        assert!(contents.contains(&format!("Slice={legacy_slice}\n")));
+    }
 }
 
 #[tokio::test]
@@ -1320,7 +1361,7 @@ async fn port_app_start_rolls_back_when_network_helper_fails() {
             .path(queue::unit_path(&app.network_service()))
             .exists()
     );
-    assert!(!fixture.path(queue::unit_path(&app.unit("slice"))).exists());
+    assert!(!fixture.path(queue::unit_path(&app.slice())).exists());
     let calls = fixture.runner.calls.lock().unwrap();
     assert!(
         calls
@@ -1390,7 +1431,7 @@ async fn app_builds_are_scoped_bounded_and_cancellable() {
         command
             .args
             .iter()
-            .any(|arg| arg.to_string_lossy().starts_with("--slice=lpanel-"))
+            .any(|arg| arg == "--slice=lpanel-acct-alice.slice")
     );
     assert!(!format!("{command:?}").contains("test secret"));
     let view = fixture

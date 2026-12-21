@@ -471,6 +471,69 @@ const starter: AdminSchema['AdminPlanView'] = {
   max_db_user_connections: 20, max_cron_jobs: 5, is_public: true, laravel_limits: null, revision: 0,
 }
 
+test('the plan editor clears an account resource limit', async () => {
+  const plan = { ...starter, resource_limits: { cpu_percent: 75 } }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/plans': return Response.json([plan])
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/plans/1': return Response.json({ ...plan, resource_limits: null })
+      default: throw new Error('Unexpected request')
+    }
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: PlansView }] })
+  await router.push('/')
+  const app = renderer.createApp(PlansView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia()).use(router)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.button('Edit')).toBeDefined())
+  root.button('Edit').click()
+  await nextTick()
+  const [form] = root.findAll('form')
+  const cpu = form.findAll('label').find((node) => node.content.includes('CPU (%)'))!.findAll('input')[0]
+  expect(Number(cpu.value)).toBe(75)
+  cpu.value = ''
+  cpu.dispatchEvent(new Event('input'))
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  const patch = () => fetchMock.mock.calls.map(([request]) => request as Request).find(({ method }) => method === 'PATCH')
+  await vi.waitFor(() => expect(patch()).toBeDefined())
+  expect(await patch()?.json()).toEqual({ revision: plan.revision, resource_limits: null })
+})
+
+test('admin accounts request fresh usage for the selected account', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/accounts':
+        return Response.json([{ id: 12, username: 'alice', owner_user_id: 2, plan_id: 1, status: 'active' }])
+      case '/api/admin/accounts/12/resource-usage':
+        return Response.json({
+          supported: true,
+          groups: [{ label: 'Hosting account', cpu_usec: 2_000_000, memory_bytes: 4096, read_bytes: 0, write_bytes: null }],
+        })
+      default: throw new Error('Unexpected request')
+    }
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: DirectoryView }] })
+  await router.push('/')
+  const app = renderer.createApp(DirectoryView, { section: 'accounts' })
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia()).use(router)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.button('View usage')).toBeDefined())
+  root.button('View usage').click()
+  await vi.waitFor(() => expect(root.content).toContain('4 KiB'))
+  expect(root.content).toContain('Hosting account')
+  const request = fetchMock.mock.calls.at(-1)?.[0] as Request
+  expect(request.url).toBe(`${origin}/api/admin/accounts/12/resource-usage`)
+  expect(request.cache).toBe('no-store')
+})
+
 test.each([
   { conflict: false, hasRevision: true, id: 2 },
   { conflict: true, hasRevision: true, id: 2 },

@@ -135,6 +135,14 @@ fn missing_rules(domain: &str) -> ResponseError {
     ))
 }
 
+pub(crate) fn has_saved_state(fs: &FsRoot) -> Result<bool, ResponseError> {
+    match fs.trusted_directory(Path::new(STATE)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(fs_error(error)),
+    }
+}
+
 pub(crate) fn rebuild_rules(
     fs: &FsRoot,
     user: &str,

@@ -113,6 +113,7 @@ pub(crate) async fn login(
     }
 
     let command = |args: Vec<std::ffi::OsString>, input| ScopedCommand {
+        slice: crate::account_slice::name(&site.user),
         workdir: &workdir,
         home: Path::new("/nonexistent"),
         owner: site.owner,

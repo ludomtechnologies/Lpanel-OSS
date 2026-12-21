@@ -36,6 +36,18 @@ mod terminal;
 mod tool;
 mod verification;
 pub(crate) use sessions::drain;
+pub(crate) use sessions::run as place_sessions;
+
+pub async fn open_ssh_session() -> io::Result<()> {
+    require_isolation()?;
+    let fs = FsRoot::new("/")?;
+    let user = std::env::var("PAM_USER").map_err(io::Error::other)?;
+    match sessions::verify_connection(&fs)? {
+        sessions::Connection::Public => sessions::place(&fs, &user).await,
+        sessions::Connection::Verification if user == verification::USER => Ok(()),
+        _ => Err(io::Error::other("invalid SSH session service")),
+    }
+}
 pub use terminal::serve_terminal;
 
 const BUSYBOX: &str = "/var/lib/lpanel-agent/ssh/busybox";

@@ -1154,10 +1154,17 @@ pub fn percona_account_name(user: &str) -> Result<(), ResponseError> {
     Ok(())
 }
 
+pub struct AccountCreate<'a> {
+    pub user: &'a str,
+    pub disk_mb: Option<u32>,
+    pub inode_limit: Option<u32>,
+    pub resource_limits: AccountResourceLimits,
+}
+
 pub fn account_create_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
-) -> Result<(&'a str, Option<u32>, Option<u32>), ResponseError> {
+) -> Result<AccountCreate<'a>, ResponseError> {
     let user = account_user_param(params, passwd_path)?;
     // Legacy hosting accounts with this name must remain manageable.
     if user == "postgres" {
@@ -1165,15 +1172,30 @@ pub fn account_create_params<'a>(
     }
     let disk_mb = optional_quota_limit(params, "disk_mb")?;
     let inode_limit = optional_quota_limit(params, "inode_limit")?;
-    if params
-        .keys()
-        .any(|key| !matches!(key.as_str(), "user" | "disk_mb" | "inode_limit"))
-    {
+    if params.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "user" | "disk_mb" | "inode_limit" | "resource_limits"
+        )
+    }) {
         return Err(invalid(
-            "expected user and optional disk_mb and inode_limit parameters",
+            "expected user and optional disk_mb, inode_limit and resource_limits parameters",
         ));
     }
-    Ok((user, disk_mb, inode_limit))
+    let resource_limits = match params.get("resource_limits") {
+        None => AccountResourceLimits::default(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| invalid("invalid account resource limits"))?,
+    };
+    if !resource_limits.valid() {
+        return Err(invalid("invalid account resource limits"));
+    }
+    Ok(AccountCreate {
+        user,
+        disk_mb,
+        inode_limit,
+        resource_limits,
+    })
 }
 
 fn optional_quota_limit(
@@ -1204,6 +1226,52 @@ pub struct AccountQuota {
     pub inode_limit: Option<u32>,
     pub bandwidth_bytes: u64,
     pub dedicated_ip: Option<std::net::IpAddr>,
+    #[serde(default)]
+    pub defer_dedicated_ip: bool,
+    #[serde(default)]
+    pub resource_limits: AccountResourceLimits,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountResourceLimits {
+    pub cpu_percent: Option<u32>,
+    pub memory_max_mb: Option<u32>,
+    pub memory_high_mb: Option<u32>,
+    pub io_weight: Option<u32>,
+    pub io_read_mib_s: Option<u32>,
+    pub io_write_mib_s: Option<u32>,
+    pub tasks_max: Option<u32>,
+}
+
+impl AccountResourceLimits {
+    pub fn valid(self) -> bool {
+        type Bounds = std::collections::BTreeMap<String, [u32; 2]>;
+        static LIMITS: std::sync::OnceLock<Option<Bounds>> = std::sync::OnceLock::new();
+        let Some(bounds) = LIMITS.get_or_init(|| {
+            serde_json::from_str(include_str!(
+                "../../../../api/lpanel/account_resource_limits.json"
+            ))
+            .ok()
+        }) else {
+            return false;
+        };
+        [
+            ("cpu_percent", self.cpu_percent),
+            ("memory_max_mb", self.memory_max_mb),
+            ("memory_high_mb", self.memory_high_mb),
+            ("io_weight", self.io_weight),
+            ("io_read_mib_s", self.io_read_mib_s),
+            ("io_write_mib_s", self.io_write_mib_s),
+            ("tasks_max", self.tasks_max),
+        ]
+        .into_iter()
+        .all(|(key, value)| {
+            bounds
+                .get(key)
+                .is_some_and(|&[min, max]| value.is_none_or(|n| (min..=max).contains(&n)))
+        }) && self.memory_high_mb.unwrap_or(0) <= self.memory_max_mb.unwrap_or(u32::MAX)
+    }
 }
 
 pub fn dedicated_ip(address: std::net::IpAddr) -> bool {

@@ -363,6 +363,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/accounts', { signal }))
     },
+    async resourceUsage(id: number | string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/accounts/{id}/resource-usage', { params: { path: { id } }, cache: 'no-store', signal }))
+    },
     async createAccount(body: AdminSchema['AccountCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/accounts', { body, signal }))
     },

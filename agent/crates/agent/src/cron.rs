@@ -557,6 +557,7 @@ async fn execute(ops: &Operations, due: &Due) -> Result<bool, ResponseError> {
     })
     .map_err(|error| state_error(error.into()))?;
     let command = ScopedCommand {
+        slice: crate::account_slice::name(&due.user),
         workdir: &home,
         home: &home,
         owner,
@@ -1006,7 +1007,7 @@ mod tests {
         let command = &calls[1];
         assert_eq!(command.program, "/usr/bin/systemd-run");
         for arg in [
-            "--slice=system.slice",
+            "--slice=lpanel-acct-alice.slice",
             "--reuid=23001",
             "--regid=23002",
             "--clear-groups",

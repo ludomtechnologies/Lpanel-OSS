@@ -166,6 +166,13 @@ def _next_page(engine: Engine, after: int) -> list[int]:
         )
 
 
+class HostingQuotaResult(hosting_quota.QuotaReading):
+    resource_limits_error: str | None = None
+    resource_errors: dict[hosting_quota.QuotaResource, str] = Field(
+        default_factory=dict
+    )
+
+
 def refresh_hosting(
     db: Session,
     agent: AgentClient,
@@ -199,6 +206,7 @@ def _refresh_hosting_batch(
         boot_id = BOOT_ID_PATH.read_text().strip()
         policies: dict[int, dict[str, JsonValue]] = {}
         previous: dict[int, dict[str, object] | None] = {}
+        deferred_ips = set[int]()
         with write_transaction(db):
             available = []
             for account_id in locked:
@@ -217,9 +225,7 @@ def _refresh_hosting_batch(
                 try:
                     hosting_quota.reserve_dedicated_ip(db, account)
                 except accounts.AccountConflict:
-                    if len(account_ids) == 1:
-                        raise
-                    continue
+                    deferred_ips.add(account_id)
                 policies[account_id] = hosting_quota.params(account, plan)
                 previous[account_id] = account.hosting_quota_reservation
                 desired = resellers.AllocatedCapacity.model_validate(plan)
@@ -238,10 +244,14 @@ def _refresh_hosting_batch(
             return
 
         single = len(policies) == 1
-        first = next(iter(policies.values()))
-        payload: dict[str, JsonValue] = (
-            first if single else {"accounts": list(policies.values())}
-        )
+        dispatched: list[JsonValue] = [
+            {**policy, "defer_dedicated_ip": True}
+            if account_id in deferred_ips
+            else policy
+            for account_id, policy in policies.items()
+        ]
+        payload: JsonValue = dispatched[0] if single else {"accounts": dispatched}
+        assert isinstance(payload, dict)
         try:
             result = asyncio.run(
                 agent.call(
@@ -279,8 +289,11 @@ def _refresh_hosting_batch(
                         continue
                     value = entry.get("Ok") if isinstance(entry, dict) else None
                 try:
-                    reading = hosting_quota.QuotaReading.model_validate(value)
-                    if reading.dedicated_ip != policy["dedicated_ip"]:
+                    reading = HostingQuotaResult.model_validate(value)
+                    if (
+                        "dedicated_ip" not in reading.resource_errors
+                        and reading.dedicated_ip != policy["dedicated_ip"]
+                    ):
                         raise ValueError(
                             "Agent did not confirm the dedicated IP policy."
                         )
@@ -288,11 +301,23 @@ def _refresh_hosting_batch(
                     invalid.append(account_id)
                     continue
 
+                errors = reading.resource_errors
+                if reading.resource_limits_error:
+                    errors.setdefault("limits", reading.resource_limits_error)
+                for resource, message in errors.items():
+                    log.warning(
+                        "Account %d quota %s: %s", account_id, resource, message
+                    )
                 plan = db.get_one(Plan, account.plan_id)
                 account.hosting_quota_dispatch = None
-                hosting_quota.confirm_dedicated_ip(db, account.id, reading.dedicated_ip)
+                if "dedicated_ip" not in errors:
+                    hosting_quota.confirm_dedicated_ip(
+                        db, account.id, reading.dedicated_ip
+                    )
                 if policy == hosting_quota.params(account, plan):
-                    hosting_quota.save_reading(db, account, plan, reading, admin_email)
+                    hosting_quota.save_reading(
+                        db, account, plan, reading, admin_email, errors
+                    )
         if invalid:
             raise AgentProtocolError(
                 f"Invalid hosting quota reading for accounts {invalid}."

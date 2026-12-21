@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -21,6 +21,7 @@ use tokio::{
 
 use crate::{
     account::{config_error, verify_rebuild_accounts},
+    account_quota::{VhostQuota, vhost_quota_for_uid},
     config_txn::{ConfigError, ConfigGuard, ConfigTxn},
     fs_root::FsRoot,
     operations::{Operations, timed_out},
@@ -31,7 +32,7 @@ use crate::{
     system_info::PHP_ROOT,
     templates::{
         MANAGED_MARKER, POOL_MARKER, SITES_DIR, SiteAttachments, VhostRules, pool_directory,
-        pool_path, render_php_pool, render_vhost_with_saved_rules, vhost_owned_by, vhost_path,
+        pool_path, render_php_pool, render_vhost_with_saved_state, vhost_owned_by, vhost_path,
     },
 };
 
@@ -240,6 +241,7 @@ struct Desired<'a> {
     files: BTreeMap<PathBuf, DesiredFile>,
     names: HashSet<String>,
     pool_users: HashSet<&'a str>,
+    dedicated_live: BTreeMap<String, String>,
     rules: Vec<Arc<HostedSite>>,
 }
 
@@ -254,6 +256,7 @@ enum DesiredFile {
         user: String,
         php: String,
         preserve_logs: bool,
+        dedicated: bool,
     },
     PhpMyAdminPool,
 }
@@ -266,6 +269,8 @@ struct HostedSite {
     rules: Option<hosting_tools::Rules>,
     waf: Option<validate::waf::Policy>,
     preserve_logs: bool,
+    waf_enabled: bool,
+    quota: VhostQuota,
 }
 
 struct VhostInput<'a> {
@@ -274,6 +279,7 @@ struct VhostInput<'a> {
     aliases: Vec<String>,
     pointers: Vec<String>,
     suspended: bool,
+    quota: VhostQuota,
 }
 
 impl DesiredFile {
@@ -285,7 +291,7 @@ impl DesiredFile {
                 create_request,
                 traffic_id,
             } => {
-                let mut config = render_vhost_with_saved_rules(
+                let mut config = render_vhost_with_saved_state(
                     fs,
                     &site.user,
                     &site.domain,
@@ -297,8 +303,9 @@ impl DesiredFile {
                     VhostRules {
                         tools: site.rules.as_ref(),
                         waf: site.waf.as_ref(),
-                        ..Default::default()
+                        waf_enabled: site.waf_enabled,
                     },
+                    Some(site.quota),
                 )?;
                 if site.preserve_logs {
                     crate::traffic::preserve_logging(
@@ -315,15 +322,24 @@ impl DesiredFile {
                 user,
                 php,
                 preserve_logs,
+                dedicated,
             } => {
                 let mut config = render_php_pool(user, php)?;
                 if *preserve_logs {
+                    let path = if *dedicated {
+                        crate::site::account_php::pool_path(user, php)
+                    } else {
+                        config.path.clone()
+                    };
                     crate::site::error_logs::preserve_pool_logging(
                         fs,
                         &mut config.contents,
                         user,
-                        php,
+                        path,
                     );
+                }
+                if *dedicated {
+                    return crate::site::account_php::config(&config.contents);
                 }
                 config
             }
@@ -358,7 +374,7 @@ fn index_desired<'a>(
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Desired<'a>, ResponseError> {
-    verify_rebuild_accounts(fs, &state.accounts, deadline)?;
+    let uids = verify_rebuild_accounts(fs, &state.accounts, deadline)?;
     let mut accounts: HashMap<_, _> = state
         .accounts
         .iter()
@@ -376,6 +392,17 @@ fn index_desired<'a>(
             .is_dir();
     let mut checked_php = HashSet::new();
     let mut vhosts = Vec::with_capacity(state.sites.len());
+    let dedicated_pools = crate::site::account_php::configured_users(fs)?;
+    let slice_units: HashSet<_> = config_names(fs, Path::new("/etc/systemd/system"))?
+        .into_iter()
+        .filter_map(|name| crate::account_slice::user(name.to_str()?).map(str::to_owned))
+        .collect();
+    // The configuration lock keeps these inventories stable during planning.
+    // Empty installations can skip per-site probes for previous vhosts and rules.
+    let has_vhosts = !config_names(fs, Path::new(SITES_DIR))?.is_empty();
+    let has_rules_state =
+        has_vhosts || (!state.sites.is_empty() && hosting_tools::has_saved_state(fs)?);
+    let waf_enabled = !state.sites.is_empty() && crate::modsecurity::enabled(fs)?;
     for site in &state.sites {
         check_deadline(deadline)?;
         let (suspended, account_php) = accounts.get_mut(site.user.as_str()).ok_or_else(|| {
@@ -401,11 +428,22 @@ fn index_desired<'a>(
                 ));
             }
         }
-        match *account_php {
+        let quota = match *account_php {
             None => {
-                let mut pool = pool_path(&site.user, &site.php);
+                let dedicated = dedicated_pools.contains(&site.user)
+                    || (slice_units.contains(&site.user)
+                        && crate::site::account_php::rebuild_uses_dedicated_pool(fs, &site.user)?);
+                let mut pool = if dedicated {
+                    crate::site::account_php::pool_path(&site.user, &site.php)
+                } else {
+                    pool_path(&site.user, &site.php)
+                };
                 if *suspended {
                     pool.set_extension("off");
+                } else if dedicated {
+                    desired
+                        .dedicated_live
+                        .insert(site.user.clone(), site.php.clone());
                 }
                 desired.add(
                     pool,
@@ -413,25 +451,32 @@ fn index_desired<'a>(
                         user: site.user.clone(),
                         php: site.php.clone(),
                         preserve_logs,
+                        dedicated,
                     },
                 )?;
                 desired.pool_users.insert(&site.user);
-                *account_php = Some(site.php.as_str());
+                let uid = uids
+                    .get(site.user.as_str())
+                    .ok_or_else(|| fs_error(io::Error::other("missing verified account UID")))?;
+                let quota = vhost_quota_for_uid(fs, &site.user, *uid)?;
+                *account_php = Some((site.php.as_str(), quota));
+                quota
             }
-            Some(php) if php == site.php => (),
+            Some((php, quota)) if php == site.php => quota,
             Some(_) => {
                 return Err(ResponseError::new(
                     ErrorCode::Validation,
                     "sites on one account must use the same PHP version",
                 ));
             }
-        }
+        };
         vhosts.push(VhostInput {
             site,
             domain,
             aliases,
             pointers,
             suspended: *suspended,
+            quota,
         });
     }
 
@@ -444,14 +489,25 @@ fn index_desired<'a>(
                 check_deadline(deadline)?;
                 let VhostInput { site, domain, .. } = input;
                 let path = vhost_path(domain);
-                let traffic_id = existing_traffic_id(fs, &site.user, domain, &path)?;
-                let (rules, stage_rules) = hosting_tools::rebuild_rules(
-                    fs,
-                    &site.user,
-                    domain,
-                    site.site_tools.as_ref(),
-                    &site.protected_paths,
-                )?;
+                let traffic_id = if has_vhosts {
+                    existing_traffic_id(fs, &site.user, domain, &path)?
+                } else {
+                    None
+                };
+                let (rules, stage_rules) = if has_rules_state
+                    || site.site_tools.is_some()
+                    || !site.protected_paths.is_empty()
+                {
+                    hosting_tools::rebuild_rules(
+                        fs,
+                        &site.user,
+                        domain,
+                        site.site_tools.as_ref(),
+                        &site.protected_paths,
+                    )?
+                } else {
+                    (None, false)
+                };
                 Ok((path, traffic_id, rules, stage_rules))
             })
             .collect::<Result<Vec<_>, _>>()
@@ -466,6 +522,7 @@ fn index_desired<'a>(
             aliases,
             pointers,
             suspended,
+            quota,
         } = input;
         let hosted = Arc::new(HostedSite {
             user: site.user.clone(),
@@ -475,6 +532,8 @@ fn index_desired<'a>(
             pointers,
             waf: site.waf.clone(),
             preserve_logs,
+            waf_enabled,
+            quota,
         });
         if stage_rules {
             desired.rules.push(hosted.clone());
@@ -554,6 +613,7 @@ struct Plan {
     unmanaged_saved_vhosts: HashSet<PathBuf>,
     retained_vhosts: Vec<PathBuf>,
     retained_live_pools: BTreeMap<String, (PathBuf, DesiredFile)>,
+    dedicated_live: BTreeMap<String, String>,
     rules: Vec<Arc<HostedSite>>,
 }
 
@@ -561,6 +621,7 @@ struct Plan {
 enum ConfigKind {
     Vhost,
     Pool,
+    DedicatedPool,
 }
 
 fn plan(
@@ -570,7 +631,10 @@ fn plan(
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Plan, ResponseError> {
     let mut desired = index_desired(fs, state, deadline, read_env)?;
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        dedicated_live: std::mem::take(&mut desired.dedicated_live),
+        ..Plan::default()
+    };
     plan.compare_directory(
         fs,
         Path::new(SITES_DIR),
@@ -589,6 +653,13 @@ fn plan(
                 fs,
                 &pool_directory(version),
                 ConfigKind::Pool,
+                &mut desired,
+                deadline,
+            )?;
+            plan.compare_directory(
+                fs,
+                &crate::site::account_php::directory(version),
+                ConfigKind::DedicatedPool,
                 &mut desired,
                 deadline,
             )?;
@@ -629,7 +700,22 @@ fn plan(
 
 impl Plan {
     fn validate_new_configs(&self, fs: &FsRoot, deadline: Instant) -> Result<(), ResponseError> {
-        let files: Vec<_> = self.create.values().collect();
+        // New pools without saved logging state share a template for each PHP
+        // version and service mode. Apply renders and validates every pool.
+        let mut pools = HashSet::new();
+        let files: Vec<_> = self
+            .create
+            .values()
+            .filter(|file| match file {
+                DesiredFile::Pool {
+                    php,
+                    dedicated,
+                    preserve_logs: false,
+                    ..
+                } => pools.insert((php.as_str(), *dedicated)),
+                _ => true,
+            })
+            .collect();
         run_plan_workers(files.len(), |index, workers| {
             // Paths sort by service. Interleave them so each worker gets both
             // vhosts and the smaller PHP pools.
@@ -656,6 +742,7 @@ impl Plan {
             && self.change.is_empty()
             && self.delete.is_empty()
             && self.rules.is_empty()
+            && self.dedicated_live.is_empty()
         {
             return Ok(None);
         }
@@ -712,6 +799,7 @@ impl Plan {
             )
             .chain(retained_destinations)
             .chain(self.delete.into_iter().map(|path| (path, None, false)));
+        let mut dedicated_changed = BTreeSet::new();
         for (path, file, creating) in configs {
             check_deadline(deadline)?;
             let removing = file.is_none();
@@ -739,6 +827,8 @@ impl Plan {
                 if is_live_vhost(&path) {
                     nginx_paths.insert(path);
                 }
+            } else if let Some((version, user)) = crate::site::account_php::pool_identity(&path) {
+                dedicated_changed.insert((user.to_owned(), version.to_owned()));
             } else if path.extension().is_some_and(|ext| ext == "conf") {
                 let version = path
                     .ancestors()
@@ -761,6 +851,15 @@ impl Plan {
                 *has_removals |= removing;
             }
         }
+        for (user, version) in &self.dedicated_live {
+            if !crate::site::account_php::unit_matches(fs, user, version)? {
+                dedicated_changed.insert((user.clone(), version.clone()));
+            }
+        }
+        for (user, version) in dedicated_changed {
+            let live = self.dedicated_live.get(&user) == Some(&version);
+            crate::site::account_php::stage_unit(fs, &mut txn, &user, &version, live)?;
+        }
         for (version, (mut paths, has_removals)) in php {
             if has_removals {
                 paths.extend(txn.stage_php_probe(&version).map_err(fs_error)?);
@@ -778,7 +877,7 @@ impl Plan {
             }
             test_nginx(&mut txn);
         }
-        Ok(Some(txn))
+        Ok((!txn.is_empty()).then_some(txn))
     }
 
     fn compare_directory(
@@ -791,7 +890,7 @@ impl Plan {
     ) -> Result<(), ResponseError> {
         let marker = match kind {
             ConfigKind::Vhost => MANAGED_MARKER,
-            ConfigKind::Pool => POOL_MARKER,
+            ConfigKind::Pool | ConfigKind::DedicatedPool => POOL_MARKER,
         };
         for name in config_names(fs, directory)? {
             check_deadline(deadline)?;
@@ -800,6 +899,8 @@ impl Plan {
             if !matches!(extension, Some("conf" | "off"))
                 || (matches!(kind, ConfigKind::Pool)
                     && !name.as_encoded_bytes().starts_with(b"lp-"))
+                || (matches!(kind, ConfigKind::DedicatedPool)
+                    && crate::site::account_php::pool_identity(&path).is_none())
             {
                 continue;
             }

@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::{
-    Pending, check_deadline, fs_error, invalid_recipe, laravel, laravel_slice,
+    Pending, check_deadline, fs_error, invalid_recipe, laravel,
     schedule::{laravel_units, lock_account_launches},
     state::{self, Installed},
 };
@@ -98,7 +98,7 @@ fn render_worker(
     let project = state::project_docroot(user, domain, app.project.as_deref(), None);
     let uid = site.owner.uid;
     let gid = site.owner.gid;
-    let slice = laravel_slice(uid);
+    let slice = crate::account_slice::name(user);
     let stop_seconds = queue::STOP_SECONDS;
     let mysql_unit = Provider::configured().service_unit();
     Ok(format!(

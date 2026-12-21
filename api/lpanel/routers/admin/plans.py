@@ -46,6 +46,7 @@ class AdminPlanView(PublicPlanView):
     created_at: datetime
     laravel_limits: plans.LaravelLimits | None
     runtime_limits: plans.RuntimeLimits | None = None
+    resource_limits: plans.AccountResourceLimits | None = None
     allow_node: bool = True
     allow_python: bool = True
     allow_redis: bool = True

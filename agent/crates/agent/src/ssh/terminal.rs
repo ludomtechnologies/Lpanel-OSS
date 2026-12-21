@@ -39,6 +39,8 @@ const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const READY: u8 = 0;
 const UNAVAILABLE: u8 = 1;
 const BUSY: u8 = 2;
+const TASK_LIMIT: u8 = 3;
+const SESSION_CAPACITY: u8 = 4;
 const PROBE_REPLY: &[u8] = b"lpanel-terminal-v1\n";
 
 pub async fn serve_terminal(allowed_uid: u32) -> io::Result<()> {
@@ -88,6 +90,14 @@ pub async fn serve_terminal(allowed_uid: u32) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
         Ok(_) => return Err(invalid_frame()),
         Err(error) => return Err(error),
+    }
+    if let Err(error) = sessions::place(&fs, &user).await {
+        let status = match error.get_ref().and_then(|cause| cause.downcast_ref()) {
+            Some(sessions::Refusal::Tasks) => TASK_LIMIT,
+            Some(sessions::Refusal::Capacity) => SESSION_CAPACITY,
+            None => return Err(error),
+        };
+        return socket.write_u8(status).await;
     }
     let (mut shell, master) = launch(&user, owner)?;
     socket.write_u8(READY).await?;

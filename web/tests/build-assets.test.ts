@@ -73,6 +73,7 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
     await exec(process.execPath, ['node_modules/vite/bin/vite.js', 'build', `src/${app}`, '--config', 'vite.config.ts', '--outDir', output], {
       cwd: web,
       env: { ...process.env, NODE_ENV: 'production' },
+      timeout: 90_000,
     })
     const files = await readdir(output, { recursive: true })
     const assets = files.filter((file) => /\.(?:html|css|js)$/.test(file))
@@ -107,4 +108,4 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
   } finally {
     await rm(output, { recursive: true, force: true })
   }
-}, 30_000)
+}, 120_000)

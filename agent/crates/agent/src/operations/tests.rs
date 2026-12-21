@@ -518,6 +518,67 @@ async fn service_list_identifies_critical_units_and_omits_missing_optional_units
 }
 
 #[tokio::test]
+async fn php_service_controls_verify_the_shared_and_dedicated_masters() {
+    let root = tempfile::tempdir().unwrap();
+    write(&root, "etc/php/8.4/fpm/lpanel-pool-alice.conf", "");
+    write(&root, "etc/php/8.4/fpm/lpanel-pool-bobby.conf", "");
+    write(&root, "etc/php/8.4/fpm/lpanel-pool-carol.off", "");
+    let runner = Arc::new(FakeRunner::new([
+        output(0, UNIT_RUNNING),
+        output(0, UNIT_STOPPED),
+        output(0, UNIT_RUNNING),
+        output(0, PHP_STOP_POLICY),
+        output(0, ""),
+        output(0, UNIT_STOPPED),
+        output(0, UNIT_STOPPED),
+        output(0, UNIT_STOPPED),
+        output(0, ""),
+        output(0, UNIT_RUNNING),
+        output(0, UNIT_RUNNING),
+        output(0, UNIT_STOPPED),
+    ]));
+    let ops = operations(&root, runner.clone());
+    let result = request(&ops, "service.status", json!({"service": "php8.4-fpm"})).await;
+    assert_eq!(result["result"]["status"], "failed", "{result}");
+    let result = control(
+        &ops,
+        "service.stop",
+        json!({"service":"php8.4-fpm", "confirmed": true}),
+    )
+    .await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    let marker = site::account_php::stop_marker("8.4");
+    assert!(ops.fs.path_exists(&marker).unwrap());
+    let result = control(
+        &ops,
+        "service.start",
+        json!({"service":"php8.4-fpm", "confirmed": true}),
+    )
+    .await;
+    assert_eq!(result["status"], "failed", "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lpanel-php-fpm@bobby-8.4.service")
+    );
+    assert!(!ops.fs.path_exists(&marker).unwrap());
+    let calls = runner.calls();
+    for index in [4, 8] {
+        assert!(
+            calls[index].args.ends_with(
+                &[
+                    "php8.4-fpm.service",
+                    "lpanel-php-fpm@alice-8.4.service",
+                    "lpanel-php-fpm@bobby-8.4.service",
+                ]
+                .map(Into::into)
+            )
+        );
+    }
+}
+
+#[tokio::test]
 async fn php_stop_and_restart_refuse_an_unmanaged_stop_policy_without_writing_config() {
     const DROP_IN: &str = "etc/systemd/system/php8.4-fpm.service.d/50-lpanel.conf";
     const OLD_POLICY: &str = "[Service]\nTimeoutStopSec=90s\n";

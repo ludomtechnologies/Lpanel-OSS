@@ -373,7 +373,7 @@ impl Pending {
                         .await
                         .map_err(config_error)?;
                 }
-                super::wordpress::fpm_gate::drain(ops, version, deadline).await?;
+                super::wordpress::fpm_gate::drain(ops, &self.site.user, version, deadline).await?;
             }
             self.release_wordpress_gate(&ops.fs)?;
         }
