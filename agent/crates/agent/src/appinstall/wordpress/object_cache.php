@@ -10,23 +10,31 @@ if (!$root || $root['dev'] !== $config['device'] || $root['ino'] !== $config['in
     return;
 }
 
-// The epoch lives outside Redis so a missed invalidation retires all old
-// keys even when Redis reconnects to the same in-memory dataset.
-function lpanel_cache_epoch($path, $invalidate = false) {
+function lpanel_cache_close_epoch($file) {
+    if ($file) {
+        try {
+            @fclose($file);
+        } catch (Throwable $error) {
+            // WordPress error handlers can turn a stream warning into an exception.
+        }
+    }
+}
+
+function lpanel_cache_open_epoch($path, $other = false) {
     $mask = umask(0077);
+    $file = null;
     try {
         $file = @fopen($path, 'c+b');
-    } finally {
-        umask($mask);
-    }
-    if (!$file) {
-        return false;
-    }
-    try {
-        if (!flock($file, LOCK_EX)) {
+        if (!$file) {
             return false;
         }
-        $meta = fstat($file);
+        $meta = @fstat($file);
+        $peer = $other ? @fstat($other) : false;
+        if (!$meta || ($peer && $peer['dev'] === $meta['dev'] && $peer['ino'] === $meta['ino'])
+            || !@flock($file, LOCK_EX)) {
+            return false;
+        }
+        $meta = @fstat($file);
         clearstatcache(true, $path);
         $entry = @lstat($path);
         if (!$meta || !$entry || ($entry['mode'] & 0170077) !== 0100000
@@ -34,39 +42,94 @@ function lpanel_cache_epoch($path, $invalidate = false) {
             || $entry['ino'] !== $meta['ino'] || $meta['size'] > 32) {
             return false;
         }
-        if ($invalidate) {
-            return ftruncate($file, 0) && fflush($file)
-                && (!function_exists('fsync') || fsync($file));
-        }
-        $epoch = fread($file, 32);
-        if (is_string($epoch) && preg_match('/^[a-f0-9]{32}$/D', $epoch)) {
-            return $epoch;
-        }
-        $epoch = bin2hex(random_bytes(16));
-        return rewind($file) && fwrite($file, $epoch) === 32 && fflush($file)
-            && (!function_exists('fsync') || fsync($file)) ? $epoch : false;
+        $locked = $file;
+        $file = null;
+        return $locked;
+    } catch (Throwable $error) {
+        return false;
     } finally {
-        fclose($file);
+        umask($mask);
+        lpanel_cache_close_epoch($file);
     }
 }
 
-$epochPath = WP_CONTENT_DIR . '/.lpanel-cache-' . substr($config['prefix'], 10, 32) . '.generation';
-try {
-    $redis = class_exists('Redis', false) ? new Redis() : null;
-    if (!$redis || !@$redis->connect($config['socket'], 0, 0.2, null, 0, 0.2)
-        || !@$redis->auth(['cache', $config['password']])) {
+function lpanel_cache_store_epoch($file, $epoch) {
+    try {
+        return $file && @ftruncate($file, 0)
+            && ($epoch === '' || (@rewind($file) && @fwrite($file, $epoch) === 32))
+            && @fflush($file) && (!function_exists('fsync') || @fsync($file));
+    } catch (Throwable $error) {
+        return false;
+    }
+}
+
+// Both records must agree before Redis can be used. If an epoch file is
+// inaccessible, retiring its peer fences off the old Redis keys even after
+// permissions or quota recover and even if Redis is currently offline.
+function lpanel_cache_epoch($path, $invalidate = false) {
+    $fence = lpanel_cache_open_epoch($path . '.fence');
+    $file = lpanel_cache_open_epoch($path, $fence);
+    try {
+        try {
+            if (!$invalidate && $fence && $file) {
+                $epoch = @fread($file, 32);
+                $confirmed = @fread($fence, 32);
+                if (is_string($epoch) && preg_match('/^[a-f0-9]{32}$/D', $epoch)
+                    && $confirmed === $epoch) {
+                    return $epoch;
+                }
+                if ($epoch !== false && $confirmed !== false) {
+                    $epoch = bin2hex(random_bytes(16));
+                    if (lpanel_cache_store_epoch($file, $epoch) && lpanel_cache_store_epoch($fence, $epoch)) {
+                        return $epoch;
+                    }
+                }
+            }
+        } catch (Throwable $error) {
+            // Retire any generation that might have survived the failed operation.
+        }
+        $retired = lpanel_cache_store_epoch($file, '');
+        $fenced = lpanel_cache_store_epoch($fence, '');
+        return $invalidate && $retired && $fenced;
+    } finally {
+        lpanel_cache_close_epoch($file);
+        lpanel_cache_close_epoch($fence);
+    }
+}
+
+function lpanel_cache_log_epoch_failure() {
+    static $logged = false;
+    if (!$logged) {
+        $logged = true;
+        try {
+            @error_log('LUDOM PANEL: Redis object cache generation unavailable. Using request-local caching.');
+        } catch (Throwable $error) {
+            // Logging failure must not interrupt the local cache fallback.
+        }
+    }
+}
+
+function lpanel_cache_connect($config, $epochPath) {
+    try {
+        $redis = class_exists('Redis', false) ? new Redis() : null;
+        if (!$redis || !@$redis->connect($config['socket'], 0, 0.2, null, 0, 0.2)
+            || !@$redis->auth(['cache', $config['password']])) {
+            $redis = null;
+        }
+    } catch (Throwable $error) {
         $redis = null;
     }
-} catch (Throwable $error) {
-    $redis = null;
+    $epoch = lpanel_cache_epoch($epochPath, !$redis);
+    if ($epoch === false) {
+        lpanel_cache_log_epoch_failure();
+        $redis = null;
+    }
+    return [$redis, $config['prefix'], $redis ? $epoch : null, $epochPath];
 }
-if (!$redis && !lpanel_cache_epoch($epochPath, true)) {
-    throw new RuntimeException('Could not invalidate the private object cache.');
-}
-$epoch = $redis ? lpanel_cache_epoch($epochPath) : null;
-if ($epoch === false) {
-    throw new RuntimeException('Could not verify the private object cache generation.');
-}
+
+$epochPath = WP_CONTENT_DIR . '/.lpanel-cache-' . substr($config['prefix'], 10, 32) . '.generation';
+$GLOBALS['lpanel_redis_object_cache'] = lpanel_cache_connect($config, $epochPath);
+unset($config, $epochPath);
 
 require_once ABSPATH . WPINC . '/class-wp-object-cache.php';
 
@@ -97,18 +160,28 @@ class Lpanel_Redis_Object_Cache extends WP_Object_Cache {
     }
 
     private function invalidateEpoch() {
-        if (!lpanel_cache_epoch($this->epochPath, true)) {
-            throw new RuntimeException('Could not invalidate the private object cache.');
+        if (lpanel_cache_epoch($this->epochPath, true)) {
+            return true;
         }
+        lpanel_cache_log_epoch_failure();
+        return false;
+    }
+
+    private function isCurrentEpoch() {
+        $epoch = lpanel_cache_epoch($this->epochPath);
+        if ($epoch === false) {
+            lpanel_cache_log_epoch_failure();
+            return false;
+        }
+        return $epoch === $this->generation;
     }
 
     private function command($callback, $mutation = false) {
-        if ($this->redis && lpanel_cache_epoch($this->epochPath) === $this->generation) {
+        if ($this->redis && $this->isCurrentEpoch()) {
             try {
                 $this->redis->clearLastError();
                 $result = @$callback($this->redis);
-                if (!$this->redis->getLastError()
-                    && lpanel_cache_epoch($this->epochPath) === $this->generation) {
+                if (!$this->redis->getLastError() && $this->isCurrentEpoch()) {
                     return $result;
                 }
                 $mutation = $mutation || (bool) $this->redis->getLastError();
@@ -130,7 +203,7 @@ class Lpanel_Redis_Object_Cache extends WP_Object_Cache {
     }
 
     public function lpanel_is_live($namespace) {
-        if ($this->namespace !== $namespace) {
+        if (!$this->redis || $this->namespace !== $namespace) {
             return false;
         }
         $probe = bin2hex(random_bytes(16));
@@ -166,6 +239,10 @@ class Lpanel_Redis_Object_Cache extends WP_Object_Cache {
 
     private function store($key, $data, $group, $expire, $condition = null) {
         $name = $this->redisKey($key, $group);
+        if ($name !== null && !$this->redis) {
+            $this->invalidateEpoch();
+            $name = null;
+        }
         if ($name !== null) {
             try {
                 $encoded = serialize($data);
@@ -303,11 +380,10 @@ class Lpanel_Redis_Object_Cache extends WP_Object_Cache {
 
     public function flush() {
         parent::flush();
-        $this->invalidateEpoch();
         // This request may finish using its local cache. The next request
         // allocates a new epoch, which no request from before the flush can use.
         $this->redis = null;
-        return true;
+        return $this->invalidateEpoch();
     }
 
     public function flush_runtime() {
@@ -315,10 +391,8 @@ class Lpanel_Redis_Object_Cache extends WP_Object_Cache {
     }
 }
 
-$GLOBALS['lpanel_redis_object_cache'] = [$redis, $config['prefix'], $epoch, $epochPath];
-unset($redis, $config, $epoch, $epochPath);
-
-// Conditional declarations let WordPress load its built-in cache when Redis is unavailable.
+// Conditional declarations let WordPress load its built-in cache when the
+// drop-in does not match this installation.
 if (isset($GLOBALS['lpanel_redis_object_cache'])) {
     function wp_cache_init() {
         $GLOBALS['wp_object_cache'] = new Lpanel_Redis_Object_Cache(...$GLOBALS['lpanel_redis_object_cache']);

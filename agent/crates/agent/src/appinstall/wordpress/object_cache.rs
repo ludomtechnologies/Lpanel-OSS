@@ -24,10 +24,11 @@ const FILE: &str = "object-cache.php";
 const HEADER: &str = "<?php\n// LUDOM PANEL Redis object cache\n";
 const CONFIG: &str = "$lpanel_cache_config = '";
 const BODY: &str = include_str!("object_cache.php");
-// Allow removal of the original R16.2 drop-in so it can be replaced safely.
+// Allow removal of earlier R16.2 drop-ins so they can be replaced safely.
 const LEGACY_BODIES: &[&str] = &[
     "7379fcd1a114b7b139bac0db8fd9f095a4c5f647d8ba3091bc4ce7fb7e0f2701",
     "1fde08d137690723fd5a37d8ec78afb28403ad116c1fcf35f75644dbbde625c5",
+    "9985b834defbe3bd5168116602b00cc453e90411e6f85c29a24a304ffa2b4288",
 ];
 
 #[derive(Deserialize, Serialize)]

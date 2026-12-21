@@ -75,13 +75,13 @@ function settled() {
       <template #default="{ job: current }">
         <template v-if="current.status === 'ok' && typeof current.result?.examined === 'number'">
           <p>{{ current.result.examined }} images checked. {{ current.result.optimized }} smaller files {{ current.result.dry_run ? 'estimated' : 'saved' }}.</p>
-          <p>{{ current.result.dry_run ? 'Estimated savings' : 'Original-format savings' }} {{ length(current.result.saved_bytes) }}.
+          <p>{{ current.result.dry_run ? 'Estimated reduction in served image size' : 'Reduction in served image size' }} {{ length(current.result.saved_bytes) }}.
             <template v-if="current.result.webp">{{ current.result.webp }} WebP copies, {{ length(current.result.webp_bytes) }} total.</template>
           </p>
           <p v-if="current.result.skipped">{{ current.result.skipped }} entries skipped.</p>
           <p v-if="current.result.partial">The job reached its processing limit. Results cover part of the site.</p>
           <button v-if="typeof current.result.next_offset === 'number'" type="button" :disabled="locked" @click="optimize(lastOptions.dry_run, current.result.next_offset)">Continue image scan</button>
-          <p v-if="current.result.originals">Originals saved under <code>{{ current.result.originals }}</code> in your account home.</p>
+          <p v-if="current.result.originals">Originals saved under <code>{{ current.result.originals }}</code> in your account home. Backups and WebP copies count toward your disk quota.</p>
         </template>
       </template>
     </JobProgress>

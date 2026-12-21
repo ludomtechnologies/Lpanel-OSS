@@ -22,7 +22,7 @@ use nix::{
 use ring::digest::{Context, SHA256};
 use rustix::fs::{RawDir, RenameFlags, XattrFlags, fgetxattr, fsetxattr, renameat_with};
 use serde::{Deserialize, Serialize};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use tokio::time::Instant;
 
 use crate::{
@@ -500,6 +500,10 @@ impl Optimizer<'_> {
             std::fs::remove_file(scratch_image)?;
             return Ok(false);
         }
+        let original_digest = self
+            .backups
+            .map(|_| file_digest(File::open(&scratch_image)?))
+            .transpose()?;
         let compressed = match kind {
             Image::Jpeg => self.codec(BINARIES[0], &["--quiet", "--", filename]).await,
             Image::Png => self.codec(BINARIES[1], &["-quiet", "-o2", filename]).await,
@@ -523,23 +527,9 @@ impl Optimizer<'_> {
         let mut served_source = meta.clone();
         let use_output = length < meta.len();
         if use_output {
-            if let Some(backups) = self.backups {
+            if let (Some(backups), Some(digest)) = (self.backups, original_digest) {
                 let parent = backup_parent(backups, relative)?;
-                original.rewind()?;
-                let mut backup = NamedTempFile::new_in(directory_path(&parent))?;
-                if io::copy(
-                    &mut (&mut original).take(meta.len() + 1),
-                    backup.as_file_mut(),
-                )? != meta.len()
-                    || !same_file(dir, name, &meta)
-                {
-                    std::fs::remove_file(scratch_image)?;
-                    return Ok(false);
-                }
-                backup.as_file().sync_all()?;
-                let backup = backup.persist_noclobber(directory_path(&parent).join(name))?;
-                parent.sync_all()?;
-                let digest = file_digest(backup)?;
+                original.sync_all()?;
                 let Some(published) = publish(
                     dir,
                     name,
@@ -856,8 +846,10 @@ fn exchange_image(
             {
                 return Ok(false);
             }
-            match replacement.digest {
-                Some(digest) => Ok(file_digest(File::open(directory_path(&file))?)? == digest),
+            match &replacement.digest {
+                Some(digest) => {
+                    Ok(file_digest(File::open(directory_path(&file))?)? == digest.as_str())
+                }
                 None => Ok(true),
             }
         })
@@ -874,6 +866,14 @@ fn exchange_image(
         backup.sync_all()?;
         dir.sync_all()?;
         return Ok(None);
+    }
+    // The exchange already saved the original inode. Give that entry its
+    // original name without overwriting any backup already there.
+    if replacement.digest.is_some() {
+        match renameat_with(backup, staged, backup, name, RenameFlags::NOREPLACE) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+            Err(error) => return Err(error.into()),
+        }
     }
     backup.sync_all()?;
     dir.sync_all()?;
@@ -961,6 +961,7 @@ mod tests {
         let image = site.join("uploads/photo.JPG");
         let private = other.join("private.jpg");
         fs::write(&image, JPEG).unwrap();
+        let original_inode = fs::metadata(&image).unwrap().ino();
         fs::write(&private, JPEG).unwrap();
         fs::hard_link(&private, site.join("hard.jpg")).unwrap();
         symlink(&other, site.join("linked")).unwrap();
@@ -986,8 +987,20 @@ mod tests {
         let mut run = optimizer(&tools, Some(&backups), &root);
         run.walk(&root, Path::new(""), 0).await.unwrap();
         assert_eq!(run.summary.optimized, 1);
-        assert_eq!(fs::read(backup.join("uploads/photo.JPG")).unwrap(), JPEG);
+        let originals = backup.join("uploads");
+        let entries = fs::read_dir(&originals)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name(), "photo.JPG");
+        let saved = entries[0].metadata().unwrap();
+        assert_eq!(saved.ino(), original_inode);
+        assert_eq!(fs::read(entries[0].path()).unwrap(), JPEG);
         assert_eq!(fs::read(&image).unwrap(), JPEG_SMALL);
+        let live_bytes = fs::metadata(&image).unwrap().len();
+        assert_eq!(run.summary.saved_bytes, dry.summary.saved_bytes);
+        assert_eq!(live_bytes + run.summary.saved_bytes, saved.len());
         let record = fs::read(site.join("uploads/.photo.JPG.lpanel-webp-v2")).unwrap();
         assert_eq!(&record[64..], WEBP);
         assert_eq!(

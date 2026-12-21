@@ -453,11 +453,12 @@ mod tests {
         let source = text
             .find(&format!("location = /_lpimg_{key}_source"))
             .unwrap();
-        let original = &text[negotiated..serve];
-        assert!(original.contains(&format!("error_page 418 = @lpimg_{key}_serve;")));
-        assert!(original.contains(&format!("set $lpimg_{key}_source $uri;")));
-        assert!(original.contains("try_files $uri =404;"));
-        assert!(!original.contains(&format!("try_files $lpimg_{key}_candidate")));
+        let entry = &text[negotiated..serve];
+        assert!(entry.contains(&format!("set $lpimg_{key}_source $uri;")));
+        assert!(entry.contains(&format!(
+            "try_files $lpimg_{key}_static $lpimg_{key}_route;"
+        )));
+        assert!(!entry.contains("error_page"));
         let fallback = text
             .find(&format!("location @lpimg_{key}_original"))
             .unwrap();
@@ -473,6 +474,7 @@ mod tests {
         assert!(serving.contains(&format!(
             "error_page 404 502 503 504 = @lpimg_{key}_original;"
         )));
+        assert!(serving.contains("fastcgi_intercept_errors on;"));
         assert!(!serving.contains("try_files"));
         assert!(!serving.contains("PHP_ADMIN_VALUE"));
         let script = include_str!("images/variant.php");
@@ -494,6 +496,67 @@ mod tests {
             .unwrap();
         assert!(webp_enabled(&fs, "alice", "alice.example.test").unwrap());
         assert!(!webp_enabled(&fs, "bob", "alice.example.test").unwrap());
+    }
+
+    #[test]
+    fn stale_webp_uses_the_first_error_redirect_to_serve_the_current_original() {
+        let key = format!(
+            "lpimg_{}",
+            super::super::page_cache::cache_id("alice", "alice.example.test")
+        );
+        for front_controller in [false, true] {
+            let docroot = if front_controller {
+                "/home/alice/web/alice.example.test/public_html/public"
+            } else {
+                "/home/alice/web/alice.example.test/public_html"
+            };
+            let rendered = templates::render_vhost_with_root_and_rules(
+                "alice",
+                "alice.example.test",
+                SiteAttachments::aliases_only(&[]),
+                false,
+                true,
+                docroot,
+                VhostRules {
+                    webp: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .contents;
+
+            // The requested JPEG has a candidate with an old source digest.
+            // Its nonempty candidate selects these two map branches. The empty
+            // file test skips the directory and the last try_files operand jumps
+            // to the verifier without consuming an error redirect.
+            assert!(rendered.contains(&format!(
+                "map ${key}_representation ${key}_static {{\n    \"\" $uri;\n    default \"\";"
+            )));
+            assert!(rendered.contains(&format!(
+                "map ${key}_representation ${key}_route {{\n    \"\" @{key}_original;\n    default @{key}_serve;"
+            )));
+            let (_, locations) = rendered
+                .split_once("location ~* [.]jpe?g$|[.]png$")
+                .unwrap();
+            let (entry, locations) = locations
+                .split_once(&format!("location @{key}_serve {{"))
+                .unwrap();
+            assert!(entry.contains(&format!("try_files ${key}_static ${key}_route;")));
+            assert!(!entry.contains("return "));
+            let (verifier, locations) = locations
+                .split_once(&format!("location @{key}_original {{"))
+                .unwrap();
+            assert!(verifier.contains("fastcgi_intercept_errors on;"));
+            assert!(verifier.contains(&format!("error_page 404 502 503 504 = @{key}_original;")));
+            let (original, _) = locations.split_once('}').unwrap();
+            let terminal = if front_controller {
+                "/index.php?$query_string"
+            } else {
+                "=404"
+            };
+            assert!(original.contains(&format!("try_files $uri {terminal};")));
+            assert!(!rendered.contains("recursive_error_pages"));
+        }
     }
 
     #[test]
