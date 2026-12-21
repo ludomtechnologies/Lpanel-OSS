@@ -217,6 +217,7 @@ def _eligible_upgrade(
         and plan.dedicated_ips >= current.dedicated_ips
         and plan.max_sites >= max(current.max_sites, site_count)
         and plan.max_databases >= max(current.max_databases, database_count)
+        and plan.remote_mysql_source_limit >= current.remote_mysql_source_limit
     )
 
 

@@ -27,6 +27,7 @@ from lpanel.routers.dependencies import (
     Db,
     LicenseRestrictionResponse,
     client_ip,
+    get_license,
     get_settings,
     require_license_active,
 )
@@ -41,6 +42,7 @@ from lpanel.services import (
     php_versions,
     phpmyadmin,
     postgresql,
+    remote_mysql,
     resource_usage,
     sites,
     ssl,
@@ -596,6 +598,49 @@ def create_database(
         )
         assert password is not None
         return DatabaseCredential(password=password)
+
+
+@router.get("/databases/{id}/remote-mysql")
+def database_remote_mysql(
+    id: DatabaseId, response: Response, user: Client, db: Db, agent: Agent
+) -> remote_mysql.DatabaseAccess:
+    response.headers["Cache-Control"] = "no-store"
+    with database_errors():
+        return remote_mysql.database_access(db, agent, id, user.id)
+
+
+@router.put(
+    "/databases/{id}/remote-mysql",
+    responses={
+        402: {"model": LicenseRestrictionResponse},
+        409: {
+            "description": "Remote MySQL sources changed or the edit conflicts with current settings"
+        },
+        429: RATE_LIMITED,
+    },
+)
+def set_database_remote_mysql(
+    id: DatabaseId,
+    data: remote_mysql.SourceChange,
+    request: Request,
+    response: Response,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> remote_mysql.DatabaseAccess:
+    response.headers["Cache-Control"] = "no-store"
+    with database_errors(), client_budget_errors():
+        return remote_mysql.edit_source(
+            db,
+            agent,
+            database_path,
+            id,
+            user.id,
+            client_ip(request),
+            data,
+            get_license(request),
+        )
 
 
 @router.delete("/databases/{id}", status_code=204, responses={429: RATE_LIMITED})

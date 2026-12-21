@@ -141,7 +141,7 @@ pub(super) async fn create(
             "database or local login not found",
         ));
     }
-    if !is_paired(session, db).await? {
+    if !is_paired(fs, session, db).await? {
         return Err(ResponseError::new(
             ErrorCode::Conflict,
             "database and login are not an exclusive pair",

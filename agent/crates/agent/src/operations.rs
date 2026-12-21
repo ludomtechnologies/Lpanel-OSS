@@ -96,6 +96,7 @@ pub(crate) struct Operations {
     pub(crate) cron_status: Arc<crate::cron::Status>,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
+    pub(crate) remote_mysql: Arc<Mutex<()>>,
     pub(crate) backup_storage: Arc<Mutex<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) firewall: Arc<Mutex<firewall::Firewall>>,
@@ -785,6 +786,38 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("db.remote_status", |ops, params, deadline| {
+        Box::pin(database::remote::dispatch(
+            ops,
+            database::remote::Action::Status,
+            params,
+            deadline,
+        ))
+    }),
+    ("db.remote_enable", |ops, params, deadline| {
+        Box::pin(database::remote::dispatch(
+            ops,
+            database::remote::Action::Enable,
+            params,
+            deadline,
+        ))
+    }),
+    ("db.remote_get", |ops, params, deadline| {
+        Box::pin(database::remote::dispatch(
+            ops,
+            database::remote::Action::Get,
+            params,
+            deadline,
+        ))
+    }),
+    ("db.remote_set", |ops, params, deadline| {
+        Box::pin(database::remote::dispatch(
+            ops,
+            database::remote::Action::Set,
+            params,
+            deadline,
+        ))
+    }),
     ("db.quota_refresh", |ops, params, deadline| {
         Box::pin(database::refresh_quota(ops, params, deadline))
     }),
@@ -811,6 +844,7 @@ impl Operations {
             cron_status: Arc::default(),
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
+            remote_mysql: Arc::default(),
             backup_storage: Arc::default(),
             license_refresh: Arc::default(),
             firewall: Arc::default(),

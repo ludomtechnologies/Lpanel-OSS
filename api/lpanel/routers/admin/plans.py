@@ -36,6 +36,8 @@ class AdminPlanView(PublicPlanView):
     id: int
     reseller_id: int | None
     max_db_user_connections: int
+    allow_remote_mysql: bool
+    max_remote_mysql_sources: int
     max_cron_jobs: int
     max_domain_attachments: int
     inode_limit: int | None

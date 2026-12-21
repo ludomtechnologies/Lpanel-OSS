@@ -202,6 +202,8 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "max_cron_jobs": 5,
             "max_domain_attachments": 10,
             "max_db_user_connections": 20,
+            "allow_remote_mysql": False,
+            "max_remote_mysql_sources": 5,
             "mail_quota_mb": None,
             "laravel_limits": None,
             "runtime_limits": None,
@@ -224,6 +226,8 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "sort_order": -1,
             "max_cron_jobs": 0,
             "max_domain_attachments": 2,
+            "allow_remote_mysql": True,
+            "max_remote_mysql_sources": 7,
             "mail_quota_mb": 2048,
         }
         response = browser.patch(path, headers=ADMIN, json={**changes, "revision": 0})

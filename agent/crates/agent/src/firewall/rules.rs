@@ -1,8 +1,9 @@
-use std::{fmt::Write as _, net::IpAddr};
+use std::{collections::BTreeSet, fmt::Write as _, net::IpAddr};
 
 use lpanel_proto::validate::{
     FirewallPolicy,
     ftp::{FTP_PASSIVE_FIRST, FTP_PASSIVE_LAST, FTP_PORT},
+    remote_mysql::Source,
 };
 use ring::digest::{SHA256, digest};
 
@@ -12,6 +13,8 @@ use crate::ftp::{CONNECTIONS_PER_SOURCE, SLICE};
 pub(super) const TABLE: &str = "lpanel_firewall";
 pub(super) const DNS: &str = "dns_listener";
 pub(super) const FTPS: &str = "ftps_listener";
+pub(super) const MYSQL: &str = "mysql_listener";
+pub(super) const MYSQL_INGRESS: &str = "lpanel_remote_mysql";
 const FTP_PORTS: &str = "ftp_ports";
 const FTPS_ADMITTED: &str = "0x40000000";
 
@@ -76,12 +79,59 @@ pub(super) fn dns_rule(address: Option<IpAddr>) -> String {
     }
 }
 
+pub(super) fn mysql_rules(sources: &BTreeSet<Source>) -> (Vec<String>, String) {
+    // Separate rules allow overlapping CIDRs even on nftables versions
+    // that reject overlapping elements in an anonymous interval set.
+    let mut entries: Vec<_> = sources
+        .iter()
+        .copied()
+        .map(|source| {
+            format!(
+                "{} saddr {} accept",
+                family(source.address()),
+                String::from(source)
+            )
+        })
+        .collect();
+    let marker = format!(
+        "Lpanel MySQL {}",
+        data_encoding::HEXLOWER.encode(digest(&SHA256, entries.join("\n").as_bytes()).as_ref())
+    );
+    entries.push(format!("drop comment \"{marker}\""));
+    (entries, marker)
+}
+
+pub(super) fn mysql_ingress(bind: Option<IpAddr>, sources: &BTreeSet<Source>) -> Rules {
+    let table = MYSQL_INGRESS;
+    let mut batch = format!("add table inet {table}\ndelete table inet {table}\n");
+    let (entries, mut marker) = mysql_rules(sources);
+    if let Some(ip) = bind {
+        let family = family(ip);
+        marker = format!("{marker} on {ip}");
+        let _ = writeln!(
+            batch,
+            "table inet {table} {{
+  chain input {{
+    type filter hook input priority -5; policy accept;
+    iifname != \"lo\" {family} daddr {ip} tcp dport 3306 jump {MYSQL} comment \"{marker}\"
+  }}
+  chain {MYSQL} {{
+    {}
+  }}
+}}",
+            entries.join("\n    "),
+        );
+    }
+    Rules { batch, marker }
+}
+
 pub(super) fn render(
     state: &State,
     now: u64,
     preview_seconds: Option<u64>,
     ftp: bool,
     dns: Option<IpAddr>,
+    mysql: &BTreeSet<Source>,
 ) -> Rules {
     // Add then delete also works on the first apply, when the table is absent.
     let mut batch =
@@ -126,6 +176,11 @@ pub(super) fn render(
     ftp_rules(&mut ftp_chain, "    ", ftp);
     ftp_chain.push_str("  }\n");
     let _ = writeln!(ftp_chain, "  chain {DNS} {{\n    {}\n  }}", dns_rule(dns));
+    let _ = writeln!(
+        ftp_chain,
+        "  chain {MYSQL} {{\n    {}\n  }}",
+        mysql_rules(mysql).0.join("\n    ")
+    );
     batch.insert_str(ftp_start, &ftp_chain);
     batch.push_str("  }\n}\n");
     let mut sets = String::new();
@@ -204,6 +259,12 @@ fn policy(batch: &mut String, name: &str, config: &Configuration) {
     let _ = writeln!(batch, "    tcp dport @{FTP_PORTS} jump {FTPS}");
     if *enabled {
         batch.push_str("    iifname \"lo\" accept\n    meta l4proto { icmp, ipv6-icmp } accept\n    udp sport 67 udp dport 68 accept\n    udp sport 547 udp dport 546 accept\n");
+        // A general allowlist or an open default policy must never widen the
+        // database allowlist. Keep the same gate during a policy preview.
+        if *brute_force {
+            batch.push_str("    tcp dport 3306 ip saddr @bans4 drop\n    tcp dport 3306 ip6 saddr @bans6 drop\n");
+        }
+        let _ = writeln!(batch, "    tcp dport 3306 jump {MYSQL}");
         if let Some(access) = config.access {
             let mut peers = vec![access.client_ip];
             if !config.uses_cloudflare() && access.ingress_ip != access.client_ip {

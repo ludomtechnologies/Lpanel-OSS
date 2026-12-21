@@ -24,7 +24,9 @@ const session = useSessionStore()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.databases, 'Could not load databases.')
 const component = useResource(api.postgresql, 'Could not load PostgreSQL status.')
+const remoteMysql = useResource(api.remoteMysqlStatus, 'Could not load remote MySQL status.')
 const { busy: enabling, run: runEnable } = useAction()
+const { busy: changingRemote, run: runRemote } = useAction()
 const engine = ref<AdminSchema['DatabaseView']['engine']>('mariadb')
 const accounts = useResource(api.accounts, 'Could not load accounts.')
 const { busy: generatingPassword, run: runWithPassword } = useAction()
@@ -57,6 +59,22 @@ function enableSettled() {
   void component.refresh()
 }
 
+function toggleRemoteMysql() {
+  const enabled = !remoteMysql.data.value?.enabled
+  confirmation.value = {
+    title: enabled ? 'Allow remote MySQL access' : 'Disable remote MySQL access',
+    message: enabled
+      ? 'MariaDB restarts to prepare remote access. Clients with an eligible plan can then add source rules without restarting it.'
+      : 'This removes all remote MySQL source rules and restarts MariaDB to close the public listener.',
+    action: enabled ? 'Allow remote MySQL access' : 'Disable remote MySQL access',
+    danger: !enabled,
+    run: () => runRemote(async (signal) => {
+      const status = await api.setRemoteMysql(enabled, signal)
+      if (!signal.aborted) remoteMysql.data.value = status
+    }, 'Could not change remote MySQL access.'),
+  }
+}
+
 function create() {
   const owner = account.value
   if (!owner || locked.value) return
@@ -84,7 +102,8 @@ function requestReset(database: AdminSchema['DatabaseView']) {
   if (locked.value || database.pending_action === 'appinstall') return
   confirmation.value = {
     title: 'Reset password',
-    message: `Reset the password for "${database.db_user}"? Update any applications using this database.`,
+    message: `Reset the password for "${database.db_user}"? Update any applications using this database.`
+      + (database.engine === 'mariadb' ? ' Resetting the password also removes any remote MySQL source rules.' : ''),
     action: 'Reset password',
     run: () => reset(database),
   }
@@ -141,6 +160,19 @@ function remove(database: AdminSchema['DatabaseView']) {
           </p>
           <button v-else type="button" :disabled="enabling || tracking || locked" @click="requestEnable">Enable PostgreSQL</button>
         </template>
+      </ResourceState>
+    </section>
+
+    <section class="admin-surface" aria-labelledby="remote-mysql-heading">
+      <h3 id="remote-mysql-heading">Remote MySQL access</h3>
+      <ResourceState :pending="remoteMysql.pending.value" :error="remoteMysql.error.value" @retry="remoteMysql.refresh">
+        <template v-if="remoteMysql.data.value?.supported || remoteMysql.data.value?.enabled">
+          <p>{{ remoteMysql.data.value.enabled ? 'Allowed for plans with remote MySQL access.' : 'Disabled on this server.' }}</p>
+          <button type="button" :disabled="changingRemote || locked" @click="toggleRemoteMysql">
+            {{ remoteMysql.data.value.enabled ? 'Disable remote access' : 'Allow remote access' }}
+          </button>
+        </template>
+        <p v-else-if="remoteMysql.data.value">Remote access requires MariaDB and a local listener address.</p>
       </ResourceState>
     </section>
 

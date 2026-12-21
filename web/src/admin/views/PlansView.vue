@@ -42,6 +42,8 @@ watch(data, (catalog) => {
 function edit(plan?: Plan) {
   if (plan) {
     const permissions = {
+      allow_remote_mysql: plan.allow_remote_mysql ?? false,
+      max_remote_mysql_sources: plan.max_remote_mysql_sources ?? 5,
       allow_node: plan.allow_node ?? true,
       allow_python: plan.allow_python ?? true,
       allow_redis: plan.allow_redis ?? true,
@@ -74,6 +76,7 @@ function edit(plan?: Plan) {
       disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, inode_limit: '', dedicated_ips: 0, max_sites: 1, max_databases: 1,
       max_db_user_connections: 20, max_cron_jobs: 5, max_domain_attachments: 10, ssh_enabled: false, featureLines: '', is_public: false,
       allow_node: true, allow_python: true, allow_redis: true,
+      allow_remote_mysql: false, max_remote_mysql_sources: 5,
       php_allowed_versions: [], php_default_version: null,
       laravel_limits: null,
       runtime_limits: null,
@@ -241,9 +244,16 @@ function saveOrder() {
           <label class="field">Aliases and parked domains per account<input v-model.number="editing.form.max_domain_attachments" type="number" min="0" max="50" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
           <label class="field">Connections per database login<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>
+          <label v-if="editing.form.allow_remote_mysql" class="field">Remote MySQL source rules per account
+            <input v-model.number="editing.form.max_remote_mysql_sources" type="number" min="1" max="32" required>
+          </label>
           <label class="field">Cron jobs per account<input v-model.number="editing.form.max_cron_jobs" type="number" min="0" max="20" required></label>
           <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
         </div>
+        <label class="actions">
+          <input v-model="editing.form.allow_remote_mysql" type="checkbox">
+          Allow remote MySQL access
+        </label>
         <label class="actions">
           <input type="checkbox" :checked="editing.form.laravel_limits !== null" @change="toggleLaravel">
           Allow new Laravel installations

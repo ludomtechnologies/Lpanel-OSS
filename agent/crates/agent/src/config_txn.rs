@@ -266,6 +266,9 @@ pub struct ServiceRecoveryError {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("remote MySQL transaction: {0}")]
+    RemoteMysql(String),
+
     #[error("panel activation holds the configuration lock")]
     ActivationInProgress,
     #[error(
@@ -811,6 +814,13 @@ impl Journal {
             && (self.is_site_transaction()
                 || service.is_nginx()
                     && (self.has_nginx_probe() || self.account_deletion.is_some())
+                || service.unit == crate::database::remote::UNIT
+                    && command.is_restart()
+                    && command.paths.as_ref().is_some_and(|paths| {
+                        paths
+                            .iter()
+                            .any(|path| path == Path::new(crate::database::remote::CONFIG))
+                    })
                 || service.unit == "nginx.service"
                     && (command.is_restart() || self.login_expiry.is_some()))
     }
@@ -1300,6 +1310,7 @@ pub struct ConfigTxn {
     site_docroot: Option<SiteDocroot>,
     staged_app: Option<StagedApp>,
     wordpress_cutover: Option<WordPressCutover>,
+    remote_mysql_revocation: Option<AppVerification>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     ftp_publication: Option<PathBuf>,
     require_active_services: bool,
@@ -1378,6 +1389,7 @@ impl ConfigTxn {
             site_docroot: None,
             staged_app: None,
             wordpress_cutover: None,
+            remote_mysql_revocation: None,
             phpmyadmin: None,
             ftp_publication: None,
             require_active_services: false,
@@ -1820,6 +1832,13 @@ impl ConfigTxn {
         .await
     }
 
+    pub(crate) fn revoke_remote_mysql(
+        &mut self,
+        revoke: impl Future<Output = Result<(), ConfigError>> + Send + 'static,
+    ) {
+        self.remote_mysql_revocation = Some(Box::pin(revoke));
+    }
+
     pub(crate) fn stage_app(&mut self, app: StagedApp) {
         self.staged_app = Some(app);
     }
@@ -1946,6 +1965,7 @@ impl ConfigTxn {
             site_docroot,
             staged_app,
             wordpress_cutover,
+            remote_mysql_revocation,
             phpmyadmin,
             ftp_publication,
             require_active_services,
@@ -2184,6 +2204,9 @@ impl ConfigTxn {
                 {
                     return Err(ConfigError::NginxValidation("conflicting server name"));
                 }
+            }
+            if let Some(revoke) = remote_mysql_revocation {
+                revoke.await?;
             }
             if journal
                 .phpmyadmin
@@ -4275,6 +4298,9 @@ impl JournalService {
                     let probe = Command::new("/usr/sbin/postfix", self.timeout).args(["status"]);
                     run_before_deadline(runner, &probe, "Postfix status", deadline).await?;
                 }
+                if expect_active && self.unit == crate::database::remote::UNIT {
+                    crate::database::remote::verify_listener(fs, runner, deadline).await?;
+                }
                 let mut sockets = HashSet::new();
                 for &(pool, user) in pools {
                     if sockets.insert(user) {
@@ -4942,6 +4968,7 @@ async fn reapply_verified_services(
                     VerifiedApply::Restore {
                         restart: starts_pool
                             || journal.phpmyadmin.is_some()
+                            || service.unit == crate::database::remote::UNIT
                             || commands().any(|command| {
                                 command.is_restart()
                                     && (startup && command.php_pools(service).next().is_none()

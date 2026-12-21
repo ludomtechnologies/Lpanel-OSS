@@ -20,6 +20,7 @@ use journal::{Pending, Phase};
 
 mod backup_restore;
 mod journal;
+pub(crate) mod remote;
 mod temporary;
 pub(crate) use backup_restore::backup_restore_storage_status;
 pub use backup_restore::cleanup_staging as cleanup_backup_database_staging;
@@ -232,7 +233,7 @@ enum Request {
     SetConnectionLimit(DbConnectionLimitChange),
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct Names {
     name: String,
     db_user: String,
@@ -336,31 +337,81 @@ pub(crate) async fn dispatch(
     }
     .to_owned();
     let lock = ops.lock_account_database(&user, deadline).await?;
-    let service = timeout_at(deadline, ops.database_service.clone().read_owned())
-        .await
-        .map_err(|_| timed_out())?;
     let ops = ops.clone();
     // Keep the session and the local lock while resolving a timed-out request.
     let worker = tokio::spawn(async move {
         let _lock = lock;
-        let _service = service;
         check_deadline(deadline)?;
         account::check_database_access(&ops.fs, &user, matches!(request, Request::Delete(..)))?;
-        if matches!(request, Request::TempUserCreate(..))
-            && account::ready_account(&ops.fs, &user)?.1
-        {
-            return Err(ResponseError::new(
-                ErrorCode::Conflict,
-                "hosting account is suspended",
-            ));
-        }
-        #[cfg(test)]
-        if let Some(session) = &ops.database_session {
-            return run_account_request(&ops, &mut *session.lock().await, &user, request, deadline)
+        let identity = match &request {
+            Request::Delete(db, _) | Request::SetPassword(db, ..) => Some(db.clone()),
+            _ => None,
+        };
+        let identity = identity.as_ref().map(Names::identity);
+        let removal = identity.as_ref().map(|db| match &request {
+            Request::Delete(..) => remote::Removal::Delete(db),
+            Request::SetPassword(_, _, limit) => remote::Removal::Password(db, *limit),
+            _ => unreachable!("only database deletion and password reset have a remote removal"),
+        });
+        let _plan = if matches!(request, Request::SetConnectionLimit(_)) {
+            remote::lock_plan(&ops, deadline).await?
+        } else {
+            None
+        };
+        let operation = async |removal: Option<remote::ParentRemoval>| {
+            let _service = if removal.is_some() {
+                None
+            } else {
+                Some(
+                    timeout_at(deadline, ops.database_service.read())
+                        .await
+                        .map_err(|_| timed_out())?,
+                )
+            };
+            if matches!(request, Request::TempUserCreate(..))
+                && account::ready_account(&ops.fs, &user)?.1
+            {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "hosting account is suspended",
+                ));
+            }
+            let fence = removal.is_some() && matches!(request, Request::SetPassword(..));
+            #[cfg(test)]
+            if let Some(session) = &ops.database_session {
+                let mut session = session.lock().await;
+                if fence {
+                    remote::fence_password(&ops.fs, &mut *session).await?;
+                }
+                return run_account_request(
+                    &ops,
+                    &mut *session,
+                    &user,
+                    request,
+                    deadline,
+                    removal.as_ref(),
+                )
                 .await;
+            }
+            let mut session = connect_before_deadline(&ops.fs, deadline).await?;
+            if fence {
+                remote::fence_password(&ops.fs, &mut session).await?;
+            }
+            run_account_request(
+                &ops,
+                &mut session,
+                &user,
+                request,
+                deadline,
+                removal.as_ref(),
+            )
+            .await
+        };
+        if let Some(removal) = removal {
+            remote::with_removal(&ops, &user, removal, deadline, operation).await
+        } else {
+            operation(None).await
         }
-        let mut session = connect_before_deadline(&ops.fs, deadline).await?;
-        run_account_request(&ops, &mut session, &user, request, deadline).await
     });
     timeout_at(deadline, worker)
         .await
@@ -374,12 +425,16 @@ async fn run_account_request(
     user: &str,
     request: Request,
     deadline: Instant,
+    removal: Option<&remote::ParentRemoval>,
 ) -> Result<Value, ResponseError> {
     let Request::SetConnectionLimit(change) = request else {
-        return run_request(&ops.fs, session, user, request, deadline).await;
+        return run_request(&ops.fs, session, user, request, deadline, removal).await;
     };
     recover_pending(&ops.fs, session, user).await?;
-    let mariadb = connection_limits(session, user, deadline).await?;
+    let mut mariadb = connection_limits(session, user, deadline).await?;
+    if session.provider() == Provider::MariaDb {
+        remote::plan_limits(&ops.fs, &mut mariadb)?;
+    }
     let mut response;
     let desired: BTreeMap<String, u32> = match &change {
         DbConnectionLimitChange::Set {
@@ -417,7 +472,8 @@ async fn run_account_request(
             let limit = desired.get(login).copied().ok_or_else(invalid_inventory)?;
             if *previous != limit {
                 attempted.push((login, *previous));
-                set_connection_limit(session, login, limit).await?;
+                set_account_connection_limit(&ops.fs, session, login, limit, limit < *previous)
+                    .await?;
             }
         }
         match change {
@@ -441,7 +497,9 @@ async fn run_account_request(
         // exact previous values, including the last attempted login.
         let mut failed = false;
         for (login, previous) in attempted.into_iter().rev() {
-            if let Err(error) = set_connection_limit(session, login, previous).await {
+            if let Err(error) =
+                set_account_connection_limit(&ops.fs, session, login, previous, false).await
+            {
                 tracing::error!(user, reason = %error.message, "MySQL connection limit rollback failed");
                 failed = true;
             }
@@ -463,6 +521,7 @@ async fn run_request(
     user: &str,
     request: Request,
     deadline: Instant,
+    removal: Option<&remote::ParentRemoval>,
 ) -> Result<Value, ResponseError> {
     recover_pending(fs, session, user).await?;
     match &request {
@@ -507,16 +566,33 @@ async fn run_request(
             Ok(json!(db))
         }
         Request::Delete(db, id) => {
-            delete_database(fs, session, &db.identity(), id.as_deref(), deadline).await?;
+            delete_database(
+                fs,
+                session,
+                &db.identity(),
+                id.as_deref(),
+                deadline,
+                removal,
+            )
+            .await?;
             Ok(json!({"deleted": true}))
         }
         Request::SetPassword(db, password, limit) => {
-            set_password_with_limit(session, &db.identity(), &password, deadline, limit).await?;
+            set_password_with_limit(
+                fs,
+                session,
+                &db.identity(),
+                &password,
+                deadline,
+                limit,
+                removal,
+            )
+            .await?;
             Ok(json!(db))
         }
         Request::List => {
             check_deadline(deadline)?;
-            Ok(json!({"databases": list_databases(session, user).await?}))
+            Ok(json!({"databases": list_databases(fs, session, user).await?}))
         }
         Request::Reconcile(db, id) => {
             check_deadline(deadline)?;
@@ -546,7 +622,7 @@ pub(crate) async fn verify_backup_database(
     timeout_at(deadline, async {
         if !schema_exists(&mut session, &identity).await?
             || !login_exists(&mut session, &identity).await?
-            || !is_paired(&mut session, &identity).await?
+            || !is_paired(&ops.fs, &mut session, &identity).await?
         {
             return Err(ResponseError::new(
                 ErrorCode::NotFound,
@@ -672,10 +748,10 @@ async fn recover_pending(
         Phase::CreateSchema => drop_schema(session, db.name).await?,
         Phase::CreateLogin | Phase::DeleteLogin => remove_login_and_schema(session, &db).await?,
         Phase::CreateReady => {
-            check_effective_grants(session, &db).await?;
+            check_effective_grants(fs, session, &db).await?;
             let schema = schema_exists(session, &db).await?;
             let login = login_exists(session, &db).await?;
-            if login && is_paired(session, &db).await? {
+            if login && is_paired(fs, session, &db).await? {
                 if schema {
                     return finish_create(fs, session, &pending).await;
                 }
@@ -724,7 +800,7 @@ async fn reconcile(
     request_id: Option<&str>,
     deadline: Instant,
 ) -> Result<bool, ResponseError> {
-    check_effective_grants(session, db).await?;
+    check_effective_grants(fs, session, db).await?;
     let schema = schema_exists(session, db).await?;
     let login = login_exists(session, db).await?;
     let receipt_matches = match request_id {
@@ -740,7 +816,7 @@ async fn reconcile(
     if let Some(id) = request_id
         && login
         && receipt_matches
-        && is_paired(session, db).await?
+        && is_paired(fs, session, db).await?
     {
         if schema {
             return Ok(true);
@@ -817,7 +893,7 @@ async fn create_database_with_owner(
     limit: u16,
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
-    check_effective_grants(session, db).await?;
+    check_effective_grants(fs, session, db).await?;
     let schema = schema_exists(session, db).await?;
     let login = login_exists(session, db).await?;
     if schema || login || has_grant(session, &grants_for_pair(db)).await? {
@@ -829,10 +905,10 @@ async fn create_database_with_owner(
                 Some(id) => journal::matches_receipt(fs, db, id)?,
                 None => true,
             }
-            && is_paired(session, db).await?
+            && is_paired(fs, session, db).await?
             && session.authenticates(db, password, deadline).await?
         {
-            set_connection_limit(session, db.db_user, limit.into()).await?;
+            set_account_connection_limit(fs, session, db.db_user, limit.into(), false).await?;
             return Ok(());
         }
         return Err(ResponseError::new(
@@ -989,10 +1065,11 @@ async fn delete_database(
     db: &DbIdentity<'_>,
     request_id: Option<&str>,
     deadline: Instant,
+    removal: Option<&remote::ParentRemoval>,
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
     let receipt_matches = if let Some(id) = request_id {
-        check_effective_grants(session, db).await?;
+        check_effective_grants(fs, session, db).await?;
         journal::matches_receipt(fs, db, id)?
     } else {
         true
@@ -1012,13 +1089,14 @@ async fn delete_database(
             "database and login do not match the original provisioning request",
         ));
     }
-    if !login || !is_paired(session, db).await? {
+    if !login || !is_paired(fs, session, db).await? {
         return Err(ResponseError::new(
             ErrorCode::Conflict,
             "database and login are not an exclusive pair",
         ));
     }
 
+    remote::stage_parent_sql(fs, session, removal).await?;
     let pending = Pending::new(db, Phase::DeleteCommitted)?;
     lock_operation(session, pending.lock()).await?;
     check_deadline(deadline)?;
@@ -1039,15 +1117,19 @@ async fn finish_delete(
     drain_sessions(session, db.db_user).await?;
     temporary::revoke_for_schema(fs, session, db.name).await?;
     drop_schema(session, db.name).await?;
+    let (user, _) = db.name.split_once('_').ok_or_else(invalid_inventory)?;
+    remote::drop_unused_definers(fs, session, user, Some(db.name)).await?;
     drop_login(session, db.db_user).await
 }
 
 async fn set_password_with_limit(
+    fs: &FsRoot,
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
     password: &str,
     deadline: Instant,
     limit: Option<u16>,
+    removal: Option<&remote::ParentRemoval>,
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
     if !schema_exists(session, db).await? || !login_exists(session, db).await? {
@@ -1056,13 +1138,14 @@ async fn set_password_with_limit(
             "database or local login not found",
         ));
     }
-    if !is_paired(session, db).await? {
+    if !is_paired(fs, session, db).await? {
         return Err(ResponseError::new(
             ErrorCode::Conflict,
             "database and login are not an exclusive pair",
         ));
     }
     check_deadline(deadline)?;
+    remote::stage_parent_sql(fs, session, removal).await?;
     if let Some(limit) = limit {
         set_connection_limit(session, db.db_user, limit.into()).await?;
         check_deadline(deadline)?;
@@ -1091,6 +1174,25 @@ async fn set_connection_limit(
         ))
         .await
         .map_err(|error| sql_error("set database user connection limit", &error))
+}
+
+async fn set_account_connection_limit(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    login: &str,
+    limit: u32,
+    verify: bool,
+) -> Result<(), ResponseError> {
+    let (limit, partitioned) = if session.provider() == Provider::MariaDb {
+        remote::plan_share(fs, login, limit)?
+    } else {
+        (limit, false)
+    };
+    set_connection_limit(session, login, limit).await?;
+    if partitioned && verify {
+        remote::verify_partition_capacity(session, login, limit).await?;
+    }
+    Ok(())
 }
 
 async fn connection_limits(
@@ -1204,11 +1306,17 @@ async fn check_namespace_with_session(
 }
 
 async fn list_databases(
+    fs: &FsRoot,
     session: &mut impl SqlSession,
     user: &str,
 ) -> Result<Vec<Names>, ResponseError> {
     let provider = session.provider();
     let logins = provider.logins();
+    let remote = if provider == Provider::MariaDb {
+        remote::inventory_filter(fs, user)?
+    } else {
+        String::new()
+    };
     let sql = format!(
         "SELECT s.SCHEMA_NAME, g.User
          FROM information_schema.SCHEMATA AS s
@@ -1221,7 +1329,7 @@ async fn list_databases(
                     AND BINARY other.Db <> BINARY g.Db)
                 OR (BINARY other.Db = BINARY g.Db
                     AND (BINARY other.User <> BINARY g.User OR other.Host <> g.Host)
-                    AND NOT ({}))
+                    AND NOT ({}){remote})
          )
          ORDER BY BINARY s.SCHEMA_NAME, BINARY g.User",
         namespace("s.SCHEMA_NAME", user),
@@ -1387,6 +1495,7 @@ async fn cleanup_with_session(
             .map_err(|error| sql_error("inspect account databases and users", &error))?;
         if rows.is_empty() {
             check_deadline(deadline)?;
+            remote::drop_unused_definers(fs, session, user, None).await?;
             if has_grant(session, &namespace_grants_filter(provider, user)).await? {
                 return Err(ResponseError::new(
                     ErrorCode::Conflict,
@@ -1483,15 +1592,17 @@ async fn has_grant(session: &mut impl SqlSession, condition: &str) -> Result<boo
 }
 
 async fn check_effective_grants(
+    fs: &FsRoot,
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
 ) -> Result<(), ResponseError> {
     // Database grant names are patterns, including when quoted in GRANT.
     // Match them bytewise with an explicit backslash escape, following the
     // server's database name case folding when it is enabled.
+    let remote = remote::grant_filter(fs, db)?;
     let condition = format!(
         "BINARY '{}' LIKE BINARY IF(@@lower_case_table_names = 0, Db, LOWER(Db)) ESCAPE X'5c'
-         AND NOT ({}) AND NOT ({})",
+         AND NOT ({}) AND NOT ({}){remote}",
         db.name,
         local_grantee(db),
         temporary::schema_grant_filter(session.provider(), db),
@@ -1526,16 +1637,18 @@ fn grants_for_pair(db: &DbIdentity<'_>) -> String {
 }
 
 async fn is_paired(
+    fs: &FsRoot,
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
 ) -> Result<bool, ResponseError> {
     let matching = format!("({} AND {})", local_grantee(db), grant_for_schema(db));
     let related = grants_for_pair(db);
+    let remote = remote::grant_filter(fs, db)?;
     Ok(has_grant(session, &matching).await?
         && !has_grant(
             session,
             &format!(
-                "{related} AND NOT {matching} AND NOT ({})",
+                "{related} AND NOT {matching} AND NOT ({}){remote}",
                 temporary::schema_grant_filter(session.provider(), db),
             ),
         )

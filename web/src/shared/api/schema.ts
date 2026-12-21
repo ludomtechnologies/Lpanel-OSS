@@ -369,6 +369,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/databases/remote-mysql": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Remote Mysql Status */
+        get: operations["remote_mysql_status_api_admin_databases_remote_mysql_get"];
+        /** Set Remote Mysql */
+        put: operations["set_remote_mysql_api_admin_databases_remote_mysql_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/disk-usage/accounts": {
         parameters: {
             query?: never;
@@ -2587,6 +2605,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/databases/{id}/remote-mysql": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Database Remote Mysql */
+        get: operations["database_remote_mysql_api_client_databases__id__remote_mysql_get"];
+        /** Set Database Remote Mysql */
+        put: operations["set_database_remote_mysql_api_client_databases__id__remote_mysql_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/databases/{id}/reset-password": {
         parameters: {
             query?: never;
@@ -4248,6 +4284,8 @@ export interface components {
              * @default true
              */
             allow_redis?: boolean;
+            /** Allow Remote Mysql */
+            allow_remote_mysql: boolean;
             /** Bandwidth Gb */
             bandwidth_gb: number;
             /**
@@ -4282,6 +4320,8 @@ export interface components {
             max_db_user_connections: number;
             /** Max Domain Attachments */
             max_domain_attachments: number;
+            /** Max Remote Mysql Sources */
+            max_remote_mysql_sources: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -5160,6 +5200,25 @@ export interface components {
             start: number;
             /** Step */
             step: number;
+        };
+        /** DatabaseAccess */
+        DatabaseAccess: {
+            /** Can Add */
+            can_add: boolean;
+            /** Certificate */
+            certificate: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string | null;
+            /** Limit */
+            limit: number;
+            /** Revision */
+            revision: number;
+            /** Sources */
+            sources: string[];
+            /** Used */
+            used: number;
         };
         /** DatabaseCreate */
         DatabaseCreate: {
@@ -7226,6 +7285,11 @@ export interface components {
              * @default true
              */
             allow_redis?: boolean;
+            /**
+             * Allow Remote Mysql
+             * @default false
+             */
+            allow_remote_mysql?: boolean;
             /** Bandwidth Gb */
             bandwidth_gb: number;
             /** Currency */
@@ -7271,6 +7335,11 @@ export interface components {
              * @default 10
              */
             max_domain_attachments?: number;
+            /**
+             * Max Remote Mysql Sources
+             * @default 5
+             */
+            max_remote_mysql_sources?: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -7355,6 +7424,8 @@ export interface components {
             allow_python?: boolean;
             /** Allow Redis */
             allow_redis?: boolean;
+            /** Allow Remote Mysql */
+            allow_remote_mysql?: boolean;
             /** Bandwidth Gb */
             bandwidth_gb?: number;
             /** Currency */
@@ -7382,6 +7453,8 @@ export interface components {
             max_db_user_connections?: number;
             /** Max Domain Attachments */
             max_domain_attachments?: number;
+            /** Max Remote Mysql Sources */
+            max_remote_mysql_sources?: number;
             /** Max Sites */
             max_sites?: number;
             /** Name */
@@ -8220,6 +8293,11 @@ export interface components {
             /** Status */
             status: string;
         };
+        /** Setting */
+        Setting: {
+            /** Enabled */
+            enabled: boolean;
+        };
         /** SftpConfig */
         SftpConfig: {
             /** Fingerprint */
@@ -8462,6 +8540,15 @@ export interface components {
             /** Ssl Pending */
             readonly ssl_pending: boolean;
         };
+        /** SourceChange */
+        SourceChange: {
+            /** Add */
+            add: boolean;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Source */
+            source: string;
+        };
         /** SpamPolicy */
         SpamPolicy: {
             /** Account Rate */
@@ -8533,6 +8620,13 @@ export interface components {
             host: string;
             /** Port */
             port: number;
+        };
+        /** Status */
+        Status: {
+            /** Enabled */
+            enabled: boolean;
+            /** Supported */
+            supported: boolean;
         };
         /** SystemHealth */
         SystemHealth: {
@@ -9899,6 +9993,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+        };
+    };
+    remote_mysql_status_api_admin_databases_remote_mysql_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Status"];
+                };
+            };
+        };
+    };
+    set_remote_mysql_api_admin_databases_remote_mysql_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Setting"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Status"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -14383,6 +14539,95 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    database_remote_mysql_api_client_databases__id__remote_mysql_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseAccess"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_database_remote_mysql_api_client_databases__id__remote_mysql_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseAccess"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Remote MySQL sources changed or the edit conflicts with current settings */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

@@ -135,6 +135,8 @@ class PlanCreate(BaseModel):
     max_databases: Amount
     max_cron_jobs: CronJobLimit = 5
     max_db_user_connections: DatabaseUserConnections = 20
+    allow_remote_mysql: bool = False
+    max_remote_mysql_sources: Annotated[int, Field(ge=1, le=32)] = 5
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
     allow_node: bool = True
@@ -167,6 +169,10 @@ class PlanUpdate(BaseModel):
     max_databases: Amount | SkipJsonSchema[None] = None
     max_cron_jobs: CronJobLimit | SkipJsonSchema[None] = None
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
+    allow_remote_mysql: bool | SkipJsonSchema[None] = None
+    max_remote_mysql_sources: (
+        Annotated[int, Field(ge=1, le=32)] | SkipJsonSchema[None]
+    ) = None
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
     allow_node: bool | SkipJsonSchema[None] = None
@@ -328,9 +334,14 @@ def update_plan(
     agent: AgentClient,
     database_path: Path,
 ) -> Plan | None:
+    from lpanel.services import databases, remote_mysql
+
     changes = data.model_dump(exclude_unset=True, exclude={"revision"})
     delegated = isinstance(data, ResellerPlanUpdate)
     policy_change = bool(changes.keys() & php_policy.POLICY_FIELDS)
+    remote_change = bool(
+        changes.keys() & {"allow_remote_mysql", "max_remote_mysql_sources"}
+    )
     update_limits = (
         isinstance(data, PlanUpdate) and data.max_db_user_connections is not None
     )
@@ -338,6 +349,7 @@ def update_plan(
         hosted_config.lock(db, database_path, rebuild=True)
         if update_limits
         or policy_change
+        or remote_change
         or (isinstance(data, PlanUpdate) and data.max_cron_jobs is not None)
         or changes.keys() & {"disk_mb", "bandwidth_gb", "inode_limit", "dedicated_ips"}
         else nullcontext()
@@ -351,6 +363,24 @@ def update_plan(
             _require_revision(plan, data.revision)
             if not changes:
                 return plan
+            remote_users: list[str] = []
+            remote_limit = plan.remote_mysql_source_limit
+            if isinstance(data, PlanUpdate) and remote_change:
+                enabled = (
+                    plan.allow_remote_mysql
+                    if data.allow_remote_mysql is None
+                    else data.allow_remote_mysql
+                )
+                new_limit = (
+                    data.max_remote_mysql_sources or plan.max_remote_mysql_sources
+                )
+                remote_limit = new_limit if enabled else 0
+                if remote_limit < plan.remote_mysql_source_limit:
+                    remote_users = list(
+                        db.scalars(
+                            select(Account.username).where(Account.plan_id == plan_id)
+                        )
+                    )
             requested = set(data.php_allowed_versions or ()) - set(
                 plan.php_allowed_versions or ()
             )
@@ -362,6 +392,10 @@ def update_plan(
             limit = (
                 data.max_db_user_connections if isinstance(data, PlanUpdate) else None
             )
+        try:
+            remote_mysql.check_source_limit(agent, remote_users, remote_limit)
+        except databases.DatabaseConflict as error:
+            raise PlanConflict(str(error)) from None
         installed = _installed_for_policy(agent, requested)
         with (
             accounts.change_database_connection_limits(

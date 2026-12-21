@@ -5,7 +5,7 @@ use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth};
 use super::*;
 
 fn render(state: &State, now: u64, preview: Option<u64>, ftp: bool) -> rules::Rules {
-    rules::render(state, now, preview, ftp, None)
+    rules::render(state, now, preview, ftp, None, &BTreeSet::new())
 }
 
 const NOW: u64 = 2_000;
@@ -145,6 +145,77 @@ fn admin_exception_follows_denies_and_covers_only_panel_ports() {
         assert_eq!(chain.matches(&format!("{family} saddr {ip} ")).count(), 1);
         assert!(chain.find(&deny).unwrap() < chain.find(&exception).unwrap());
         assert!(chain.find(&deny).unwrap() < chain.find("tcp dport { 22, 25,").unwrap());
+    }
+}
+
+#[test]
+fn mysql_gate_precedes_general_admission_in_both_firewall_policies() {
+    let mut state = preview();
+    let config = &mut state.pending.as_mut().unwrap().config;
+    config.policy.default_drop = false;
+    config.policy.tcp_ports.insert(3306);
+    state.config = config.clone();
+    let sources = ["198.51.100.0/24", "198.51.100.8", "2001:db8::8"]
+        .into_iter()
+        .map(|source| MysqlSource::try_from(source.to_owned()).unwrap())
+        .collect();
+    let batch = rules::render(&state, NOW, Some(90), false, None, &sources).batch;
+    assert!(batch.contains(
+        "chain mysql_listener {\n    ip saddr 198.51.100.0/24 accept\n    ip saddr 198.51.100.8 accept\n    ip6 saddr 2001:db8::8 accept\n    drop comment \"Lpanel MySQL "
+    ));
+    for name in ["preview", "confirmed"] {
+        let chain = batch.split_once(&format!("chain {name} {{")).unwrap().1;
+        let gate = chain.find("tcp dport 3306 jump mysql_listener").unwrap();
+        assert!(gate < chain.find(&format!("@{name}_allow4 accept")).unwrap());
+        assert!(gate < chain.find("3306 } accept").unwrap());
+    }
+    assert!(
+        render(&state, NOW, Some(90), false)
+            .batch
+            .contains("chain mysql_listener {\n    drop comment \"Lpanel MySQL ")
+    );
+    state.pending = None;
+    state.config.policy.enabled = false;
+    assert!(
+        !rules::render(&state, NOW, None, false, None, &sources)
+            .batch
+            .contains("jump mysql_listener")
+    );
+}
+
+#[tokio::test]
+async fn mysql_firewall_rebuild_verifies_the_source_chain() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let state = State::default();
+    persist(&fs, &state);
+    let sources = [MysqlSource::try_from("198.51.100.8".to_owned()).unwrap()].into();
+    let new_rules = rules::render(&state, NOW, None, false, None, &sources);
+    let (_, marker) = rules::mysql_rules(&sources);
+    let bind = Some("203.0.113.8".parse().unwrap());
+    let ingress = rules::mysql_ingress(bind, &sources);
+    let changed_rule = ingress.batch.replace(
+        "ip saddr 198.51.100.8 accept",
+        "ip saddr 198.51.100.9 accept",
+    );
+    let runner = FakeRunner::new([Ok(output(0, &changed_rule, ""))]);
+    assert!(verify_mysql_ingress(&runner, bind, &sources).await.is_err());
+    for (listing, success) in [(marker.as_str(), true), ("stale source chain", false)] {
+        let runner = FakeRunner::new(
+            [Ok(output(1, "", "missing chain"))]
+                .into_iter()
+                .chain(verified(&new_rules))
+                .chain([Ok(output(0, listing, ""))])
+                .chain([
+                    Ok(output(0, "", "")),
+                    Ok(output(0, "", "")),
+                    Ok(output(0, &ingress.batch, "")),
+                ]),
+        );
+        assert_eq!(
+            set_mysql_ports(&fs, &runner, bind, &sources).await.is_ok(),
+            success
+        );
     }
 }
 
@@ -1132,14 +1203,14 @@ fn dns_listener_allows_both_transports_on_the_serving_address_in_each_policy() {
     .unwrap();
     let fs = FsRoot::new(root.path()).unwrap();
     let address = dns_package::firewall_address(&fs).unwrap();
-    let open = rules::render(&state, NOW, Some(90), false, address);
+    let open = rules::render(&state, NOW, Some(90), false, address, &BTreeSet::new());
     assert!(
         open.batch
             .contains("ip daddr 100.0.0.9 meta l4proto { tcp, udp } th dport 53 accept")
     );
     assert!(!open.batch.contains("180.191.125.148"));
     assert_eq!(open.batch.matches("jump dns_listener").count(), 2);
-    let closed = rules::render(&state, NOW, Some(90), false, None);
+    let closed = rules::render(&state, NOW, Some(90), false, None, &BTreeSet::new());
     assert!(closed.batch.contains("chain dns_listener {\n    return"));
     assert!(!closed.batch.contains("th dport 53 accept"));
 }

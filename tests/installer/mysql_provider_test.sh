@@ -380,17 +380,61 @@ rejected 'requires a fresh MySQL data directory' bash "$work/installer" --mysql-
 source <(sed -n '/^install_units()/,/^)/p' "$repo/scripts/lpanel-activate")
 retired_panel_unit() { return 1; }
 setup_api_proxy_group() { :; }
-change_ftp_bind_policy() { [[ "$1" == "$repo" && "$2" == install ]]; }
+change_ftp_bind_policy() { [[ "$1" == "$unit_release" && "$2" == install ]]; }
 realize_ftp_bind_policy() { :; }
 getent() { return 0; }
 systemctl() { [[ "$*" == daemon-reload ]]; }
 export ROLE=panel
 SYSTEMD_DIR="$work/systemd"
-mkdir "$SYSTEMD_DIR"
-for provider_unit in mariadb.service mysql.service; do
+PREFIX="$work/opt"
+unit_release="$work/unit-release"
+mkdir -p "$SYSTEMD_DIR" "$PREFIX" "$unit_release/bin"
+ln -s "$repo/packaging" "$unit_release/packaging"
+printf '#!/bin/bash\nexit 0\n' >"$unit_release/bin/lpanel-agent"
+chmod 0755 "$unit_release/bin/lpanel-agent"
+for provider_unit in mysql.service mariadb.service; do
   export MYSQL_UNIT="$provider_unit"
-  FTP_RESERVE_UNIT=lpanel-ftp-reserve-ports.service install_units "$repo"
+  FTP_RESERVE_UNIT=lpanel-ftp-reserve-ports.service install_units "$unit_release"
   grep -Fxq "Wants=$provider_unit lpanel-phpmyadmin-storage.service" "$SYSTEMD_DIR/lpanel-agent.service"
   grep -Fxq "After=$provider_unit" "$SYSTEMD_DIR/lpanel-phpmyadmin-cleanup.service"
+  mysql_gate="$SYSTEMD_DIR/mariadb.service.d/50-lpanel-remote-ingress.conf"
+  if [[ "$provider_unit" == mariadb.service ]]; then
+    [[ "$PREFIX/mysql-ingress-agent" -ef "$unit_release/bin/lpanel-agent" ]]
+    grep -Fxq 'After=nftables.service lpanel-panel-firewall.service' "$mysql_gate"
+    grep -Fxq 'ExecStartPre=-+/opt/lpanel/mysql-ingress-agent gate-mysql-listener' "$mysql_gate"
+  else
+    [[ ! -e "$mysql_gate" && ! -e "$PREFIX/mysql-ingress-agent" ]]
+  fi
 done
+rm "$unit_release/bin/lpanel-agent"
+[[ -x "$PREFIX/mysql-ingress-agent" ]]
+# A rollback to a non-managing release needs a closed listener and no grants.
+# shellcheck disable=SC1090
+source <(sed -n '/^remote_mysql_release_compatible()/,/^}/p; /^remote_mysql_unit_files()/,/^}/p; /^same_unit_file()/,/^}/p' "$repo/scripts/lpanel-activate")
+AGENT_STATE="$work/agent-state"
+old_release="$work/old-release"
+mkdir -p "$AGENT_STATE/remote-mysql" "$old_release/scripts" "$unit_release/scripts"
+cp -- "$repo/scripts/lpanel-activate" "$unit_release/scripts/lpanel-activate"
+registry="$AGENT_STATE/remote-mysql/state.json"
+listener="$work/listener.cnf"
+printf '[mariadbd]\nbind-address=127.0.0.1,192.0.2.8\n' >"$listener"
+remote_mysql_release_compatible "$unit_release" "$listener"
+if remote_mysql_release_compatible "$old_release" "$listener"; then exit 1; fi
+printf '[mariadbd]\nbind-address=127.0.0.1\n' >"$listener"
+printf '{"enabled":false,"bind":null,"grants":[{}]}\n' >"$registry"
+if remote_mysql_release_compatible "$old_release" "$listener"; then exit 1; fi
+printf '{"enabled":false,"bind":null,"grants":[]}\n' >"$registry"
+remote_mysql_release_compatible "$old_release" "$listener"
+touch "$AGENT_STATE/remote-mysql/pending.json"
+if remote_mysql_release_compatible "$old_release" "$listener"; then exit 1; fi
+rm -- "$AGENT_STATE/remote-mysql/pending.json"
+
+# Include the installed drop-in and independent executable in rollback.
+unit_backup="$work/remote-unit-backup"
+mkdir "$unit_backup"
+remote_mysql_unit_files snapshot
+rm -- "$mysql_gate" "$PREFIX/mysql-ingress-agent"
+remote_mysql_unit_files restore
+cmp "$mysql_gate" "$repo/packaging/systemd/panel/mariadb.service.d/50-lpanel-remote-ingress.conf"
+[[ -x "$PREFIX/mysql-ingress-agent" ]]
 printf 'MariaDB and Percona installation, refusal and unit rendering checks passed.\n'

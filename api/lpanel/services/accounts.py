@@ -580,6 +580,8 @@ def update(
     dedicated_ip: str | None = None,
     change_dedicated_ip: bool = False,
 ) -> Account:
+    from lpanel.services import databases, remote_mysql
+
     def require_plan_owner(plan: Plan, owner: User | None) -> None:
         if plan.reseller_id is not None and (
             owner is None or plan.reseller_id != owner.reseller_id
@@ -598,6 +600,9 @@ def update(
             require_plan_owner(plan, owner)
             previous_plan_id = account.plan_id
             previous_plan = _get_plan(db, previous_plan_id)
+            remote_limit = plan.remote_mysql_source_limit
+            check_remote = remote_limit < previous_plan.remote_mysql_source_limit
+            username = account.username
             # Reapplying the same plan reconciles an earlier uncertain response.
             limit = (
                 plan.max_db_user_connections
@@ -605,6 +610,11 @@ def update(
                 or previous_plan.max_db_user_connections != plan.max_db_user_connections
                 else None
             )
+        if check_remote:
+            try:
+                remote_mysql.check_source_limit(agent, [username], remote_limit)
+            except databases.DatabaseConflict as error:
+                raise AccountConflict(str(error)) from None
         with (
             change_database_connection_limits(
                 db, agent, limit, Account.id == account_id

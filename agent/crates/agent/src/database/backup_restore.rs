@@ -47,7 +47,7 @@ where
         staging_lock(&mut admin, &lock).await?;
         if !schema_exists(&mut admin, &identity).await?
             || !login_exists(&mut admin, &identity).await?
-            || !is_paired(&mut admin, &identity).await?
+            || !is_paired(&ops.fs, &mut admin, &identity).await?
             || !admin.authenticates(&identity, password, deadline).await?
         {
             return Err(ResponseError::new(

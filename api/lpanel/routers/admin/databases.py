@@ -28,7 +28,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import accounts, databases, postgresql
+from lpanel.services import accounts, databases, postgresql, remote_mysql
 from lpanel.services.phpmyadmin import installed
 
 router = APIRouter(prefix="/databases")
@@ -162,6 +162,29 @@ def enable_postgresql(
     return postgresql.PostgresqlEnableAccepted(
         job_id=postgresql.enqueue(db, user.id, client_ip(request))
     )
+
+
+@router.get("/remote-mysql")
+async def remote_mysql_status(user: Admin, agent: Agent) -> remote_mysql.Status:
+    with database_errors():
+        return await remote_mysql.status(agent)
+
+
+@router.put("/remote-mysql", responses={402: {"model": LicenseRestrictionResponse}})
+def set_remote_mysql(
+    data: remote_mysql.Setting,
+    request: Request,
+    user: Admin,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> remote_mysql.Status:
+    if data.enabled:
+        require_license_active(request)
+    with database_errors():
+        return remote_mysql.set_enabled(
+            db, agent, database_path, data.enabled, user.id, client_ip(request)
+        )
 
 
 @router.get("/{id}", dependencies=[Depends(require_admin)])

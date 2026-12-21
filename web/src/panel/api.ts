@@ -316,6 +316,16 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id } }, signal,
       }))
     },
+    async remoteMysql(id: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/databases/{id}/remote-mysql', {
+        params: { path: { id } }, cache: 'no-store', signal,
+      }))
+    },
+    async saveRemoteMysql(id: string, body: ClientSchema['SourceChange'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/databases/{id}/remote-mysql', {
+        params: { path: { id } }, body, cache: 'no-store', signal,
+      }))
+    },
     async createDatabase(body: ClientSchema['ClientDatabaseCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/databases', { body, cache: 'no-store', signal }))
     },

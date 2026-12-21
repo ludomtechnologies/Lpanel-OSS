@@ -251,6 +251,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::restore_firewall(&lpanel_agent::fs_root::FsRoot::from_env()?).await?;
             return Ok(());
         }
+        Some(action) if action == "gate-mysql-listener" => {
+            lpanel_agent::gate_mysql_listener(&lpanel_agent::fs_root::FsRoot::from_env()?).await?;
+            return Ok(());
+        }
         Some(action) if action == "recover-mail-on-start" => {
             let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
             lpanel_agent::config_txn::recover_mail_on_start(&fs).await?;
