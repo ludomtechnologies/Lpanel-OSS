@@ -142,6 +142,7 @@ async fn update_install(
         update_database: None,
         publication: None,
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,

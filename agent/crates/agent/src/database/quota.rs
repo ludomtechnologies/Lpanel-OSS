@@ -59,6 +59,118 @@ pub(crate) async fn refresh(
     Ok(reading)
 }
 
+// Copy admission needs a complete reading started within the current request.
+pub(crate) async fn site_copy_quota_bytes(
+    ops: &Operations,
+    user: &str,
+    deadline: Instant,
+) -> Result<u64, ResponseError> {
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let result = async {
+        #[cfg(test)]
+        if let Some(session) = &ops.database_session {
+            return fresh_bytes(&mut *session.lock().await, user, deadline).await;
+        }
+        let mut session = connect_before_deadline(&ops.fs, deadline).await?;
+        let (mysql, postgres) = tokio::try_join!(
+            fresh_bytes(&mut session, user, deadline),
+            crate::postgresql::quota_bytes(ops, user, deadline),
+        )?;
+        if !postgres.1 {
+            return Err(incomplete());
+        }
+        Ok(mysql.saturating_add(postgres.0))
+    };
+    timeout_at(deadline, result)
+        .await
+        .map_err(|_| incomplete())?
+}
+
+pub(crate) async fn site_copy_database_bytes(
+    ops: &Operations,
+    user: &str,
+    name: &str,
+    engine: validate::DatabaseEngine,
+    deadline: Instant,
+) -> Result<u64, ResponseError> {
+    validate::db_identifier(user, name)?;
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let result = async {
+        if engine == validate::DatabaseEngine::Postgresql {
+            return crate::postgresql::site_copy_database_bytes(ops, user, name, deadline).await;
+        }
+        #[cfg(test)]
+        if let Some(session) = &ops.database_session {
+            return mysql_database_bytes(&mut *session.lock().await, name).await;
+        }
+        let mut session = connect_before_deadline(&ops.fs, deadline).await?;
+        mysql_database_bytes(&mut session, name).await
+    };
+    timeout_at(deadline, result)
+        .await
+        .map_err(|_| incomplete())?
+}
+
+async fn mysql_database_bytes(
+    session: &mut impl SqlSession,
+    name: &str,
+) -> Result<u64, ResponseError> {
+    session
+        .execute("SET SESSION lock_wait_timeout = 1")
+        .await
+        .map_err(|_| incomplete())?;
+    if session.provider() == super::Provider::Percona {
+        session
+            .execute("SET SESSION information_schema_stats_expiry = 0")
+            .await
+            .map_err(|_| incomplete())?;
+    }
+    let select = session.provider().bounded_select();
+    session.bytes(&format!(
+        "{select} CAST(COALESCE(SUM(COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)), 0) AS UNSIGNED)
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{name}'
+         AND CAST(TABLE_SCHEMA AS BINARY) = CAST('{name}' AS BINARY)"
+    )).await.map_err(|_| incomplete())?.ok_or_else(incomplete)
+}
+
+fn incomplete() -> ResponseError {
+    ResponseError::new(
+        ErrorCode::Conflict,
+        "Current database disk usage could not be verified.",
+    )
+}
+
+async fn fresh_bytes(
+    session: &mut impl SqlSession,
+    user: &str,
+    deadline: Instant,
+) -> Result<u64, ResponseError> {
+    session
+        .execute("SET SESSION lock_wait_timeout = 1")
+        .await
+        .map_err(|_| incomplete())?;
+    if session.provider() == super::Provider::Percona {
+        session
+            .execute("SET SESSION information_schema_stats_expiry = 0")
+            .await
+            .map_err(|_| incomplete())?;
+    }
+    let mut scan = Scan::default();
+    for _ in 0..256 {
+        if scan
+            .measure(session, user, deadline)
+            .await
+            .map_err(|_| incomplete())?
+        {
+            return Ok(scan.bytes);
+        }
+        if scan.skipped_tables || !scan.deferred.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+    }
+    Err(incomplete())
+}
+
 pub(super) async fn sample(
     fs: &FsRoot,
     session: &mut impl SqlSession,

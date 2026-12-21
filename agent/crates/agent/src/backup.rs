@@ -72,6 +72,8 @@ struct Manifest {
     account: BackupCreate,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     failed_databases: BTreeSet<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    site_fingerprint: Option<String>,
 }
 
 impl Manifest {
@@ -414,12 +416,19 @@ fn prepare_create(
     group: u32,
     deadline: Instant,
     verify: impl FnOnce(&File, u64, &FsRoot, Instant) -> Result<Value, ResponseError>,
+    allow_existing: bool,
 ) -> Result<Preparation, ResponseError> {
     time_left(deadline)?;
     let store = Store::open(fs, group).map_err(storage_error)?;
     let limit = store.archive_limit(input.disk_mb).map_err(storage_error)?;
     match store.locked_archive(input.account_id, &input.archive) {
         Ok(file) => {
+            if !allow_existing {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "The automatic push backup has already been captured. Queue a new push.",
+                ));
+            }
             let reader = File::open(directory_path(&file)).map_err(storage_error)?;
             let mut archive = open_tar(reader, deadline).map_err(storage_error)?;
             let manifest = read_manifest(&mut archive.entries().map_err(storage_error)?.raw(true))
@@ -431,6 +440,11 @@ fn prepare_create(
                 && manifest.account.base_archive != input.base_archive
             {
                 return Err(storage_error(io::Error::other("backup base changed")));
+            }
+            if manifest.account.snapshot_site != input.snapshot_site {
+                return Err(storage_error(io::Error::other(
+                    "backup snapshot site changed",
+                )));
             }
             return verify(&file, limit, fs, deadline).map(Preparation::Existing);
         }
@@ -469,6 +483,45 @@ async fn create(
     + 'static,
 ) -> Result<Value, ResponseError> {
     let _lock = ops.lock_account_database(&input.user, deadline).await?;
+    capture(ops, input, group, deadline, verify, true).await
+}
+
+/// Site copy holds the account lifecycle lock across maintenance, capture and cutover.
+pub(crate) async fn capture_site_copy(
+    ops: &Operations,
+    input: BackupCreate,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    #[cfg(test)]
+    let group = if ops.database_session.is_some() {
+        nix::unistd::getegid().as_raw()
+    } else {
+        backup_group()?
+    };
+    #[cfg(not(test))]
+    let group = backup_group()?;
+    capture(ops, input, group, deadline, archive_result, false).await
+}
+
+fn backup_group() -> Result<u32, ResponseError> {
+    let user = std::env::var("LPANEL_ALLOWED_USER").unwrap_or_else(|_| "lpanel".into());
+    User::from_name(&user)
+        .map_err(|error| storage_error(error.into()))?
+        .map(|user| user.gid.as_raw())
+        .ok_or_else(|| storage_error(io::Error::other("backup reader group does not exist")))
+}
+
+async fn capture(
+    ops: &Operations,
+    input: BackupCreate,
+    group: u32,
+    deadline: Instant,
+    verify: impl Fn(&File, u64, &FsRoot, Instant) -> Result<Value, ResponseError>
+    + Clone
+    + Send
+    + 'static,
+    allow_existing: bool,
+) -> Result<Value, ResponseError> {
     let (owner, suspended) = account::ready_account(&ops.fs, &input.user)?;
     verify_uid(owner, input.account_uid)?;
     let _storage = timeout_at(deadline, ops.backup_storage.lock())
@@ -477,7 +530,15 @@ async fn create(
     let fs = ops.fs.clone();
     let verify_existing = verify.clone();
     let (input, preparation) = blocking(move || {
-        let preparation = prepare_create(&fs, &input, owner, group, deadline, verify_existing)?;
+        let preparation = prepare_create(
+            &fs,
+            &input,
+            owner,
+            group,
+            deadline,
+            verify_existing,
+            allow_existing,
+        )?;
         Ok((input, preparation))
     })
     .await?;
@@ -491,13 +552,36 @@ async fn create(
         } => (store, files, remaining, limit),
     };
     let home = home(ops, &input.user, owner)?;
+    let snapshot = async || {
+        let Some(domain) = &input.snapshot_site else {
+            return Ok(None);
+        };
+        let root = crate::appinstall::site_copy::backup_root(&ops.fs, &input.user, domain)?;
+        site_copy_fingerprint(ops, root, owner, true, deadline)
+            .await
+            .map(Some)
+    };
+    let site_fingerprint = snapshot().await?;
     let save = as_account(owner, deadline)?
         .args([std::env::current_exe().map_err(storage_error)?])
-        .args(["backup-worker", "save-files"])
+        .args([
+            "backup-worker",
+            if input.snapshot_site.is_some() && input.base_archive.is_none() {
+                "save-site-copy-files"
+            } else {
+                "save-files"
+            },
+        ])
         .with_input_file(home)
         .with_output_file(files.try_clone().map_err(storage_error)?);
     let save = size_limit(save, remaining, deadline)?;
     run(ops, &save, deadline, "could not back up account files").await?;
+    if snapshot().await? != site_fingerprint {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "Live site files changed during backup. Retry the push.",
+        ));
+    }
     consume(&mut remaining, &mut files).map_err(storage_error)?;
     let mut dumps = Vec::new();
     let mut failed_databases = BTreeSet::new();
@@ -530,6 +614,7 @@ async fn create(
         suspended,
         account: input,
         failed_databases,
+        site_fingerprint,
     };
     let fs = ops.fs.clone();
     blocking(move || {
@@ -544,6 +629,42 @@ async fn create(
         )
     })
     .await
+}
+
+pub(crate) async fn site_copy_fingerprint(
+    ops: &Operations,
+    root: File,
+    owner: Owner,
+    backup: bool,
+    deadline: Instant,
+) -> Result<String, ResponseError> {
+    let command = as_account(owner, deadline)?
+        .args([std::env::current_exe().map_err(storage_error)?])
+        .args([
+            "backup-worker",
+            "fingerprint-site-copy",
+            if backup { "backup" } else { "tree" },
+        ])
+        .with_input_file(root)
+        .clear_environment()
+        .wait_for_exit_on_failure();
+    let result = ops.runner.run(&command).await;
+    match result {
+        Ok(output)
+            if output.status.success()
+                && output.stdout.len() == ring::digest::SHA256_OUTPUT_LEN =>
+        {
+            Ok(data_encoding::HEXLOWER.encode(&output.stdout))
+        }
+        _ => Err(ResponseError::new(
+            ErrorCode::Conflict,
+            if backup {
+                "The live site contains entries that cannot be verified in the automatic backup."
+            } else {
+                "Could not verify the site's file snapshot."
+            },
+        )),
+    }
 }
 
 async fn dump_database(
@@ -618,6 +739,28 @@ fn mysql_dump_command(
             "--skip-add-locks",
         ])
         .args([socket_arg(fs)?, "--".into(), name.into()]))
+}
+
+// Only fixed schema identifiers and an already-open output descriptor cross
+// into the backup command. Site copy imports the reviewed dump as its new login.
+pub(crate) async fn dump_for_site_copy(
+    ops: &Operations,
+    db: &BackupDatabase,
+    output: File,
+    limit: u64,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    database::verify_backup_database(ops, db, deadline).await?;
+    let command = mysql_dump_command(ops.mysql_provider, &ops.fs, &db.name, time_left(deadline)?)?
+        .with_output_file(output);
+    let command = size_limit(command, limit, deadline)?;
+    run(
+        ops,
+        &command,
+        deadline,
+        "could not copy the account database",
+    )
+    .await
 }
 
 fn publish(
@@ -1258,13 +1401,17 @@ fn verify_archive(file: &File, limit: u64, fs: &FsRoot, deadline: Instant) -> io
         return Err(io::Error::other("unexpected backup member"));
     }
     verify_tar_tail(archive.into_inner())?;
-    Ok(json!({
+    let mut result = json!({
         "size_bytes": meta.len(),
         "storage_bytes": archive_usage(&meta),
         "storage_limit": limit,
         "base_archive": manifest.account.base_archive,
-        "databases": reported
-    }))
+        "databases": reported,
+    });
+    if let Some(fingerprint) = manifest.site_fingerprint {
+        result["site_fingerprint"] = json!(fingerprint);
+    }
+    Ok(result)
 }
 
 type ArchiveReader = DeadlineReader<MultiGzDecoder<DeadlineReader<File>>>;

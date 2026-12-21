@@ -540,25 +540,30 @@ impl Plan {
             return render_all(self.create.values(), fs, deadline);
         }
 
-        // Each render is read-only. The caller holds the configuration locks
-        // until all workers finish, and the workers discard their rendered text.
+        // The path order groups vhosts ahead of the cheaper PHP pools. Stripe
+        // that order across workers so they share the more expensive renders.
+        // The caller holds the configuration locks until all renders finish.
         let files: Vec<_> = self.create.values().collect();
-        let batch_size = files.len().div_ceil(worker_count);
-        let (first, rest) = files.split_at(batch_size);
+        let render_batch = |offset| {
+            render_all(
+                files.iter().skip(offset).step_by(worker_count).copied(),
+                fs,
+                deadline,
+            )
+        };
         let runtime = tokio::runtime::Handle::try_current().ok();
         let runtime = runtime.as_ref();
         thread::scope(|scope| {
-            let workers = rest
-                .chunks(batch_size)
-                .map(|batch| {
+            let workers = (1..worker_count)
+                .map(|offset| {
                     thread::Builder::new().spawn_scoped(scope, move || {
                         let _runtime = runtime.map(tokio::runtime::Handle::enter);
-                        render_all(batch.iter().copied(), fs, deadline)
+                        render_batch(offset)
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(fs_error)?;
-            let mut result = render_all(first.iter().copied(), fs, deadline);
+            let mut result = render_batch(0);
             for worker in workers {
                 let rendered = worker.join().unwrap_or_else(|_| {
                     Err(fs_error(io::Error::other(

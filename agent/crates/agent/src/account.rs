@@ -1169,7 +1169,8 @@ pub(crate) fn config_error(error: ConfigError) -> ResponseError {
         | ConfigError::RestartPending(_)
         | ConfigError::PhpPackageChangePending(_)
         | ConfigError::ServiceRecoveryPending(_)
-        | ConfigError::PhpUninstalledRunning(_) => ErrorCode::Conflict,
+        | ConfigError::PhpUninstalledRunning(_)
+        | ConfigError::SiteCopyVerification(_) => ErrorCode::Conflict,
         ConfigError::File { ref source, .. }
             if matches!(
                 source.kind(),

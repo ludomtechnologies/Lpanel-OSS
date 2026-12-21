@@ -12,6 +12,7 @@ import { siteRoute, siteTabGroups, siteTabs, type SiteTab } from '../site-tabs'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
 import SiteOverview from './SiteOverview.vue'
 
+const SiteCopy = defineAsyncComponent(() => import('../components/SiteCopy.vue'))
 const SiteEditing = defineAsyncComponent(() => import('./SitesView.vue'))
 const Dns = defineAsyncComponent(() => import('../../shared/views/DnsView.vue'))
 const Ssl = defineAsyncComponent(() => import('./SslView.vue'))
@@ -92,7 +93,10 @@ function installerClosed() {
           </div>
         </nav>
         <div :key="`${site.id}-${tab.id}`" class="site-tab-content">
-          <SiteOverview v-if="tab.id === 'overview'" :site="site" :account="account" />
+          <template v-if="tab.id === 'overview'">
+            <SiteOverview :site="site" :account="account" />
+            <SiteCopy v-if="active && ready && data" :key="site.id" :site="site" :sites="data.sites" />
+          </template>
           <template v-else-if="tab.id === 'domains'">
             <SiteEditing :scope="{ id: site.id, editor: 'domains' }" @changed="refresh" />
             <RouterLink class="button-link primary" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>

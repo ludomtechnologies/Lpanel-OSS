@@ -19,6 +19,7 @@ pub mod files;
 mod firewall;
 pub mod git;
 pub mod hosting_tools;
+pub mod site_copy;
 pub mod waf;
 pub use firewall::*;
 mod mail;

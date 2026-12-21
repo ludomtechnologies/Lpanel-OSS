@@ -161,6 +161,13 @@ pub(crate) fn rebuild_rules(
     {
         return Err(missing());
     }
+    if local.has_rules()
+        && snapshot.revision < local.revision
+        && crate::appinstall::site_copy::inherited_protection_revision(fs, user, domain)?
+            .is_some_and(|revision| snapshot.revision < revision)
+    {
+        return Err(missing());
+    }
     let stage = local != *snapshot || !credentials_ready(fs, &site_key(user, domain), snapshot)?;
     Ok((Some(snapshot.clone()), stage))
 }
@@ -216,7 +223,7 @@ pub(crate) async fn dispatch(
     dispatch_with_env(ops, params, action, deadline, |key| env::var(key)).await
 }
 
-pub(super) async fn dispatch_with_env(
+pub(crate) async fn dispatch_with_env(
     ops: &Operations,
     params: &Map<String, Value>,
     action: Action,

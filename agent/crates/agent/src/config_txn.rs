@@ -290,6 +290,8 @@ pub enum ConfigError {
     HostedAppNotReady(String),
     #[error("WordPress copy verification failed: {0}")]
     WordPressCopyVerification(String),
+    #[error("site copy verification failed: {0}")]
+    SiteCopyVerification(String),
     #[error("PHP-FPM destination {0} must be persistently enabled at boot")]
     PhpDestinationDisabled(String),
     #[error("PHP-FPM unit {0} does not have the managed stop policy")]
@@ -690,6 +692,7 @@ struct Journal {
     app_publication: Option<AppPublication>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     app_publication_started: bool,
+    // Preserve the journal field name used by older WordPress copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wordpress_cutover: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -833,6 +836,15 @@ impl Journal {
         } else {
             None
         }
+    }
+
+    fn site_copy_cutover(&self) -> bool {
+        self.wordpress_cutover
+            && self.app_publication.as_ref().is_some_and(|app| {
+                let receipt =
+                    crate::appinstall::site_copy::receipt_path(&app.site.user, &app.site.domain);
+                self.backups.iter().any(|backup| backup.path() == receipt)
+            })
     }
 
     fn can_reload(&self, command: &JournalCommand, failures: &[ConfigError]) -> bool {
@@ -1129,7 +1141,7 @@ impl Journal {
             if !paths.contains(app.vhost_path().as_path())
                 || !self.has_nginx_probe()
                 || !matches!((&self.reloads[..], &expected[..]), ([command], [service])
-                    if command.is_reload() && service.is_nginx()
+                    if (command.is_reload() || self.wordpress_cutover && command.is_restart()) && service.is_nginx()
                         && command.paths.as_ref().is_some_and(|paths| paths.contains(&app.vhost_path())))
             {
                 return Err(io::Error::other("invalid quick app transaction"));
@@ -1242,7 +1254,9 @@ impl Journal {
         if (self.nginx_alias_update || self.site_tools_update || self.wordpress_cutover)
             && (!self.has_nginx_probe()
                 || !matches!((&self.reloads[..], &expected[..]), ([command], [service])
-                    if command.is_reload() && service.is_nginx()))
+                    if (command.is_reload() || self.wordpress_cutover
+                        && !self.nginx_alias_update && !self.site_tools_update
+                        && command.is_restart()) && service.is_nginx()))
         {
             return Err(io::Error::other("invalid nginx alias transaction"));
         }
@@ -1283,7 +1297,7 @@ impl Journal {
 
 type AppVerification = Pin<Box<dyn Future<Output = Result<(), ConfigError>> + Send>>;
 
-struct WordPressCutover {
+struct AppCutover {
     verify_gate: AppVerification,
     verify_site: AppVerification,
 }
@@ -1299,7 +1313,7 @@ pub struct ConfigTxn {
     account_deletion: Option<AccountDeletion>,
     site_docroot: Option<SiteDocroot>,
     staged_app: Option<StagedApp>,
-    wordpress_cutover: Option<WordPressCutover>,
+    wordpress_cutover: Option<AppCutover>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     ftp_publication: Option<PathBuf>,
     require_active_services: bool,
@@ -1824,12 +1838,12 @@ impl ConfigTxn {
         self.staged_app = Some(app);
     }
 
-    pub(crate) fn verify_wordpress_cutover(
+    pub(crate) fn gate_app_publication(
         &mut self,
         verify_gate: impl Future<Output = Result<(), ConfigError>> + Send + 'static,
         verify_site: impl Future<Output = Result<(), ConfigError>> + Send + 'static,
     ) {
-        self.wordpress_cutover = Some(WordPressCutover {
+        self.wordpress_cutover = Some(AppCutover {
             verify_gate: Box::pin(verify_gate),
             verify_site: Box::pin(verify_site),
         });
@@ -2367,7 +2381,7 @@ impl ConfigTxn {
             if let Some(cutover) = wordpress_cutover {
                 let app = staged_app
                     .as_ref()
-                    .ok_or(ConfigError::MissingCommand("WordPress copy publication"))?;
+                    .ok_or(ConfigError::MissingCommand("gated app publication"))?;
                 cutover.verify_gate.await?;
                 journal = publish_staged_app(&fs, &path, journal, app, deadline).await?;
                 cutover.verify_site.await?;
@@ -3021,6 +3035,11 @@ fn restore(
         });
         if let Err(error) = rollback {
             failures.push(app_file_error(&app, error));
+            if journal.site_copy_cutover() {
+                // Keep the maintenance vhost on disk until recovery restores
+                // the live tree, including if nginx starts again on reboot.
+                return Ok(failures);
+            }
         }
     }
     if let Some(site) = &journal.site_docroot {

@@ -1,13 +1,19 @@
 use std::{
     fs::{self, File, Permissions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Component, Path, PathBuf},
 };
 
 use nix::unistd::geteuid;
 use rustix::{
-    fs::{Mode, OFlags, RenameFlags, ResolveFlags, mkdirat, openat2, renameat, renameat_with},
+    fs::{
+        Mode, OFlags, RenameFlags, ResolveFlags, mkdirat, openat2, readlinkat, renameat,
+        renameat_with, symlinkat,
+    },
     io::Errno,
 };
 
@@ -16,7 +22,6 @@ use crate::fs_root::directory_path;
 const MAX_DEPTH: usize = 128;
 pub(super) const MAX_ENTRIES: usize = 500_000;
 
-#[cfg(test)]
 pub(super) fn open_home(path: &Path) -> io::Result<File> {
     let fd = openat2(
         rustix::fs::CWD,
@@ -48,8 +53,16 @@ fn open_inside(home: &File, path: &Path, flags: OFlags) -> Result<File, Errno> {
 }
 
 pub(super) fn archive(home: &File, output: impl Write) -> io::Result<()> {
+    archive_files(home, output, false)
+}
+
+pub(super) fn archive_site_copy(home: &File, output: impl Write) -> io::Result<()> {
+    archive_files(home, output, true)
+}
+
+fn archive_files(home: &File, output: impl Write, links: bool) -> io::Result<()> {
     let mut archive = tar::Builder::new(output);
-    archive_directory(home, Path::new("."), &mut archive, 0, &mut 0)?;
+    archive_directory(home, Path::new("."), &mut archive, 0, &mut 0, links)?;
     archive.finish()
 }
 
@@ -59,6 +72,7 @@ fn archive_directory(
     output: &mut tar::Builder<impl Write>,
     depth: usize,
     count: &mut usize,
+    links: bool,
 ) -> io::Result<()> {
     let directory = open_inside(home, path, OFlags::RDONLY | OFlags::DIRECTORY)?;
     for entry in fs::read_dir(directory_path(&directory))? {
@@ -69,13 +83,13 @@ fn archive_directory(
         let path = path.join(entry?.file_name());
         // Inspect the pinned entry before opening it for data. Never open
         // special files or follow links or mounts supplied by a tenant.
-        let inode = match open_inside(home, &path, OFlags::PATH) {
+        let inode = match open_inside(home, &path, OFlags::PATH | OFlags::NOFOLLOW) {
             Ok(inode) => inode,
             Err(Errno::NOENT | Errno::LOOP | Errno::XDEV) => continue,
             Err(error) => return Err(error.into()),
         };
         let meta = inode.metadata()?;
-        if meta.uid() != geteuid().as_raw() {
+        if meta.uid() != home.metadata()?.uid() {
             continue;
         }
         let mut header = tar::Header::new_gnu();
@@ -85,7 +99,7 @@ fn archive_directory(
             header.set_entry_type(tar::EntryType::Directory);
             header.set_size(0);
             output.append_data(&mut header, &path, io::empty())?;
-            archive_directory(home, &path, output, depth + 1, count)?;
+            archive_directory(home, &path, output, depth + 1, count, links)?;
         } else if meta.is_file() {
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(meta.len());
@@ -94,6 +108,33 @@ fn archive_directory(
             if contents.limit() != 0 {
                 return Err(invalid("file changed during backup"));
             }
+        } else if links && meta.is_symlink() {
+            let target = readlinkat(&inode, "", Vec::new())?;
+            let target = Path::new(std::ffi::OsStr::from_bytes(target.as_bytes()));
+            let path = archive_path(&path)?;
+            if let Ok(target) = crate::files::snapshot_link(home, &path, target) {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                output.append_link(&mut header, path, target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_restored_links(root: &File, path: &Path) -> io::Result<()> {
+    let directory = open_inside(root, path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+    for entry in fs::read_dir(directory_path(&directory))? {
+        let entry = entry?;
+        let path = path.join(entry.file_name());
+        let inode = open_inside(root, &path, OFlags::PATH | OFlags::NOFOLLOW)?;
+        let kind = inode.metadata()?.file_type();
+        if kind.is_dir() {
+            validate_restored_links(root, &path)?;
+        } else if kind.is_symlink() {
+            let target = readlinkat(&inode, "", Vec::new())?;
+            let target = Path::new(std::ffi::OsStr::from_bytes(target.as_bytes()));
+            crate::files::snapshot_link(root, &archive_path(&path)?, target)?;
         }
     }
     Ok(())
@@ -101,7 +142,10 @@ fn archive_directory(
 
 pub(super) fn prepare(stage: &File, input: impl Read, limit: usize) -> io::Result<()> {
     let mut directories = Vec::new();
-    unpack(stage, input, &mut directories, limit)?;
+    let links = unpack(stage, input, &mut directories, limit)?;
+    if links {
+        validate_restored_links(stage, Path::new("."))?;
+    }
     for (path, mode) in directories.into_iter().rev() {
         let directory = open_inside(stage, &path, OFlags::RDONLY | OFlags::DIRECTORY)?;
         directory.set_permissions(Permissions::from_mode(mode))?;
@@ -151,7 +195,7 @@ fn overlay(live: &File, stage: &File, publish: bool, depth: usize) -> io::Result
             };
             let saved = open_inside(stage, path, OFlags::RDONLY | OFlags::DIRECTORY)?;
             overlay(&target, &saved, publish, depth + 1)?;
-        } else if meta.is_file() {
+        } else if meta.is_file() || meta.is_symlink() {
             match open_inside(live, path, OFlags::PATH | OFlags::NOFOLLOW) {
                 Ok(target) if target.metadata()?.is_dir() => {
                     return Err(invalid("a live directory occupies an archived file path"));
@@ -180,7 +224,8 @@ fn unpack(
     input: impl Read,
     directories: &mut Vec<(PathBuf, u32)>,
     limit: usize,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    let mut links = false;
     let mut archive = tar::Archive::new(input);
     for (count, entry) in archive.entries()?.enumerate() {
         if count >= limit {
@@ -222,10 +267,23 @@ fn unpack(
                 stage.persist(directory_path(&parent).join(name))?;
                 parent.sync_all()?;
             }
+            tar::EntryType::Symlink if entry.size() == 0 => {
+                let target = entry
+                    .link_name()?
+                    .ok_or_else(|| invalid("missing backup link target"))?;
+                let target = crate::files::site_copy_link(
+                    &target,
+                    None,
+                    path.components().count().saturating_sub(1),
+                )?;
+                symlinkat(target, &parent, name)?;
+                links = true;
+                parent.sync_all()?;
+            }
             _ => return Err(invalid("unsupported archive entry")),
         }
     }
-    Ok(())
+    Ok(links)
 }
 
 pub(super) fn archive_path(raw: &Path) -> io::Result<PathBuf> {

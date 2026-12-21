@@ -30,6 +30,7 @@ pub use temporary::{
 };
 mod quota;
 pub(crate) use quota::refresh as refresh_quota;
+pub(crate) use quota::{site_copy_database_bytes, site_copy_quota_bytes};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -542,21 +543,33 @@ pub(crate) async fn verify_backup_database(
         name: &db.name,
         db_user: &db.db_user,
     };
-    let mut session = connect_before_deadline(&ops.fs, deadline).await?;
     timeout_at(deadline, async {
-        if !schema_exists(&mut session, &identity).await?
-            || !login_exists(&mut session, &identity).await?
-            || !is_paired(&mut session, &identity).await?
-        {
-            return Err(ResponseError::new(
-                ErrorCode::NotFound,
-                "managed database not found",
-            ));
+        #[cfg(test)]
+        if let Some(session) = &ops.database_session {
+            return verify_backup_pair(&mut *session.lock().await, &identity).await;
         }
-        Ok(())
+        let mut session = connect(&ops.fs).await?;
+        verify_backup_pair(&mut session, &identity).await
     })
     .await
     .map_err(|_| timed_out())?
+}
+
+async fn verify_backup_pair(
+    session: &mut impl SqlSession,
+    identity: &DbIdentity<'_>,
+) -> Result<(), ResponseError> {
+    if schema_exists(session, identity).await?
+        && login_exists(session, identity).await?
+        && is_paired(session, identity).await?
+    {
+        Ok(())
+    } else {
+        Err(ResponseError::new(
+            ErrorCode::NotFound,
+            "managed database not found",
+        ))
+    }
 }
 
 async fn connect_before_deadline(fs: &FsRoot, deadline: Instant) -> Result<Conn, ResponseError> {
@@ -1758,4 +1771,75 @@ async fn app_database_with_session(
         }
     }
     pending.clear(fs)
+}
+
+// The site copy holds the account and database-service locks. A regular
+// provisioning receipt lets the copy own several independently created pairs.
+pub(crate) async fn site_copy_database(
+    ops: &Operations,
+    user: &str,
+    name: &str,
+    request_id: &str,
+    create: Option<(&str, u16)>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    timeout_at(deadline, async {
+        #[cfg(test)]
+        if let Some(session) = &ops.database_session {
+            return site_copy_database_with_session(
+                &ops.fs,
+                &mut *session.lock().await,
+                user,
+                name,
+                request_id,
+                create,
+                deadline,
+            )
+            .await;
+        }
+        let mut session = connect(&ops.fs).await?;
+        site_copy_database_with_session(
+            &ops.fs,
+            &mut session,
+            user,
+            name,
+            request_id,
+            create,
+            deadline,
+        )
+        .await
+    })
+    .await
+    .map_err(|_| timed_out())?
+}
+
+async fn site_copy_database_with_session(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    user: &str,
+    name: &str,
+    request_id: &str,
+    create: Option<(&str, u16)>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    recover_pending(fs, session, user).await?;
+    let identity = DbIdentity {
+        name,
+        db_user: name,
+    };
+    if let Some((password, limit)) = create {
+        create_database_with_limit(
+            fs,
+            session,
+            &identity,
+            password,
+            Some(request_id),
+            deadline,
+            limit,
+        )
+        .await?;
+    } else if journal::matches_receipt(fs, &identity, request_id)? {
+        delete_database(fs, session, &identity, Some(request_id), deadline).await?;
+    }
+    Ok(())
 }

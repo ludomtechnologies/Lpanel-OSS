@@ -39,7 +39,7 @@ pub(crate) use backup::{STORAGE_PATHS, TEMP_STORAGE_PATH, check_dump, dump, rest
 
 const DIRECTORY: &str = "/var/lib/lpanel-agent/postgresql";
 const SOCKET: &str = "/run/postgresql";
-const PORT: &str = "55432";
+pub(crate) const PORT: &str = "55432";
 const CLUSTER: &str = "lpanel";
 const ADMIN_DB: &str = "postgres";
 const MAX_CONNECTIONS: u16 = 128;
@@ -495,6 +495,44 @@ pub(crate) async fn dispatch(
             Ok(json!({"name": db.name, "db_user": db.db_user, "created": created}))
         }
     }
+}
+
+// These helpers run while site copy owns the account database lock.
+pub(crate) async fn create_site_copy_database(
+    ops: &Operations,
+    user: &str,
+    db: &DbIdentity<'_>,
+    request_id: &str,
+    password: &str,
+    limit: u16,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let cluster = Cluster::new(ops, user, deadline)?;
+    let saved = receipt(&ops.fs, user, db.name)?;
+    if saved
+        .as_ref()
+        .is_some_and(|saved| saved.request_id != request_id || saved.db_user != db.db_user)
+    {
+        return Err(conflict("PostgreSQL database name or login is occupied"));
+    }
+    create(&cluster, user, db, saved, request_id, password, limit).await
+}
+
+pub(crate) async fn rollback_site_copy_database(
+    ops: &Operations,
+    user: &str,
+    db: &DbIdentity<'_>,
+    request_id: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if let Some(saved) = receipt(&ops.fs, user, db.name)?
+        && saved.request_id == request_id
+        && saved.db_user == db.db_user
+    {
+        let cluster = Cluster::new(ops, user, deadline)?;
+        delete(&cluster, user, db, saved).await?;
+    }
+    Ok(())
 }
 
 async fn create(
@@ -977,6 +1015,24 @@ pub(crate) async fn restore_connection_limits(
     Ok(())
 }
 
+pub(crate) async fn site_copy_database_bytes(
+    ops: &Operations,
+    user: &str,
+    name: &str,
+    deadline: Instant,
+) -> Result<u64, ResponseError> {
+    validate::db_identifier(user, name)?;
+    let cluster = Cluster::new(ops, user, deadline)?;
+    cluster
+        .sql(
+            ADMIN_DB,
+            &format!("SELECT pg_database_size(oid) FROM pg_database WHERE datname = '{name}';"),
+        )
+        .await?
+        .parse()
+        .map_err(|_| internal("Invalid PostgreSQL database size"))
+}
+
 pub(crate) async fn quota_bytes(
     ops: &Operations,
     user: &str,
@@ -994,7 +1050,8 @@ pub(crate) async fn quota_bytes(
         .join(",");
     let query = format!(
         "SELECT COALESCE(sum(pg_database_size(oid)), 0)
-         FROM pg_database WHERE datname IN ({names});"
+         FROM pg_database WHERE datname IN ({names}) HAVING count(*) = {};",
+        rows.len()
     );
     let bytes = cluster
         .sql(ADMIN_DB, &query)

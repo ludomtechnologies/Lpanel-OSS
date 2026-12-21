@@ -18,6 +18,7 @@ nix = { version = "0.31", features = ["dir", "fs", "inotify", "ioctl", "net", "p
 p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }
 pem-rfc7468 = { version = "1", features = ["alloc"] }
 pkcs8 = { version = "0.11", features = ["alloc"] }
+regex = "1"
 rcgen = { version = "0.14", features = ["x509-parser", "zeroize"] }
 ring = "0.17"
 rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }

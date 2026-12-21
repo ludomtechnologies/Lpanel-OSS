@@ -988,6 +988,103 @@ test('cron jobs save typed PHP jobs and display scheduling status', async () => 
   expect(await requests.filter(({ method }) => method === 'PUT')[1].json()).toEqual({ revision: 1, jobs: [] })
 })
 
+test('site overview queues a protected staging copy with exact database IDs', async () => {
+  const { root, requests } = await mountPanel('/sites/9', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([{
+        id: 9, account_id: 7, domain: 'my-site.example.test', pending_action: null,
+        ssl_enabled: true, aliases: [], pointers: [], php_version: '8.3',
+      }])
+      case '/api/client/databases': return Response.json([
+        { id: 2 ** 53, id_exact: '9007199254740993', account_id: 7, name: 'alice_live', pending_action: null },
+        { id: 3, account_id: 8, name: 'other_db', pending_action: null },
+      ])
+      case '/api/client/sites/9/copy': return Response.json({ job_id: '41' }, { status: 202 })
+      default: throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  await vi.waitFor(() => expect(root.content).toContain('Staging and cloning'))
+  root.button('Create staging copy').click()
+  await vi.waitFor(() => expect(root.content).toContain('alice_live'))
+  expect(root.content).not.toContain('other_db')
+  const form = root.findAll('form')[0]
+  const [domain, password, database] = form.findAll('input')
+  expect(domain.value).toBe('staging.my-site.example.test')
+  fillInput(password, 'private test password')
+  Object.assign(database, { checked: true }).dispatchEvent(new Event('change'))
+  await nextTick()
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Site copy queued.'))
+  const post = requests.find(({ method }) => method === 'POST')!
+  expect(post.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await post.json()).toEqual({
+    mode: 'staging', parts: 'both', staging_domain: 'staging.my-site.example.test',
+    staging_password: 'private test password', database_ids: ['9007199254740993'],
+  })
+  expect(root.findAll('input').some(({ props }) => props.type === 'password')).toBe(false)
+})
+
+test('a static staging copy explicitly submits files only', async () => {
+  const { root, requests } = await mountPanel('/sites/9', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([{
+        id: 9, account_id: 7, domain: 'my-site.example.test', pending_action: null,
+        ssl_enabled: true, aliases: [], pointers: [], php_version: '8.3',
+      }])
+      case '/api/client/databases': return Response.json([])
+      case '/api/client/sites/9/copy': return Response.json({ job_id: '41' }, { status: 202 })
+      default: throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  await vi.waitFor(() => expect(root.content).toContain('Staging and cloning'))
+  root.button('Create staging copy').click()
+  await nextTick()
+  const form = root.findAll('form')[0]
+  selectOption(form.findAll('select')[0], 'Files only (static sites)')
+  await nextTick()
+  expect(root.content).toContain('Use this for sites that serve static files')
+  fillInput(form.findAll('input')[1], 'private test password')
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Site copy queued.'))
+  const post = requests.find(({ method }) => method === 'POST')!
+  expect(await post.json()).toMatchObject({ mode: 'staging', parts: 'files', database_ids: [] })
+})
+
+test.each([
+  ['files', 'Files only'],
+  ['both', 'Files and databases'],
+])('staging push offers only the supported %s mode', async (parts, label) => {
+  const { root, requests } = await mountPanel('/sites/9', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([
+        {
+          id: 9, account_id: 7, domain: 'staging.my-site.example.test', pending_action: null,
+          ssl_enabled: true, aliases: [], pointers: [], php_version: '8.3',
+          staging_for_site_id: 10, staging_push_parts: [parts],
+        },
+        {
+          id: 10, account_id: 7, domain: 'my-site.example.test', pending_action: null,
+          ssl_enabled: true, aliases: [], pointers: [], php_version: '8.3',
+        },
+      ])
+      case '/api/client/sites/9/copy': return Response.json({ job_id: '42' }, { status: 202 })
+      default: throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  await vi.waitFor(() => expect(root.content).toContain('Push staging to live'))
+  root.button('Push staging to live').click()
+  await nextTick()
+  const form = root.findAll('form')[0]
+  expect(form.findAll('option').map(option => option.content)).toEqual([label])
+  Object.assign(form.findAll('input')[0], { checked: true }).dispatchEvent(new Event('change'))
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Site copy queued.'))
+  expect(await requests.find(({ method }) => method === 'POST')!.json()).toEqual({ mode: 'push', parts })
+})
+
 test('site tools submit redirects, error pages and protection and clear the password field', async () => {
   const toolsPath = '/api/client/sites/9/tools'
   const { root, requests } = await mountPanel('/site-tools', async (request) => {

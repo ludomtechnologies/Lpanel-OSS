@@ -826,6 +826,13 @@ def delete(
 
 
 def _delete_site(db: Session, site: Site) -> None:
+    for staging in db.scalars(
+        select(Site).where(
+            Site.account_id == site.account_id,
+            Site.staging_copy["live_site_id"].as_integer() == site.id,
+        )
+    ):
+        staging.staging_copy = None
     db.execute(sql_delete(Certificate).where(Certificate.site_id == site.id))
     db.delete(site)
 

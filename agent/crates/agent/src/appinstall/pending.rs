@@ -6,7 +6,7 @@ use std::{
 
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{self, DbIdentity},
+    validate::{self, DatabaseEngine, DbIdentity},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::{
@@ -49,10 +49,19 @@ pub(super) struct Pending {
     pub laravel_update: Option<super::laravel::Publication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wordpress_maintenance_php: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_copy_databases: Option<Vec<CopyDatabase>>,
     pub scope: Option<String>,
     pub committed: bool,
     #[serde(default)]
     pub transactional: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CopyDatabase {
+    pub name: String,
+    pub engine: DatabaseEngine,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,7 +136,7 @@ impl Pending {
             || record.project.as_ref().is_some_and(|project| {
                 !database::valid_operation_lock(project)
                     || if record.path == "/" {
-                        project != &record.id
+                        project != &record.id && record.site_copy_databases.is_none()
                     } else {
                         record.base.is_none()
                     }
@@ -142,6 +151,17 @@ impl Pending {
                         .legacy_password
                         .as_ref()
                         .is_some_and(|password| !database::valid_operation_lock(password))
+            })
+            || record.site_copy_databases.as_ref().is_some_and(|names| {
+                !record.transactional
+                    || record.path != "/"
+                    || record.database.is_some()
+                    || record.update_database.is_some()
+                    || record.laravel_update.is_some()
+                    || names.len() > 8
+                    || names
+                        .iter()
+                        .any(|name| validate::db_identifier(user, &name.name).is_err())
             })
             || record.update_database.as_ref().is_some_and(|db| {
                 record.database.is_some()
@@ -296,7 +316,12 @@ impl Pending {
             ));
         }
         let state_path = state::install_file(&self.site.user, &self.site.domain, &self.path);
-        if state::read(fs, &state_path)?.is_some_and(|state| state.id == self.id) {
+        let published = if self.site_copy_databases.is_some() {
+            super::site_copy::published(fs, &self.site, &self.id)?
+        } else {
+            state::read(fs, &state_path)?.is_some_and(|state| state.id == self.id)
+        };
+        if published {
             // site.delete can remove the manifest once the guard is released.
             self.committed = true;
         } else if !self.transactional {
@@ -380,6 +405,22 @@ impl Pending {
         Ok(())
     }
 
+    pub fn release_site_copy_gate(&self, fs: &FsRoot) -> Result<(), ResponseError> {
+        if self.site_copy_databases.is_some() {
+            for path in [
+                super::site_copy::probe_script(&self.id),
+                super::site_copy::maintenance_marker(&self.id),
+            ] {
+                match fs.remove_file(&path) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(fs_error(error)),
+                }
+            }
+        }
+        Ok(())
+    }
+
     // The caller holds the account database lock. Install and Joomla callers
     // release the configuration guard before database compensation.
     pub async fn finish(
@@ -449,6 +490,40 @@ impl Pending {
             return Err(error);
         }
         database?;
+        if let Some(names) = &self.site_copy_databases
+            && !self.committed
+        {
+            for db in names {
+                let deadline = Instant::now() + CLEANUP_TIMEOUT;
+                match db.engine {
+                    DatabaseEngine::Mariadb => {
+                        database::site_copy_database(
+                            ops,
+                            &self.site.user,
+                            &db.name,
+                            &self.id,
+                            None,
+                            deadline,
+                        )
+                        .await?
+                    }
+                    DatabaseEngine::Postgresql => {
+                        crate::postgresql::rollback_site_copy_database(
+                            ops,
+                            &self.site.user,
+                            &DbIdentity {
+                                name: &db.name,
+                                db_user: &db.name,
+                            },
+                            &self.id,
+                            deadline,
+                        )
+                        .await?
+                    }
+                }
+            }
+        }
+        self.release_site_copy_gate(fs)?;
         let replaced = self.committed
             && self
                 .publication
@@ -459,13 +534,20 @@ impl Pending {
         let id = self.id;
         let site = self.site;
         let committed = self.committed;
+        let site_copy = self.site_copy_databases.is_some();
         spawn_blocking(move || {
             let deadline = Instant::now() + CLEANUP_TIMEOUT;
-            if replaced && let Some(retained) = RetainedTrees::open(&cleanup_fs, &site.user)? {
+            // A tenant process can still write through a descriptor opened
+            // before a site push. Keep the displaced tree as retained app files.
+            if replaced
+                && !site_copy
+                && let Some(retained) = RetainedTrees::open(&cleanup_fs, &site.user)?
+            {
                 retained.delete(&id, site.owner, deadline)?;
             }
             if let Some(workspace) = Workspace::open(&cleanup_fs, &id)? {
-                let preserve = (committed && !laravel && !replaced).then_some(site.user.as_str());
+                let preserve = (committed && !laravel && !replaced && !site_copy)
+                    .then_some(site.user.as_str());
                 workspace.discard(deadline, preserve)?;
             }
             Ok::<_, io::Error>(())
@@ -494,11 +576,40 @@ impl Pending {
         Ok(())
     }
 
+    pub async fn recover_site_copy(
+        mut self,
+        ops: &Operations,
+        deadline: Instant,
+        guard: Option<&ConfigGuard>,
+    ) -> Result<(), ResponseError> {
+        let _guard = if guard.is_none() {
+            Some(
+                ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                    .await
+                    .map_err(config_error)?,
+            )
+        } else {
+            None
+        };
+        if !ops.fs.journals().map_err(fs_error)?.is_empty() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "configuration recovery is pending",
+            ));
+        }
+        let error = self.settle_publication(&ops.fs, None)?;
+        self.finish(ops, error).await?;
+        Ok(())
+    }
+
     pub async fn recover(
         mut self,
         ops: &Operations,
         deadline: Instant,
     ) -> Result<(), ResponseError> {
+        if self.site_copy_databases.is_some() {
+            return self.recover_site_copy(ops, deadline, None).await;
+        }
         let file_error = if (self.publication.is_some() && !self.committed)
             || self.wordpress_maintenance_php.is_some()
         {

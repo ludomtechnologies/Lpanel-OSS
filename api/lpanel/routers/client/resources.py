@@ -42,6 +42,7 @@ from lpanel.services import (
     phpmyadmin,
     postgresql,
     resource_usage,
+    site_copy,
     sites,
     ssl,
 )
@@ -159,6 +160,8 @@ class SiteView(BaseModel):
     ssl_job: ClientSslJob | None = None
     ssl_issue_pending: bool = False
     app_install_job_id: str | None = None
+    staging_for_site_id: int | None = None
+    staging_push_parts: list[site_copy.Parts] = Field(default_factory=list)
 
     @computed_field
     def ssl_pending(self) -> bool:
@@ -176,9 +179,23 @@ class SiteView(BaseModel):
         client_issue_pending = (
             ssl_job is not None and ssl_job.status in ssl.PENDING_STATUSES
         )
+        association = (
+            site_copy.StagingCopy.model_validate(site.staging_copy)
+            if site.staging_copy
+            else None
+        )
         return cls(
             id=site.id,
             account_id=site.account_id,
+            staging_push_parts=(
+                association.push_parts
+                or (["both", "database"] if association.databases else [])
+                if association is not None
+                else []
+            ),
+            staging_for_site_id=cast(
+                int | None, (site.staging_copy or {}).get("live_site_id")
+            ),
             domain=site.domain,
             aliases=site.aliases,
             pointers=site.pointers,

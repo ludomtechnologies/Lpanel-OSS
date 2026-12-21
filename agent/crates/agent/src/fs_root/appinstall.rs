@@ -77,6 +77,7 @@ pub(crate) struct Destination {
     name: OsString,
     placeholder: Option<Identity>,
     replace_installed: bool,
+    copy_directory: Option<File>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -89,6 +90,8 @@ pub(crate) struct Publication {
     replace_installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_config: Option<crate::config_txn::AppTree>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -127,6 +130,12 @@ impl AppPublication {
             || self.docroot.is_some()
                 && (self.path != "/" || self.project.as_ref() != Some(&self.id))
             || self.base.is_some() && self.path == "/"
+            || self.files.copy_config.as_ref().is_some_and(|tree| {
+                self.path != "/"
+                    || self.docroot.is_some()
+                    || self.files.replaces_installed()
+                    || !tree.is_site_copy_config()
+            })
         {
             return Err(io::Error::other("invalid quick app publication"));
         }
@@ -156,6 +165,21 @@ impl AppPublication {
             &recovered
         };
         let mut files = self.files.clone();
+        if let Some(tree) = &files.copy_config {
+            let staged = workspace.copy_config_directory()?;
+            let reopened;
+            let target = if let Some(live) = live {
+                live.target.copy_directory.as_ref().ok_or_else(|| {
+                    io::Error::other("site copy rollback lost its directory descriptor")
+                })?
+            } else {
+                // After a restart the journal can only replay against the original
+                // inode. An unverified restore must retain the journal and database.
+                reopened = self.site.app_directory(fs, &self.path, &self.root())?;
+                &reopened
+            };
+            return tree.rollback_copy_config(&staged, target);
+        }
         workspace.restore_from_quarantine(&self.site.user, &files)?;
         if workspace.prepare_rollback(&mut files)? {
             record_restore(&files)?;
@@ -170,16 +194,28 @@ impl AppPublication {
 
 impl StagedApp {
     pub(crate) fn publish(&self, fs: &FsRoot) -> io::Result<()> {
-        self.workspace
-            .publish(&self.target, &self.record.files, self.record.site.owner)?;
+        if let Some(tree) = &self.record.files.copy_config {
+            let live = self.target.copy_directory.as_ref().ok_or_else(|| {
+                io::Error::other("site copy publication lost its directory descriptor")
+            })?;
+            tree.publish(&self.workspace.copy_config_directory()?, live)?;
+        } else {
+            self.workspace
+                .publish(&self.target, &self.record.files, self.record.site.owner)?;
+        }
         self.check(fs)
     }
 
     pub(crate) fn check(&self, fs: &FsRoot) -> io::Result<()> {
         let record = &self.record;
         let root = record.root();
-        let reopened = record.site.open_app_destination(fs, &record.path, &root)?;
-        Workspace::check_publication(&reopened, &record.files)?;
+        if let Some(tree) = &record.files.copy_config {
+            let live = record.site.app_directory(fs, &record.path, &root)?;
+            tree.verify(&self.workspace.copy_config_directory()?, &live)?;
+        } else {
+            let reopened = record.site.open_app_destination(fs, &record.path, &root)?;
+            Workspace::check_publication(&reopened, &record.files)?;
+        }
         if record.site.app_site_identity(fs)? != record.identity {
             return Err(io::Error::other(
                 "site directory changed during publication",
@@ -192,7 +228,7 @@ impl StagedApp {
     }
 
     pub(crate) fn quarantine(&self) -> io::Result<()> {
-        if self.record.files.placeholder.is_some() {
+        if self.record.files.copy_config.is_none() && self.record.files.placeholder.is_some() {
             self.workspace.quarantine_payload(&self.record.site.user)?;
         }
         Ok(())
@@ -248,6 +284,7 @@ impl SiteDocroot {
             name: name.to_owned(),
             placeholder: None,
             replace_installed: false,
+            copy_directory: None,
         })
     }
 
@@ -304,6 +341,11 @@ impl SiteDocroot {
 }
 
 impl Destination {
+    pub(crate) fn retain_copy_directory(mut self, directory: File) -> Self {
+        self.copy_directory = Some(directory);
+        self
+    }
+
     pub(crate) fn for_update(mut self, owner: Owner) -> io::Result<Self> {
         let source = open_directory(&self.parent, Path::new(&self.name))?;
         let metadata = source.metadata()?;
@@ -459,6 +501,10 @@ impl Workspace {
         self.directory.sync_all()
     }
 
+    pub(crate) fn filesystem_device(&self) -> io::Result<u64> {
+        Ok(self.directory.metadata()?.dev())
+    }
+
     pub(crate) fn sync_staging(&self) -> io::Result<()> {
         self.directory.sync_all()
     }
@@ -489,6 +535,11 @@ impl Workspace {
         set_attributes(&file, mode, owner)?;
         file.sync_all()?;
         dir.sync_all()
+    }
+
+    pub(crate) fn remove_copy_input(&self, name: &str) -> io::Result<()> {
+        unlinkat(&self.directory, name, UnlinkatFlags::NoRemoveDir)?;
+        self.directory.sync_all()
     }
 
     pub(crate) fn check_docroot(&self, path: &str, owner: Owner) -> io::Result<()> {
@@ -523,6 +574,29 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) fn protect_copy_config(&self, name: &str) -> io::Result<File> {
+        mkdirat(&self.directory, "copy-config", Mode::S_IRWXU)?;
+        let protected = open_directory(&self.directory, Path::new("copy-config"))?;
+        let payload = self.payload()?;
+        rename_noreplace(&payload, OsStr::new(name), &protected, OsStr::new(name))?;
+        protected.sync_all()?;
+        payload.sync_all()?;
+        self.directory.sync_all()?;
+        Ok(protected)
+    }
+
+    fn copy_config_directory(&self) -> io::Result<File> {
+        match open_directory(&self.directory, Path::new("copy-config")) {
+            Ok(protected) => {
+                check_directory(&protected, 0o077)?;
+                Ok(protected)
+            }
+            // Older interrupted copies saved the connection file in the payload.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.payload(),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn publication(&self, target: &Destination) -> io::Result<Publication> {
         Ok(Publication {
             parent: Identity::of(&target.parent.metadata()?),
@@ -530,6 +604,7 @@ impl Workspace {
             placeholder: target.placeholder,
             replace_installed: target.replace_installed,
             restore: None,
+            copy_config: None,
         })
     }
 
@@ -628,6 +703,7 @@ impl Workspace {
                     name: split(&relative)?.1.to_owned(),
                     placeholder: None,
                     replace_installed: false,
+                    copy_directory: None,
                 }
             }
         };
@@ -852,6 +928,12 @@ impl Workspace {
 }
 
 impl Publication {
+    pub(crate) fn with_copy_config(mut self, tree: crate::config_txn::AppTree) -> Self {
+        self.copy_config = Some(tree);
+        self.replace_installed = false;
+        self
+    }
+
     pub(crate) fn replaces_installed(&self) -> bool {
         self.replace_installed
     }

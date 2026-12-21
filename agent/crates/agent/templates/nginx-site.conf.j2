@@ -14,6 +14,9 @@ limit_conn_zone $server_name zone={{ webdav_zone }}:512k;
 map $uri $lpanel_redirect_{{ tools.key }} {
     "~^/[.]well-known/acme-challenge/" 0;
     "~^/[.]well-known/lpanel-webdav(?:/|$)" 0;
+{% if site_copy_script %}
+    "~^/[.]well-known/lpanel-site-copy-(?:health|status)$" 0;
+{% endif %}
 {% for rule in tools.redirects %}
     "{{ rule.pattern }}" {{ loop.index }};
 {% endfor %}
@@ -25,6 +28,9 @@ map $uri $lpanel_auth_{{ tools.key }} {
     volatile;
     "~^/[.]well-known/acme-challenge/" "";
     "~^/[.]well-known/lpanel-webdav(?:/|$)" "";
+{% if site_copy_script %}
+    "~^/[.]well-known/lpanel-site-copy-(?:health|status)$" "";
+{% endif %}
 {% for rule in tools.protection %}
     "{{ rule.pattern }}" {{ rule.file }};
 {% endfor %}
@@ -86,7 +92,7 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     disable_symlinks on;
-{% if (bandwidth_marker and not suspended) or wordpress_gate %}
+{% if (bandwidth_marker and not suspended) or wordpress_gate or site_copy_gate %}
     open_file_cache off;
 {% endif %}
 {% if bandwidth_marker and not suspended %}
@@ -95,6 +101,53 @@ server {
 {% if dedicated_hosts %}
     if ($http_host = "") { return 421; }
     if ($host !~* "^(?:{{ dedicated_hosts }})$") { return 421; }
+{% endif %}
+{% if site_copy_gate %}
+    access_log {{ site_copy_worker_log }} combined if=0;
+{% if site_copy_script %}
+    set $lpanel_site_copy_block 0;
+    set $lpanel_site_copy_probe "";
+    if (-f {{ site_copy_gate }}) {
+        set $lpanel_site_copy_block 1;
+    }
+    if ($realip_remote_addr ~ "^(127[.]0[.]0[.]1|::1)$") {
+        set $lpanel_site_copy_probe "$request_method:$request_uri:$http_x_lpanel_health";
+    }
+    if ($lpanel_site_copy_probe ~ "^GET:/[.]well-known/lpanel-site-copy-(?:health|status):{{ site_copy_token }}$") {
+        set $lpanel_site_copy_block 0;
+    }
+    if ($lpanel_site_copy_block = 1) {
+        return 503 "Site copy maintenance";
+    }
+
+    location = /.well-known/lpanel-site-copy-health {
+        if ($lpanel_site_copy_probe != "GET:/.well-known/lpanel-site-copy-health:{{ site_copy_token }}") { return 404; }
+        if (!-f {{ site_copy_gate }}) { return 404; }
+        auth_basic off;
+        fastcgi_cache off;
+        fastcgi_intercept_errors off;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME {{ site_copy_script }};
+        fastcgi_param PHP_ADMIN_VALUE "open_basedir=/home/{{ user }}:/tmp:{{ site_copy_script }}";
+        fastcgi_pass unix:{{ socket }};
+    }
+
+    location = /.well-known/lpanel-site-copy-status {
+        if ($lpanel_site_copy_probe != "GET:/.well-known/lpanel-site-copy-status:{{ site_copy_token }}") { return 404; }
+        if (!-f {{ site_copy_gate }}) { return 404; }
+        auth_basic off;
+        fastcgi_cache off;
+        fastcgi_intercept_errors off;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /dev/null;
+        fastcgi_param QUERY_STRING json;
+        fastcgi_pass unix:{{ socket }};
+    }
+{% else %}
+    if (-f {{ site_copy_gate }}) {
+        return 503 "Site copy maintenance";
+    }
+{% endif %}
 {% endif %}
 {% if wordpress_gate %}
     # The inherited file descriptor identifies workers that loaded this gate.
@@ -284,6 +337,11 @@ server {
 {% if dedicated_pointers %}
     if ($http_host = "") { return 421; }
     if ($host !~* "^(?:{{ dedicated_pointers }})$") { return 421; }
+{% endif %}
+{% if site_copy_gate %}
+    if (-f {{ site_copy_gate }}) {
+        return 503 "Site copy maintenance";
+    }
 {% endif %}
 {% if bandwidth_marker and not suspended %}
 {% include "bandwidth" %}

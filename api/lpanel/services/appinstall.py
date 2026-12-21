@@ -205,7 +205,7 @@ def pending_for_site(db: Session, account_id: int, site_id: int) -> bool:
         db.scalar(
             select(Job.id)
             .where(
-                Job.kind == INSTALL,
+                Job.kind.in_((INSTALL, "site.copy")),
                 Job.account_id == account_id,
                 (Job.params["site_id"].as_integer() == site_id)
                 | (Job.params["source_site_id"].as_integer() == site_id),

@@ -291,6 +291,7 @@ pub(crate) fn stage_site_removal(
         ));
     }
     super::queue::stage_removal(fs, txn, user, domain)?;
+    super::site_copy::stage_site_removal(fs, txn, user, domain, paths)?;
     let dir = site_dir(user, domain);
     for path in records(fs, &dir)? {
         if let Some(mut state) = read(fs, &path)?

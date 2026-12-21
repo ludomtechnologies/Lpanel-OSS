@@ -275,6 +275,11 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { site_id } }, body, signal,
       }))
     },
+    async copySite(id: number, body: ClientSchema['CopyRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/copy', {
+        params: { path: { id } }, body, cache: 'no-store', signal,
+      }))
+    },
     async createSite(body: ClientSchema['ClientSiteCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites', { body, signal }))
     },

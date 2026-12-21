@@ -21,6 +21,7 @@ from lpanel.routers.client import (
     orders,
     resources,
     runtime,
+    site_copy,
     ssh,
     terminal,
     waf,
@@ -48,6 +49,7 @@ http_router.include_router(dns.client_router)
 http_router.include_router(orders.router)
 http_router.include_router(wordpress.router)
 http_router.include_router(appinstall.router)
+http_router.include_router(site_copy.router)
 http_router.include_router(apps.router)
 http_router.include_router(files.router)
 http_router.include_router(hosting_tools.router)

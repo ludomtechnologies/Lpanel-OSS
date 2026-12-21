@@ -569,6 +569,9 @@ class Site(Base):
     pointers: Mapped[list[str]] = mapped_column(JSON, server_default="[]")
     php_version: Mapped[str]
     ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
+    staging_copy: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     protected_paths: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)

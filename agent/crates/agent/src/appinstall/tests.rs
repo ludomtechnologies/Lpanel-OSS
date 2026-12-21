@@ -34,6 +34,8 @@ use crate::{
 };
 
 const PASSWORD: &str = "a password for tests";
+const SITE_COPY_DUMP: &[u8] =
+    br#"INSERT INTO wp_options VALUES ('fixture','s:23:"http://example.com/path";');"#;
 const ARCHIVE: &[u8] = b"fake release archive";
 const DOCROOT: &str = "home/alice/web/example.com/public_html";
 const SITE: &str = "home/alice/web/example.com";
@@ -109,6 +111,16 @@ enum Failure {
     JoomlaPublish,
     JoomlaPrivatePaths,
     Nginx,
+    SiteCopyValidation,
+    SiteCopyDrain,
+    SiteCopyLegacyPool,
+    SiteCopyTenantConfig,
+    SiteCopyMovedRoot,
+    SiteCopyWrongConnection,
+    SiteCopyProtectedClone,
+    SiteCopyNestedApp,
+    SiteCopyWordPressStaging,
+    SiteCopyQuotaAfterImport,
     WriterSymlink,
     LaravelMigration,
     LaravelPlatform,
@@ -233,10 +245,11 @@ impl Runner {
             return false;
         };
         let pending: Value = serde_json::from_slice(&bytes).unwrap();
-        let Some(id) = pending["project"]
-            .as_str()
-            .filter(|_| pending["path"] == "/" && pending["committed"] == false)
-        else {
+        let Some(id) = pending["project"].as_str().filter(|_| {
+            pending["path"] == "/"
+                && pending["committed"] == false
+                && pending["site_copy_databases"].is_null()
+        }) else {
             return false;
         };
         let project = format!(".lpanel-app-{id}");
@@ -270,6 +283,104 @@ impl CommandRunner for Runner {
                 stderr: Vec::new(),
             };
             match command.program.to_str().unwrap() {
+                "/usr/bin/setpriv" if argv.contains(&"fingerprint-site-copy") => {
+                    let root = command.input_file().unwrap();
+                    output.stdout =
+                        crate::files::fingerprint_site_copy(root, argv.last() == Some(&"backup"))?
+                            .as_ref()
+                            .to_vec();
+                }
+                "/usr/bin/prlimit" | "/usr/bin/setpriv"
+                    if argv.contains(&"save-site-copy-files") =>
+                {
+                    let pending = Pending::load(&FsRoot::new(&self.root)?, "alice")
+                        .map_err(|error| io::Error::other(error.message))?
+                        .unwrap();
+                    assert!(
+                        self.root
+                            .join(
+                                super::site_copy::maintenance_marker(&pending.id)
+                                    .strip_prefix("/")
+                                    .unwrap()
+                            )
+                            .is_file()
+                    );
+                    assert!(
+                        self.calls.lock().unwrap().iter().any(|call| call
+                            .args
+                            .first()
+                            .is_some_and(|arg| arg == "reload")
+                            && call.args.last().is_some_and(|arg| arg == "nginx.service"))
+                    );
+                    crate::backup::tests::capture_site_copy_files(
+                        command.input_file().unwrap(),
+                        command.output_file().unwrap(),
+                    )?;
+                    if matches!(self.failure, Failure::SiteCopyTenantConfig) {
+                        let root = self.root.join(DOCROOT);
+                        fs::write(root.join("index.html"), "upload outside HTTP")?;
+                    }
+                }
+                "/usr/bin/prlimit" if matches!(argv.last(), Some(&"alice_live" | &"alice_old")) => {
+                    assert!(argv.contains(&"--single-transaction"));
+                    assert!(argv.contains(&"--no-defaults"));
+                    command.output_file().unwrap().write_all(SITE_COPY_DUMP)?;
+                }
+                "/usr/bin/curl"
+                    if argv
+                        .last()
+                        .unwrap()
+                        .contains("/.well-known/lpanel-site-copy-") =>
+                {
+                    let fs_root = FsRoot::new(&self.root)?;
+                    let pending = Pending::load(&fs_root, "alice")
+                        .map_err(|error| io::Error::other(error.message))?
+                        .unwrap();
+                    assert!(
+                        fs_root.path_exists(&super::site_copy::maintenance_marker(&pending.id))?
+                    );
+                    if argv.last().unwrap().ends_with("-status") {
+                        if matches!(self.failure, Failure::SiteCopyDrain) {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        } else {
+                            output.stdout = br#"{"active processes":1,"listen queue":0}"#.to_vec();
+                        }
+                    } else {
+                        assert!(pending.publication.is_some());
+                        assert!(fs_root.path_exists(&super::site_copy::probe_script(&pending.id))?);
+                        let probe = fs::read_to_string(
+                            self.root.join(
+                                super::site_copy::probe_script(&pending.id)
+                                    .strip_prefix("/")
+                                    .unwrap(),
+                            ),
+                        )?;
+                        let proof = probe
+                            .lines()
+                            .find_map(|line| {
+                                line.trim()
+                                    .strip_prefix("echo '")
+                                    .and_then(|value| value.strip_suffix("';"))
+                            })
+                            .unwrap();
+                        assert!(
+                            !command
+                                .stdin_bytes()
+                                .unwrap()
+                                .windows(proof.len())
+                                .any(|bytes| bytes == proof.as_bytes())
+                        );
+                        output.stdout = proof.as_bytes().to_vec();
+                        if matches!(self.failure, Failure::SiteCopyMovedRoot) {
+                            fs::rename(
+                                self.root.join(DOCROOT),
+                                self.root.join("home/alice/displaced-site"),
+                            )?;
+                            fs::create_dir(self.root.join(DOCROOT))?;
+                            output.stdout = b"wrong database".to_vec();
+                        }
+                    }
+                }
                 "/usr/bin/curl" => {
                     let url = argv.last().unwrap();
                     let (scheme, authority) = url.split_once("://").unwrap();
@@ -668,6 +779,15 @@ impl CommandRunner for Runner {
                         if matches!(self.failure, Failure::WriterSymlink) {
                             symlink(self.root.join("outside"), cwd.join(".env"))?;
                         }
+                    } else if argv.iter().any(|arg| arg.ends_with("/site-copy.cnf")) {
+                        assert!(argv.contains(&"--local-infile=0"));
+                        assert_eq!(argv.last(), Some(&"alice_store"));
+                        let mut input = Vec::new();
+                        command.input_file().unwrap().read_to_end(&mut input)?;
+                        assert_eq!(input, SITE_COPY_DUMP);
+                        if matches!(self.failure, Failure::WordPressCopyImport) {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        }
                     } else if argv
                         .iter()
                         .any(|arg| arg.ends_with("/laravel-composer.php"))
@@ -840,6 +960,70 @@ impl CommandRunner for Runner {
                         output.stdout = crate::files::fingerprint_wordpress(source)?
                             .as_ref()
                             .to_vec();
+                    } else if argv.contains(&"copy-site") || argv.contains(&"copy-site-wordpress") {
+                        let source = fs::read_link(crate::fs_root::directory_path(
+                            command.input_file().unwrap(),
+                        ))?;
+                        let bytes = copy_site_fixture(
+                            &source,
+                            cwd,
+                            &source,
+                            0,
+                            argv.contains(&"copy-site-wordpress"),
+                        )?;
+                        let limit = argv.last().unwrap().parse::<u64>().unwrap();
+                        if bytes > limit {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        } else {
+                            output.stdout = bytes.to_le_bytes().to_vec();
+                        }
+                    } else if argv.contains(&"rewrite-site-config") {
+                        let live = command.input_file().unwrap();
+                        let stage = File::open(cwd)?;
+                        let metadata = stage.metadata()?;
+                        let owner = Owner {
+                            uid: metadata.uid(),
+                            gid: metadata.gid(),
+                        };
+                        super::site_copy::config::prepare(
+                            File::open(cwd.join("../site-copy-input"))?,
+                            live,
+                            &stage,
+                            owner,
+                            &mut output.stdout,
+                        )?;
+                        let prepared: Value = serde_json::from_slice(&output.stdout)?;
+                        for app in prepared["apps"].as_array().unwrap() {
+                            let name = match app["format"].as_str().unwrap() {
+                                "wordpress" => "wp-config.php",
+                                "laravel" => ".env",
+                                _ => "configuration.php",
+                            };
+                            let dir = cwd.join(app["path"].as_str().unwrap());
+                            own_like(&dir.join(name), &dir)?;
+                        }
+                    } else if let Some(index) = argv
+                        .iter()
+                        .position(|arg| *arg == "verify-site-application")
+                    {
+                        let name = argv[index + 1];
+                        let expected = argv[index + 2];
+                        let config = fs::read_to_string(cwd.join(name))?;
+                        if !expected.is_empty() {
+                            assert!(config.contains(expected));
+                        }
+                        if matches!(self.failure, Failure::SiteCopyWrongConnection) {
+                            output.stdout = b"wrong effective connection".to_vec();
+                        } else if !argv.contains(&"search-replace") {
+                            output.stdout = b"verified".to_vec();
+                        }
+                    } else if argv.contains(&"sync-site-copy") {
+                        let stage = command.input_file().unwrap();
+                        if crate::files::sync_site_copy_tree(stage, argv.last() == Some(&"static"))
+                            .is_err()
+                        {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        }
                     } else if argv.contains(&"copy-wordpress") {
                         assert!(FsRoot::new(&self.root)?.lock_configuration().is_ok());
                         assert!(
@@ -1201,10 +1385,10 @@ impl CommandRunner for Runner {
                                 assert!(argv.contains(&"--regex-flags=i"));
                                 assert!(argv.contains(&"--precise"));
                                 assert!(argv.contains(&"--all-tables-with-prefix"));
-                                if argv[wp + 3].starts_with("https%3A%2F%2F") {
+                                if argv[wp + 3].contains("%3A%2F%2F") {
                                     assert!(argv[wp + 2].contains(r"(?:/|%2f){2}"));
                                 } else {
-                                    assert!(argv[wp + 3].starts_with("https:${1}${2}"));
+                                    assert!(argv[wp + 3].contains(":${1}${2}"));
                                     assert!(argv[wp + 2].contains(r"(\\?/)(\\?/)"));
                                 }
                             }
@@ -1595,7 +1779,19 @@ impl CommandRunner for Runner {
                 }
                 "/usr/bin/pgrep" => output.status = ExitStatus::from_raw(1 << 8),
                 "/usr/sbin/nginx" => {
-                    if self.checking_new_project(false) && matches!(self.failure, Failure::Nginx) {
+                    let failed_site_copy = matches!(self.failure, Failure::SiteCopyValidation)
+                        && self
+                            .root
+                            .join(
+                                super::site_copy::receipt_path("alice", "clone.example.org")
+                                    .strip_prefix("/")
+                                    .unwrap(),
+                            )
+                            .exists();
+                    if failed_site_copy
+                        || self.checking_new_project(false)
+                            && matches!(self.failure, Failure::Nginx)
+                    {
                         output.status = ExitStatus::from_raw(1 << 8);
                     }
                 }
@@ -1696,9 +1892,35 @@ impl CommandRunner for Runner {
                 }
                 "/usr/bin/systemctl" if argv[0] == "reload" => {
                     if argv.last() == Some(&"nginx.service")
+                        && let Some(pending) = Pending::load(&FsRoot::new(&self.root)?, "alice")
+                            .map_err(|error| io::Error::other(error.message))?
+                        && pending.site_copy_databases.is_some()
+                        && self
+                            .root
+                            .join(
+                                super::site_copy::maintenance_marker(&pending.id)
+                                    .strip_prefix("/")
+                                    .unwrap(),
+                            )
+                            .is_file()
+                    {
+                        let marker = crate::config_txn::nginx_workers::site_copy_log(&pending.id);
+                        let marker = self.root.join(marker.strip_prefix("/").unwrap());
+                        let group = self.root.join(NGINX_CGROUP);
+                        fs::create_dir_all(group.parent().unwrap())?;
+                        let worker = self.root.join("proc/9012/fd");
+                        fs::create_dir_all(&worker)?;
+                        if worker.join("3").is_symlink() {
+                            fs::remove_file(worker.join("3"))?;
+                        }
+                        symlink(&marker, worker.join("3"))?;
+                        fs::write(group, b"9012\n")?;
+                    }
+                    if argv.last() == Some(&"nginx.service")
                         && self.root.join(NGINX_CGROUP).exists()
                         && let Some(pending) = Pending::load(&FsRoot::new(&self.root)?, "alice")
                             .map_err(|error| io::Error::other(error.message))?
+                        && pending.site_copy_databases.is_none()
                     {
                         let vhost = templates::vhost_path(&pending.site.domain);
                         let marker = crate::config_txn::nginx_workers::marker(&pending.id);
@@ -1810,20 +2032,818 @@ impl CommandRunner for Runner {
     }
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+#[tokio::test]
+async fn site_copy_publishes_static_files_or_rolls_back_the_destination() {
+    for failure in [
+        Failure::None,
+        Failure::SiteCopyValidation,
+        Failure::SiteCopyProtectedClone,
+    ] {
+        let fixture = Fixture::new(failure);
+        let fs = &fixture.ops.fs;
+        let domain = "clone.example.org";
+        let (site, _) = site::active_app_site(fs, "alice", "example.com").unwrap();
+        add_site_docroot(
+            fs,
+            &SiteDocroot {
+                domain: domain.into(),
+                ..site
+            },
+        );
+        let source = fixture.at(DOCROOT);
+        let destination = fixture.at("home/alice/web/clone.example.org/public_html/index.html");
+        let placeholder = fs::read(&destination).unwrap();
+        let index = source.join("index.html");
+        fs::write(&index, b"source web page").unwrap();
+        own_like(&index, &source).unwrap();
+        symlink(&index, source.join("current.html")).unwrap();
+        let vhost = fs.system_path("/etc/nginx/lpanel/sites/clone.example.org.conf");
+        let old_vhost = fs::read(&vhost).unwrap();
+        let id = "1".repeat(32);
+        if matches!(failure, Failure::SiteCopyProtectedClone) {
+            protect_site_copy(
+                &fixture,
+                "example.com",
+                Instant::now() + Duration::from_secs(20),
+            )
+            .await;
+        }
+        let params = json!({
+            "user": "alice", "source": "example.com", "destination": domain,
+            "mode": "clone", "parts": "files", "request_id": id,
+            "dispatch_deadline_ns": u64::MAX, "disk_bytes": 1024,
+            "max_user_connections": 5, "databases": []
+        });
+        let copy = || {
+            super::site_copy::dispatch_with_env(
+                &fixture.ops,
+                params.as_object().unwrap(),
+                Instant::now() + Duration::from_secs(20),
+                system_domains,
+            )
+        };
+        let result = copy().await;
+        if matches!(failure, Failure::None | Failure::SiteCopyProtectedClone) {
+            assert_eq!(result.unwrap()["state"], "installed");
+            assert_eq!(fs::read(&destination).unwrap(), b"source web page");
+            let published_link = destination.with_file_name("current.html");
+            assert_eq!(
+                fs::read_link(&published_link).unwrap(),
+                Path::new("index.html")
+            );
+            assert_eq!(fs::read(&published_link).unwrap(), b"source web page");
+            let repeated = copy().await.unwrap();
+            assert_eq!(repeated["state"], "installed");
+            if matches!(failure, Failure::SiteCopyProtectedClone) {
+                let rules = site::hosting_tools::read(fs, "alice", domain).unwrap();
+                assert_eq!(rules.protection[0].path, "/");
+                assert_eq!(rules.protection[0].username, "staging");
+                assert_eq!(repeated["site_tools"]["protection"][0]["path"], "/");
+                assert!(fs::read_to_string(vhost).unwrap().contains("auth_basic"));
+                assert!(
+                    site::hosting_tools::rebuild_rules(
+                        fs,
+                        "alice",
+                        domain,
+                        Some(&Default::default()),
+                        &[]
+                    )
+                    .is_err()
+                );
+            }
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error.code, ErrorCode::ConfigTestFailed),
+                "{error:?}"
+            );
+            assert_eq!(fs::read(&destination).unwrap(), placeholder);
+            assert_eq!(fs::read(vhost).unwrap(), old_vhost);
+        }
+        assert_eq!(fs::read(index).unwrap(), b"source web page");
+        assert!(Pending::load(fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn site_copy_imports_a_separate_wordpress_database_and_rolls_it_back_on_failure() {
+    for failure in [
+        Failure::None,
+        Failure::WordPressCopyImport,
+        Failure::SiteCopyValidation,
+        Failure::SiteCopyQuotaAfterImport,
+        Failure::SiteCopyNestedApp,
+        Failure::SiteCopyWrongConnection,
+        Failure::SiteCopyWordPressStaging,
+    ] {
+        let fixture = Fixture::new(failure);
+        let fs = &fixture.ops.fs;
+        let staging = matches!(failure, Failure::SiteCopyWordPressStaging);
+        let clone = if staging {
+            "staging.example.com"
+        } else {
+            "clone.example.org"
+        };
+        let (site, _) = site::active_app_site(fs, "alice", "example.com").unwrap();
+        add_site_docroot(
+            fs,
+            &SiteDocroot {
+                domain: clone.into(),
+                ..site
+            },
+        );
+        add_php_pool(fs, "alice", "8.3");
+        let socket = fs.system_path(database::SOCKET);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        fs::write(socket, []).unwrap();
+        let tools = fixture.at("opt/lpanel/tools");
+        fs::create_dir_all(tools.join("wp-cli/2.12.0")).unwrap();
+        fs::create_dir_all(tools.join("bin")).unwrap();
+        fs.write_atomic(
+            "/opt/lpanel/tools/wp-cli/2.12.0/wp.phar",
+            b"stub",
+            0o755,
+            site::agent_owner(),
+        )
+        .unwrap();
+        symlink("2.12.0", tools.join("wp-cli/current")).unwrap();
+        symlink("../wp-cli/current/wp.phar", tools.join("bin/wp")).unwrap();
+        {
+            let mut database = fixture.ops.database_session.as_ref().unwrap().lock().await;
+            database.site_copy_source = true;
+            if matches!(failure, Failure::SiteCopyQuotaAfterImport) {
+                database.site_copy_restored_bytes = Some(3 * 1024 * 1024);
+            }
+        }
+        let root = fixture.at(DOCROOT);
+        let config = root.join("wp-config.php");
+        let original = "<?php\ndefine('DB_NAME', 'alice_live');\ndefine('DB_USER', 'alice_live');\ndefine('DB_PASSWORD', 'old-password');\ndefine('DB_HOST', 'localhost');\ndefine('WP_HOME', 'http://example.com');\nrequire_once __DIR__ . '/wp-settings.php';\n";
+        fs::write(&config, original).unwrap();
+        own_like(&config, &root).unwrap();
+        if matches!(failure, Failure::SiteCopyNestedApp) {
+            let nested = root.join("blog");
+            fs::create_dir(&nested).unwrap();
+            own_like(&nested, &root).unwrap();
+            let nested_config = nested.join("wp-config.php");
+            fs::write(&nested_config, original).unwrap();
+            own_like(&nested_config, &root).unwrap();
+        }
+        if staging {
+            protect_site_copy(&fixture, clone, Instant::now() + Duration::from_secs(20)).await;
+        }
+        let input = json!({
+            "user": "alice", "source": "example.com", "destination": clone,
+            "mode": if staging { "staging" } else { "clone" },
+            "parts": "both", "request_id": "1".repeat(32),
+            "dispatch_deadline_ns": u64::MAX, "disk_bytes": 2 * 1024 * 1024,
+            "max_user_connections": 5,
+            "databases": [{
+                "source": "alice_live", "source_user": "alice_live",
+                "destination": "alice_store", "engine": "mariadb"
+            }]
+        });
+        let result = super::site_copy::dispatch_with_env(
+            &fixture.ops,
+            input.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(20),
+            system_domains,
+        )
+        .await;
+        let copied = fixture.at(&format!("home/alice/web/{clone}/public_html/wp-config.php"));
+        if staging || matches!(failure, Failure::None | Failure::SiteCopyNestedApp) {
+            let result = result.unwrap();
+            assert_eq!(result["state"], "installed");
+            if matches!(failure, Failure::SiteCopyNestedApp) {
+                assert!(
+                    fs::read_to_string(copied.parent().unwrap().join("blog/wp-config.php"))
+                        .unwrap()
+                        .contains("alice_store")
+                );
+            }
+            if staging {
+                assert_eq!(result["push_parts"], json!(["both", "database"]));
+            }
+            assert_eq!(fixture.database_present().await, (true, true));
+            let contents = fs::read_to_string(&copied).unwrap();
+            assert!(contents.contains("define('DB_NAME', 'alice_store');"));
+            let scheme = if staging { "https" } else { "http" };
+            assert!(contents.contains(&format!("define('WP_HOME', '{scheme}://{clone}');")));
+            if staging {
+                assert!(contents.contains("define('DISABLE_WP_CRON', true);"));
+                let plugin = copied
+                    .parent()
+                    .unwrap()
+                    .join("wp-content/mu-plugins/lpanel-staging.php");
+                assert_eq!(fs::read(&plugin).unwrap(), wordpress::copy::STAGING_PLUGIN);
+            }
+            assert!(!contents.contains("old-password"));
+            let calls = fixture.wp_calls();
+            assert!(calls.iter().any(|argv| {
+                argv[0] == "search-replace"
+                    && argv[2] == format!("{scheme}:${{1}}${{2}}{clone}")
+                    && argv.iter().any(|arg| arg == "--precise")
+            }));
+        } else {
+            let error = result.unwrap_err();
+            if matches!(failure, Failure::SiteCopyWrongConnection) {
+                assert!(error.message.contains("effective database"), "{error:?}");
+                assert!(fixture.wp_calls().is_empty());
+            }
+            if matches!(failure, Failure::SiteCopyQuotaAfterImport) {
+                assert!(error.message.contains("disk quota"), "{error:?}");
+                assert!(fixture.runner.calls.lock().unwrap().iter().any(|call| {
+                    call.args
+                        .iter()
+                        .any(|arg| arg.as_encoded_bytes().ends_with(b"/site-copy.cnf"))
+                }));
+            }
+            assert!(!copied.exists());
+            assert_eq!(fixture.database_present().await, (false, false));
+        }
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
+        assert!(Pending::load(fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn site_copy_publishes_protected_staging_and_pushes_files_to_its_live_site() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let live = "example.com";
+    let staging = "staging.example.com";
+    let (site, _) = site::active_app_site(fs, "alice", live).unwrap();
+    add_site_docroot(
+        fs,
+        &SiteDocroot {
+            domain: staging.into(),
+            ..site
+        },
+    );
+    let live_root = fixture.at(DOCROOT);
+    let stage_root = fixture.at("home/alice/web/staging.example.com/public_html");
+    let placeholder = fs::read(stage_root.join("index.html")).unwrap();
+    let index = live_root.join("index.html");
+    fs::write(&index, b"live page").unwrap();
+    own_like(&index, &live_root).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let staging_request = json!({
+        "user": "alice", "source": live, "destination": staging,
+        "mode": "staging", "parts": "files", "request_id": "1".repeat(32),
+        "dispatch_deadline_ns": u64::MAX, "disk_bytes": 1024,
+        "max_user_connections": 5, "databases": []
+    });
+    let stage = || {
+        super::site_copy::dispatch_with_env(
+            &fixture.ops,
+            staging_request.as_object().unwrap(),
+            deadline,
+            system_domains,
+        )
+    };
+    assert!(
+        stage()
+            .await
+            .unwrap_err()
+            .message
+            .contains("directory protection")
+    );
+    assert_eq!(
+        fs::read(stage_root.join("index.html")).unwrap(),
+        placeholder
+    );
+    protect_site_copy(&fixture, staging, deadline).await;
+    assert_eq!(
+        stage().await.unwrap(),
+        json!({"state": "installed", "push_parts": ["files"]})
+    );
+    let staged_index = stage_root.join("index.html");
+    assert_eq!(fs::read(&staged_index).unwrap(), b"live page");
+    fs::write(&staged_index, b"changed on staging").unwrap();
+    let push = json!({
+        "user": "alice", "source": staging, "destination": live,
+        "mode": "push", "parts": "files", "request_id": "2".repeat(32),
+        "dispatch_deadline_ns": u64::MAX, "disk_bytes": 1024,
+        "max_user_connections": 5, "databases": [],
+        "backup": site_copy_backup(live, json!([])),
+    });
+    let new_upload = live_root.join("new-upload.html");
+    fs::write(&new_upload, b"uploaded before backup").unwrap();
+    own_like(&new_upload, &live_root).unwrap();
+    let old_root = File::open(&live_root).unwrap();
+    fixture.runner.calls.lock().unwrap().clear();
+    let pushed = super::site_copy::dispatch_with_env(
+        &fixture.ops,
+        push.as_object().unwrap(),
+        deadline,
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pushed["state"], "installed");
+    assert!(pushed["backup"]["site_fingerprint"].as_str().is_some());
+    assert_eq!(fs::read(index).unwrap(), b"changed on staging");
+    assert_eq!(fs::read(staged_index).unwrap(), b"changed on staging");
+    let late_upload = crate::fs_root::directory_path(&old_root).join("late.html");
+    fs::write(late_upload, b"late writer through old directory descriptor").unwrap();
+    let retained = fixture
+        .at("home/.lpanel-appinstall/.retained/alice")
+        .join("2".repeat(32));
+    assert_eq!(
+        fs::read(retained.join("new-upload.html")).unwrap(),
+        b"uploaded before backup"
+    );
+    assert_eq!(
+        fs::read(retained.join("late.html")).unwrap(),
+        b"late writer through old directory descriptor"
+    );
+    let calls = fixture.runner.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.args.first().is_some_and(|arg| arg == "reload")
+                && call.args.last().is_some_and(|arg| arg == "nginx.service"))
+    );
+    assert!(!calls.iter().any(|call| {
+        call.args
+            .first()
+            .is_some_and(|arg| matches!(arg.to_str(), Some("reload" | "restart")))
+            && call.args.last().is_some_and(|arg| {
+                arg == "php8.3-fpm.service" || arg == "nginx.service" && call.args[0] == "restart"
+            })
+    }));
+}
+
+#[tokio::test]
+async fn site_copy_laravel_sqlite_keeps_storage_link_through_staging_and_push() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(false).await.unwrap();
+    assert!(!fixture.manifest().cron.is_empty());
+    let fs = &fixture.ops.fs;
+    let live = "example.com";
+    let staging = "staging.example.com";
+    let (site, _) = site::active_app_site(fs, "alice", live).unwrap();
+    add_site_docroot(
+        fs,
+        &SiteDocroot {
+            domain: staging.into(),
+            ..site
+        },
+    );
+    let project = fixture.project();
+    for entry in [
+        "public/index.php",
+        "bootstrap",
+        "bootstrap/cache",
+        "bootstrap/app.php",
+        "artisan",
+    ] {
+        own_like(&project.join(entry), &project).unwrap();
+    }
+    let database = project.join("database");
+    fs::create_dir_all(&database).unwrap();
+    own_like(&database, &project).unwrap();
+    let sqlite = database.join("database.sqlite");
+    fs::write(&sqlite, b"SQLite file fixture").unwrap();
+    own_like(&sqlite, &project).unwrap();
+    let storage = project.join("storage/app/public");
+    fs::create_dir_all(&storage).unwrap();
+    for path in [
+        project.join("storage"),
+        project.join("storage/app"),
+        storage.clone(),
+    ] {
+        own_like(&path, &project).unwrap();
+    }
+    let link = project.join("public/storage");
+    let _ = fs::remove_file(&link);
+    symlink(&storage, &link).unwrap();
+    let owner = fs::metadata(&project).unwrap();
+    std::os::unix::fs::lchown(&link, Some(owner.uid()), Some(owner.gid())).unwrap();
+    let asset = storage.join("asset.txt");
+    fs::write(&asset, "live image").unwrap();
+    own_like(&asset, &project).unwrap();
+    let env = project.join(".env");
+    fs::write(&env, "APP_URL=http://example.com\nDB_CONNECTION=sqlite\n").unwrap();
+    own_like(&env, &project).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    protect_site_copy(&fixture, staging, deadline).await;
+    let stage = json!({
+        "user": "alice", "source": live, "destination": staging,
+        "mode": "staging", "parts": "both", "request_id": "1".repeat(32),
+        "dispatch_deadline_ns": u64::MAX, "disk_bytes": 2 * 1024 * 1024,
+        "max_user_connections": 5, "databases": [],
+    });
+    let staged = super::site_copy::dispatch_with_env(
+        &fixture.ops,
+        stage.as_object().unwrap(),
+        deadline,
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(staged["push_parts"], json!(["both"]));
+    let stage_project = fixture.at(&format!(
+        "home/alice/web/{staging}/.lpanel-app-{}",
+        "1".repeat(32)
+    ));
+    assert_eq!(
+        fs::read_link(stage_project.join("public/storage")).unwrap(),
+        Path::new("../storage/app/public")
+    );
+    assert_eq!(
+        fs::read(stage_project.join("public/storage/asset.txt")).unwrap(),
+        b"live image"
+    );
+    assert!(
+        state::read(fs, &state::install_file("alice", staging, "/"))
+            .unwrap()
+            .unwrap()
+            .cron
+            .is_empty()
+    );
+    fs::write(
+        stage_project.join("public/storage/asset.txt"),
+        "edited image",
+    )
+    .unwrap();
+    let push = json!({
+        "user": "alice", "source": staging, "destination": live,
+        "mode": "push", "parts": "both", "request_id": "2".repeat(32),
+        "dispatch_deadline_ns": u64::MAX, "disk_bytes": 2 * 1024 * 1024,
+        "max_user_connections": 5, "databases": [],
+        "backup": site_copy_backup(live, json!([])),
+    });
+    let pushed = super::site_copy::dispatch_with_env(
+        &fixture.ops,
+        push.as_object().unwrap(),
+        deadline,
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pushed["state"], "installed");
+    assert!(pushed["backup"]["site_fingerprint"].is_string());
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        Path::new("../storage/app/public")
+    );
+    assert_eq!(fs::read(link.join("asset.txt")).unwrap(), b"edited image");
+}
+
+#[tokio::test]
+async fn site_copy_live_delete_clears_the_linked_agent_receipt() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let live = "example.com";
+    let staging = "staging.example.com";
+    let (site, _) = site::active_app_site(fs, "alice", live).unwrap();
+    let staged_site = SiteDocroot {
+        domain: staging.into(),
+        ..site.clone()
+    };
+    add_site_docroot(fs, &staged_site);
+    let path = super::site_copy::receipt_path("alice", staging);
+    fs.durable_private_directory(path.parent().unwrap())
+        .unwrap();
+    fs.write_atomic(
+        &path,
+        &serde_json::to_vec(&json!({
+            "id": "1".repeat(32), "site": staged_site.app_site_identity(fs).unwrap(),
+            "live": {"domain": live, "identity": site.app_site_identity(fs).unwrap()},
+        }))
+        .unwrap(),
+        0o600,
+        site::agent_owner(),
+    )
+    .unwrap();
+    let params = json!({"user": "alice", "domain": live});
+    let removed = site::dispatch_with_env(
+        &fixture.ops,
+        site::Action::Delete,
+        params.as_object().unwrap(),
+        Instant::now() + Duration::from_secs(10),
+        system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed, json!({"deleted": true}));
+    assert!(!fs.path_exists(&path).unwrap());
+}
+
+fn site_copy_backup(domain: &str, databases: Value) -> Value {
+    json!({
+        "user": "alice", "account_id": 1, "archive": "a".repeat(32),
+        "plan_id": 1, "disk_mb": 8, "snapshot_site": domain,
+        "sites": [{"domain": domain, "aliases": [], "php_version": "8.3", "ssl_enabled": false}],
+        "databases": databases,
+    })
+}
+
+async fn protect_site_copy(fixture: &Fixture, staging: &str, deadline: Instant) {
+    use crate::site::hosting_tools::{Action, dispatch_with_env};
+
+    let tools = json!({
+        "user": "alice", "domain": staging, "revision": 0, "redirects": [], "errors": [],
+        "protection": [{"path": "/", "username": "staging", "password": "private test password"}]
+    });
+    let rules = dispatch_with_env(
+        &fixture.ops,
+        tools.as_object().unwrap(),
+        Action::Prepare,
+        deadline,
+        system_domains,
+    )
+    .await
+    .unwrap();
+    let apply = json!({"user": "alice", "domain": staging, "previous_revision": 0, "rules": rules});
+    dispatch_with_env(
+        &fixture.ops,
+        apply.as_object().unwrap(),
+        Action::Apply,
+        deadline,
+        system_domains,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn site_copy_rejects_unrecognized_php_and_unavailable_or_exhausted_quota() {
+    for (parts, file_bytes, expected) in [
+        ("both", Some(0), "settings.php"),
+        ("files", Some(0), "settings.php"),
+        ("files", Some(4097), "disk quota"),
+        ("files", None, "filesystem quota"),
+    ] {
+        let fixture = Fixture::new(Failure::None);
+        let fs = &fixture.ops.fs;
+        let staging = "staging.example.com";
+        let (site, _) = site::active_app_site(fs, "alice", "example.com").unwrap();
+        add_site_docroot(
+            fs,
+            &SiteDocroot {
+                domain: staging.into(),
+                ..site
+            },
+        );
+        let source = fixture.at(DOCROOT);
+        let private = source.join("settings.php");
+        fs::write(&private, b"<?php $dsn = 'mysql:dbname=alice_live';").unwrap();
+        own_like(&private, &source).unwrap();
+        fixture
+            .ops
+            .database_session
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await
+            .site_copy_file_bytes = file_bytes;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        protect_site_copy(&fixture, staging, deadline).await;
+        let input = json!({
+            "user": "alice", "source": "example.com", "destination": staging,
+            "mode": "staging", "parts": parts, "request_id": "1".repeat(32),
+            "dispatch_deadline_ns": u64::MAX, "disk_bytes": 4096,
+            "max_user_connections": 5, "databases": []
+        });
+        let error = super::site_copy::dispatch_with_env(
+            &fixture.ops,
+            input.as_object().unwrap(),
+            deadline,
+            system_domains,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains(expected), "{error:?}");
+        assert!(
+            !fixture
+                .at("home/alice/web/staging.example.com/public_html/settings.php")
+                .exists()
+        );
+        assert!(Pending::load(fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn site_copy_database_only_push_gates_requests_and_exchanges_only_the_connection_config() {
+    for failure in [
+        Failure::None,
+        Failure::SiteCopyLegacyPool,
+        Failure::SiteCopyDrain,
+        Failure::SiteCopyTenantConfig,
+        Failure::SiteCopyMovedRoot,
+    ] {
+        let fixture = Fixture::new(failure);
+        let fs = &fixture.ops.fs;
+        if matches!(failure, Failure::SiteCopyLegacyPool) {
+            let pool = templates::pool_path("alice", "8.3");
+            let mut contents = String::new();
+            fs.open_trusted_file(&pool, 0o022)
+                .unwrap()
+                .read_to_string(&mut contents)
+                .unwrap();
+            let legacy = contents.replace(
+                "pm.status_path = /.well-known/lpanel-site-copy-status\n",
+                "",
+            );
+            fs.write_atomic(&pool, legacy.as_bytes(), 0o644, site::agent_owner())
+                .unwrap();
+        }
+        let live = "example.com";
+        let staging = "staging.example.com";
+        let (site, _) = site::active_app_site(fs, "alice", live).unwrap();
+        let staged_site = SiteDocroot {
+            domain: staging.into(),
+            ..site.clone()
+        };
+        add_site_docroot(fs, &staged_site);
+        let receipt = super::site_copy::receipt_path("alice", staging);
+        fs.durable_private_directory(receipt.parent().unwrap())
+            .unwrap();
+        fs.write_atomic(
+            &receipt,
+            &serde_json::to_vec(&json!({
+                "id": "1".repeat(32),
+                "site": staged_site.app_site_identity(fs).unwrap(),
+                "live": {"domain": live, "identity": site.app_site_identity(fs).unwrap()}
+            }))
+            .unwrap(),
+            0o600,
+            site::agent_owner(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        protect_site_copy(&fixture, staging, deadline).await;
+        let socket = fs.system_path(database::SOCKET);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        fs::write(socket, []).unwrap();
+        let tools = fixture.at("opt/lpanel/tools");
+        fs::create_dir_all(tools.join("wp-cli/2.12.0")).unwrap();
+        fs::create_dir_all(tools.join("bin")).unwrap();
+        fs.write_atomic(
+            "/opt/lpanel/tools/wp-cli/2.12.0/wp.phar",
+            b"stub",
+            0o755,
+            site::agent_owner(),
+        )
+        .unwrap();
+        symlink("2.12.0", tools.join("wp-cli/current")).unwrap();
+        symlink("../wp-cli/current/wp.phar", tools.join("bin/wp")).unwrap();
+        fixture
+            .ops
+            .database_session
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await
+            .site_copy_source = true;
+        fs::write(
+            fixture.at(&format!("proc/{}/maps", std::process::id())),
+            b"address space",
+        )
+        .unwrap();
+        let root = fixture.at(DOCROOT);
+        let page = root.join("index.html");
+        let config = root.join("wp-config.php");
+        let original = "<?php
+define('DB_NAME', 'alice_old');
+define('DB_USER', 'alice_old');
+define('DB_PASSWORD', 'old-password');
+define('DB_HOST', 'localhost');
+require_once __DIR__ . '/wp-settings.php';
+";
+        fs::write(&config, original).unwrap();
+        own_like(&config, &root).unwrap();
+        let root_inode = fs::metadata(&root).unwrap().ino();
+        let page_inode = fs::metadata(&page).unwrap().ino();
+        let config_inode = fs::metadata(&config).unwrap().ino();
+        let marker = super::site_copy::maintenance_marker(&"2".repeat(32));
+        let input = json!({
+            "user": "alice", "source": staging, "destination": live,
+            "mode": "push", "parts": "database", "request_id": "2".repeat(32),
+            "dispatch_deadline_ns": u64::MAX, "disk_bytes": 2 * 1024 * 1024,
+            "max_user_connections": 5,
+            "backup": site_copy_backup(live, json!([{
+                "id": 1, "name": "alice_old", "db_user": "alice_old"
+            }])),
+            "databases": [{
+                "source": "alice_live", "source_user": "alice_live",
+                "live": "alice_old", "live_user": "alice_old",
+                "destination": "alice_store", "engine": "mariadb"
+            }]
+        });
+        let result = super::site_copy::dispatch_with_env(
+            &fixture.ops,
+            input.as_object().unwrap(),
+            deadline,
+            system_domains,
+        )
+        .await;
+        let checked_root = if matches!(failure, Failure::SiteCopyMovedRoot) {
+            fixture.at("home/alice/displaced-site")
+        } else {
+            root
+        };
+        assert_eq!(fs::metadata(&checked_root).unwrap().ino(), root_inode);
+        assert_eq!(
+            fs::metadata(checked_root.join("index.html")).unwrap().ino(),
+            page_inode
+        );
+        let checked_config = checked_root.join("wp-config.php");
+        let config_contents = fs::read_to_string(&checked_config).unwrap();
+        if matches!(failure, Failure::None | Failure::SiteCopyLegacyPool) {
+            assert_eq!(result.unwrap()["state"], "installed");
+            assert!(config_contents.contains("alice_store"));
+            assert_ne!(fs::metadata(&checked_config).unwrap().ino(), config_inode);
+            assert_eq!(fixture.database_present().await, (true, true));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(config_contents, original);
+            assert_eq!(fs::metadata(&checked_config).unwrap().ino(), config_inode);
+            assert_eq!(fixture.database_present().await, (false, false));
+        }
+        assert!(!fs.path_exists(&marker).unwrap());
+        assert!(Pending::load(fs, "alice").unwrap().is_none());
+        assert!(
+            ConfigGuard::acquire(
+                fs,
+                fixture.ops.runner.as_ref(),
+                deadline,
+                &fixture.ops.recovery
+            )
+            .await
+            .is_ok()
+        );
+        let calls = fixture.runner.calls.lock().unwrap();
+        let php_drains = calls
+            .iter()
+            .filter(|call| {
+                call.args.first().is_some_and(|arg| arg == "reload")
+                    && call
+                        .args
+                        .last()
+                        .is_some_and(|arg| arg == "php8.3-fpm.service")
+            })
+            .count();
+        assert_eq!(
+            php_drains,
+            usize::from(matches!(failure, Failure::SiteCopyLegacyPool))
+        );
+    }
+}
+
+fn copy_site_fixture(
+    source: &Path,
+    destination: &Path,
+    root: &Path,
+    depth: usize,
+    wordpress: bool,
+) -> io::Result<u64> {
+    let mut bytes = 0;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        if wordpress && depth == 0 && entry.file_name() == "wp-config.php" {
+            continue;
+        }
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir(&target)?;
+            own_like(&target, destination)?;
+            bytes += copy_site_fixture(&entry.path(), &target, root, depth + 1, wordpress)?;
+        } else if kind.is_symlink() {
+            let link = fs::read_link(entry.path())?;
+            let relative = if let Ok(suffix) = link.strip_prefix(root) {
+                let mut target = PathBuf::new();
+                target.extend(std::iter::repeat_n("..", depth));
+                target.join(suffix)
+            } else {
+                link
+            };
+            symlink(relative, target)?;
+        } else {
+            bytes += fs::copy(entry.path(), &target)?;
+            own_like(&target, destination)?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> io::Result<u64> {
+    let mut bytes = 0;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let target = destination.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             fs::create_dir(&target)?;
             own_like(&target, destination)?;
-            copy_tree(&entry.path(), &target)?;
+            bytes += copy_tree(&entry.path(), &target)?;
         } else {
-            fs::copy(entry.path(), &target)?;
+            bytes += fs::copy(entry.path(), &target)?;
             own_like(&target, destination)?;
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn own_like(path: &Path, directory: &Path) -> io::Result<()> {
@@ -1898,9 +2918,9 @@ impl Fixture {
             restore_blocked: AtomicBool::new(false),
         });
         let mut ops = Operations::new(fs, runner.clone(), Default::default());
-        ops.database_session = Some(Arc::new(tokio::sync::Mutex::new(FakeSession::quick_app(
-            false,
-        ))));
+        let mut database = FakeSession::quick_app(false);
+        database.site_copy_file_bytes = Some(0);
+        ops.database_session = Some(Arc::new(tokio::sync::Mutex::new(database)));
         Self { root, ops, runner }
     }
 
@@ -2139,6 +3159,7 @@ async fn backup_file_restore_allows_wordpress_without_pending_changes() {
         update_database: None,
         publication: None,
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,
@@ -3105,6 +4126,22 @@ impl Fixture {
             .unwrap()
             .iter()
             .filter_map(|command| {
+                if command
+                    .args
+                    .iter()
+                    .any(|arg| arg == "verify-site-application")
+                {
+                    let index = command
+                        .args
+                        .iter()
+                        .position(|arg| arg == "search-replace")?;
+                    return Some(
+                        command.args[index..]
+                            .iter()
+                            .map(|arg| arg.to_str().unwrap().to_owned())
+                            .collect(),
+                    );
+                }
                 let index = command
                     .args
                     .iter()
@@ -5044,6 +6081,7 @@ async fn recover_after_password_change(move_payload: bool, replace: bool) {
         update_database: None,
         publication: Some(publication.clone()),
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,
@@ -5144,6 +6182,7 @@ async fn committed_cleanup_preserves_writes_through_a_displaced_directory_descri
         update_database: None,
         publication: None,
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: true,
@@ -5225,6 +6264,7 @@ async fn rollback_uses_the_pinned_parent_after_a_tenant_rename() {
         update_database: None,
         publication: Some(publication.clone()),
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,
@@ -5295,6 +6335,7 @@ async fn legacy_recovery_preserves_databases_with_uncertain_ownership() {
         update_database: None,
         publication: None,
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,
@@ -6007,6 +7048,7 @@ async fn laravel_update_recovery_restores_an_interrupted_dependency_exchange() {
             ),
             restart_queue: true,
         }),
+        site_copy_databases: None,
         wordpress_maintenance_php: None,
         scope: None,
         committed: false,
@@ -7164,6 +8206,7 @@ async fn wordpress_copy_recovery_holds_both_gates_when_configuration_cannot_be_r
         update_database: None,
         publication: None,
         laravel_update: None,
+        site_copy_databases: None,
         wordpress_maintenance_php: Some("8.3".into()),
         scope: None,
         committed: false,

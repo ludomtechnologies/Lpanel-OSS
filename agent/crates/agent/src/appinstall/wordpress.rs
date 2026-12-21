@@ -1057,7 +1057,7 @@ fn missing_publication() -> ResponseError {
     update_conflict("WordPress update journal is missing its publication")
 }
 
-fn wp_command<'a>(
+pub(super) fn wp_command<'a>(
     workdir: &'a Path,
     home: &'a Path,
     owner: Owner,
