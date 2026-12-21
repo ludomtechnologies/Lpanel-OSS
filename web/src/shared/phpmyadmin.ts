@@ -1,3 +1,5 @@
+import { t } from './i18n'
+
 import type { components } from './api/schema'
 import { useAction } from './resource'
 
@@ -12,7 +14,7 @@ export function usePhpMyAdmin<Id extends number | string>(
       if (!signal.aborted) {
         globalThis.location.assign(url)
       }
-    }, 'Could not open phpMyAdmin.')
+    }, t('couldNotOpenPhpmyadmin'))
   }
 
   return { busy, open }

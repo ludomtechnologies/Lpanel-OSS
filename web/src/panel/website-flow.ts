@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import type { ClientSchema } from './api'
 
 type App = ClientSchema['AppInstallRequest']['app']
@@ -16,9 +18,9 @@ export function appRequest(app: App, version: string, adminUser: string, email: 
 
 export function websiteSummary(address: string, content: string, secure: boolean, php?: string) {
   return [
-    { label: 'Website address', value: address },
-    { label: 'Start with', value: content },
-    { label: 'Secure browsing (HTTPS)', value: secure ? 'Request a free certificate' : 'Set up later' },
-    { label: 'PHP', value: php || 'Hosting account default' },
+    { label: t('websiteAddress'), value: address },
+    { label: t('startWith'), value: content },
+    { label: t('secureBrowsingHttps'), value: secure ? t('requestAFreeCertificate') : t('setUpLater') },
+    { label: 'PHP', value: php || t('hostingAccountDefault') },
   ]
 }

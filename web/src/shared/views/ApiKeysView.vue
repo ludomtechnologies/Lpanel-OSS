@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { computed, nextTick, ref } from 'vue'
 
 import { checkResponse, responseData, usePanelApi } from '../api/panel'
@@ -19,31 +20,31 @@ type Area = components['schemas']['ApiKeyArea']['area']
 type Access = components['schemas']['ApiKeyArea']['permissions'][number]
 
 const areaNames: Record<Area, string> = {
-  accounts: 'Hosting accounts',
-  apps: 'Apps and runtimes',
-  audit: 'Audit log',
-  backups: 'Backups',
-  databases: 'Databases',
+  get accounts() { return t('hostingAccounts') },
+  get apps() { return t('appsAndRuntimes') },
+  get audit() { return t('auditLog') },
+  get backups() { return t('backups') },
+  get databases() { return t('databases') },
   dns: 'DNS',
-  files: 'Files',
-  firewall: 'Firewall',
-  guard: 'Guard',
-  identity: 'Account identity',
-  jobs: 'Jobs',
-  mail: 'Mail',
-  monitoring: 'Monitoring and uptime',
-  orders: 'Orders',
-  plans: 'Plans',
-  servers: 'Servers',
-  sites: 'Sites and SSL',
-  system: 'Panel settings, tools, and updates',
+  get files() { return t('files') },
+  get firewall() { return t('firewall') },
+  get guard() { return t('guard') },
+  get identity() { return t('accountIdentity') },
+  get jobs() { return t('jobs') },
+  get mail() { return t('mail') },
+  get monitoring() { return t('monitoringAndUptime') },
+  get orders() { return t('orders') },
+  get plans() { return t('plans') },
+  get servers() { return t('servers') },
+  get sites() { return t('sitesAndSsl') },
+  get system() { return t('panelSettingsToolsAndUpdates') },
 }
-const permissionNames = { read: 'Read-only', full: 'Full access' }
+const permissionNames = { get read() { return t('readOnly2') }, get full() { return t('fullAccess') } }
 
 const { client } = usePanelApi()
 const { data, pending, error, refresh } = useResource(
   async (signal) => responseData(await client.GET('/api/auth/api-keys', { signal })),
-  'Could not load API keys.',
+  t('couldNotLoadApiKeys'),
   { keepDataOnError: true },
 )
 const { busy, run } = useAction()
@@ -81,7 +82,7 @@ function createKey() {
   formError.value = ''
   const expiry = new Date(expiresAt.value)
   if (!Number.isFinite(expiry.getTime()) || expiry.getTime() <= Date.now()) {
-    formError.value = 'Set an expiry time in the future.'
+    formError.value = t('setAnExpiryTimeInTheFuture')
     return
   }
   const scopes: components['schemas']['ApiKeyCreate']['scopes'] = {}
@@ -105,25 +106,25 @@ function createKey() {
     await nextTick()
     secretInput.value?.focus?.()
     secretInput.value?.select?.()
-  }, 'Could not create the API key.')
+  }, t('couldNotCreateTheApiKey'))
 }
 
 async function copyKey() {
   try {
     await globalThis.navigator.clipboard.writeText(reveal.value)
-    toast.show('API key copied.')
+    toast.show(t('apiKeyCopied'))
   } catch {
     secretInput.value?.focus?.()
     secretInput.value?.select?.()
-    toast.show('Copy the selected key manually.', 'error')
+    toast.show(t('copyTheSelectedKeyManually'), 'error')
   }
 }
 
 function revoke(key: Key) {
   confirmation.value = {
-    title: `Revoke ${key.name}?`,
-    message: 'Requests using this key will be denied immediately.',
-    action: 'Revoke key',
+    title: t('revokeName', { name: key.name }),
+    message: t('requestsUsingThisKeyWillBeDenied'),
+    action: t('revokeKey'),
     danger: true,
     run: () => run(async (signal) => {
       checkResponse(await client.DELETE('/api/auth/api-keys/{key_id}', {
@@ -133,8 +134,8 @@ function revoke(key: Key) {
       if (signal.aborted) return
       if (data.value) data.value = { ...data.value, keys: data.value.keys.filter(({ id }) => id !== key.id) }
       void refresh()
-      toast.show('API key revoked.')
-    }, 'Could not revoke the API key.'),
+      toast.show(t('apiKeyRevoked'))
+    }, t('couldNotRevokeTheApiKey')),
   }
 }
 
@@ -148,83 +149,83 @@ function describeScopes(key: Key) {
 
 <template>
   <section>
-    <PageHeader title="API keys" description="Create personal keys for scripts and integrations on this panel’s domain.">
-      <button type="button" class="primary" :disabled="!data || pending || busy" @click="openCreation">Create API key</button>
+    <PageHeader :title="t('apiKeys')" :description="t('createPersonalKeysForScriptsAndIntegrations')">
+      <button type="button" class="primary" :disabled="!data || pending || busy" @click="openCreation">{{ t('createApiKey') }}</button>
       <template #secondary>
-        <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+        <button type="button" :disabled="pending || busy" @click="refresh">{{ t('refresh') }}</button>
       </template>
     </PageHeader>
 
     <div class="card">
       <ResourceState :pending="pending && !data" :error="data ? '' : error" @retry="refresh">
         <p v-if="data && error" class="error" role="status">{{ error }}</p>
-        <DataTable v-if="data?.keys.length" label="Personal API keys" :rows="data.keys" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
+        <DataTable v-if="data?.keys.length" :label="t('personalApiKeys')" :rows="data.keys" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
           <thead role="rowgroup">
             <tr role="row">
-              <th scope="col" role="columnheader">Name</th>
-              <th scope="col" role="columnheader">Permissions</th>
-              <th scope="col" role="columnheader">Allowed IPs</th>
-              <th scope="col" role="columnheader">Expires</th>
-              <th scope="col" role="columnheader">Last used</th>
-              <th scope="col" role="columnheader">Actions</th>
+              <th scope="col" role="columnheader">{{ t('name') }}</th>
+              <th scope="col" role="columnheader">{{ t('permissions') }}</th>
+              <th scope="col" role="columnheader">{{ t('allowedIps') }}</th>
+              <th scope="col" role="columnheader">{{ t('expires') }}</th>
+              <th scope="col" role="columnheader">{{ t('lastUsed') }}</th>
+              <th scope="col" role="columnheader">{{ t('actions') }}</th>
             </tr>
           </thead>
           <tbody role="rowgroup">
             <tr v-for="key in displayed" :key="key.id" role="row">
               <th role="rowheader" scope="row">{{ key.name }}</th>
-              <td role="cell" data-label="Permissions">{{ describeScopes(key) }}</td>
-              <td role="cell" data-label="Allowed IPs">{{ key.allowed_ips.join(', ') || 'Any IP' }}</td>
-              <td role="cell" data-label="Expires">
+              <td role="cell" :data-label="t('permissions')">{{ describeScopes(key) }}</td>
+              <td role="cell" :data-label="t('allowedIps')">{{ key.allowed_ips.join(', ') || t('anyIp') }}</td>
+              <td role="cell" :data-label="t('expires')">
                 <span>{{ formatDate(key.expires_at) }}
-                  <StatusPill v-if="new Date(key.expires_at).getTime() <= Date.now()" tone="warning">Expired</StatusPill>
+                  <StatusPill v-if="new Date(key.expires_at).getTime() <= Date.now()" tone="warning">{{ t('expired') }}</StatusPill>
                 </span>
               </td>
-              <td role="cell" data-label="Last used">{{ key.last_used_at ? formatDate(key.last_used_at) : 'Never' }}</td>
-              <td role="cell" data-label="Actions">
-                <button type="button" class="danger" :disabled="busy" :aria-label="`Revoke ${key.name}`" @click="revoke(key)">Revoke</button>
+              <td role="cell" :data-label="t('lastUsed')">{{ key.last_used_at ? formatDate(key.last_used_at) : t('never') }}</td>
+              <td role="cell" :data-label="t('actions')">
+                <button type="button" class="danger" :disabled="busy" :aria-label="t('revokeName2', { name: key.name })" @click="revoke(key)">{{ t('revoke') }}</button>
               </td>
             </tr>
           </tbody>
         </DataTable>
-        <EmptyState v-else title="No API keys" />
+        <EmptyState v-else :title="t('noApiKeys')" />
       </ResourceState>
     </div>
 
-    <AppDialog v-if="createOpen" :label="reveal ? 'Copy your API key' : 'Create API key'" @close="closeCreation">
+    <AppDialog v-if="createOpen" :label="reveal ? t('copyYourApiKey') : t('createApiKey')" @close="closeCreation">
       <template v-if="reveal">
-        <h2>Copy your API key</h2>
-        <p>Save this key now. It is shown only once. Send it over HTTPS in the <code>Authorization: Bearer &lt;key&gt;</code> header.</p>
+        <h2>{{ t('copyYourApiKey') }}</h2>
+        <p>{{ t('saveThisKeyNowItIsShown') }} <code>Authorization: Bearer &lt;key></code> {{ t('header2') }}</p>
         <label class="field">
-          API key
+          {{ t('apiKey') }}
           <input ref="secretInput" :value="reveal" readonly autocomplete="off" spellcheck="false">
         </label>
         <div class="actions">
-          <button type="button" class="primary" @click="copyKey">Copy key</button>
-          <button type="button" :disabled="busy" @click="closeCreation">Done</button>
+          <button type="button" class="primary" @click="copyKey">{{ t('copyKey') }}</button>
+          <button type="button" :disabled="busy" @click="closeCreation">{{ t('done') }}</button>
         </div>
       </template>
       <form v-else @submit.prevent="createKey">
-        <h2>Create API key</h2>
+        <h2>{{ t('createApiKey') }}</h2>
         <fieldset :disabled="busy">
           <label class="field">
-            Name
+            {{ t('name') }}
             <input v-model.trim="name" maxlength="80" required autofocus>
           </label>
           <label class="field">
-            Expiry (local time)
+            {{ t('expiryLocalTime') }}
             <input v-model="expiresAt" type="datetime-local" required>
           </label>
           <label class="field">
-            Allowed IPs (optional)
-            <textarea v-model="allowedIps" rows="2" spellcheck="false" placeholder="One IP address or CIDR per line" />
+            {{ t('allowedIpsOptional') }}
+            <textarea v-model="allowedIps" rows="2" spellcheck="false" :placeholder="t('oneIpAddressOrCidrPerLine')" />
           </label>
           <fieldset>
-            <legend>Permissions</legend>
+            <legend>{{ t('permissions') }}</legend>
             <div class="permission-grid">
               <label v-for="{ area, permissions } in data?.areas" :key="area" class="field">
                 {{ areaNames[area] }}
                 <select v-model="selections[area]">
-                  <option :value="undefined">No access</option>
+                  <option :value="undefined">{{ t('noAccess') }}</option>
                   <option v-for="access in permissions" :key="access" :value="access">{{ permissionNames[access] }}</option>
                 </select>
               </label>
@@ -232,8 +233,8 @@ function describeScopes(key: Key) {
           </fieldset>
           <p v-if="formError" class="error" role="alert">{{ formError }}</p>
           <div class="actions">
-            <button type="submit" class="primary" :disabled="!hasScope || !name">Create key</button>
-            <button type="button" @click="closeCreation">Cancel</button>
+            <button type="submit" class="primary" :disabled="!hasScope || !name">{{ t('createKey') }}</button>
+            <button type="button" @click="closeCreation">{{ t('cancel') }}</button>
           </div>
         </fieldset>
       </form>

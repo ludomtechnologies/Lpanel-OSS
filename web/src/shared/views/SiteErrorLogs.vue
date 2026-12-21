@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { computed, ref, watch } from 'vue'
 
 import { responseData, usePanelApi } from '../api/panel'
@@ -16,14 +17,14 @@ const level = ref<NonNullable<Query['level']> | ''>('')
 const search = ref('')
 const kib = ref(64)
 const levels = [
-  ['emerg', 'Emergency'], ['alert', 'Alert'], ['crit', 'Critical'], ['error', 'Error'],
-  ['warn', 'Warning'], ['notice', 'Notice'], ['info', 'Info'], ['debug', 'Debug'],
+  ['emerg', t('emergency')], ['alert', t('alert')], ['crit', t('critical')], ['error', t('error')],
+  ['warn', t('warning')], ['notice', t('notice')], ['info', t('info')], ['debug', t('debug')],
 ] as const
 
 const { data, pending, error, refresh } = useResource(async (signal) => responseData(await client.GET(path, {
   params: { path: { id: props.siteId }, query: { source: source.value, kib: kib.value, level: level.value || undefined, search: search.value || undefined } },
   cache: 'no-store', signal,
-})), 'Could not load the site error log.')
+})), t('couldNotLoadTheSiteErrorLog'))
 watch([() => props.siteId, source, kib], refresh)
 const download = computed(() => {
   const query = new globalThis.URLSearchParams({ source: source.value, kib: String(kib.value) })
@@ -32,37 +33,37 @@ const download = computed(() => {
 </script>
 
 <template>
-  <section class="card" aria-label="Site error logs">
-    <h2>Error logs</h2>
+  <section class="card" :aria-label="t('siteErrorLogs')">
+    <h2>{{ t('errorLogs') }}</h2>
     <form class="actions" @submit.prevent="refresh">
-      <label class="field">Log
+      <label class="field">{{ t('log') }}
         <select v-model="source">
-          <option value="nginx">nginx</option>
-          <option value="php">PHP and FastCGI</option>
+          <option value="nginx">{{ t('nginx') }}</option>
+          <option value="php">{{ t('phpAndFastcgi') }}</option>
         </select>
       </label>
-      <label class="field">Read up to
+      <label class="field">{{ t('readUpTo') }}
         <select v-model.number="kib">
           <option v-for="size in [16, 32, 64, 128]" :key="size" :value="size">{{ size }} KiB</option>
         </select>
       </label>
-      <label class="field">Level
+      <label class="field">{{ t('level') }}
         <select v-model="level">
-          <option value="">Any level</option>
+          <option value="">{{ t('anyLevel') }}</option>
           <option v-for="[value, label] in levels" :key="value" :value="value">{{ label }}</option>
         </select>
       </label>
-      <label class="field">Search log text
+      <label class="field">{{ t('searchLogText') }}
         <input v-model="search" maxlength="256" type="search">
       </label>
-      <button :disabled="pending" type="submit">Refresh logs</button>
-      <a class="button-link" :href="download" download>Download recent log</a>
+      <button :disabled="pending" type="submit">{{ t('refreshLogs') }}</button>
+      <a class="button-link" :href="download" download>{{ t('downloadRecentLog') }}</a>
     </form>
 
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <p v-if="data?.limited">Showing a bounded tail of the log, newest first.</p>
-      <pre v-if="data?.entries.length" class="log-output" tabindex="0" aria-label="Log entries">{{ data.entries.map(({ text }) => text).join('\n') }}</pre>
-      <EmptyState v-else title="No matching entries" />
+      <p v-if="data?.limited">{{ t('showingABoundedTailOfTheLog') }}</p>
+      <pre v-if="data?.entries.length" class="log-output" tabindex="0" :aria-label="t('logEntries')">{{ data.entries.map(({ text }) => text).join('\n') }}</pre>
+      <EmptyState v-else :title="t('noMatchingEntries')" />
     </ResourceState>
   </section>
 </template>

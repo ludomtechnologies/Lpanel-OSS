@@ -46,9 +46,11 @@ from lpanel.routers.admin import (
 from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserProfile, UserView
 from lpanel.routers.dependencies import (
+    CSRF_HEADER,
     SESSION_COOKIE,
     Agent,
     Authenticated,
+    BrowserAuth,
     Db,
     client_ip,
     require_admin,
@@ -122,7 +124,13 @@ class JobSummary(BaseModel):
 
 
 @router.get("/me")
-def me(user: Annotated[User, Depends(require_admin)]) -> UserView:
+def me(
+    user: Annotated[User, Depends(require_admin)],
+    current: BrowserAuth,
+    response: Response,
+) -> UserView:
+    if current is not None:
+        response.headers[CSRF_HEADER] = current[0].csrf_token
     return UserView.model_validate(user)
 
 

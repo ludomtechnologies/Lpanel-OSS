@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from lpanel.config import DEFAULT_BRAND_NAME, Settings
 from lpanel.db import write_transaction
 from lpanel.models import Plan, Setting
-from lpanel.services import webmail
+from lpanel.services import locales, webmail
 from lpanel.services.audit import audit
 from lpanel.services.mailer import MailError, mailbox_address
 from lpanel.services.plans import Slug
@@ -119,6 +119,7 @@ class SiteSettingsInput(BaseModel):
     logo_url: HttpUrl | None = None
     brand_color: BrandColor | SkipJsonSchema[None] = None
     signups_open: bool | SkipJsonSchema[None] = None
+    default_locale: locales.Locale | SkipJsonSchema[None] = None
     promo_text: PlainText | None = Field(default=None, max_length=160)
     hero_headline: PlainText | None = Field(default=None, max_length=100)
     hero_subheadline: PlainText | None = Field(default=None, max_length=320)
@@ -145,7 +146,9 @@ class SiteSettingsInput(BaseModel):
         except MailError as exc:
             raise ValueError(str(exc)) from exc
 
-    @field_validator("brand_name", "brand_color", "signups_open", mode="before")
+    @field_validator(
+        "brand_name", "brand_color", "signups_open", "default_locale", mode="before"
+    )
     @classmethod
     def require_value(cls, value: object) -> object:
         if value is None:
@@ -175,6 +178,7 @@ class SiteSettingsView(BaseModel):
     brand_name: str
     logo_url: str | None
     signups_open: bool
+    default_locale: locales.Locale = locales.DEFAULT_LOCALE
     promo_text: str | None
     hero_headline: str
     hero_subheadline: str
@@ -238,6 +242,7 @@ def read_public_settings(db: Session, config: Settings) -> SiteSettingsView:
             if isinstance(logo := values.get("logo_url"), str)
             else None,
             "signups_open": values.get("signups_open") is True,
+            "default_locale": locales.supported_locale(values.get("default_locale")),
             "hero_headline": values.get("hero_headline") or DEFAULT_HEADLINE,
             "hero_subheadline": values.get("hero_subheadline") or DEFAULT_SUBHEADLINE,
             "features": DEFAULT_FEATURES
@@ -294,9 +299,11 @@ def save_site_settings(
             "settings:site",
             user_id=user_id,
             ip=ip,
-            details={"signups_open": data.signups_open}
-            if data.signups_open is not None
-            else {},
+            details={
+                key: values[key]
+                for key in ("signups_open", "default_locale")
+                if key in values
+            },
         )
         if (
             config.mail_hosting

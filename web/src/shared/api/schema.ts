@@ -2741,6 +2741,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/me/locale": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Locale */
+        put: operations["update_locale_api_auth_me_locale_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/request-verification": {
         parameters: {
             query?: never;
@@ -5500,6 +5517,12 @@ export interface components {
             branding_configured: boolean;
             /** Contact Email */
             contact_email: string | null;
+            /**
+             * Default Locale
+             * @default en
+             * @enum {string}
+             */
+            default_locale?: "en" | "en-GB";
             /** Faq */
             faq: components["schemas"]["LandingFaq"][];
             /** Featured Plan Slug */
@@ -8297,6 +8320,11 @@ export interface components {
             /** Filename */
             filename: string;
         };
+        /** LocalePreference */
+        LocalePreference: {
+            /** Locale */
+            locale: ("en" | "en-GB") | null;
+        };
         /** LogEntry */
         LogEntry: {
             /**
@@ -9511,6 +9539,12 @@ export interface components {
             contact_email: string | null;
             /** Csrf Token */
             csrf_token: string | null;
+            /**
+             * Default Locale
+             * @default en
+             * @enum {string}
+             */
+            default_locale?: "en" | "en-GB";
             /** Faq */
             faq: components["schemas"]["LandingFaq"][];
             /** Featured Plan Slug */
@@ -10397,6 +10431,11 @@ export interface components {
             brand_name?: string;
             /** Contact Email */
             contact_email?: string | null;
+            /**
+             * Default Locale
+             * @enum {string}
+             */
+            default_locale?: "en" | "en-GB";
             /** Faq */
             faq?: components["schemas"]["LandingFaq"][] | null;
             /** Featured Plan Slug */
@@ -10886,6 +10925,8 @@ export interface components {
             email_verified_at: string | null;
             /** Id */
             id: number;
+            /** Locale */
+            locale?: ("en" | "en-GB") | null;
             /** Name */
             name: string;
             /**
@@ -16863,6 +16904,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserView"];
+                };
+            };
+        };
+    };
+    update_locale_api_auth_me_locale_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LocalePreference"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

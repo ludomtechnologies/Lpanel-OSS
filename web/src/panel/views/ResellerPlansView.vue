@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { ref } from 'vue'
 
 import { checkResponse, responseData, usePanelApi } from '../../shared/api/panel'
@@ -27,7 +28,7 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
     api.GET('/api/reseller/allocation', { signal }).then(responseData),
   ])
   return { plans, privileges, allocation }
-}, 'Could not load your plans.')
+}, t('couldNotLoadYourPlans'))
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const form = ref<{ original?: Pick<Plan, 'id' | 'revision'>; fields: PlanFields }>()
@@ -53,24 +54,24 @@ function save() {
       : await api.POST('/api/reseller/plans', { signal, body: fields }))
     if (signal.aborted) return
     form.value = undefined
-    toast.show('Plan saved.')
+    toast.show(t('planSaved'))
     await refresh()
-  }, 'Could not save the plan.')
+  }, t('couldNotSaveThePlan'))
 }
 
 function remove(plan: Plan) {
   confirmation.value = {
-    title: 'Delete plan',
-    message: `Delete “${plan.name}”?`,
-    action: 'Delete plan',
+    title: t('deletePlan'),
+    message: t('deleteName2', { name: plan.name }),
+    action: t('deletePlan'),
     danger: true,
     run: () => {
       void run(async (signal) => {
         checkResponse(await api.DELETE('/api/reseller/plans/{id}', { signal, params: { path: { id: plan.id } } }))
         if (signal.aborted) return
-        toast.show('Plan deleted.')
+        toast.show(t('planDeleted'))
         await refresh()
-      }, 'Could not delete the plan.')
+      }, t('couldNotDeleteThePlan'))
     },
   }
 }
@@ -78,31 +79,31 @@ function remove(plan: Plan) {
 
 <template>
   <div class="reseller-layout">
-    <PageHeader title="Plans" description="Manage the hosting plans and capacity assigned to your clients.">
-        <Button v-if="data?.privileges.can_manage_plans" variant="primary" :disabled="Boolean(form) || busy || data.plans.length >= data.privileges.max_plans" @click="edit()">Create plan</Button>
+    <PageHeader :title="t('plans')" :description="t('manageTheHostingPlansAndCapacityAssigned')">
+        <Button v-if="data?.privileges.can_manage_plans" variant="primary" :disabled="Boolean(form) || busy || data.plans.length >= data.privileges.max_plans" @click="edit()">{{ t('createPlan') }}</Button>
     </PageHeader>
     <ResourceState :pending="pending" :error="error" @retry="refresh" />
     <template v-if="data">
       <div class="actions">
-        <span>{{ data.plans.length }} of {{ data.privileges.max_plans }} plan slots used</span>
+        <span>{{ t('lengthOfMaxplansPlanSlotsUsed', { length: data.plans.length, maxPlans: data.privileges.max_plans }) }}</span>
       </div>
-      <dl class="client-grid" aria-label="Account quota allocations">
-        <div><dt>Disk reserved</dt><dd>{{ data.allocation.disk_mb }} / {{ data.privileges.disk_mb }} MiB</dd></div>
-        <div><dt>Hosting accounts</dt><dd>{{ data.allocation.accounts }}</dd></div>
-        <div><dt>Monthly bandwidth reserved</dt><dd>{{ data.allocation.bandwidth_gb }} / {{ data.privileges.bandwidth_gb }} GB</dd></div>
-        <div><dt>Inodes reserved</dt><dd>{{ data.allocation.inode_limit ?? 'Unlimited' }} / {{ data.privileges.inode_limit ?? 'Unlimited' }}</dd></div>
-        <div><dt>Dedicated IPs reserved</dt><dd>{{ data.allocation.dedicated_ips }} / {{ data.privileges.dedicated_ips ?? 0 }}</dd></div>
+      <dl class="client-grid" :aria-label="t('accountQuotaAllocations')">
+        <div><dt>{{ t('diskReserved') }}</dt><dd>{{ t('diskmbDiskmb2Mib', { diskMb: data.allocation.disk_mb, diskMb2: data.privileges.disk_mb }) }}</dd></div>
+        <div><dt>{{ t('hostingAccounts') }}</dt><dd>{{ data.allocation.accounts }}</dd></div>
+        <div><dt>{{ t('monthlyBandwidthReserved') }}</dt><dd>{{ t('bandwidthgbBandwidthgb2Gb', { bandwidthGb: data.allocation.bandwidth_gb, bandwidthGb2: data.privileges.bandwidth_gb }) }}</dd></div>
+        <div><dt>{{ t('inodesReserved') }}</dt><dd>{{ data.allocation.inode_limit ?? t('unlimited') }} / {{ data.privileges.inode_limit ?? t('unlimited') }}</dd></div>
+        <div><dt>{{ t('dedicatedIpsReserved') }}</dt><dd>{{ data.allocation.dedicated_ips }} / {{ data.privileges.dedicated_ips ?? 0 }}</dd></div>
       </dl>
       <Card v-if="form && data.privileges.can_manage_plans">
-        <h2>{{ form.original ? 'Edit plan' : 'Create plan' }}</h2>
+        <h2>{{ form.original ? t('editPlan') : t('createPlan') }}</h2>
         <form class="reseller-layout" @submit.prevent="save">
-          <label class="field">Name <input v-model="form.fields.name" maxlength="128" required></label>
-          <label class="field">Description <textarea v-model="form.fields.description" maxlength="4096" rows="3" /></label>
+          <label class="field">{{ t('name') }} <input v-model="form.fields.name" maxlength="128" required></label>
+          <label class="field">{{ t('description') }} <textarea v-model="form.fields.description" maxlength="4096" rows="3" /></label>
           <div class="client-grid">
-            <label class="field">Price (minor units) <input v-model.number="form.fields.price_cents" type="number" min="0" max="9007199254740991" required></label>
-            <label class="field">Currency <input v-model="form.fields.currency" pattern="[A-Z]{3}" maxlength="3" required></label>
-            <label class="field">Billing period
-              <select v-model="form.fields.period"><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select>
+            <label class="field">{{ t('priceMinorUnits') }} <input v-model.number="form.fields.price_cents" type="number" min="0" max="9007199254740991" required></label>
+            <label class="field">{{ t('currency') }} <input v-model="form.fields.currency" pattern="[A-Z]{3}" maxlength="3" required></label>
+            <label class="field">{{ t('billingPeriod') }}
+              <select v-model="form.fields.period"><option value="monthly">{{ t('monthly') }}</option><option value="yearly">{{ t('yearly') }}</option></select>
             </label>
           </div>
           <PlanCapacityFields
@@ -113,35 +114,35 @@ function remove(plan: Plan) {
           />
           <PhpPlanFields :allowed="form.fields.php_allowed_versions ?? []"
             v-model:default-version="form.fields.php_default_version" :load="loadPhp" show-default
-            empty-label="Leave all versions unchecked to inherit your PHP allocation."
+            :empty-label="t('inheritPhpAllocation')"
             @update:allowed="selection => { if (form) form.fields.php_allowed_versions = selection }" />
           <div class="actions">
-            <Button variant="primary" type="submit" :loading="busy">Save plan</Button>
-            <Button :disabled="busy" @click="form = undefined">Cancel</Button>
+            <Button variant="primary" type="submit" :loading="busy">{{ t('savePlan') }}</Button>
+            <Button :disabled="busy" @click="form = undefined">{{ t('cancel') }}</Button>
           </div>
         </form>
       </Card>
-      <DataTable v-if="data.plans.length" label="Plans" :rows="data.plans" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Plan</th><th role="columnheader" scope="col">Disk</th><th role="columnheader" scope="col">Bandwidth</th><th role="columnheader" scope="col">Inodes</th><th role="columnheader" scope="col">Dedicated IPs</th><th role="columnheader" scope="col">Sites</th><th role="columnheader" scope="col">Databases</th><th role="columnheader" v-if="data.privileges.can_manage_plans" scope="col">Actions</th></tr></thead>
+      <DataTable v-if="data.plans.length" :label="t('plans')" :rows="data.plans" :search-text="item => item.name" :sort-text="item => item.name" v-slot="{ rows: displayed }">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('plan') }}</th><th role="columnheader" scope="col">{{ t('disk') }}</th><th role="columnheader" scope="col">{{ t('bandwidth') }}</th><th role="columnheader" scope="col">{{ t('inodes') }}</th><th role="columnheader" scope="col">{{ t('dedicatedIps') }}</th><th role="columnheader" scope="col">{{ t('sites') }}</th><th role="columnheader" scope="col">{{ t('databases') }}</th><th role="columnheader" v-if="data.privileges.can_manage_plans" scope="col">{{ t('actions') }}</th></tr></thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="plan in displayed" :key="plan.id">
             <th role="rowheader" scope="row">{{ plan.name }}</th>
-            <td role="cell" data-label="Disk">{{ plan.disk_mb }} MiB</td>
-            <td role="cell" data-label="Bandwidth">{{ plan.bandwidth_gb }} GB</td>
-            <td role="cell" data-label="Inodes">{{ plan.inode_limit ?? 'Unlimited' }}</td>
-            <td role="cell" data-label="Dedicated IPs">{{ plan.dedicated_ips }}</td>
-            <td role="cell" data-label="Sites">{{ plan.max_sites }}</td>
-            <td role="cell" data-label="Databases">{{ plan.max_databases }}</td>
-            <td role="cell" v-if="data.privileges.can_manage_plans" data-label="Actions">
+            <td role="cell" :data-label="t('disk')">{{ plan.disk_mb }} MiB</td>
+            <td role="cell" :data-label="t('bandwidth')">{{ plan.bandwidth_gb }} GB</td>
+            <td role="cell" :data-label="t('inodes')">{{ plan.inode_limit ?? t('unlimited') }}</td>
+            <td role="cell" :data-label="t('dedicatedIps')">{{ plan.dedicated_ips }}</td>
+            <td role="cell" :data-label="t('sites')">{{ plan.max_sites }}</td>
+            <td role="cell" :data-label="t('databases')">{{ plan.max_databases }}</td>
+            <td role="cell" v-if="data.privileges.can_manage_plans" :data-label="t('actions')">
               <div class="actions">
-                <Button :disabled="busy || Boolean(form)" @click="edit(plan)">Edit</Button>
-                <Button variant="danger" :disabled="busy || Boolean(form)" @click="remove(plan)">Delete</Button>
+                <Button :disabled="busy || Boolean(form)" @click="edit(plan)">{{ t('edit') }}</Button>
+                <Button variant="danger" :disabled="busy || Boolean(form)" @click="remove(plan)">{{ t('delete') }}</Button>
               </div>
             </td>
           </tr>
         </tbody>
       </DataTable>
-      <p v-else>No plans yet.</p>
+      <p v-else>{{ t('noPlansYet') }}</p>
     </template>
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
   </div>

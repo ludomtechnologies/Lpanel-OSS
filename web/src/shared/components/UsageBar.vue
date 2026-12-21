@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import { formatNumber } from '../format'
+import { t } from '../i18n'
 import { computed } from 'vue'
 
 import UsageMeter from './UsageMeter.vue'
 
 const props = defineProps<{ label: string; used: number; limit: number; unit?: string }>()
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
-const detail = computed(() => `You have used ${number.format(props.used)} of ${number.format(props.limit)} ${props.unit ?? props.label.toLowerCase()}`)
+const detail = computed(() => t('youHaveUsedValueOfValue2Value3', { value: formatNumber(props.used, { maximumFractionDigits: 2 }), value2: formatNumber(props.limit, { maximumFractionDigits: 2 }), value3: props.unit ?? props.label.toLowerCase() }))
 </script>
 
 <template>

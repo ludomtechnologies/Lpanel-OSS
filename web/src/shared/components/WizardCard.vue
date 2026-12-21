@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { nextTick, onMounted, ref, watch } from 'vue'
 
 const props = defineProps<{ steps: readonly string[]; step: number; error?: string; focusOnOpen?: boolean }>()
@@ -12,7 +13,7 @@ watch(() => props.step, async () => {
 
 <template>
   <section class="card guided-card">
-    <ol class="guided-steps" aria-label="Steps">
+    <ol class="guided-steps" :aria-label="t('steps')">
       <li v-for="(label, index) in steps" :key="label" :aria-current="step === index ? 'step' : undefined"
         :class="{ completed: step > index }">
         <span aria-hidden="true">{{ step > index ? '✓' : index + 1 }}</span>{{ label }}

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { computed, ref } from 'vue'
 
 import AppDialog from './AppDialog.vue'
@@ -27,11 +28,11 @@ function submit() {
     <slot />
     <form @submit.prevent="submit">
       <label v-if="verification" class="field">
-        <span>Type <strong>{{ verification }}</strong> to confirm</span>
+        <span>{{ t('type') }} <strong>{{ verification }}</strong> {{ t('toConfirm') }}</span>
         <input v-model="typed" autocomplete="off" autocapitalize="off" spellcheck="false" required>
       </label>
       <div class="actions">
-        <Button autofocus @click="$emit('close')">Cancel</Button>
+        <Button autofocus @click="$emit('close')">{{ t('cancel') }}</Button>
         <Button :variant="danger ? 'danger' : 'primary'" :disabled="!ready" @click="submit">{{ action }}</Button>
       </div>
     </form>

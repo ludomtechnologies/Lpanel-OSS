@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, inject, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
 
@@ -17,7 +18,7 @@ import { smtpSettings } from '../email-flow'
 const props = defineProps<{ openDns?: boolean }>()
 const api = useClientApi()
 const router = inject(routerKey, null)
-const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mail domains.', { keepDataOnError: true })
+const { data, pending, error, refresh } = useResource(api.mail, t('couldNotLoadMailDomains'), { keepDataOnError: true })
 const selection = ref<number>()
 const showTracking = ref(false)
 const showDns = ref(false)
@@ -67,38 +68,38 @@ watch(
 
 <template>
   <section aria-labelledby="mail-title">
-    <PageHeader title="Email" description="Create email addresses and manage forwarding." heading-id="mail-title">
-      <RouterLink class="button-link primary" :to="{ name: 'new-email' }">Create an email address</RouterLink>
+    <PageHeader :title="t('email')" :description="t('createEmailAddressesAndManageForwarding')" heading-id="mail-title">
+      <RouterLink class="button-link primary" :to="{ name: 'new-email' }">{{ t('createAnEmailAddress') }}</RouterLink>
       <template #secondary>
         <OpenWebmail :url="data?.webmail_url" />
-        <button type="button" :disabled="pending" @click="refresh">Refresh</button>
+        <button type="button" :disabled="pending" @click="refresh">{{ t('refresh') }}</button>
       </template>
     </PageHeader>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
-      <EmptyState v-if="!data?.enabled" title="Mail hosting is disabled on this server." />
-      <EmptyState v-else-if="!domain" title="Add a site to manage mail for its domain." text="Mailboxes and forwarding are managed per hosted domain.">
-        <RouterLink class="button-link primary" :to="{ name: 'sites', hash: '#add-site' }">View sites</RouterLink>
+      <EmptyState v-if="!data?.enabled" :title="t('mailHostingIsDisabledOnThisServer')" />
+      <EmptyState v-else-if="!domain" :title="t('addASiteToManageMailFor')" :text="t('mailboxesAndForwardingAreManagedPerHosted')">
+        <RouterLink class="button-link primary" :to="{ name: 'sites', hash: '#add-site' }">{{ t('viewSites') }}</RouterLink>
       </EmptyState>
       <template v-else>
         <div class="client-surface client-form">
-          <label class="field">Domain
+          <label class="field">{{ t('domain') }}
             <select :value="domain.site_id" @change="selectDomain">
               <option v-for="item in data.domains" :key="item.site_id" :value="item.site_id">{{ item.domain }}</option>
             </select>
           </label>
-          <p id="mail-server-settings">Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
+          <p id="mail-server-settings">{{ t('incomingMailServer') }} <strong>{{ data.host }}</strong> {{ t('imap993Pop3995TlsRequired') }}</p>
           <dl v-if="data.submission">
             <template v-for="setting in smtpSettings(data.host, data.submission)" :key="setting.label">
               <dt>{{ setting.label }}</dt>
               <dd>{{ setting.value }}</dd>
             </template>
           </dl>
-          <p v-if="data.submission">Sign in with your full email address and mailbox password.</p>
+          <p v-if="data.submission">{{ t('signInWithYourFullEmailAddress') }}</p>
           <button v-if="canTrack" type="button" :aria-expanded="showTracking" @click="showTracking = !showTracking">
-            {{ showTracking ? 'Hide delivery tracking' : 'Delivery tracking' }}
+            {{ showTracking ? t('hideDeliveryTracking') : t('deliveryTracking') }}
           </button>
           <button v-if="canCheckDns" id="mail-dns" type="button" :aria-expanded="showDns" @click="toggleDns">
-            {{ showDns ? 'Hide mail DNS' : 'Mail DNS and deliverability' }}
+            {{ showDns ? t('hideMailDns') : t('mailDnsAndDeliverability') }}
           </button>
         </div>
         <MailTracking v-if="canTrack && showTracking" :key="trackingKey" :site-id="domain.site_id" />
@@ -107,7 +108,7 @@ watch(
           :key="domain.site_id" :site-id="domain.site_id" :domain="domain.domain" :lists="domain.published_lists" />
         <MailEditor v-if="domain.authorized" :key="`${domain.site_id}:${domain.revision}`"
           :domain="domain" @saved="refresh" />
-        <EmptyState v-else title="An administrator must authorize mail hosting for this domain." />
+        <EmptyState v-else :title="t('anAdministratorMustAuthorizeMailHostingFor')" />
       </template>
     </ResourceState>
   </section>

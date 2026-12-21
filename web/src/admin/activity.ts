@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 
-import { panelDate } from '../shared/resource'
+export { formatRelativeTime as relativeTime } from '../shared/format'
 
 export const dateRanges = [
   { value: '', label: 'Any time' },
@@ -19,16 +19,6 @@ export function dateBounds(range: string, first: string, last: string, now = Dat
   }
   const days = { '24h': 1, '7d': 7, '30d': 30 }[range]
   return days ? { since: new Date(now - days * 86_400_000).toISOString() } : {}
-}
-
-export function relativeTime(date: string, now = Date.now()) {
-  const seconds = Math.round((panelDate(date).getTime() - now) / 1_000)
-  if (!Number.isFinite(seconds)) return '—'
-  const format = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
-  if (Math.abs(seconds) < 60) return format.format(seconds, 'second')
-  if (Math.abs(seconds) < 3600) return format.format(Math.trunc(seconds / 60), 'minute')
-  if (Math.abs(seconds) < 86400) return format.format(Math.trunc(seconds / 3600), 'hour')
-  return format.format(Math.trunc(seconds / 86400), 'day')
 }
 
 export function initials(name: string) {

@@ -10,6 +10,7 @@ export const settingsSections = [
       ['Logo URL', 'logo-url', 'branding image'],
       ['Webmail accent color', 'webmail-accent-color', 'roundcube theme colour'],
       ['Client signups', 'client-signups', 'registration register open enable'],
+      ['Default language', 'default-language', 'locale translation localization'],
     ],
   },
   {
@@ -47,7 +48,7 @@ export const settingsSections = [
   {
     id: 'notifications', label: 'Notifications', description: 'Manage alerts, delivery channels and panel defaults.',
     component: () => import('../shared/views/NotificationSettings.vue'), keywords: notificationKeywords,
-    settings: [...notificationSettings, ['Default email delivery', 'notification-default-email', 'panel defaults'],
+    settings: [...notificationSettings(), ['Default email delivery', 'notification-default-email', 'panel defaults'],
       ['Default notification events', 'notification-default-events', 'panel defaults']],
   },
   {

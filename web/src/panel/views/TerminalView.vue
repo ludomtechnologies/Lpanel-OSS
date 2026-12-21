@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 /* global AbortController, HTMLElement, MessageEvent, ResizeObserver, TextEncoder, WebSocket, window */
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
@@ -16,7 +17,7 @@ import '@xterm/xterm/css/xterm.css'
 
 const api = useClientApi()
 const { client } = usePanelApi()
-const { data, pending, error, refresh } = useResource(api.sshAccounts, 'Could not load hosting accounts.')
+const { data, pending, error, refresh } = useResource(api.sshAccounts, t('couldNotLoadHostingAccounts'))
 const accountId = ref('')
 const account = computed(() => data.value?.accounts.find((candidate) => candidate.id === accountId.value))
 const container = ref<HTMLElement>()
@@ -52,7 +53,7 @@ function disconnect() {
   socket?.close()
   emulator?.blur()
   active.value = false
-  status.value = 'Disconnected.'
+  status.value = t('disconnected')
 }
 
 async function connect() {
@@ -62,7 +63,7 @@ async function connect() {
   const controller = new AbortController()
   request = controller
   active.value = true
-  status.value = 'Connecting…'
+  status.value = t('connecting')
   observer?.disconnect()
   emulator?.dispose()
   try {
@@ -88,7 +89,7 @@ async function connect() {
     })
     socket.onopen = () => {
       if (connection !== socket) return
-      status.value = 'Connected.'
+      status.value = t('connected')
       fit.fit()
       socket.send(terminalSize(terminal.cols, terminal.rows))
       terminal.focus()
@@ -104,7 +105,7 @@ async function connect() {
       connection = undefined
       active.value = false
       terminal.blur()
-      status.value = event.reason || 'Could not keep the terminal connected.'
+      status.value = event.reason || t('couldNotKeepTheTerminalConnected')
     }
   } catch {
     if (controller.signal.aborted) return
@@ -113,7 +114,7 @@ async function connect() {
     observer = undefined
     emulator = undefined
     active.value = false
-    status.value = 'Could not connect to the web terminal.'
+    status.value = t('couldNotConnectToTheWebTerminal')
   } finally {
     if (request === controller) request = undefined
   }
@@ -128,27 +129,27 @@ onBeforeUnmount(() => {
 
 <template>
   <section>
-    <PageHeader title="Web terminal" description="Open a jailed shell for your hosting account." />
+    <PageHeader :title="t('webTerminal')" :description="t('openAJailedShellForYourHosting')" />
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
-      <EmptyState v-if="!data?.accounts.length" title="You have no hosting accounts." />
+      <EmptyState v-if="!data?.accounts.length" :title="t('youHaveNoHostingAccounts')" />
       <div v-else class="surface terminal-panel">
         <div class="terminal-controls">
-          <label class="field">Hosting account
+          <label class="field">{{ t('hostingAccount') }}
             <select v-model="accountId" :disabled="active">
               <option v-for="entry in data.accounts" :key="entry.id" :value="entry.id">{{ entry.username }}</option>
             </select>
           </label>
-          <button v-if="active" type="button" @click="disconnect">Disconnect</button>
-          <button v-else class="primary" type="button" :disabled="!account?.enabled || !account.available" @click="connect">Connect</button>
+          <button v-if="active" type="button" @click="disconnect">{{ t('disconnect') }}</button>
+          <button v-else class="primary" type="button" :disabled="!account?.enabled || !account.available" @click="connect">{{ t('connect') }}</button>
         </div>
         <PhpCliPicker v-if="account?.available" :key="account.id"
           :load="signal => api.cliPhp(accountId, signal)"
           :save="(version, signal) => api.setCliPhp(accountId, version, signal)" />
-        <p v-if="account && !account.available">The terminal is unavailable for this account.</p>
-        <p v-else-if="account && !account.enabled">Your hosting plan does not include terminal access.</p>
-        <p v-else>One terminal per account, up to two across your accounts. Idle sessions close after five minutes.</p>
+        <p v-if="account && !account.available">{{ t('theTerminalIsUnavailableForThisAccount') }}</p>
+        <p v-else-if="account && !account.enabled">{{ t('yourHostingPlanDoesNotIncludeTerminal') }}</p>
+        <p v-else>{{ t('oneTerminalPerAccountUpToTwo') }}</p>
         <p v-if="status" role="status">{{ status }}</p>
-        <div ref="container" class="terminal-screen" aria-label="Hosting account terminal" />
+        <div ref="container" class="terminal-screen" :aria-label="t('hostingAccountTerminal')" />
       </div>
     </ResourceState>
   </section>

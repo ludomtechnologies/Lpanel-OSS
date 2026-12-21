@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { Circle, CircleCheck } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import type { RouteLocationRaw } from 'vue-router'
@@ -23,8 +24,8 @@ function dismiss() {
 <template>
   <section v-if="items.length && !dismissed" class="card easy-checklist">
     <div class="section-heading">
-      <div><h2>{{ title }}</h2><p>{{ done }} of {{ items.length }} complete</p></div>
-      <button class="ghost" type="button" @click="dismiss">Dismiss checklist</button>
+      <div><h2>{{ title }}</h2><p>{{ t('doneOfLengthComplete', { done, length: items.length }) }}</p></div>
+      <button class="ghost" type="button" @click="dismiss">{{ t('dismissChecklist') }}</button>
     </div>
     <progress :value="done" :max="items.length" :aria-label="title" />
     <ul>
@@ -33,7 +34,7 @@ function dismiss() {
         <Circle v-else :size="19" aria-hidden="true" />
         <RouterLink v-if="item.to && !item.done" :to="item.to">{{ item.label }}</RouterLink>
         <span v-else>{{ item.label }}</span>
-        <small>{{ item.done ? 'Complete' : item.done === false ? 'To do' : item.unavailable ?? 'Status unavailable' }}</small>
+        <small>{{ item.done ? t('complete') : item.done === false ? t('toDo') : item.unavailable ?? t('statusUnavailable') }}</small>
       </li>
     </ul>
   </section>

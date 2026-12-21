@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatDate, formatNumber } from '../format'
+import { t } from '../i18n'
 import { computed, ref, watch } from 'vue'
 
 import { responseData, usePanelApi } from '../api/panel'
@@ -16,20 +18,19 @@ const reportPath = role === 'admin' ? '/api/admin/traffic/sites/{id}' : '/api/cl
 const cursor = ref<string>()
 const site = ref(props.siteId ?? '')
 const now = new Date()
-const monthFormat = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })
 const months = Array.from({ length: 13 }, (_, index) => {
   const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - index, 1))
-  return { value: date.toISOString().slice(0, 7), label: monthFormat.format(date) }
+  return { value: date.toISOString().slice(0, 7), label: formatDate(date, { month: 'long', year: 'numeric', timeZone: 'UTC' }) }
 })
 const month = ref(months[0].value)
 const sites = useResource(async (signal) => props.siteId ? null : responseData(await client.GET(sitesPath, {
   params: { query: { before_id: cursor.value } }, signal,
-})), 'Could not load site choices.')
+})), t('couldNotLoadSiteChoices'))
 const { data: report, pending, error, refresh } = useResource(async (signal) => site.value
   ? responseData(await client.GET(reportPath, {
     params: { path: { id: site.value }, query: { month: month.value } }, signal,
   }))
-  : null, 'Could not load the traffic report.')
+  : null, t('couldNotLoadTheTrafficReport'))
 
 watch(cursor, () => {
   site.value = ''
@@ -41,12 +42,10 @@ watch(sites.data, (data) => {
 watch([site, month], refresh)
 
 type Metric = keyof components['schemas']['TrafficCounts']
-const metrics = { visits: 'Visits', pages: 'Pages', hits: 'Hits', bytes: 'Bandwidth' } satisfies Record<Metric, string>
+const metrics = { get visits() { return t('visits') }, get pages() { return t('pages') }, get hits() { return t('hits') }, get bytes() { return t('bandwidth') } } satisfies Record<Metric, string>
 const metric = ref<Metric>('hits')
-const numbers = new Intl.NumberFormat()
-const decimals = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
 const processedThrough = computed(() => report.value?.processed_through == null
-  ? '' : new Date(report.value.processed_through * 1000).toLocaleString())
+  ? '' : formatDate(report.value.processed_through * 1000))
 const collectionPending = computed(() => {
   const through = report.value?.processed_through
   if (through == null) return true
@@ -56,10 +55,10 @@ const collectionPending = computed(() => {
 })
 
 function format(key: Metric, value: number) {
-  if (key !== 'bytes') return numbers.format(value)
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB']
+  if (key !== 'bytes') return formatNumber(value)
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', t('pib'), t('eib')]
   const index = Math.min(units.length - 1, Math.floor(Math.log2(Math.max(value, 1)) / 10))
-  return `${decimals.format(value / 1024 ** index)} ${units[index]}`
+  return `${formatNumber(value / 1024 ** index, { maximumFractionDigits: 1 })} ${units[index]}`
 }
 
 const days = computed(() => {
@@ -72,73 +71,73 @@ const days = computed(() => {
 })
 const peak = computed(() => Math.max(0, ...days.value.map(({ counts }) => counts?.[metric.value] ?? 0)))
 const rankings = computed(() => report.value && [
-  { title: 'Top pages', items: report.value.top_pages, heading: 'Path', count: 'Page views' },
-  { title: 'Referrers', items: report.value.referrers, heading: 'Origin', count: 'Hits' },
-  { title: 'User agents', items: report.value.user_agents, heading: 'User agent', count: 'Hits' },
+  { title: t('topPages'), items: report.value.top_pages, heading: t('path'), count: t('pageViews') },
+  { title: t('referrers'), items: report.value.referrers, heading: t('origin'), count: t('hits') },
+  { title: t('userAgents'), items: report.value.user_agents, heading: t('userAgent'), count: t('hits') },
   ...(report.value.countries === null ? [] : [{
-    title: 'Countries', items: report.value.countries, heading: 'Country code', count: 'Hits',
+    title: t('countries'), items: report.value.countries, heading: t('countryCode'), count: t('hits'),
   }]),
-  { title: 'HTTP status codes', items: Object.entries(report.value.statuses).map(([label, count]) => ({ label, count })), heading: 'Status code', count: 'Hits' },
+  { title: t('httpStatusCodes'), items: Object.entries(report.value.statuses).map(([label, count]) => ({ label, count })), heading: t('statusCode'), count: t('hits') },
 ])
 </script>
 
 <template>
   <section aria-labelledby="traffic-heading">
-    <PageHeader title="Traffic reports" description="Review requests, visits, and bandwidth by site and month." heading-id="traffic-heading" />
+    <PageHeader :title="t('trafficReports')" :description="t('reviewRequestsVisitsAndBandwidthBySite')" heading-id="traffic-heading" />
     <div class="card">
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
       <div v-if="siteId || sites.data.value?.items.length" class="actions">
-        <label v-if="!siteId" class="field">Site
+        <label v-if="!siteId" class="field">{{ t('site2') }}
           <select v-model="site">
             <option v-for="entry in sites.data.value?.items" :key="entry.id" :value="entry.id">{{ entry.domain }}</option>
           </select>
         </label>
-        <label class="field">Report month
+        <label class="field">{{ t('reportMonth') }}
           <select v-model="month">
             <option v-for="entry in months" :key="entry.value" :value="entry.value">{{ entry.label }}</option>
           </select>
         </label>
       </div>
-      <EmptyState v-else title="No sites to report." />
+      <EmptyState v-else :title="t('noSitesToReport')" />
       <div v-if="cursor || sites.data.value?.next_before_id" class="actions">
-        <button v-if="cursor" type="button" @click="cursor = undefined">First page</button>
-        <button v-if="sites.data.value?.next_before_id" type="button" @click="cursor = sites.data.value?.next_before_id ?? undefined">More sites</button>
+        <button v-if="cursor" type="button" @click="cursor = undefined">{{ t('firstPage') }}</button>
+        <button v-if="sites.data.value?.next_before_id" type="button" @click="cursor = sites.data.value?.next_before_id ?? undefined">{{ t('moreSites') }}</button>
       </div>
       <ResourceState v-if="site" :pending="pending" :error="error" @retry="refresh">
         <template v-if="report">
-          <p v-if="processedThrough">Processed through {{ processedThrough }}. Report days use UTC.</p>
-          <EmptyState v-if="!report.totals.hits" :title="collectionPending ? 'Traffic collection is pending.' : 'No traffic recorded for this month.'" />
+          <p v-if="processedThrough">{{ t('processedThroughProcessedthroughReportDaysUseUtc', { processedThrough }) }}</p>
+          <EmptyState v-if="!report.totals.hits" :title="collectionPending ? t('trafficCollectionIsPending') : t('noTrafficRecordedForThisMonth')" />
           <template v-else>
-            <p v-if="collectionPending">Traffic collection is still in progress.</p>
+            <p v-if="collectionPending">{{ t('trafficCollectionIsStillInProgress') }}</p>
             <dl class="traffic-totals">
               <div v-for="(name, key) in metrics" :key="key">
                 <dt>{{ name }}</dt><dd>{{ format(key, report.totals[key]) }}</dd>
               </div>
-              <div><dt>Estimated unique visitors</dt><dd>{{ numbers.format(report.unique_visitors) }}</dd></div>
+              <div><dt>{{ t('estimatedUniqueVisitors') }}</dt><dd>{{ formatNumber(report.unique_visitors) }}</dd></div>
             </dl>
-            <p v-if="report.visits_approximate">Visits are estimated for periods with high traffic.</p>
-            <label class="field">Daily chart
+            <p v-if="report.visits_approximate">{{ t('visitsAreEstimatedForPeriodsWithHigh') }}</p>
+            <label class="field">{{ t('dailyChart') }}
               <select v-model="metric">
                 <option v-for="(name, key) in metrics" :key="key" :value="key">{{ name }}</option>
               </select>
             </label>
-            <figure class="traffic-figure" role="img" :aria-label="`Daily ${metrics[metric].toLowerCase()} in UTC. Exact values are in the daily totals table.`">
+            <figure class="traffic-figure" role="img" :aria-label="t('dailyValueInUtcExactValuesAre', { value: metrics[metric].toLowerCase() })">
               <div class="traffic-plot">
                 <div class="traffic-scale" aria-hidden="true"><span>{{ format(metric, peak) }}</span><span>{{ format(metric, 0) }}</span></div>
                 <svg class="traffic-bars" :viewBox="`0 0 ${days.length * 10} 100`" preserveAspectRatio="none" aria-hidden="true">
                   <rect v-for="{ day, counts } in days" :key="day" class="traffic-bar"
                     :x="(day - 1) * 10" :y="100 - 100 * (counts?.[metric] ?? 0) / Math.max(peak, 1)"
                     width="8" :height="100 * (counts?.[metric] ?? 0) / Math.max(peak, 1)">
-                    <title>{{ `Day ${day} · ${format(metric, counts?.[metric] ?? 0)}` }}</title>
+                    <title>{{ t('dayDayFormat', { day, format: format(metric, counts?.[metric] ?? 0) }) }}</title>
                   </rect>
                 </svg>
               </div>
-              <figcaption><span>Day 1</span><span>Day {{ days.length }}</span></figcaption>
+              <figcaption><span>{{ t('day1') }}</span><span>{{ t('dayLength', { length: days.length }) }}</span></figcaption>
             </figure>
             <details>
-              <summary>Daily totals</summary>
-              <DataTable label="Daily traffic">
-                <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Day (UTC)</th><th role="columnheader" v-for="name in metrics" :key="name" scope="col">{{ name }}</th></tr></thead>
+              <summary>{{ t('dailyTotals') }}</summary>
+              <DataTable :label="t('dailyTraffic')">
+                <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('dayUtc') }}</th><th role="columnheader" v-for="name in metrics" :key="name" scope="col">{{ name }}</th></tr></thead>
                 <tbody role="rowgroup">
                   <tr role="row" v-for="{ day, counts } in days" :key="day">
                     <th role="rowheader" scope="row">{{ day }}</th>
@@ -155,11 +154,11 @@ const rankings = computed(() => report.value && [
                   <tbody role="rowgroup">
                     <tr role="row" v-for="{ label, count } in ranking.items" :key="label">
                       <th role="rowheader" scope="row" class="traffic-label">{{ label }}</th>
-                      <td role="cell" :data-label="ranking.count">{{ numbers.format(count) }}</td>
+                      <td role="cell" :data-label="ranking.count">{{ formatNumber(count) }}</td>
                     </tr>
                   </tbody>
                 </DataTable>
-                <p v-else>No data recorded.</p>
+                <p v-else>{{ t('noDataRecorded') }}</p>
               </section>
             </div>
           </template>

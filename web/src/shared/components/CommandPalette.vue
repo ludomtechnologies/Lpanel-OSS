@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { ArrowUpRight, Search, X } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -50,27 +51,27 @@ function navigate(event: globalThis.KeyboardEvent) {
 </script>
 
 <template>
-  <AppDialog label="Command palette" class="command-dialog" @close="$emit('close')">
+  <AppDialog :label="t('commandPalette')" class="command-dialog" @close="$emit('close')">
     <div class="command-search">
       <Search :size="20" aria-hidden="true" />
       <input
         v-model="query"
         role="combobox"
-        aria-label="Find pages, settings, and actions"
+        :aria-label="t('findPagesSettingsAndActions')"
         aria-autocomplete="list"
         aria-controls="command-results"
         aria-expanded="true"
         :aria-activedescendant="activeResult ? optionId(active) : undefined"
-        placeholder="Find pages, settings, and actions…"
+        :placeholder="t('findPagesSettingsAndActions2')"
         autofocus
         @keydown="navigate"
       >
-      <kbd aria-hidden="true">Esc</kbd>
-      <button class="command-dismiss icon-button ghost" type="button" aria-label="Close search" @click="$emit('close')">
+      <kbd aria-hidden="true">{{ t('esc') }}</kbd>
+      <button class="command-dismiss icon-button ghost" type="button" :aria-label="t('closeSearch')" @click="$emit('close')">
         <X :size="18" aria-hidden="true" />
       </button>
     </div>
-    <div id="command-results" ref="list" class="command-results" role="listbox" aria-label="Pages, settings, and actions">
+    <div id="command-results" ref="list" class="command-results" role="listbox" :aria-label="t('pagesSettingsAndActions')">
       <button
         v-for="({ command, key }, index) in results"
         :id="optionId(index)"
@@ -87,10 +88,10 @@ function navigate(event: globalThis.KeyboardEvent) {
         <ArrowUpRight v-if="command.action" class="command-action" :size="15" aria-hidden="true" />
       </button>
     </div>
-    <p v-if="query && loading" class="command-empty" role="status">Loading site settings…</p>
-    <p v-else-if="query && loaded?.error.value" class="command-empty" role="status">Site settings are unavailable.</p>
-    <p v-else-if="!results.length" class="command-empty" role="status">No matching pages, settings, or actions.</p>
-    <footer class="command-footer"><span><kbd>↑</kbd> <kbd>↓</kbd> to move</span><span><kbd>↵</kbd> to open</span></footer>
+    <p v-if="query && loading" class="command-empty" role="status">{{ t('loadingSiteSettings') }}</p>
+    <p v-else-if="query && loaded?.error.value" class="command-empty" role="status">{{ t('siteSettingsAreUnavailable') }}</p>
+    <p v-else-if="!results.length" class="command-empty" role="status">{{ t('noMatchingPagesSettingsOrActions') }}</p>
+    <footer class="command-footer"><span><kbd>↑</kbd> <kbd>↓</kbd> {{ t('toMove') }}</span><span><kbd>↵</kbd> {{ t('toOpen') }}</span></footer>
   </AppDialog>
 </template>
 

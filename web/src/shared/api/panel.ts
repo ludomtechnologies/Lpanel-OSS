@@ -1,3 +1,5 @@
+import { t } from '../i18n'
+
 import createClient from 'openapi-fetch'
 import { inject, type InjectionKey } from 'vue'
 
@@ -34,7 +36,7 @@ export function checkResponse({ response, error }: { response: Response; error?:
 
 export function responseData<T>(result: { response: Response; data?: T; error?: unknown }): T {
   checkResponse(result)
-  if (result.data === undefined) throw new Error('Expected a response body.')
+  if (result.data === undefined) throw new Error(t('expectedAResponseBody'))
   return result.data
 }
 
@@ -53,11 +55,11 @@ export function createPanelClient(origin = window.location.origin) {
   api.use({
     async onRequest({ request }) {
       if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) return
-      // Profile writes carry the token from the session that loaded the form.
+      // Session-bound writes carry the token from the session that loaded the form.
       if (request.headers.has(CSRF_HEADER)) return
 
       const { csrf_token: token } = responseData(await api.GET('/api/auth/csrf', { signal: request.signal }))
-      if (typeof token !== 'string' || !token) throw new Error('Expected a CSRF token.')
+      if (typeof token !== 'string' || !token) throw new Error(t('expectedACsrfToken'))
       request.headers.set(CSRF_HEADER, token)
     },
   })
@@ -72,7 +74,14 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
     role,
     client: api,
     async currentUser(signal?: AbortSignal) {
-      return responseData(await api.GET(role === 'admin' ? '/api/admin/me' : '/api/auth/me', { signal }))
+      const result = await api.GET(role === 'admin' ? '/api/admin/me' : '/api/auth/me', { signal })
+      return { user: responseData(result), csrfToken: result.response.headers.get(CSRF_HEADER) }
+    },
+    async saveLocale(locale: PanelUser['locale'], token: string, signal: AbortSignal) {
+      if (!token?.trim()) throw new Error(t('expectedACsrfToken'))
+      return responseData(await api.PUT('/api/auth/me/locale', {
+        body: { locale: locale ?? null }, headers: { [CSRF_HEADER]: token }, signal,
+      }))
     },
     async login(body: LoginData) {
       const result = responseData(await api.POST('/api/auth/login', { body }))
@@ -110,6 +119,6 @@ export const panelApiKey: InjectionKey<PanelApi> = Symbol('panelApi')
 
 export function usePanelApi() {
   const api = inject(panelApiKey)
-  if (!api) throw new Error('The panel API client is unavailable.')
+  if (!api) throw new Error(t('thePanelApiClientIsUnavailable'))
   return api
 }

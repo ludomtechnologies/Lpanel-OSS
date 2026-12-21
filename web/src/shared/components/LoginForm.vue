@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -38,9 +39,9 @@ async function signIn() {
     await router.replace(step
       ? { name: `two-factor-${step}`, query: { next: route.query.next } }
       : loginDestination(router, route.query.next))
-    if (session.user) toast.show('Signed in.')
+    if (session.user) toast.show(t('signedIn'))
   } catch (error) {
-    errorMessage.value = apiErrorMessage(error, 'Could not sign in. Please try again.')
+    errorMessage.value = apiErrorMessage(error, t('couldNotSignInPleaseTryAgain'))
   } finally {
     submitting.value = false
   }
@@ -67,7 +68,7 @@ async function signIn() {
         </p>
       </div>
       <div class="field">
-        <label for="login-password">Password</label>
+        <label for="login-password">{{ t('password') }}</label>
         <input
           id="login-password"
           v-model="password"
@@ -85,7 +86,7 @@ async function signIn() {
         {{ errorMessage || session.restoreError }}
       </p>
       <Button variant="primary" type="submit" :loading="submitting">
-        {{ submitting ? 'Signing in…' : 'Sign in' }}
+        {{ submitting ? t('signingIn') : t('signIn') }}
       </Button>
     </form>
     <slot />

@@ -1,3 +1,6 @@
+import { formatDate } from './format'
+import { t, type MessageKey } from './i18n'
+
 import type { Job } from './api/panel'
 import { appLabels } from './quick-apps'
 import { panelDate } from './resource'
@@ -6,50 +9,50 @@ import { terminalPending, type TerminalEntry } from './terminal-jobs'
 type Tone = 'muted' | 'running' | 'ok' | 'failed'
 export type TerminalLine = { at: string; text: string; tone: Tone; label?: string }
 
-const jobTitles = new Map([
-  ['appinstall.run', 'Application installation'],
-  ['appinstall.update', 'Updating application'],
-  ['runtime.install', 'Installing app runtimes'],
-  ['dns.configure', 'Configuring authoritative DNS'],
-  ['runtime.build', 'Preparing hosted app'],
-  ['php.manage', 'Managing PHP versions'],
-  ['tools.phpmyadmin.install', 'Installing phpMyAdmin'],
-  ['postgresql.enable', 'Installing PostgreSQL'],
-  ['ftp.configure', 'Configuring FTPS'],
-  ['waf.enable', 'Installing ModSecurity'],
-  ['ssh.enable', 'Installing jailed SSH'],
-  ['cpanel.import', 'Importing cPanel backup'],
+const jobTitles = new Map<string, MessageKey>([
+  ['appinstall.run', 'applicationInstallation'],
+  ['appinstall.update', 'updatingApplication'],
+  ['runtime.install', 'installingAppRuntimes'],
+  ['dns.configure', 'configuringAuthoritativeDns'],
+  ['runtime.build', 'preparingHostedApp'],
+  ['php.manage', 'managingPhpVersions'],
+  ['tools.phpmyadmin.install', 'installingPhpmyadmin'],
+  ['postgresql.enable', 'installingPostgresql'],
+  ['ftp.configure', 'configuringFtps'],
+  ['waf.enable', 'installingModsecurity'],
+  ['ssh.enable', 'installingJailedSsh'],
+  ['cpanel.import', 'importingCpanelBackup'],
 ])
-const runtimePhases = new Map([
-  ['resolve', 'Finding the latest release in this LTS line'],
-  ['signature', 'Verifying the Node.js release signature'],
-  ['download', 'Downloading the Node.js archive'],
-  ['checksum', 'Checking the archive against the signed checksum'],
-  ['extract', 'Unpacking verified files'],
-  ['publish', 'Publishing the Node.js runtime'],
-  ['remove', 'Checking app usage and removing the runtime'],
-  ['apt_plan', 'Checking the distribution package plan'],
-  ['apt_install', 'Installing Redis with the default service disabled'],
-  ['network_install', 'Installing the distribution slirp4netns package'],
-  ['image_install', 'Installing the distribution image optimizer packages'],
-  ['redis_verify', 'Checking Redis ACLs and systemd readiness'],
+const runtimePhases = new Map<string, MessageKey>([
+  ['resolve', 'findingTheLatestReleaseInThisLts'],
+  ['signature', 'verifyingTheNodeJsReleaseSignature'],
+  ['download', 'downloadingTheNodeJsArchive'],
+  ['checksum', 'checkingTheArchiveAgainstTheSignedChecksum'],
+  ['extract', 'unpackingVerifiedFiles'],
+  ['publish', 'publishingTheNodeJsRuntime'],
+  ['remove', 'checkingAppUsageAndRemovingTheRuntime'],
+  ['apt_plan', 'checkingTheDistributionPackagePlan'],
+  ['apt_install', 'installingRedisWithTheDefaultServiceDisabled'],
+  ['network_install', 'installingTheDistributionSlirp4netnsPackage'],
+  ['image_install', 'installingTheDistributionImageOptimizerPackages'],
+  ['redis_verify', 'checkingRedisAclsAndSystemdReadiness'],
 ])
-const dnsPhases = new Map([
-  ['apt_plan', 'Checking the distribution package plan'],
-  ['apt_install', 'Installing the PowerDNS distribution packages'],
-  ['dns_configure', 'Configuring the BIND backend and zone storage'],
-  ['dns_verify', 'Verifying PowerDNS and DNS replies over loopback'],
+const dnsPhases = new Map<string, MessageKey>([
+  ['apt_plan', 'checkingTheDistributionPackagePlan'],
+  ['apt_install', 'installingThePowerdnsDistributionPackages'],
+  ['dns_configure', 'configuringTheBindBackendAndZoneStorage'],
+  ['dns_verify', 'verifyingPowerdnsAndDnsRepliesOverLoopback'],
 ])
-const appPhases = new Map([
-  ['prepare', 'Preparing the installation'], ['tools', 'Preparing installation tools'],
-  ['download', 'Downloading and verifying the release'], ['extract', 'Extracting the release'],
-  ['composer_project', 'Creating the Laravel project'], ['create_database', 'Creating the database'],
-  ['run', 'Running the application setup'], ['copy', 'Copying WordPress files and database'],
-  ['write_file', 'Writing application settings'], ['set_docroot', 'Setting the document root'],
-  ['cron', 'Setting up the scheduler'], ['queue_worker', 'Setting up the queue worker'],
-  ['cleanup', 'Removing installation files'], ['publish', 'Publishing the application'],
-  ['rollback', 'Rolling back installation changes'], ['rollback_complete', 'Rollback completed'],
-  ['checking', 'Checking the installation outcome'], ['not_committed', 'No installation was published'],
+const appPhases = new Map<string, MessageKey>([
+  ['prepare', 'preparingTheInstallation'], ['tools', 'preparingInstallationTools'],
+  ['download', 'downloadingAndVerifyingTheRelease'], ['extract', 'extractingTheRelease'],
+  ['composer_project', 'creatingTheLaravelProject'], ['create_database', 'creatingTheDatabase'],
+  ['run', 'runningTheApplicationSetup'], ['copy', 'copyingWordpressFilesAndDatabase'],
+  ['write_file', 'writingApplicationSettings'], ['set_docroot', 'settingTheDocumentRoot'],
+  ['cron', 'settingUpTheScheduler'], ['queue_worker', 'settingUpTheQueueWorker'],
+  ['cleanup', 'removingInstallationFiles'], ['publish', 'publishingTheApplication'],
+  ['rollback', 'rollingBackInstallationChanges'], ['rollback_complete', 'rollbackCompleted'],
+  ['checking', 'checkingTheInstallationOutcome'], ['not_committed', 'noInstallationWasPublished'],
 ])
 
 export function installTarget(job?: Job) {
@@ -59,8 +62,9 @@ export function installTarget(job?: Job) {
 export function terminalTitle(entry: TerminalEntry) {
   const job = entry.snapshot?.job
   const target = installTarget(job)
-  return entry.title || (target && `${target.is_copy ? 'Copying' : 'Installing'} ${appLabels[target.app]} on ${target.domain}`)
-    || (job && jobTitles.get(job.kind)) || 'Job progress'
+  const title = job && jobTitles.get(job.kind)
+  return entry.title || (target && `${target.is_copy ? t('copying') : t('installing2')} ${appLabels[target.app]} on ${target.domain}`)
+    || (title && t(title)) || t('jobProgress')
 }
 
 export function terminalLines(entry: TerminalEntry): TerminalLine[] {
@@ -68,18 +72,18 @@ export function terminalLines(entry: TerminalEntry): TerminalLine[] {
   const { job, status, finishedAt } = snapshot ?? {}
   const at = snapshot?.startedAt || entry.startedAt
   const pending = terminalPending(snapshot)
-  const lines: TerminalLine[] = [{ at, text: source === 'job' ? 'Job queued' : 'Request submitted', tone: 'muted' }]
+  const lines: TerminalLine[] = [{ at, text: source === 'job' ? t('jobQueued') : t('requestSubmitted'), tone: 'muted' }]
   if (job?.kind === 'appinstall.run') {
     const events = ('install_steps' in job ? job.install_steps : undefined) ?? []
     const steps = events.slice(-200).flatMap(({ at, phase }) => {
       const text = appPhases.get(phase)
-      return text ? [{ at, phase, text }] : []
+      return text ? [{ at, phase, text: t(text) }] : []
     })
     // Older jobs only carry their last phase.
     const lastPhase = job.result?.phase
     if (!steps.length && typeof lastPhase === 'string') {
       const text = appPhases.get(lastPhase)
-      if (text) steps.push({ at, phase: lastPhase, text })
+      if (text) steps.push({ at, phase: lastPhase, text: t(text) })
     }
     for (const [index, step] of steps.entries()) {
       const next = steps[index + 1]?.phase
@@ -89,7 +93,7 @@ export function terminalLines(entry: TerminalEntry): TerminalLine[] {
         || (next && next !== 'rollback' && next !== 'checking' && next !== 'not_committed')
         || (!next && status === 'ok')
       lines.push({ at: step.at, text: step.text, tone: failed ? 'failed' : running ? 'running' : done ? 'ok' : 'muted',
-        ...(failed || done ? { label: failed ? 'failed' : 'done' } : {}) })
+        ...(failed || done ? { label: failed ? t('stepFailed') : t('stepDone') } : {}) })
     }
   }
   if (job?.kind === 'cpanel.import' && Array.isArray(job.result?.lines)) {
@@ -102,7 +106,7 @@ export function terminalLines(entry: TerminalEntry): TerminalLine[] {
   if (job?.kind === 'runtime.build' && status !== 'queued') {
     const phase = job.result?.phase
     if (phase === 'dependencies' || phase === 'build') {
-      lines.push({ at, text: phase === 'dependencies' ? 'Installing project dependencies' : 'Running the project build',
+      lines.push({ at, text: phase === 'dependencies' ? t('installingProjectDependencies') : t('runningTheProjectBuild'),
         tone: pending ? 'running' : status === 'ok' ? 'ok' : 'muted' })
     }
     const output = job.result?.lines
@@ -117,22 +121,22 @@ export function terminalLines(entry: TerminalEntry): TerminalLine[] {
     const phases = Array.isArray(job.result?.phases) ? job.result.phases : []
     for (const [index, phase] of phases.entries()) {
       const text = typeof phase === 'string' ? labels.get(phase) : undefined
-      if (text) lines.push({ at, text, tone: index === phases.length - 1 && pending ? 'running' : 'muted' })
+      if (text) lines.push({ at, text: t(text), tone: index === phases.length - 1 && pending ? 'running' : 'muted' })
     }
   }
   for (const event of entry.updatePhases ?? []) {
     const last = event === entry.updatePhases?.at(-1)
-    lines.push({ at: event.at, text: event.phase === 'activate' ? 'Activating the release' : 'Downloading the release',
+    lines.push({ at: event.at, text: event.phase === 'activate' ? t('activatingTheRelease') : t('downloadingTheRelease'),
       tone: pending && last ? 'running' : status === 'failed' && last ? 'muted' : 'ok',
-      ...(!last || status === 'ok' ? { label: 'done' } : {}) })
+      ...(!last || status === 'ok' ? { label: t('stepDone') } : {}) })
   }
   if ((pending && lines.length === 1) || (!pending && job?.kind !== 'appinstall.run' && lines.length === 1)) {
-    lines.push({ at, text: status === 'queued' || !snapshot ? 'Waiting for a worker' :
-      source === 'local' ? 'Creating the website' : 'Applying the change',
+    lines.push({ at, text: status === 'queued' || !snapshot ? t('waitingForAWorker') :
+      source === 'local' ? t('creatingTheWebsite') : t('applyingTheChange'),
     tone: pending ? 'running' : status === 'ok' ? 'ok' : 'muted' })
   }
   if (!pending) {
-    lines.push({ at: finishedAt || at, text: status === 'ok' ? 'Operation completed' : job?.result?.status === 'cancelled' ? 'Operation cancelled' : 'Operation failed',
+    lines.push({ at: finishedAt || at, text: status === 'ok' ? t('operationCompleted') : job?.result?.status === 'cancelled' ? t('operationCancelled') : t('operationFailed'),
       tone: status === 'ok' ? 'ok' : 'failed' })
   }
   return lines
@@ -140,5 +144,5 @@ export function terminalLines(entry: TerminalEntry): TerminalLine[] {
 
 export function lineTime(value: string) {
   const date = panelDate(value)
-  return Number.isNaN(date.valueOf()) ? '—' : date.toLocaleTimeString('en-GB', { hour12: false })
+  return formatDate(date, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 }

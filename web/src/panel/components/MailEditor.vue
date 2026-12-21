@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { ref } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -72,91 +73,91 @@ function save() {
     }, signal)
     if (signal.aborted) return
     for (const item of mailboxes.value) item.password = ''
-    toast.show('Mail settings queued.')
+    toast.show(t('mailSettingsQueued'))
     emit('saved')
-  }, 'Could not save mail settings.')
+  }, t('couldNotSaveMailSettings'))
 }
 
 function loadUsage(local: string) {
   void usageAction.run(async (signal) => {
     const result = await api.mailUsage(props.domain.site_id, local, signal)
     if (!signal.aborted) usage.value.set(local, result.used_kib)
-  }, 'Could not load mailbox usage.')
+  }, t('couldNotLoadMailboxUsage'))
 }
 </script>
 
 <template>
   <form class="client-surface client-form" @submit.prevent="requestSave">
-    <p v-if="domain.state === 'pending'" role="status">Applying mail settings…</p>
-    <p v-else-if="domain.state === 'failed'" class="error" role="alert">The last update failed. Save again to retry.</p>
+    <p v-if="domain.state === 'pending'" role="status">{{ t('applyingMailSettings') }}</p>
+    <p v-else-if="domain.state === 'failed'" class="error" role="alert">{{ t('theLastUpdateFailedSaveAgainTo') }}</p>
     <fieldset :disabled="saveAction.busy.value || domain.state === 'pending'">
-      <h3>Mailboxes</h3>
+      <h3>{{ t('mailboxes') }}</h3>
       <fieldset v-for="(item, index) in mailboxes" :key="item.key" class="client-grid">
-        <legend>{{ item.existing ? `${item.local}@${domain.domain}` : 'New mailbox' }}</legend>
-        <label v-if="!item.existing" class="field">Address before @{{ domain.domain }}
+        <legend>{{ item.existing ? `${item.local}@${domain.domain}` : t('newMailbox') }}</legend>
+        <label v-if="!item.existing" class="field">{{ t('addressBeforeDomain', { domain: domain.domain }) }}
           <input v-model.trim="item.local" required maxlength="64" autocomplete="off">
         </label>
-        <label class="field">{{ item.existing ? 'New password (optional)' : 'Password' }}
+        <label class="field">{{ item.existing ? t('newPasswordOptional') : t('password') }}
           <input v-model="item.password" type="password" :required="!item.existing" minlength="12" maxlength="128" autocomplete="new-password">
         </label>
-        <label class="field">Quota (MiB)
+        <label class="field">{{ t('quotaMib') }}
           <input v-model.number="item.quota_mb" type="number" required min="1" max="10240">
         </label>
-        <label class="field">Automatic reply
+        <label class="field">{{ t('automaticReply') }}
           <textarea v-model="item.vacation" maxlength="4096" rows="3" />
         </label>
         <div class="client-form">
-          <label><input v-model="item.spam.move_to_junk" type="checkbox"> Move spam to Junk</label>
+          <label><input v-model="item.spam.move_to_junk" type="checkbox"> {{ t('moveSpamToJunk') }}</label>
           <template v-if="item.spam.move_to_junk">
-            <label class="field">Spam score threshold
+            <label class="field">{{ t('spamScoreThreshold') }}
               <input v-model.number="item.spam.threshold" type="number" required min="1" max="100">
             </label>
-            <label class="field">Blocked senders
-              <textarea v-model="item.spam.block" maxlength="1274" rows="2" placeholder="One email address per line, up to five" />
+            <label class="field">{{ t('blockedSenders') }}
+              <textarea v-model="item.spam.block" maxlength="1274" rows="2" :placeholder="t('oneEmailAddressPerLineUpTo')" />
             </label>
           </template>
         </div>
         <MailFilters v-model="item.filters" />
         <div>
           <button v-if="item.existing && domain.state === 'applied'" type="button"
-            :disabled="usageAction.busy.value" @click="loadUsage(item.local)">Check usage</button>
-          <p v-if="usage.has(item.local)" role="status">{{ usage.get(item.local) }} KiB used</p>
-          <button type="button" @click="mailboxes.splice(index, 1)">Remove mailbox</button>
+            :disabled="usageAction.busy.value" @click="loadUsage(item.local)">{{ t('checkUsage') }}</button>
+          <p v-if="usage.has(item.local)" role="status">{{ t('valueKibUsed', { value: usage.get(item.local) }) }}</p>
+          <button type="button" @click="mailboxes.splice(index, 1)">{{ t('removeMailbox') }}</button>
         </div>
       </fieldset>
-      <button type="button" :disabled="mailboxes.length >= 20" @click="addMailbox">Add mailbox</button>
+      <button type="button" :disabled="mailboxes.length >= 20" @click="addMailbox">{{ t('addMailbox') }}</button>
 
-      <h3>Forwarders</h3>
+      <h3>{{ t('forwarders') }}</h3>
       <fieldset v-for="(item, index) in forwarders" :key="item.key" class="client-grid">
-        <legend>Forwarder</legend>
-        <label class="field">Address before @{{ domain.domain }}
+        <legend>{{ t('forwarder') }}</legend>
+        <label class="field">{{ t('addressBeforeDomain', { domain: domain.domain }) }}
           <input v-model.trim="item.local" required maxlength="64" autocomplete="off">
         </label>
-        <label class="field">Destination
+        <label class="field">{{ t('destination') }}
           <input v-model.trim="item.destination" type="email" required maxlength="254">
         </label>
-        <button type="button" @click="forwarders.splice(index, 1)">Remove forwarder</button>
+        <button type="button" @click="forwarders.splice(index, 1)">{{ t('removeForwarder') }}</button>
       </fieldset>
       <button type="button" :disabled="forwarders.length >= 20"
-        @click="forwarders.push({ local: '', destination: '', key: nextKey++ })">Add forwarder</button>
+        @click="forwarders.push({ local: '', destination: '', key: nextKey++ })">{{ t('addForwarder') }}</button>
 
-      <label v-if="!domain.split_delivery" class="field">Catch-all destination
+      <label v-if="!domain.split_delivery" class="field">{{ t('catchAllDestination') }}
         <input v-model.trim="catchAll" type="email" maxlength="254">
       </label>
-      <p v-else>Split delivery sends unknown recipients to {{ domain.split_delivery }}.</p>
+      <p v-else>{{ t('splitDeliverySendsUnknownRecipientsToSplitdelivery', { splitDelivery: domain.split_delivery }) }}</p>
 
-      <h3>Mailing list addresses</h3>
+      <h3>{{ t('mailingListAddresses') }}</h3>
       <fieldset v-for="(item, index) in lists" :key="item.key">
-        <label class="field">List address before @{{ domain.domain }}
+        <label class="field">{{ t('listAddressBeforeDomain', { domain: domain.domain }) }}
           <input v-model.trim="item.local" required maxlength="64" autocomplete="off">
         </label>
-        <button type="button" @click="lists.splice(index, 1)">Remove list</button>
+        <button type="button" @click="lists.splice(index, 1)">{{ t('removeList') }}</button>
       </fieldset>
       <button type="button" :disabled="lists.length >= 5"
-        @click="lists.push({ local: '', key: nextKey++ })">Add mailing list</button>
-      <button class="primary" type="submit">Save mail settings</button>
+        @click="lists.push({ local: '', key: nextKey++ })">{{ t('addMailingList') }}</button>
+      <button class="primary" type="submit">{{ t('saveMailSettings') }}</button>
     </fieldset>
   </form>
-  <ConfirmDialog v-if="confirming" title="Remove mail addresses" message="Saving removes the selected addresses and permanently deletes their mailbox messages, list members and pending posts."
-    action="Save and delete" verification="DELETE" danger @close="confirming = false" @confirm="save" />
+  <ConfirmDialog v-if="confirming" :title="t('removeMailAddresses')" :message="t('savingRemovesTheSelectedAddressesAndPermanently')"
+    :action="t('saveAndDelete')" verification="DELETE" danger @close="confirming = false" @confirm="save" />
 </template>

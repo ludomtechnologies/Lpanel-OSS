@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { Ellipsis } from '@lucide/vue'
 import { ref } from 'vue'
 
@@ -16,7 +17,7 @@ function close(event: globalThis.KeyboardEvent) {
 
 <template>
   <details ref="disclosure" class="row-actions" @keydown.esc="close">
-    <summary ref="trigger" :aria-label="label"><Ellipsis :size="17" aria-hidden="true" /> Actions</summary>
+    <summary ref="trigger" :aria-label="label"><Ellipsis :size="17" aria-hidden="true" /> {{ t('actions') }}</summary>
     <div class="actions"><slot /></div>
   </details>
 </template>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { ref } from 'vue'
 import { ApiError } from '../../shared/api/panel'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -10,7 +11,7 @@ defineEmits<{ close: [] }>()
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(
   (signal) => api.remoteMysql(database.id, signal),
-  'Could not load remote MySQL access.',
+  t('couldNotLoadRemoteMysqlAccess'),
 )
 const { busy, run } = useAction()
 const source = ref('')
@@ -31,7 +32,7 @@ function save(address: string, add: boolean) {
       if (!signal.aborted && failure instanceof ApiError && failure.status === 409) await refresh()
       throw failure
     }
-  }, 'Could not save remote MySQL sources.')
+  }, t('couldNotSaveRemoteMysqlSources'))
 }
 
 function downloadCertificate() {
@@ -48,35 +49,35 @@ function downloadCertificate() {
 
 <template>
   <section class="client-surface client-form" aria-labelledby="remote-mysql-title">
-    <h3 id="remote-mysql-title">Remote access for {{ database.name }}</h3>
+    <h3 id="remote-mysql-title">{{ t('remoteAccessForName', { name: database.name }) }}</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
-        <p v-if="!data.enabled">Remote MySQL access is disabled on this server.</p>
-        <p v-else-if="!data.limit">Your plan does not allow new remote MySQL sources.</p>
-        <p v-else>{{ data.used }} of {{ data.limit }} source rules are in use for this hosting account.</p>
+        <p v-if="!data.enabled">{{ t('remoteMysqlAccessIsDisabledOnThis') }}</p>
+        <p v-else-if="!data.limit">{{ t('yourPlanDoesNotAllowNewRemote') }}</p>
+        <p v-else>{{ t('usedOfLimitSourceRulesAreIn', { used: data.used, limit: data.limit }) }}</p>
         <p v-if="data.host">
-          Connect to <code>{{ data.host }}</code> on port <code>3306</code> as
-          <code>{{ database.db_user }}</code> with your database password. Require TLS and verify the server
-          certificate.
+          {{ t('connectTo') }} <code>{{ data.host }}</code> {{ t('onPort') }} <code>3306</code> {{ t('as') }}
+          <code>{{ database.db_user }}</code> {{ t('withYourDatabasePasswordRequireTlsAnd') }}
         </p>
-        <button v-if="data.certificate" type="button" @click="downloadCertificate">Download TLS certificate</button>
+        <button v-if="data.certificate" type="button" @click="downloadCertificate">{{ t('downloadTlsCertificate') }}</button>
         <ul v-if="data.sources.length">
           <li v-for="address in data.sources" :key="address" class="actions">
             <code>{{ address }}</code>
-            <button type="button" :aria-label="`Remove ${address}`" :disabled="busy"
-              @click="save(address, false)">Remove</button>
+            <button type="button" :aria-label="t('removeAddress', { address })" :disabled="busy"
+              @click="save(address, false)">{{ t('remove') }}</button>
           </li>
         </ul>
-        <p v-else>No remote sources are allowed for this database.</p>
+        <p v-else>{{ t('noRemoteSourcesAreAllowedForThis') }}</p>
         <form v-if="data.can_add" @submit.prevent="save(source, true)">
-          <label class="field">Source IP or IPv4 CIDR
-            <input v-model.trim="source" required maxlength="49" placeholder="198.51.100.24 or 198.51.100.0/24"
+          <label class="field">{{ t('sourceIpOrIpv4Cidr') }}
+            <input v-model.trim="source" required maxlength="49"
+              :placeholder="t('ipOrCidrExample', { address: '198.51.100.24', cidr: '198.51.100.0/24' })"
               :disabled="busy" spellcheck="false">
           </label>
-          <button class="primary" type="submit" :disabled="busy || !source">Add source</button>
+          <button class="primary" type="submit" :disabled="busy || !source">{{ t('addSource') }}</button>
         </form>
       </template>
     </ResourceState>
-    <button type="button" :disabled="busy" @click="$emit('close')">Close remote access</button>
+    <button type="button" :disabled="busy" @click="$emit('close')">{{ t('closeRemoteAccess') }}</button>
   </section>
 </template>

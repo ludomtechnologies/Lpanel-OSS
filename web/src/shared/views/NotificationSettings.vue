@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatDate } from '../format'
+import { t } from '../i18n'
 import { onMounted, onScopeDispose, ref } from 'vue'
 
 import { apiErrorMessage, responseData, usePanelApi } from '../api/panel'
@@ -10,6 +12,9 @@ import ResourceState from '../components/PanelResourceState.vue'
 type Schemas = components['schemas']
 type EventKind = Schemas['EventKind']
 type Choice = 'default' | 'enabled' | 'disabled'
+const deliveryStates = {
+  queued: 'queued', sending: 'sending', sent: 'deliverySent', failed: 'failed', cancelled: 'deliveryCancelled',
+} as const
 
 const api = usePanelApi()
 const admin = api.role === 'admin'
@@ -67,7 +72,7 @@ async function loadPreferences() {
       defaultEvents.value = Object.fromEntries(preferences.value?.events.map((event) => [event.kind, event.default]) ?? [])
     }
   } catch (cause) {
-    error.value = apiErrorMessage(cause, 'Could not load notification settings.')
+    error.value = apiErrorMessage(cause, t('couldNotLoadNotificationSettings'))
   } finally {
     pending.value = false
   }
@@ -80,7 +85,7 @@ async function loadDeliveries(before?: string) {
   try {
     deliveries.value = responseData(await api.client.GET(logPath, { params: { query: { before } }, signal }))
   } catch (cause) {
-    logError.value = apiErrorMessage(cause, 'Could not load the delivery log.')
+    logError.value = apiErrorMessage(cause, t('couldNotLoadTheDeliveryLog'))
   } finally {
     logPending.value = false
   }
@@ -102,9 +107,9 @@ async function savePreferences() {
     readPreferences(responseData(await api.client.PUT(path, { body, signal })))
     botToken.value = chatId.value = webhookUrl.value = webhookSecret.value = ''
     removeTelegram.value = removeWebhook.value = false
-    saved.value = 'Preferences saved.'
+    saved.value = t('preferencesSaved')
   } catch (cause) {
-    saveError.value = apiErrorMessage(cause, 'Could not save preferences. Check the channel settings.')
+    saveError.value = apiErrorMessage(cause, t('couldNotSavePreferencesCheckTheChannel'))
   } finally {
     saving.value = false
   }
@@ -122,16 +127,16 @@ async function saveDefaults() {
       preferences.value.email_default = data.email ?? true
       for (const event of preferences.value.events) event.default = data.events?.[event.kind] ?? event.default
     }
-    defaultsSaved.value = 'Defaults saved.'
+    defaultsSaved.value = t('defaultsSaved')
   } catch (cause) {
-    defaultsError.value = apiErrorMessage(cause, 'Could not save notification defaults.')
+    defaultsError.value = apiErrorMessage(cause, t('couldNotSaveNotificationDefaults'))
   } finally {
     savingDefaults.value = false
   }
 }
 
 function dateTime(value: string) {
-  return new Date(value).toLocaleString()
+  return formatDate(value)
 }
 
 onMounted(() => {
@@ -143,62 +148,62 @@ onScopeDispose(() => controller.abort())
 
 <template>
   <div class="notification-settings">
-    <PageHeader title="Notifications" heading-id="notifications-heading" />
+    <PageHeader :title="t('notifications')" heading-id="notifications-heading" />
     <ResourceState :pending="pending" :error="error" @retry="loadPreferences">
       <form v-if="preferences" :class="surface" @submit.prevent="savePreferences">
-        <h3>My preferences</h3>
-        <div class="notification-fields form-scroll-area" role="region" aria-label="Notification preferences" tabindex="0">
+        <h3>{{ t('myPreferences') }}</h3>
+        <div class="notification-fields form-scroll-area" role="region" :aria-label="t('notificationPreferences')" tabindex="0">
           <fieldset :disabled="saving">
-            <legend>Channels</legend>
+            <legend>{{ t('channels') }}</legend>
             <label class="field">
-              Email
+              {{ t('email') }}
               <select id="notification-email" v-model="email">
-                <option value="default">Use default ({{ preferences.email_default ? 'on' : 'off' }})</option>
-                <option value="enabled">On</option>
-                <option value="disabled">Off</option>
+                <option value="default">{{ t('useDefaultValue', { value: preferences.email_default ? t('on2') : t('off2') }) }}</option>
+                <option value="enabled">{{ t('on') }}</option>
+                <option value="disabled">{{ t('off') }}</option>
               </select>
-              <small>{{ preferences.email_address ?? 'A verified email address is needed for email delivery.' }}</small>
+              <small>{{ preferences.email_address ?? t('aVerifiedEmailAddressIsNeededFor') }}</small>
             </label>
             <fieldset>
-              <legend>Telegram</legend>
-              <p v-if="preferences.telegram_configured">Telegram is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending Telegram deliveries.</p>
+              <legend>{{ t('telegram') }}</legend>
+              <p v-if="preferences.telegram_configured">{{ t('telegramIsConfiguredEnterBothFieldsTo') }}</p>
               <label class="field">
-                Bot token
+                {{ t('botToken') }}
                 <input id="notification-telegram-token" v-model.trim="botToken" type="password" autocomplete="new-password" maxlength="128" :required="!!chatId && !removeTelegram" :disabled="removeTelegram">
               </label>
               <label class="field">
-                Chat ID
+                {{ t('chatId') }}
                 <input id="notification-telegram-chat" v-model.trim="chatId" type="text" pattern="-?[1-9][0-9]{0,18}" maxlength="20" autocomplete="off" :required="!!botToken && !removeTelegram" :disabled="removeTelegram">
               </label>
               <label v-if="preferences.telegram_configured">
-                <input v-model="removeTelegram" type="checkbox"> Remove Telegram credentials
+                <input v-model="removeTelegram" type="checkbox"> {{ t('removeTelegramCredentials') }}
               </label>
             </fieldset>
             <fieldset>
-              <legend>Webhook</legend>
-              <p v-if="preferences.webhook_configured">A webhook is configured. Enter both fields to replace it. Replacing or removing credentials cancels pending webhook deliveries.</p>
+              <legend>{{ t('webhook') }}</legend>
+              <p v-if="preferences.webhook_configured">{{ t('aWebhookIsConfiguredEnterBothFields') }}</p>
               <label class="field">
-                HTTPS URL
+                {{ t('httpsUrl') }}
                 <input id="notification-webhook-url" v-model.trim="webhookUrl" type="url" autocomplete="off" maxlength="2048" :required="!!webhookSecret && !removeWebhook" :disabled="removeWebhook">
               </label>
               <label class="field">
-                Signing secret
+                {{ t('signingSecret') }}
                 <input id="notification-webhook-secret" v-model="webhookSecret" type="password" autocomplete="new-password" minlength="16" maxlength="256" :required="!!webhookUrl && !removeWebhook" :disabled="removeWebhook">
-                <small>Use at least 16 characters. The <code>X-Lpanel-Signature</code> header contains <code>sha256=</code> followed by the hex HMAC-SHA256 of the raw JSON body.</small>
+                <small>{{ t('useAtLeast16CharactersThe') }} <code>X-Lpanel-Signature</code> {{ t('headerContains') }} <code>sha256=</code> {{ t('followedByTheHexHmacSha256Of') }}</small>
               </label>
               <label v-if="preferences.webhook_configured">
-                <input v-model="removeWebhook" type="checkbox"> Remove webhook credentials
+                <input v-model="removeWebhook" type="checkbox"> {{ t('removeWebhookCredentials') }}
               </label>
             </fieldset>
           </fieldset>
           <fieldset id="notification-events" :disabled="saving">
-            <legend>Events</legend>
+            <legend>{{ t('events') }}</legend>
             <label v-for="event in preferences.events" :key="event.kind" class="field">
               {{ event.label }}
               <select v-model="eventChoices[event.kind]">
-                <option value="default">Use default ({{ event.default ? 'on' : 'off' }})</option>
-                <option value="enabled">On</option>
-                <option value="disabled">Off</option>
+                <option value="default">{{ t('useDefaultValue', { value: event.default ? t('on2') : t('off2') }) }}</option>
+                <option value="enabled">{{ t('on') }}</option>
+                <option value="disabled">{{ t('off') }}</option>
               </select>
             </label>
           </fieldset>
@@ -206,54 +211,54 @@ onScopeDispose(() => controller.abort())
         <p v-if="saveError" class="error" role="alert">{{ saveError }}</p>
         <p v-if="saved" role="status">{{ saved }}</p>
         <div class="actions form-action-bar">
-          <button class="primary" type="submit" :disabled="saving">Save preferences</button>
+          <button class="primary" type="submit" :disabled="saving">{{ t('savePreferences') }}</button>
         </div>
       </form>
       <form v-if="admin && preferences && defaults" :class="surface" @submit.prevent="saveDefaults">
-        <h3>Panel defaults</h3>
-        <p>These settings apply to users who choose “Use default”.</p>
+        <h3>{{ t('panelDefaults') }}</h3>
+        <p>{{ t('theseSettingsApplyToUsersWhoChoose') }}</p>
         <fieldset :disabled="savingDefaults">
-          <legend>Default delivery</legend>
-          <label><input id="notification-default-email" v-model="emailDefault" type="checkbox"> Enable email by default</label>
+          <legend>{{ t('defaultDelivery') }}</legend>
+          <label><input id="notification-default-email" v-model="emailDefault" type="checkbox"> {{ t('enableEmailByDefault') }}</label>
         </fieldset>
         <fieldset id="notification-default-events" :disabled="savingDefaults">
-          <legend>Default events</legend>
+          <legend>{{ t('defaultEvents') }}</legend>
           <label v-for="event in preferences.events" :key="event.kind">
             <input v-model="defaultEvents[event.kind]" type="checkbox"> {{ event.label }}
           </label>
         </fieldset>
         <p v-if="defaultsError" class="error" role="alert">{{ defaultsError }}</p>
         <p v-if="defaultsSaved" role="status">{{ defaultsSaved }}</p>
-        <button class="primary" type="submit" :disabled="savingDefaults">Save defaults</button>
+        <button class="primary" type="submit" :disabled="savingDefaults">{{ t('saveDefaults') }}</button>
       </form>
     </ResourceState>
     <section :class="surface" aria-labelledby="notification-log">
-      <h3 id="notification-log">Delivery log</h3>
+      <h3 id="notification-log">{{ t('deliveryLog') }}</h3>
       <ResourceState :pending="logPending" :error="logError" @retry="loadDeliveries(selectedPage)">
         <template v-if="deliveries">
-          <p v-if="!deliveries.items.length">No deliveries on this page.</p>
-          <DataTable v-else v-slot="{ rows }" label="Notification deliveries" :rows="deliveries.items" server-page compact>
+          <p v-if="!deliveries.items.length">{{ t('noDeliveriesOnThisPage') }}</p>
+          <DataTable v-else v-slot="{ rows }" :label="t('notificationDeliveries')" :rows="deliveries.items" server-page compact>
             <thead role="rowgroup">
-              <tr role="row"><th role="columnheader" scope="col">Event</th><th role="columnheader" scope="col">Channel</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Attempts</th><th role="columnheader" scope="col">Queued</th></tr>
+              <tr role="row"><th role="columnheader" scope="col">{{ t('event') }}</th><th role="columnheader" scope="col">{{ t('channel') }}</th><th role="columnheader" scope="col">{{ t('status') }}</th><th role="columnheader" scope="col">{{ t('attempts2') }}</th><th role="columnheader" scope="col">{{ t('queued') }}</th></tr>
             </thead>
             <tbody role="rowgroup">
               <tr role="row" v-for="row in rows" :key="row.id">
-                <td role="cell" data-label="Event">{{ row.message }}</td>
-                <td role="cell" data-label="Channel">{{ row.channel }}</td>
-                <td role="cell" data-label="Status">
-                  {{ row.status }}
+                <td role="cell" :data-label="t('event')">{{ row.message }}</td>
+                <td role="cell" :data-label="t('channel')">{{ t(row.channel) }}</td>
+                <td role="cell" :data-label="t('status')">
+                  {{ t(deliveryStates[row.status]) }}
                   <small v-if="row.last_error">{{ row.last_error }}</small>
-                  <small v-if="row.retry_at && row.attempts">Retry after {{ dateTime(row.retry_at) }}</small>
+                  <small v-if="row.retry_at && row.attempts">{{ t('retryAfterDatetime', { dateTime: dateTime(row.retry_at) }) }}</small>
                 </td>
-                <td role="cell" data-label="Attempts">{{ row.attempts }}</td>
-                <td role="cell" data-label="Queued">{{ dateTime(row.created_at) }}</td>
+                <td role="cell" :data-label="t('attempts2')">{{ row.attempts }}</td>
+                <td role="cell" :data-label="t('queued')">{{ dateTime(row.created_at) }}</td>
               </tr>
             </tbody>
           </DataTable>
           <div class="actions">
-            <button type="button" @click="loadDeliveries()">{{ selectedPage ? 'Latest deliveries' : 'Refresh log' }}</button>
-            <button v-if="deliveries.next_before" type="button" @click="loadDeliveries(deliveries.next_before)">Older deliveries</button>
-            <button v-if="selectedPage" type="button" @click="loadDeliveries(selectedPage)">Refresh this page</button>
+            <button type="button" @click="loadDeliveries()">{{ selectedPage ? t('latestDeliveries') : t('refreshLog') }}</button>
+            <button v-if="deliveries.next_before" type="button" @click="loadDeliveries(deliveries.next_before)">{{ t('olderDeliveries') }}</button>
+            <button v-if="selectedPage" type="button" @click="loadDeliveries(selectedPage)">{{ t('refreshThisPage') }}</button>
           </div>
         </template>
       </ResourceState>

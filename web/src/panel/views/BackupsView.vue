@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatNumber } from '../../shared/format'
+import { t } from '../../shared/i18n'
 import { computed, ref, watch } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -17,9 +19,9 @@ type Archive = ClientSchema['ArchiveView']
 
 const props = defineProps<{ accountId?: number }>()
 const api = useClientApi()
-const { data, pending, error, refresh } = useResource(api.backups, 'Could not load backups.', { keepDataOnError: true })
+const { data, pending, error, refresh } = useResource(api.backups, t('couldNotLoadBackups'), { keepDataOnError: true })
 const accounts = computed(() => data.value?.filter(({ id }) => props.accountId === undefined || id === String(props.accountId)))
-const restoreStatus = useResource(api.databaseRestoreStatus, 'Could not check database restore availability.')
+const restoreStatus = useResource(api.databaseRestoreStatus, t('couldNotCheckDatabaseRestoreAvailability'))
 const databaseRestoreAvailable = computed(() => !restoreStatus.pending.value && restoreStatus.data.value?.reason === null)
 const { busy, run } = useAction()
 const latestJob = ref<{ id: string; label: string }>()
@@ -45,9 +47,9 @@ function create(account: Account) {
   return run(async (signal) => {
     const job = await api.createBackup(account.id, signal)
     if (signal.aborted) return
-    latestJob.value = { id: job.job_id, label: 'Backup queued.' }
+    latestJob.value = { id: job.job_id, label: t('backupQueued') }
     await refresh()
-  }, 'Could not queue the backup.')
+  }, t('couldNotQueueTheBackup'))
 }
 
 function chooseRestore(account: Account, archive: Archive) {
@@ -74,11 +76,11 @@ function restore() {
       const job = await api.restoreBackup(selection.account.id, selection.archive.id, body, signal)
       if (signal.aborted) return
       closeRestore()
-      latestJob.value = { id: job.job_id, label: 'Restore queued.' }
+      latestJob.value = { id: job.job_id, label: t('restoreQueued') }
     } catch (error) {
-      if (!signal.aborted) restoreError.value = wizardError(error, 'Check that the backup is ready and the database password is current, then try again.')
+      if (!signal.aborted) restoreError.value = wizardError(error, t('checkThatTheBackupIsReadyAnd'))
     }
-  }, 'Could not start the restore. Check the backup and try again.', false)
+  }, t('couldNotStartTheRestoreCheckThe'), false)
 }
 
 async function refreshBackups() {
@@ -87,92 +89,92 @@ async function refreshBackups() {
 
 function size(bytes: number) {
   const megabytes = bytes / (1024 * 1024)
-  return megabytes < 0.1 ? '< 0.1 MiB' : `${megabytes.toLocaleString(undefined, { maximumFractionDigits: 1 })} MiB`
+  return megabytes < 0.1 ? t('value01Mib') : `${formatNumber(megabytes, { maximumFractionDigits: 1 })} MiB`
 }
 
-const labels = { queued: 'Queued', running: 'In progress', ok: 'Ready', failed: 'Failed' }
-const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploaded', failed: 'Upload failed' }
+const labels = { get queued() { return t('queued') }, get running() { return t('inProgress') }, get ok() { return t('ready') }, get failed() { return t('failed') } }
+const remoteLabels = { disabled: '—', get pending() { return t('uploading') }, get uploaded() { return t('uploaded') }, get failed() { return t('uploadFailed') } }
 </script>
 
 <template>
   <section>
-    <PageHeader title="Backups" description="Create an archive of your account files and databases, download it, or restore its contents.">
-      <a class="button-link" href="#backup-dates">Restore a backup</a>
-      <button type="button" :disabled="pending || busy" @click="refreshBackups">Refresh</button>
+    <PageHeader :title="t('backups')" :description="t('createAnArchiveOfYourAccountFiles')">
+      <a class="button-link" href="#backup-dates">{{ t('restoreABackup') }}</a>
+      <button type="button" :disabled="pending || busy" @click="refreshBackups">{{ t('refresh') }}</button>
     </PageHeader>
     <p v-if="restoreStatus.data.value?.reason" class="notice" role="status">
-      Database restore is unavailable because {{ restoreStatus.data.value.reason }}.
+      {{ t('databaseRestoreIsUnavailableBecauseReason', { reason: restoreStatus.data.value.reason }) }}
     </p>
     <ResourceState :pending="false" :error="restoreStatus.error.value" @retry="restoreStatus.refresh" />
     <p v-if="latestJob" class="notice" role="status">
-      {{ latestJob.label }} <RouterLink :to="{ name: 'job', params: { id: latestJob.id } }">View job</RouterLink>
+      {{ latestJob.label }} <RouterLink :to="{ name: 'job', params: { id: latestJob.id } }">{{ t('viewJob') }}</RouterLink>
     </p>
-    <WizardCard v-if="restoring" class="backup-form" focus-on-open :steps="['Choose a date', 'Choose what to restore', 'Confirm']"
+    <WizardCard v-if="restoring" class="backup-form" focus-on-open :steps="[t('chooseADate'), t('chooseWhatToRestore'), t('confirm')]"
       :step="confirmingRestore ? 2 : 1" :error="restoreError">
     <form method="post" @submit.prevent="confirmingRestore = true">
-      <h2>Restore {{ restoring.account.username }}</h2>
-      <p>From the backup created {{ formatDate(restoring.archive.created_at) }}.</p>
+      <h2>{{ t('restoreUsername', { username: restoring.account.username }) }}</h2>
+      <p>{{ t('fromTheBackupCreatedFormatdate', { formatDate: formatDate(restoring.archive.created_at) }) }}</p>
       <div class="form-scroll-area">
-        <label class="field">Restore contents
+        <label class="field">{{ t('restoreContents') }}
           <select v-model="database" :disabled="busy" @change="password = ''">
-            <option value="">Files in this hosting account</option>
+            <option value="">{{ t('filesInThisHostingAccount') }}</option>
             <option v-for="item in restoreOptions(restoring.archive, databaseRestoreAvailable)" :key="item.id" :value="item.id"
               :disabled="item.disabled">{{ item.name }}</option>
           </select>
         </label>
-        <label v-if="database" class="field">Current database password
+        <label v-if="database" class="field">{{ t('currentDatabasePassword') }}
           <input v-model="password" type="password" autocomplete="off" minlength="16" maxlength="128" required :disabled="busy">
         </label>
-        <p>To recover files and a database, restore each from the same date. File restores cover the hosting account.</p>
+        <p>{{ t('toRecoverFilesAndADatabaseRestore') }}</p>
       </div>
       <div class="actions form-action-bar">
-        <button class="primary" type="submit" :disabled="busy || (!!database && !databaseRestoreAvailable)">Restore {{ database ? 'database' : 'files' }}</button>
-        <button type="button" :disabled="busy" @click="closeRestore">Cancel</button>
+        <button class="primary" type="submit" :disabled="busy || (!!database && !databaseRestoreAvailable)">{{ t('restoreValue', { value: database ? t('database') : t('files2') }) }}</button>
+        <button type="button" :disabled="busy" @click="closeRestore">{{ t('cancel') }}</button>
       </div>
     </form>
     </WizardCard>
-    <ConfirmDialog v-if="restoring && confirmingRestore" :title="`Confirm restore for ${restoring.account.username}`"
-      :message="restoreMessage" :action="database ? 'Confirm database restore' : 'Confirm file restore'"
+    <ConfirmDialog v-if="restoring && confirmingRestore" :title="t('confirmRestoreForUsername', { username: restoring.account.username })"
+      :message="restoreMessage" :action="database ? t('confirmDatabaseRestore') : t('confirmFileRestore')"
       verification="RESTORE" danger @close="confirmingRestore = false" @confirm="restore" />
 
-    <h2 id="backup-dates">Available backup dates</h2>
+    <h2 id="backup-dates">{{ t('availableBackupDates') }}</h2>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
-      <EmptyState v-if="!accounts?.length" title="You have no hosting accounts." />
+      <EmptyState v-if="!accounts?.length" :title="t('youHaveNoHostingAccounts')" />
       <section v-for="account in accounts" :key="account.id" class="surface backup-account">
         <div class="backup-heading">
-          <div><h2>{{ account.username }}</h2><small>To restore, choose a backup date below.</small></div>
+          <div><h2>{{ account.username }}</h2><small>{{ t('toRestoreChooseABackupDateBelow') }}</small></div>
           <button class="primary" type="button"
-            :disabled="busy || !account.available || account.backups.some(isPending)" @click="create(account)">Create backup</button>
+            :disabled="busy || !account.available || account.backups.some(isPending)" @click="create(account)">{{ t('createBackup') }}</button>
         </div>
-        <DataTable v-if="account.backups.length" :label="`Backups for ${account.username}`">
-          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Created</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Size</th><th role="columnheader" scope="col">Remote copy</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <DataTable v-if="account.backups.length" :label="t('backupsForUsername', { username: account.username })">
+          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('created') }}</th><th role="columnheader" scope="col">{{ t('status') }}</th><th role="columnheader" scope="col">{{ t('type') }}</th><th role="columnheader" scope="col">{{ t('size') }}</th><th role="columnheader" scope="col">{{ t('remoteCopy') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th></tr></thead>
           <tbody role="rowgroup">
             <tr role="row" v-for="archive in account.backups" :key="archive.id">
-              <td role="cell" data-label="Created">{{ formatDate(archive.created_at) }}</td>
-              <td role="cell" data-label="Status">
+              <td role="cell" :data-label="t('created')">{{ formatDate(archive.created_at) }}</td>
+              <td role="cell" :data-label="t('status')">
                 <RouterLink :to="{ name: 'job', params: { id: archive.job_id } }">{{ labels[archive.status] }}</RouterLink>
                 <ul v-if="archive.databases.some((item) => item.restore_unsupported_reason || item.restore_storage_warning)">
                   <template v-for="item in archive.databases" :key="item.id">
-                    <li v-if="item.restore_unsupported_reason"><strong>{{ item.name }}</strong> — Restore not supported for this database because {{ item.restore_unsupported_reason }}.</li>
-                    <li v-if="item.restore_storage_warning"><strong>{{ item.name }}</strong> — Restore was unavailable at backup time because {{ item.restore_storage_warning }}.</li>
+                    <li v-if="item.restore_unsupported_reason"><strong>{{ item.name }}</strong> {{ t('restoreNotSupportedForThisDatabaseBecause', { restoreUnsupportedReason: item.restore_unsupported_reason }) }}</li>
+                    <li v-if="item.restore_storage_warning"><strong>{{ item.name }}</strong> {{ t('restoreWasUnavailableAtBackupTimeBecause', { restoreStorageWarning: item.restore_storage_warning }) }}</li>
                   </template>
                 </ul>
               </td>
-              <td role="cell" data-label="Type">{{ archive.size_bytes ? (archive.base_archive ? 'Incremental' : 'Full') : '—' }}</td>
-              <td role="cell" data-label="Size">{{ archive.size_bytes ? size(archive.size_bytes) : '—' }}</td>
-              <td role="cell" data-label="Remote copy">{{ remoteLabels[archive.remote_status] }}</td>
-              <td role="cell" data-label="Actions">
+              <td role="cell" :data-label="t('type')">{{ archive.size_bytes ? (archive.base_archive ? t('incremental') : t('full')) : '—' }}</td>
+              <td role="cell" :data-label="t('size')">{{ archive.size_bytes ? size(archive.size_bytes) : '—' }}</td>
+              <td role="cell" :data-label="t('remoteCopy')">{{ remoteLabels[archive.remote_status] }}</td>
+              <td role="cell" :data-label="t('actions')">
                 <div v-if="archive.size_bytes" class="actions">
-                  <a :href="`/api/client/backups/${account.id}/${archive.id}/download`">Download</a>
-                  <a v-if="archive.base_archive" :href="`/api/client/backups/${account.id}/${archive.base_archive}/download`">Download required full backup</a>
+                  <a :href="`/api/client/backups/${account.id}/${archive.id}/download`">{{ t('download') }}</a>
+                  <a v-if="archive.base_archive" :href="`/api/client/backups/${account.id}/${archive.base_archive}/download`">{{ t('downloadRequiredFullBackup') }}</a>
                   <button type="button" :disabled="busy || !account.active || !account.available || account.backups.some(isPending)"
-                    @click="chooseRestore(account, archive)">Restore</button>
+                    @click="chooseRestore(account, archive)">{{ t('restore') }}</button>
                 </div>
               </td>
             </tr>
           </tbody>
         </DataTable>
-        <EmptyState v-else title="No backups yet." />
+        <EmptyState v-else :title="t('noBackupsYet')" />
       </section>
     </ResourceState>
   </section>

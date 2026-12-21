@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import type { components } from '../api/schema'
 
 type RequiredCapacity = Pick<components['schemas']['ResellerPrivileges'], 'disk_mb' | 'bandwidth_gb' | 'max_sites' | 'max_databases'>
@@ -12,10 +13,10 @@ const emit = defineEmits<{
 }>()
 
 const fields = [
-  { key: 'disk_mb', label: 'Disk (MiB)', min: 1, max: 4294967295 },
-  { key: 'bandwidth_gb', label: 'Bandwidth (GB)', min: 0, max: 2147483647 },
-  { key: 'max_sites', label: 'Sites', min: 0, max: 2147483647 },
-  { key: 'max_databases', label: 'Databases', min: 0, max: 2147483647 },
+  { key: 'disk_mb', get label() { return t('diskMib') }, min: 1, max: 4294967295 },
+  { key: 'bandwidth_gb', get label() { return t('bandwidthGb') }, min: 0, max: 2147483647 },
+  { key: 'max_sites', get label() { return t('sites') }, min: 0, max: 2147483647 },
+  { key: 'max_databases', get label() { return t('databases') }, min: 0, max: 2147483647 },
 ] as const
 
 function update(key: keyof RequiredCapacity | 'dedicated_ips', event: globalThis.Event) {
@@ -35,11 +36,11 @@ function updateInodes(event: globalThis.Event) {
       <input type="number" :value="capacity[field.key]" :min="field.min" :max="ceiling?.[field.key] ?? field.max" required @input="update(field.key, $event)">
     </label>
     <label class="field">
-      Inodes
-      <input type="number" min="1" :max="ceiling?.inode_limit ?? 2147483647" :required="ceiling?.inode_limit != null" :value="capacity.inode_limit ?? ''" placeholder="Unlimited" @input="updateInodes">
+      {{ t('inodes') }}
+      <input type="number" min="1" :max="ceiling?.inode_limit ?? 2147483647" :required="ceiling?.inode_limit != null" :value="capacity.inode_limit ?? ''" :placeholder="t('unlimited')" @input="updateInodes">
     </label>
     <label class="field">
-      Dedicated IPs
+      {{ t('dedicatedIps') }}
       <input type="number" min="0" :max="totals ? 2147483647 : Math.min(ceiling?.dedicated_ips ?? 0, 1)" :value="capacity.dedicated_ips ?? 0" required @input="update('dedicated_ips', $event)">
     </label>
   </div>

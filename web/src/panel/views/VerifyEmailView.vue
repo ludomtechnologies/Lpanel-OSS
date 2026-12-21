@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatNumber } from '../../shared/format'
+import { t } from '../../shared/i18n'
 import Card from '../../shared/components/PanelCard.vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
@@ -36,7 +38,7 @@ watch([token, signup, orderOnly], async ([value, isSignup, confirmOnly], previou
   if (value || confirmOnly !== previous?.[2]) confirmed.value = false
   if (!value) return
   if (!isSignup) {
-    if (confirmOnly) error.value = 'This signup link has expired. Sign up again.'
+    if (confirmOnly) error.value = t('thisSignupLinkHasExpiredSignUp')
     return
   }
   try {
@@ -47,15 +49,15 @@ watch([token, signup, orderOnly], async ([value, isSignup, confirmOnly], previou
     }))
     if (request.signal.aborted) return
     if (details.confirm_only !== confirmOnly) {
-      error.value = 'This signup link is invalid. Sign up again.'
+      error.value = t('thisSignupLinkIsInvalidSignUp')
       return
     }
     review.value = details
   } catch (failure) {
     if (request.signal.aborted) return
     error.value = failure instanceof ApiError && failure.status === 400
-      ? 'This signup link has expired or already been used. Sign up again.'
-      : 'Could not load the signup details. Reload the page to try again.'
+      ? t('thisSignupLinkHasExpiredOrAlready')
+      : t('couldNotLoadTheSignupDetailsReload')
   } finally {
     if (!request.signal.aborted) reviewing.value = false
   }
@@ -90,23 +92,23 @@ async function verify() {
       if (signal.aborted) return
       password.value = ''
       await router.replace({ name: 'login' })
-      toasts.show('Email verified. You can now sign in with your new password.')
+      toasts.show(t('emailVerifiedYouCanNowSignIn'))
     }
   } catch (failure) {
     if (signal.aborted) return
     if (failure instanceof ApiError && failure.status === 409) {
       review.value = undefined
-      error.value = 'This plan is unavailable or its terms changed. Sign up again.'
+      error.value = t('thisPlanIsUnavailableOrItsTerms')
     } else if (failure instanceof ApiError && failure.status === 400) {
       error.value = signup.value || orderOnly.value
-        ? 'This signup link has expired or already been used. Sign up again for a new link.'
-        : 'This verification link has expired or already been used.'
+        ? t('thisSignupLinkHasExpiredOrAlready2')
+        : t('thisVerificationLinkHasExpiredOrAlready')
     } else if (failure instanceof ApiError && failure.status === 402) {
-      error.value = 'Signup confirmation is currently unavailable. Try again later.'
+      error.value = t('signupConfirmationIsCurrentlyUnavailableTryAgain')
     } else if (failure instanceof ApiError && failure.status === 429) {
-      error.value = 'Too many confirmation attempts. Try again later.'
+      error.value = t('tooManyConfirmationAttemptsTryAgainLater')
     } else {
-      error.value = orderOnly.value ? 'Could not confirm your order. Please try again.' : 'Could not verify your email. Please try again.'
+      error.value = orderOnly.value ? t('couldNotConfirmYourOrderPleaseTry') : t('couldNotVerifyYourEmailPleaseTry')
     }
   } finally {
     if (!signal.aborted) pending.value = false
@@ -116,34 +118,34 @@ async function verify() {
 
 <template>
   <Card aria-labelledby="verify-email-title">
-    <h2 id="verify-email-title">{{ orderOnly ? 'Confirm your hosting order' : 'Verify your email' }}</h2>
-    <p v-if="orderOnly && confirmed" role="status">Your order was confirmed. Check <a href="/billing">Billing</a> for any invoice to pay.</p>
-    <p v-else-if="reviewing" role="status">Loading signup details…</p>
+    <h2 id="verify-email-title">{{ orderOnly ? t('confirmYourHostingOrder') : t('verifyYourEmail') }}</h2>
+    <p v-if="orderOnly && confirmed" role="status">{{ t('yourOrderWasConfirmedCheck') }} <a href="/billing">{{ t('billing') }}</a> {{ t('forAnyInvoiceToPay') }}</p>
+    <p v-else-if="reviewing" role="status">{{ t('loadingSignupDetails') }}</p>
     <form v-else-if="token && (review || (!signup && !orderOnly))" method="post" @submit.prevent="verify">
       <dl v-if="review">
-        <dt>Primary domain</dt><dd>{{ review.primary_domain }}</dd>
-        <dt>Plan</dt><dd>{{ review.name }} ({{ review.slug }})</dd>
-        <dt>Price</dt><dd>{{ review.currency }} {{ (review.price_cents / 100).toFixed(2) }} / {{ review.period === 'monthly' ? 'month' : 'year' }}</dd>
-        <dt>Sites</dt><dd>{{ review.max_sites }}</dd>
-        <dt>Databases</dt><dd>{{ review.max_databases }}</dd>
-        <dt>Storage</dt><dd>{{ review.disk_mb }} MB</dd>
-        <dt>Bandwidth</dt><dd>{{ review.bandwidth_gb }} GB</dd>
-        <dt>Inode limit</dt><dd>{{ review.inode_limit ?? 'Unlimited' }}</dd>
-        <dt>Dedicated IPs</dt><dd>{{ review.dedicated_ips ?? 0 }}</dd>
+        <dt>{{ t('primaryDomain') }}</dt><dd>{{ review.primary_domain }}</dd>
+        <dt>{{ t('plan') }}</dt><dd>{{ review.name }} ({{ review.slug }})</dd>
+        <dt>{{ t('price') }}</dt><dd>{{ review.currency }} {{ formatNumber(review.price_cents / 100, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }} / {{ review.period === 'monthly' ? t('month') : t('year') }}</dd>
+        <dt>{{ t('sites') }}</dt><dd>{{ review.max_sites }}</dd>
+        <dt>{{ t('databases') }}</dt><dd>{{ review.max_databases }}</dd>
+        <dt>{{ t('storage') }}</dt><dd>{{ review.disk_mb }} MB</dd>
+        <dt>{{ t('bandwidth') }}</dt><dd>{{ review.bandwidth_gb }} GB</dd>
+        <dt>{{ t('inodeLimit') }}</dt><dd>{{ review.inode_limit ?? t('unlimited') }}</dd>
+        <dt>{{ t('dedicatedIps') }}</dt><dd>{{ review.dedicated_ips ?? 0 }}</dd>
       </dl>
-      <label v-if="!orderOnly" class="field">Choose your password
+      <label v-if="!orderOnly" class="field">{{ t('chooseYourPassword') }}
         <input v-model="password" type="password" autocomplete="new-password" :disabled="pending" required>
       </label>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <button class="primary" type="submit" :disabled="pending">
-        {{ pending ? 'Submitting…' : orderOnly ? 'Confirm order' : signup ? 'Confirm signup and set password' : 'Verify email and set password' }}
+        {{ pending ? t('submitting') : orderOnly ? t('confirmOrder') : signup ? t('confirmSignupAndSetPassword') : t('verifyEmailAndSetPassword') }}
       </button>
     </form>
     <p v-else-if="error" class="error" role="alert">{{ error }}</p>
-    <p v-else role="alert">Open the verification link from your email to continue.</p>
+    <p v-else role="alert">{{ t('openTheVerificationLinkFromYourEmail') }}</p>
     <p v-if="!signup && !orderOnly && (!token || error)">
-      <RouterLink :to="{ name: 'request-verification' }" replace>Request a verification email</RouterLink>
+      <RouterLink :to="{ name: 'request-verification' }" replace>{{ t('requestAVerificationEmail') }}</RouterLink>
     </p>
-    <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
+    <p><RouterLink :to="{ name: 'login' }" replace>{{ t('backToSignIn') }}</RouterLink></p>
   </Card>
 </template>

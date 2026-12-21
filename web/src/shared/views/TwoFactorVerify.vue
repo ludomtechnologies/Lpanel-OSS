@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -29,32 +30,32 @@ function verify() {
       }))
       if (!signal.aborted) await router.replace(loginDestination(router, route.query.next))
     } catch (failure) {
-      error.value = apiErrorMessage(failure, 'Could not verify the code. Please try again.')
+      error.value = apiErrorMessage(failure, t('couldNotVerifyTheCodePleaseTry'))
       code.value = ''
     }
-  }, 'Could not verify the code.')
+  }, t('couldNotVerifyTheCode'))
 }
 
 function cancel() {
   void run(async () => {
     await session.signOut(api)
     await router.replace({ name: 'login', query: { next: route.query.next } })
-  }, 'Could not cancel sign-in.')
+  }, t('couldNotCancelSignIn'))
 }
 </script>
 
 <template>
   <Card class="login-card" aria-labelledby="verify-title">
-    <PageHeader title="Verify your sign-in" heading-id="verify-title" />
+    <PageHeader :title="t('verifyYourSignIn')" heading-id="verify-title" />
     <form method="post" @submit.prevent="verify">
-      <label class="field">Authenticator or recovery code
+      <label class="field">{{ t('authenticatorOrRecoveryCode') }}
         <input v-model="code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="64" required>
       </label>
-      <label class="checkbox"><input v-model="rememberDevice" type="checkbox"> Remember this browser for 30 days</label>
+      <label class="checkbox"><input v-model="rememberDevice" type="checkbox"> {{ t('rememberThisBrowserFor30Days') }}</label>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <div class="actions">
-        <Button variant="primary" type="submit" :loading="busy">Verify</Button>
-        <Button type="button" :disabled="busy" @click="cancel">Back to sign-in</Button>
+        <Button variant="primary" type="submit" :loading="busy">{{ t('verify') }}</Button>
+        <Button type="button" :disabled="busy" @click="cancel">{{ t('backToSignIn') }}</Button>
       </div>
     </form>
   </Card>

@@ -40,6 +40,7 @@ PLAN_FIELDS = {
     "features": ["Managed TLS"],
 }
 LANDING_DEFAULTS = {
+    "default_locale": "en",
     "promo_text": None,
     "hero_headline": site_settings.DEFAULT_HEADLINE,
     "hero_subheadline": site_settings.DEFAULT_SUBHEADLINE,
@@ -520,6 +521,7 @@ def test_admin_settings_persist_for_the_landing_page(
         "brand_name": "Updated Hosting",
         "logo_url": "https://assets.example.test/mark.png",
         "signups_open": True,
+        "default_locale": "en-GB",
     }
 
     assert browser.get(endpoint).status_code == 401
@@ -578,7 +580,10 @@ def test_admin_settings_persist_for_the_landing_page(
         entry = db.scalars(
             select(AuditLog).where(AuditLog.action == "settings.update")
         ).one()
-        assert entry.user_id and entry.details == {"signups_open": True}
+        assert entry.user_id and entry.details == {
+            "signups_open": True,
+            "default_locale": "en-GB",
+        }
 
 
 def test_landing_content_is_revisioned_and_public(

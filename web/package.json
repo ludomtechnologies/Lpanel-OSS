@@ -19,10 +19,12 @@
     "openapi-fetch": "^0.17.0",
     "pinia": "^3.0.4",
     "vue": "^3.5.0",
+    "vue-i18n": "^11.5.3",
     "vue-router": "^4.6.5"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
+    "@intlify/unplugin-vue-i18n": "^11.2.10",
     "@types/node": "^22.0.0",
     "@vitejs/plugin-vue": "^6.0.0",
     "eslint": "^10.0.0",

@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, ref, watch } from 'vue'
 
-import { readSchedule, scheduleExpression, weekdays } from '../schedule'
+import { readSchedule, scheduleExpression, weekdayLabels } from '../schedule'
 const schedule = defineModel<string>({ required: true })
 const initial = readSchedule(schedule.value)
 const type = ref(initial.type)
@@ -28,28 +29,28 @@ function update() {
 
 <template>
   <div class="form-grid">
-    <label class="field">How often?
+    <label class="field">{{ t('howOften') }}
       <select v-model="type" @change="update">
-        <option value="hour">Every hour</option>
-        <option value="day">Every day</option>
-        <option value="week">Every week</option>
-        <option value="custom">Custom schedule</option>
+        <option value="hour">{{ t('everyHour') }}</option>
+        <option value="day">{{ t('everyDay') }}</option>
+        <option value="week">{{ t('everyWeek') }}</option>
+        <option value="custom">{{ t('customSchedule') }}</option>
       </select>
     </label>
-    <label v-if="type === 'hour'" class="field">Minute past the hour
+    <label v-if="type === 'hour'" class="field">{{ t('minutePastTheHour') }}
       <input v-model.number="minute" type="number" min="0" max="59" required @change="update">
     </label>
-    <label v-if="type === 'day' || type === 'week'" class="field">Time (UTC)
+    <label v-if="type === 'day' || type === 'week'" class="field">{{ t('timeUtc') }}
       <input v-model="time" type="time" required @change="update">
     </label>
-    <label v-if="type === 'week'" class="field">Day of the week
-      <select v-model.number="day" @change="update"><option v-for="(name, index) in weekdays" :key="name" :value="index">{{ name }}</option></select>
+    <label v-if="type === 'week'" class="field">{{ t('dayOfTheWeek') }}
+      <select v-model.number="day" @change="update"><option v-for="(name, index) in weekdayLabels()" :key="index" :value="index">{{ name }}</option></select>
     </label>
     <details class="easy-advanced" :open="advancedOpen" @toggle="advancedOpen = ($event.target as HTMLDetailsElement).open">
-      <summary>Advanced schedule</summary>
-      <label class="field">Schedule expression
+      <summary>{{ t('advancedSchedule') }}</summary>
+      <label class="field">{{ t('scheduleExpression') }}
         <input v-model.trim="schedule" required maxlength="96" placeholder="*/15 * * * *">
-        <small>Cron uses five fields for minute, hour, day, month, and weekday.</small>
+        <small>{{ t('cronUsesFiveFieldsForMinuteHour') }}</small>
       </label>
     </details>
   </div>

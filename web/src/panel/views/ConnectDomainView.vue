@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -14,7 +15,7 @@ import { siteRoute } from '../site-tabs'
 const api = useClientApi()
 const route = useRoute()
 const router = useRouter()
-const sites = useResource(api.sites, 'Could not load your websites. Try again in a moment.')
+const sites = useResource(api.sites, t('couldNotLoadYourWebsitesTryAgain'))
 const site = computed(() => {
   const id = route.query.site
   return sites.data.value?.find((site) => String(site.id) === id) ?? sites.data.value?.[0]
@@ -27,7 +28,7 @@ function selectSite(event: globalThis.Event) {
 const check = useResource(async (signal) => {
   const current = site.value
   return current ? { id: current.id, info: await api.domainConnection(current.id, signal) } : null
-}, 'Could not check the domain. Press Check again.')
+}, t('couldNotCheckTheDomainPressCheck'))
 const connection = computed(() => check.data.value?.id === site.value?.id ? check.data.value?.info : undefined)
 const zone = useResource(async (signal) => {
   const current = site.value
@@ -35,7 +36,7 @@ const zone = useResource(async (signal) => {
   const zones = await api.dnsZones(signal)
   if (!zones.some(({ domain, status }) => domain === current.domain && status === 'published')) return null
   return api.dnsZone(current.domain, signal)
-}, 'Managed nameserver details are unavailable.')
+}, t('managedNameserverDetailsAreUnavailable'))
 watch(site, () => { void check.refresh(); void zone.refresh() })
 watch([connection, check.pending, site], ([result, pending, selected], _, cleanup) => {
   if (!selected || pending || result?.status === 'connected' || check.error.value) return
@@ -48,41 +49,41 @@ const nameservers = computed(() => zone.data.value?.domain === site.value?.domai
 
 <template>
   <section class="easy-touch">
-    <PageHeader title="Connect my domain" description="Send visitors from a domain you own to your website." />
+    <PageHeader :title="t('connectMyDomain')" :description="t('sendVisitorsFromADomainYouOwn')" />
     <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
       <section v-if="site" class="card guided-card">
-        <label class="field">Website address
+        <label class="field">{{ t('websiteAddress') }}
           <select :value="site.id" @change="selectSite">
             <option v-for="item in sites.data.value" :key="item.id" :value="item.id">{{ item.domain }}</option>
           </select>
         </label>
-        <h2>Update your domain records</h2>
-        <p>Sign in where you bought your domain. Open DNS settings and add or update these website records.</p>
+        <h2>{{ t('updateYourDomainRecords') }}</h2>
+        <p>{{ t('signInWhereYouBoughtYourDomain') }}</p>
         <dl v-if="records.length" class="guided-summary">
           <div v-for="record in records" :key="record.name">
-            <dt><strong>{{ record.name }}</strong> <small>{{ record.type }} record</small></dt>
-            <dd><span class="mono">{{ record.value }}</span> <CopyText :text="record.value" :label="`Copy address for ${record.name}`" /></dd>
+            <dt><strong>{{ record.name }}</strong> <small>{{ t('typeRecord', { type: record.type }) }}</small></dt>
+            <dd><span class="mono">{{ record.value }}</span> <CopyText :text="record.value" :label="t('copyAddressForName', { name: record.name })" /></dd>
           </div>
         </dl>
-        <p v-else-if="!check.pending.value">Ask your hosting provider for the address to enter at your registrar.</p>
+        <p v-else-if="!check.pending.value">{{ t('askYourHostingProviderForTheAddress') }}</p>
         <details v-if="nameservers.length" class="easy-advanced">
-          <summary>Use the hosting nameservers instead</summary>
-          <p>Copy any existing email and verification records into the hosting DNS zone before replacing your current nameservers.</p>
-          <ul><li v-for="server in nameservers" :key="server"><span class="mono">{{ server }}</span> <CopyText :text="server" :label="`Copy ${server}`" /></li></ul>
+          <summary>{{ t('useTheHostingNameserversInstead') }}</summary>
+          <p>{{ t('copyAnyExistingEmailAndVerificationRecords') }}</p>
+          <ul><li v-for="server in nameservers" :key="server"><span class="mono">{{ server }}</span> <CopyText :text="server" :label="t('copyServer', { server })" /></li></ul>
         </details>
         <div class="actions">
           <StatusPill :tone="connection?.status === 'connected' ? 'success' : 'info'" role="status">
-            {{ check.pending.value ? 'Checking…' : connectionStatus(connection?.status) }}
+            {{ check.pending.value ? t('checking') : connectionStatus(connection?.status) }}
           </StatusPill>
-          <button type="button" :disabled="check.pending.value" @click="check.refresh">Check again</button>
+          <button type="button" :disabled="check.pending.value" @click="check.refresh">{{ t('checkAgain') }}</button>
         </div>
-        <p><small>We check the main website address from this server. If you use a DNS proxy such as Cloudflare, verify its origin settings with your provider.</small></p>
+        <p><small>{{ t('weCheckTheMainWebsiteAddressFrom') }}</small></p>
         <div class="actions">
-          <RouterLink class="button-link primary" :to="siteRoute(site.id, 'ssl')">Set up secure browsing</RouterLink>
-          <RouterLink :to="{ name: 'domain-help' }">Domain setup help</RouterLink>
+          <RouterLink class="button-link primary" :to="siteRoute(site.id, 'ssl')">{{ t('setUpSecureBrowsing') }}</RouterLink>
+          <RouterLink :to="{ name: 'domain-help' }">{{ t('domainSetupHelp') }}</RouterLink>
         </div>
       </section>
-      <p v-else>Create a website first so this panel can show the right settings. <RouterLink :to="{ name: 'new-website' }">Create a website</RouterLink>.</p>
+      <p v-else>{{ t('createAWebsiteFirstSoThisPanel') }} <RouterLink :to="{ name: 'new-website' }">{{ t('createAWebsite') }}</RouterLink>.</p>
     </ResourceState>
   </section>
 </template>

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import vueI18n from '@intlify/unplugin-vue-i18n/vite'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 
@@ -15,6 +16,12 @@ export default defineConfig(({ mode }) => ({
     },
   },
   plugins: [
+    vueI18n({
+      include: fileURLToPath(new URL('./src/shared/locales/*.json', import.meta.url)),
+      runtimeOnly: true,
+      dropMessageCompiler: true,
+      compositionOnly: true,
+    }),
     vue({
       template: {
         // The component tests use a renderer without an HTML parser for static nodes.

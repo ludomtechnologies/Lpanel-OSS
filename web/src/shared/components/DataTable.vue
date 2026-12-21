@@ -2,6 +2,7 @@
 import { AlignJustify, Rows3, Search } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 
+import { t } from '../i18n'
 import { useTableDensity } from '../preferences'
 
 const props = defineProps<{
@@ -40,23 +41,23 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
     <div v-if="!compact || searchText || sortText || $slots.filters" class="table-toolbar">
       <label v-if="searchText" class="table-search">
         <Search :size="16" aria-hidden="true" />
-        <input v-model="search" type="search" :aria-label="`Search ${label.toLowerCase()}${serverPage ? ' on this page' : ''}`" :placeholder="serverPage ? 'Search this page' : `Search ${label.toLowerCase()}`">
+        <input v-model="search" type="search" :aria-label="t('searchValueValue2', { value: label.toLowerCase(), value2: serverPage ? t('onThisPage') : '' })" :placeholder="serverPage ? t('searchThisPage') : t('searchValue', { value: label.toLowerCase() })">
       </label>
       <slot name="filters" />
       <label v-if="sortText" class="table-sort">
-        <span class="sr-only">Sort {{ label.toLowerCase() }}</span>
+        <span class="sr-only">{{ t('sortValue', { value: label.toLowerCase() }) }}</span>
         <select v-model="order">
-          <option value="default">Default order</option>
-          <option value="ascending">Name A–Z</option>
-          <option value="descending">Name Z–A</option>
+          <option value="default">{{ t('defaultOrder') }}</option>
+          <option value="ascending">{{ t('nameAZ') }}</option>
+          <option value="descending">{{ t('nameZA') }}</option>
         </select>
       </label>
-      <div v-if="!compact" class="segmented table-density" role="group" :aria-label="`${label} table density`">
+      <div v-if="!compact" class="segmented table-density" role="group" :aria-label="t('labelTableDensity', { label })">
         <button type="button" :aria-pressed="density === 'comfortable'" @click="density = 'comfortable'">
-          <Rows3 :size="14" aria-hidden="true" /> Comfortable
+          <Rows3 :size="14" aria-hidden="true" /> {{ t('comfortable') }}
         </button>
         <button type="button" :aria-pressed="density === 'compact'" @click="density = 'compact'">
-          <AlignJustify :size="14" aria-hidden="true" /> Compact
+          <AlignJustify :size="14" aria-hidden="true" /> {{ t('compact') }}
         </button>
       </div>
     </div>
@@ -66,15 +67,15 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
       </table>
     </div>
     <div v-else class="empty-state" role="status">
-      <h3>No matching {{ label.toLowerCase() }}</h3>
-      <p>Try changing your search or filters.</p>
-      <button v-if="search" type="button" @click="search = ''">Clear search</button>
+      <h3>{{ t('noMatchingValue', { value: label.toLowerCase() }) }}</h3>
+      <p>{{ t('tryChangingYourSearchOrFilters') }}</p>
+      <button v-if="search" type="button" @click="search = ''">{{ t('clearSearch') }}</button>
     </div>
     <div v-if="rows && !serverPage && pageCount > 1" class="table-pagination">
-      <span role="status">{{ start + 1 }}–{{ start + visible.length }} of {{ matching.length }}</span>
+      <span role="status">{{ t('valueLengthOfLength2', { value: start + 1, length: start + visible.length, length2: matching.length }) }}</span>
       <div class="actions">
-        <button type="button" :disabled="page === 1" @click="page--">Previous</button>
-        <button type="button" :disabled="page === pageCount" @click="page++">Next</button>
+        <button type="button" :disabled="page === 1" @click="page--">{{ t('previous') }}</button>
+        <button type="button" :disabled="page === pageCount" @click="page++">{{ t('next') }}</button>
       </div>
     </div>
   </div>

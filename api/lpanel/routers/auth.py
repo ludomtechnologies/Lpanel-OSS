@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from lpanel.routers.dependencies import (
     CSRF_COOKIE,
+    CSRF_HEADER,
     SESSION_COOKIE,
     Authenticated,
     Db,
@@ -17,7 +18,7 @@ from lpanel.routers.dependencies import (
     require_csrf,
     require_license_active,
 )
-from lpanel.services import auth, mail_lists, orders, resellers
+from lpanel.services import auth, locales, mail_lists, orders, resellers
 from lpanel.services.auth import (
     MAX_NEW_PASSWORD_LENGTH,
     MIN_NEW_PASSWORD_LENGTH,
@@ -49,6 +50,7 @@ class UserProfile(BaseModel):
 
 class UserView(UserProfile):
     id: int
+    locale: locales.Locale | None = None
 
 
 class LoginRequest(BaseModel):
@@ -197,8 +199,19 @@ async def login(
 
 
 @router.get("/me")
-def me(current: Authenticated) -> UserView:
+def me(current: Authenticated, response: Response) -> UserView:
+    response.headers[CSRF_HEADER] = current[0].csrf_token
     return UserView.model_validate(current[1])
+
+
+@router.put("/me/locale")
+def update_locale(
+    data: locales.LocalePreference, request: Request, current: Authenticated, db: Db
+) -> UserView:
+    user = locales.save_user_locale(db, current[1].id, data.locale, client_ip(request))
+    if user is None:
+        raise HTTPException(401, "Authentication required.")
+    return UserView.model_validate(user)
 
 
 @router.post("/logout", status_code=204)

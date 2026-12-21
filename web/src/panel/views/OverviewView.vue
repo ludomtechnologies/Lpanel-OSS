@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatNumber } from '../../shared/format'
+import { t } from '../../shared/i18n'
 import { ArrowUpRight, Package, RefreshCw } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
@@ -18,16 +20,16 @@ import { siteRoute } from '../site-tabs'
 import { useClientApi, type ClientSchema } from '../api'
 
 const api = useClientApi()
-const { data, pending, error, refresh } = useResource(api.accounts, 'Could not load your hosting accounts.')
-const sites = useResource(api.sites, 'Could not load your sites.')
+const { data, pending, error, refresh } = useResource(api.accounts, t('couldNotLoadYourHostingAccounts'))
+const sites = useResource(api.sites, t('couldNotLoadYourSites'))
 const session = useSessionStore()
-const email = useResource(api.mail, 'Could not check email setup.')
-const backups = useResource(api.backups, 'Could not check the first backup.')
+const email = useResource(api.mail, t('couldNotCheckEmailSetup'))
+const backups = useResource(api.backups, t('couldNotCheckTheFirstBackup'))
 const readySites = computed(() => sites.data.value?.filter((site) => !site.pending_action))
 const connection = useResource(async (signal) => {
   const site = readySites.value?.[0]
   return site ? api.domainConnection(site.id, signal) : null
-}, 'Could not check the domain.')
+}, t('couldNotCheckTheDomain'))
 watch(readySites, connection.refresh)
 const checklist = computed(() => clientChecklist({
   site: readySites.value && readySites.value.length > 0,
@@ -45,26 +47,25 @@ function refreshHome() {
 }
 const sitePreview = computed(() => sites.data.value?.slice(0, 5).map((site) => {
   const account = data.value?.find(({ id }) => id === site.account_id)
-  if (site.pending_action) return { ...site, label: 'Change pending', tone: 'warning' as const }
-  if (account && account.status !== 'active') return { ...site, label: 'Inactive account', tone: 'warning' as const }
-  return { ...site, label: site.ssl_enabled ? 'Secure browsing is on' : 'Set up secure browsing', tone: site.ssl_enabled ? 'success' as const : 'warning' as const }
+  if (site.pending_action) return { ...site, label: t('changePending'), tone: 'warning' as const }
+  if (account && account.status !== 'active') return { ...site, label: t('inactiveAccount'), tone: 'warning' as const }
+  return { ...site, label: site.ssl_enabled ? t('secureBrowsingIsOn') : t('setUpSecureBrowsing'), tone: site.ssl_enabled ? 'success' as const : 'warning' as const }
 }))
-const statuses = { active: 'Active', suspended: 'Suspended', deleting: 'Deletion pending' }
+const statuses = { get active() { return t('active') }, get suspended() { return t('suspended') }, get deleting() { return t('deletionPending') } }
 const { busy: checking, run } = useAction()
-const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const retained = ref<{ accountId: number; trees: ClientSchema['RetainedTree'][] }>()
 const removing = ref<{ accountId: number; treeId: string }>()
 
 function retainedSize(bytes: number | null) {
-  if (bytes === null) return 'Size unavailable'
-  return bytes < 2 ** 20 ? `${mib.format(bytes / 2 ** 10)} KiB` : `${mib.format(bytes / 2 ** 20)} MiB`
+  if (bytes === null) return t('sizeUnavailable')
+  return bytes < 2 ** 20 ? `${formatNumber(bytes / 2 ** 10, { maximumFractionDigits: 2 })} KiB` : `${formatNumber(bytes / 2 ** 20, { maximumFractionDigits: 2 })} MiB`
 }
 
 function checkUsage(id: number) {
   void run(async (signal) => {
     await api.refreshDatabaseQuota(id, signal)
     if (!signal.aborted) await refresh()
-  }, 'Could not check disk usage.')
+  }, t('couldNotCheckDiskUsage'))
 }
 
 function showRetained(id: number) {
@@ -73,7 +74,7 @@ function showRetained(id: number) {
     if (signal.aborted) return
     removing.value = undefined
     retained.value = { accountId: id, trees }
-  }, 'Could not load retained app files.')
+  }, t('couldNotLoadRetainedAppFiles'))
 }
 
 function removeRetained() {
@@ -94,17 +95,17 @@ function removeRetained() {
     }
     const trees = await api.retainedAppFiles(id, signal)
     if (!signal.aborted) retained.value = { accountId: id, trees }
-  }, 'Could not update retained app files or disk usage.')
+  }, t('couldNotUpdateRetainedAppFilesOr'))
 }
 </script>
 
 <template>
   <section class="easy-touch" aria-labelledby="overview-title">
-    <PageHeader title="Overview" heading-id="overview-title" description="Review your hosting usage and manage your plan.">
-      <button class="primary" type="button" :disabled="pending" @click="refreshHome"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
+    <PageHeader :title="t('overview')" heading-id="overview-title" :description="t('reviewYourHostingUsageAndManageYour')">
+      <button class="primary" type="button" :disabled="pending" @click="refreshHome"><RefreshCw :size="15" aria-hidden="true" /> {{ t('refresh') }}</button>
     </PageHeader>
     <section class="easy-tasks" aria-labelledby="client-tasks">
-      <h2 id="client-tasks">What would you like to do?</h2>
+      <h2 id="client-tasks">{{ t('whatWouldYouLikeToDo') }}</h2>
       <nav class="easy-task-grid" aria-labelledby="client-tasks">
         <RouterLink v-for="task in clientTasks" :key="task.label" class="card easy-task" :to="task.to">
           <span class="stat-icon"><component :is="task.icon" :size="20" aria-hidden="true" /></span>
@@ -113,12 +114,12 @@ function removeRetained() {
         </RouterLink>
       </nav>
     </section>
-    <GettingStarted v-if="data?.length" title="Getting started" :storage-key="`lpanel:client-setup:${session.user?.id}:${data.map(({ id }) => id).join(',')}`"
+    <GettingStarted v-if="data?.length" :title="t('gettingStarted')" :storage-key="`lpanel:client-setup:${session.user?.id}:${data.map(({ id }) => id).join(',')}`"
       :items="checklist" />
     <Card class="overview-sites">
       <div class="section-heading">
-        <h3>Your websites</h3>
-        <RouterLink :to="{ name: 'sites' }">View all websites</RouterLink>
+        <h3>{{ t('yourWebsites') }}</h3>
+        <RouterLink :to="{ name: 'sites' }">{{ t('viewAllWebsites') }}</RouterLink>
       </div>
       <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
         <ul v-if="sitePreview?.length" class="site-preview">
@@ -127,8 +128,8 @@ function removeRetained() {
             <Badge :tone="site.tone">{{ site.label }}</Badge>
           </li>
         </ul>
-        <EmptyState v-else title="No sites yet" text="Add a domain to start hosting a website.">
-          <RouterLink class="button-link primary" :to="{ name: 'new-website' }">Create a website</RouterLink>
+        <EmptyState v-else :title="t('noSitesYet')" :text="t('addADomainToStartHostingA')">
+          <RouterLink class="button-link primary" :to="{ name: 'new-website' }">{{ t('createAWebsite') }}</RouterLink>
         </EmptyState>
       </ResourceState>
     </Card>
@@ -137,70 +138,70 @@ function removeRetained() {
         <article v-for="account in data" :key="account.id" class="overview-account" :aria-label="account.username">
           <Card class="account-usage-card">
             <header class="account-card-header">
-              <div><h3>Resource usage</h3><p class="mono">{{ account.username }}</p></div>
+              <div><h3>{{ t('resourceUsage') }}</h3><p class="mono">{{ account.username }}</p></div>
               <button type="button" :disabled="checking || pending || account.status === 'deleting'" @click="checkUsage(account.id)">
-                Check disk usage
+                {{ t('checkDiskUsage') }}
               </button>
             </header>
             <div class="account-usage">
-              <UsageBar label="Websites" :used="account.site_count" :limit="account.plan.max_sites" />
-              <UsageBar label="Databases" :used="account.database_count" :limit="account.plan.max_databases" />
-              <UsageBar v-if="account.disk_used_mb != null" label="Disk" :used="account.disk_used_mb" :limit="account.plan.disk_mb" unit="MiB" />
-              <UsageBar v-if="account.bandwidth_used_gb != null" label="Monthly bandwidth" :used="account.bandwidth_used_gb" :limit="account.plan.bandwidth_gb" unit="GB" />
+              <UsageBar :label="t('websites')" :used="account.site_count" :limit="account.plan.max_sites" />
+              <UsageBar :label="t('databases')" :used="account.database_count" :limit="account.plan.max_databases" />
+              <UsageBar v-if="account.disk_used_mb != null" :label="t('disk')" :used="account.disk_used_mb" :limit="account.plan.disk_mb" unit="MiB" />
+              <UsageBar v-if="account.bandwidth_used_gb != null" :label="t('monthlyBandwidth')" :used="account.bandwidth_used_gb" :limit="account.plan.bandwidth_gb" unit="GB" />
             </div>
             <p v-if="account.database_quota?.status === 'over_quota'" class="notice" role="status">
-              <strong>This account is over its disk quota.</strong> Free some space or choose a plan with more storage.
+              <strong>{{ t('thisAccountIsOverItsDiskQuota') }}</strong> {{ t('freeSomeSpaceOrChooseAPlan') }}
             </p>
-            <details class="easy-advanced"><summary>Advanced storage details</summary>
+            <details class="easy-advanced"><summary>{{ t('advancedStorageDetails') }}</summary>
             <dl class="client-details">
               <template v-if="account.hosting_quota">
-                <dt>Filesystem quotas</dt>
-                <dd>{{ account.hosting_quota.filesystem_enforced ? 'Enforced' : 'Enforcement unavailable' }}</dd>
-                <dt>Inodes</dt>
-                <dd>{{ account.hosting_quota.inodes ?? 'Unavailable' }} / {{ account.hosting_quota.inode_limit ?? 'Unlimited' }}</dd>
+                <dt>{{ t('filesystemQuotas') }}</dt>
+                <dd>{{ account.hosting_quota.filesystem_enforced ? t('enforced') : t('enforcementUnavailable') }}</dd>
+                <dt>{{ t('inodes') }}</dt>
+                <dd>{{ account.hosting_quota.inodes ?? t('unavailable') }} / {{ account.hosting_quota.inode_limit ?? t('unlimited') }}</dd>
                 <template v-if="account.hosting_quota.dedicated_ip">
-                  <dt>Dedicated IP</dt><dd class="mono">{{ account.hosting_quota.dedicated_ip }}</dd>
+                  <dt>{{ t('dedicatedIp') }}</dt><dd class="mono">{{ account.hosting_quota.dedicated_ip }}</dd>
                 </template>
               </template>
-              <dt>Database storage</dt>
+              <dt>{{ t('databaseStorage') }}</dt>
               <dd v-if="account.database_quota">
-                {{ mib.format(account.database_quota.database_bytes / 2 ** 20) }} MiB{{ account.database_quota.database_complete ? '' : ' (partial)' }}
+                {{ formatNumber(account.database_quota.database_bytes / 2 ** 20, { maximumFractionDigits: 2 }) }} MiB{{ account.database_quota.database_complete ? '' : t('partial') }}
               </dd>
-              <dd v-else>Awaiting check</dd>
-              <dt>File storage</dt>
-              <dd>{{ account.database_quota?.file_bytes == null ? 'Unavailable' : `${mib.format(account.database_quota.file_bytes / 2 ** 20)} MiB` }}</dd>
+              <dd v-else>{{ t('awaitingCheck') }}</dd>
+              <dt>{{ t('fileStorage') }}</dt>
+              <dd>{{ account.database_quota?.file_bytes == null ? t('unavailable') : `${formatNumber(account.database_quota.file_bytes / 2 ** 20, { maximumFractionDigits: 2 })} MiB` }}</dd>
               <template v-if="account.disk_used_mb == null">
-                <dt>Disk</dt><dd>{{ account.plan.disk_mb }} MiB allowance</dd>
+                <dt>{{ t('disk') }}</dt><dd>{{ t('diskmbMibAllowance', { diskMb: account.plan.disk_mb }) }}</dd>
               </template>
               <template v-if="account.database_quota">
-                <dt>Disk quota status</dt>
-                <dd v-if="account.database_quota.status === 'over_quota'">Storage limit reached</dd>
-                <dd v-else-if="account.database_quota.status === 'within_quota'">Within quota</dd>
-                <dd v-else>Awaiting complete check</dd>
-                <dt>Last verified</dt><dd>{{ formatDate(account.database_quota.last_verified_at ?? null) }}</dd>
+                <dt>{{ t('diskQuotaStatus') }}</dt>
+                <dd v-if="account.database_quota.status === 'over_quota'">{{ t('storageLimitReached') }}</dd>
+                <dd v-else-if="account.database_quota.status === 'within_quota'">{{ t('withinQuota') }}</dd>
+                <dd v-else>{{ t('awaitingCompleteCheck') }}</dd>
+                <dt>{{ t('lastVerified') }}</dt><dd>{{ formatDate(account.database_quota.last_verified_at ?? null) }}</dd>
               </template>
               <template v-if="account.bandwidth_used_gb == null">
-                <dt>Bandwidth</dt><dd>{{ account.plan.bandwidth_gb }} GB allowance</dd>
+                <dt>{{ t('bandwidth') }}</dt><dd>{{ t('bandwidthgbGbAllowance', { bandwidthGb: account.plan.bandwidth_gb }) }}</dd>
               </template>
             </dl>
             <p v-if="account.bandwidth_used_gb != null && account.hosting_quota?.bandwidth_blocked" role="status">
-              The latest scan reached your monthly bandwidth cap. New requests are paused.
+              {{ t('theLatestScanReachedYourMonthlyBandwidth') }}
             </p>
-            <p v-else-if="account.hosting_quota?.bandwidth_pending">Bandwidth accounting is catching up.</p>
-            <p class="muted">The monthly cap blocks new requests after the next scan. Long-running responses already in progress can finish.</p>
+            <p v-else-if="account.hosting_quota?.bandwidth_pending">{{ t('bandwidthAccountingIsCatchingUp') }}</p>
+            <p class="muted">{{ t('theMonthlyCapBlocksNewRequestsAfter') }}</p>
             <p v-if="account.database_quota && (account.database_quota.file_bytes == null || !account.database_quota.database_complete)">
-              Disk usage check incomplete.
+              {{ t('diskUsageCheckIncomplete') }}
             </p>
             <button type="button" :disabled="checking || account.status === 'deleting'" @click="showRetained(account.id)">
-              View retained app files
+              {{ t('viewRetainedAppFiles') }}
             </button>
-            <section v-if="retained?.accountId === account.id" aria-label="Retained app files">
-              <p v-if="!retained.trees.length" role="status">No retained app files.</p>
+            <section v-if="retained?.accountId === account.id" :aria-label="t('retainedAppFiles')">
+              <p v-if="!retained.trees.length" role="status">{{ t('noRetainedAppFiles') }}</p>
               <ul v-else>
                 <li v-for="tree in retained.trees" :key="tree.id">
                   <span class="mono">{{ tree.id }}</span>
                   <span> · {{ retainedSize(tree.size_bytes) }}</span>
-                  <button class="danger" type="button" :disabled="checking" @click="removing = { accountId: account.id, treeId: tree.id }">Remove</button>
+                  <button class="danger" type="button" :disabled="checking" @click="removing = { accountId: account.id, treeId: tree.id }">{{ t('remove') }}</button>
                 </li>
               </ul>
             </section>
@@ -208,7 +209,7 @@ function removeRetained() {
           </Card>
           <Card class="hosting-plan-card">
             <header class="account-card-header">
-              <h3>Hosting plan</h3>
+              <h3>{{ t('hostingPlan') }}</h3>
               <span class="stat-icon"><Package :size="20" aria-hidden="true" /></span>
             </header>
             <div class="hosting-plan-name">
@@ -216,20 +217,20 @@ function removeRetained() {
               <Badge :tone="account.status === 'active' ? 'success' : 'warning'">{{ statuses[account.status] }}</Badge>
             </div>
             <template v-if="account.status === 'active'">
-              <p>Request an upgrade for more storage, sites, or databases.</p>
+              <p>{{ t('requestAnUpgradeForMoreStorageSites') }}</p>
               <RouterLink class="button-link primary" :to="{ name: 'upgrade', query: { account: account.id } }">
-                Upgrade plan <ArrowUpRight :size="15" aria-hidden="true" />
+                {{ t('upgradePlan') }} <ArrowUpRight :size="15" aria-hidden="true" />
               </RouterLink>
             </template>
           </Card>
         </article>
       </div>
-      <EmptyState v-else title="You have no hosting accounts yet.">
-        <RouterLink class="button-link" :to="{ name: 'upgrade' }">View hosting order options</RouterLink>
+      <EmptyState v-else :title="t('youHaveNoHostingAccountsYet')">
+        <RouterLink class="button-link" :to="{ name: 'upgrade' }">{{ t('viewHostingOrderOptions') }}</RouterLink>
       </EmptyState>
     </ResourceState>
-    <ConfirmDialog v-if="removing" title="Remove retained app files"
-      :message="`Permanently delete the retained files for ${removing.treeId}?`"
-      action="Permanently delete files" danger verification="DELETE" @close="removing = undefined" @confirm="removeRetained" />
+    <ConfirmDialog v-if="removing" :title="t('removeRetainedAppFiles')"
+      :message="t('permanentlyDeleteTheRetainedFilesForTreeid', { treeId: removing.treeId })"
+      :action="t('permanentlyDeleteFiles')" danger verification="DELETE" @close="removing = undefined" @confirm="removeRetained" />
   </section>
 </template>

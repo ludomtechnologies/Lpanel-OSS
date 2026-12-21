@@ -1,10 +1,12 @@
+import { t } from '../shared/i18n'
+
 export const terminalProtocol = 'lpanel-terminal-v1'
 const chunk = 16 * 1024
 const maxBuffered = 256 * 1024
 
 export function terminalUrl(origin: string, account: string) {
   const url = new URL(`/api/client/terminal/${encodeURIComponent(account)}`, origin)
-  if (url.protocol !== 'https:') throw new Error('The web terminal requires HTTPS.')
+  if (url.protocol !== 'https:') throw new Error(t('theWebTerminalRequiresHttps'))
   url.protocol = 'wss:'
   return url.href
 }
@@ -13,7 +15,7 @@ export function sendTerminalInput(socket: WebSocket, bytes: Uint8Array) {
   for (let offset = 0; offset < bytes.length; offset += chunk) {
     if (socket.readyState !== WebSocket.OPEN) return
     if (socket.bufferedAmount >= maxBuffered) {
-      socket.close(4001, 'Terminal input buffer is full.')
+      socket.close(4001, t('terminalInputBufferIsFull'))
       return
     }
     const data = bytes.subarray(offset, offset + chunk)

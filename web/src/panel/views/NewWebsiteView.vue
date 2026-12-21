@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 
@@ -25,10 +26,10 @@ const { receive, passwordProtected, protectRequest } = useAppInstallPassword()
 const { busy, run } = useAction()
 let mounted = true
 onScopeDispose(() => { mounted = false })
-const accounts = useResource(api.accounts, 'Could not load hosting accounts. Try again in a moment.')
-const catalog = useResource(api.appCatalog, 'Could not load the app choices.')
+const accounts = useResource(api.accounts, t('couldNotLoadHostingAccountsTryAgain'))
+const catalog = useResource(api.appCatalog, t('couldNotLoadTheAppChoices'))
 const installExisting = computed(() => route.query.app === 'wordpress' && route.query.mode !== 'new')
-const sites = useResource(api.sites, 'Could not load your websites.')
+const sites = useResource(api.sites, t('couldNotLoadYourWebsites'))
 const eligibleSites = computed(() => sites.data.value?.filter((site) =>
   Number.isSafeInteger(site.id) && !site.pending_action && accounts.data.value?.some(({ id, status }) => id === site.account_id && status === 'active'),
 ) ?? [])
@@ -38,13 +39,13 @@ const showExisting = computed(() => installExisting.value && eligibleSites.value
 const useExisting = ref(true)
 const selectingExisting = computed(() => showExisting.value && useExisting.value)
 const step = ref(0)
-const labels = ['Website address', 'Choose what to put on it', 'Review and start']
+const labels = computed(() => [t('websiteAddress'), t('chooseWhatToPutOnIt'), t('reviewAndStart')])
 const domain = ref('')
 const accountId = ref<number>()
 const phpVersion = ref('')
 const php = useResource(signal => accountId.value === undefined
   ? Promise.resolve(null)
-  : api.sitePhpVersions(signal, accountId.value), 'Could not load PHP versions on this plan.')
+  : api.sitePhpVersions(signal, accountId.value), t('couldNotLoadPhpVersionsOnThis'))
 watch(accountId, () => {
   phpVersion.value = ''
   void php.refresh()
@@ -68,7 +69,7 @@ const appIssue = ref('')
 const certIssue = ref('')
 const created = ref<ClientSchema['SiteView']>()
 const complete = ref(false)
-const summary = computed(() => websiteSummary(address.value, app.value ? appLabels[app.value] : 'Empty website', !selectingExisting.value && secure.value,
+const summary = computed(() => websiteSummary(address.value, app.value ? appLabels[app.value] : t('emptyWebsite'), !selectingExisting.value && secure.value,
   selectingExisting.value ? existing.value?.php_version : undefined))
 watch(available, (rows) => { if (!accountId.value) accountId.value = websiteDefaults(rows).accountId }, { immediate: true })
 watch(eligibleSites, (rows) => { if (!existingId.value) existingId.value = rows[0]?.id }, { immediate: true })
@@ -96,11 +97,11 @@ function next() {
   message.value = ''
   if (step.value === 0 && (!address.value || (!selectingExisting.value && !available.value.some(({ id }) => id === accountId.value))
     || (parent.value && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(domain.value.trim())))) {
-    message.value = 'Choose a hosting account and enter a website address, for example mybusiness.com.'
+    message.value = t('chooseAHostingAccountAndEnterA')
     return
   }
   if (step.value === 1 && ((app.value && !choice.value?.default_version) || (selectingExisting.value && !app.value))) {
-    message.value = 'Choose an available app, or start with an empty website on a new address.'
+    message.value = t('chooseAnAvailableAppOrStartWith')
     return
   }
   if (step.value < 2) step.value++
@@ -114,11 +115,11 @@ function submit() {
   if (selected && !version) return
   const target = address.value
   void run(async (signal) => {
-    const finish = selected ? undefined : terminal.local(`Creating an empty website on ${target}`, () => {
+    const finish = selected ? undefined : terminal.local(t('creatingAnEmptyWebsiteOnTarget', { target }), () => {
       if (mounted && address.value === target) submit()
       else void router.push({ name: 'new-website' })
     })
-    signal.addEventListener('abort', () => finish?.('failed', 'Open your websites to check whether the address was created.'), { once: true })
+    signal.addEventListener('abort', () => finish?.('failed', t('openYourWebsitesToCheckWhetherThe')), { once: true })
     let site = existing.value
     if (!selectingExisting.value && accountId.value !== undefined) {
       try {
@@ -130,9 +131,9 @@ function submit() {
         }, signal)
       } catch (error) {
         if (!signal.aborted) message.value = error instanceof ApiError && error.status === 403
-          ? 'Ask your hosting provider to approve this website address, then try again.'
-          : wizardError(error, 'Check the address and account before trying again. If you lost the connection, look for the website in your list first.',
-            'This address may already be in use, or the account may have reached its website limit. Check your websites and plan.')
+          ? t('askYourHostingProviderToApproveThis')
+          : wizardError(error, t('checkTheAddressAndAccountBeforeTrying'),
+            t('thisAddressMayAlreadyBeInUse'))
         if (!signal.aborted) finish?.('failed', message.value)
         return
       }
@@ -141,7 +142,7 @@ function submit() {
     created.value = site
     finish?.('ok', `${site.ssl_enabled ? 'https' : 'http'}://${site.domain}/`)
     if (!Number.isSafeInteger(site.id)) {
-      appIssue.value = 'Open Websites to review the new address and finish setting it up.'
+      appIssue.value = t('openWebsitesToReviewTheNewAddress')
       complete.value = true
       return
     }
@@ -152,11 +153,11 @@ function submit() {
           const result = await api.installApp(id, appRequest(selected, version, adminUser.value, email.value), signal)
           if (signal.aborted) return
           receive(result.job_id, result.password, { websiteWizard: true })
-          terminal.track(result.job_id, `Installing ${appLabels[selected]} on ${domain}`)
+          terminal.track(result.job_id, t('installingValueOnDomain', { value: appLabels[selected], domain }))
         } catch (error) {
           if (signal.aborted) return
-          appIssue.value = wizardError(error, 'Open your website’s Apps tab to check the installation and try again.',
-            'Check that the website is empty and your plan has room for one more database. Then open Apps to try again.')
+          appIssue.value = wizardError(error, t('openYourWebsitesAppsTabToCheck'),
+            t('checkThatTheWebsiteIsEmptyAnd'))
         }
       })
     }
@@ -165,62 +166,62 @@ function submit() {
       try {
         certJob.value = (await api.issueSsl(site.id, signal)).job_id
       } catch (error) {
-        certIssue.value = wizardError(error, 'Connect your domain, then request your free certificate from the website’s HTTPS tab.')
+        certIssue.value = wizardError(error, t('connectYourDomainThenRequestYourFree'))
       }
     }
     if (!signal.aborted) complete.value = true
-  }, 'Could not finish setting up your website. Check your website list before retrying.', false)
+  }, t('couldNotFinishSettingUpYourWebsite'), false)
 }
 </script>
 
 <template>
   <section class="easy-touch">
-    <PageHeader :title="route.query.app === 'wordpress' ? 'Install WordPress' : 'Create a website'"
-      description="Get your website ready in three steps." />
+    <PageHeader :title="route.query.app === 'wordpress' ? t('installWordpress') : t('createAWebsite')"
+      :description="t('getYourWebsiteReadyInThreeSteps')" />
     <ResourceState :pending="accounts.pending.value || (installExisting && sites.pending.value)" :error="accounts.error.value || (installExisting ? sites.error.value : '')"
       @retry="accounts.refresh(); sites.refresh()">
-      <p v-if="!available.length && !showExisting"><strong>No hosting account has room for another website.</strong>
-        <RouterLink :to="{ name: 'upgrade' }">See hosting plans</RouterLink>.</p>
+      <p v-if="!available.length && !showExisting"><strong>{{ t('noHostingAccountHasRoomForAnother') }}</strong>
+        <RouterLink :to="{ name: 'upgrade' }">{{ t('seeHostingPlans') }}</RouterLink>.</p>
       <WizardCard v-else :steps="labels" :step="step" :error="message">
         <form v-if="!complete" method="post" @submit.prevent="next">
           <fieldset :disabled="busy">
             <div class="form-scroll-area">
               <template v-if="step === 0">
-                <label v-if="showExisting" class="field">Where should WordPress go?
+                <label v-if="showExisting" class="field">{{ t('whereShouldWordpressGo') }}
                   <select v-model="useExisting">
-                    <option :value="true">On an existing website</option>
-                    <option :value="false" :disabled="!available.length">On a new website</option>
+                    <option :value="true">{{ t('onAnExistingWebsite') }}</option>
+                    <option :value="false" :disabled="!available.length">{{ t('onANewWebsite') }}</option>
                   </select>
                 </label>
-                <label v-if="selectingExisting" class="field">Website
+                <label v-if="selectingExisting" class="field">{{ t('website') }}
                   <select v-model="existingId" required>
                     <option v-for="site in eligibleSites" :key="site.id" :value="site.id">{{ site.domain }}</option>
                   </select>
-                  <small>Choose a website with an empty web folder.</small>
+                  <small>{{ t('chooseAWebsiteWithAnEmptyWeb') }}</small>
                 </label>
                 <template v-else>
-                  <label class="field">{{ parent ? 'Subdomain name' : 'Website address' }}
+                  <label class="field">{{ parent ? t('subdomainName') : t('websiteAddress') }}
                     <input v-model.trim="domain" required maxlength="253" autocomplete="off" spellcheck="false" :placeholder="parent ? 'blog' : 'mybusiness.com'">
-                    <small>{{ parent ? `Enter the part before .${parent.domain}.` : 'Enter the domain you own, such as mybusiness.com. Your provider may need to approve it first.' }}</small>
+                    <small>{{ parent ? t('enterThePartBeforeDomain', { domain: parent.domain }) : t('enterTheDomainYouOwnSuchAs') }}</small>
                   </label>
                   <details class="easy-advanced">
-                    <summary>Advanced options</summary>
-                    <label class="field">Hosting account
+                    <summary>{{ t('advancedOptions') }}</summary>
+                    <label class="field">{{ t('hostingAccount') }}
                       <select v-model="accountId" @change="parentId = undefined">
                         <option v-for="account in available" :key="account.id" :value="account.id">{{ account.username }}</option>
                       </select>
                     </label>
-                    <label v-if="parentOptions.length" class="field">Create a subdomain of
+                    <label v-if="parentOptions.length" class="field">{{ t('createASubdomainOf') }}
                       <select v-model="parentId">
-                        <option :value="undefined">Use the full address</option>
+                        <option :value="undefined">{{ t('useTheFullAddress') }}</option>
                         <option v-for="item in parentOptions" :key="item.id" :value="item.id">{{ item.domain }}</option>
                       </select>
                     </label>
-                    <label class="check-row"><input v-model="secure" type="checkbox"> Request a free security certificate</label>
-                    <small v-if="parentOptions.length">This site will use PHP {{ parentOptions[0].php_version }}, shared by websites on this account.</small>
-                    <label v-else-if="php.data.value?.versions.length" class="field">PHP version
+                    <label class="check-row"><input v-model="secure" type="checkbox"> {{ t('requestAFreeSecurityCertificate') }}</label>
+                    <small v-if="parentOptions.length">{{ t('thisSiteWillUsePhpPhpversionShared', { phpVersion: parentOptions[0].php_version }) }}</small>
+                    <label v-else-if="php.data.value?.versions.length" class="field">{{ t('phpVersion') }}
                       <select v-model="phpVersion" :disabled="php.pending.value">
-                        <option value="">Plan default{{ php.data.value.default_version ? ` (PHP ${php.data.value.default_version})` : '' }}</option>
+                        <option value="">{{ t('planDefaultValue', { value: php.data.value.default_version ? t('phpDefaultversion', { defaultVersion: php.data.value.default_version }) : '' }) }}</option>
                         <option v-for="version in php.data.value.versions" :key="version" :value="version">PHP {{ version }}</option>
                       </select>
                     </label>
@@ -228,25 +229,25 @@ function submit() {
                 </template>
               </template>
               <template v-else-if="step === 1">
-                <label class="field">Website starter
+                <label class="field">{{ t('websiteStarter') }}
                   <select v-model="app">
-                    <option v-if="!selectingExisting" value="">Empty website</option>
+                    <option v-if="!selectingExisting" value="">{{ t('emptyWebsite') }}</option>
                     <option v-for="(label, key) in appLabels" :key="key" :value="key"
                       :disabled="!catalog.data.value?.some(({ app, default_version }) => app === key && default_version)">
                       {{ label }}
                     </option>
                   </select>
-                  <small>WordPress is a popular choice for a blog or business site. Choose an empty website if you already have files to upload.</small>
+                  <small>{{ t('wordpressIsAPopularChoiceForA') }}</small>
                 </label>
-                <p v-if="catalog.error.value" role="status">{{ catalog.error.value }} <button type="button" @click="catalog.refresh">Try again</button></p>
+                <p v-if="catalog.error.value" role="status">{{ catalog.error.value }} <button type="button" @click="catalog.refresh">{{ t('tryAgain') }}</button></p>
                 <template v-if="app && app !== 'laravel'">
-                  <label class="field">Website administrator email
+                  <label class="field">{{ t('websiteAdministratorEmail') }}
                     <input v-model.trim="email" type="email" maxlength="254" required>
-                    <small>Use this address to recover access to the website.</small>
+                    <small>{{ t('useThisAddressToRecoverAccessTo') }}</small>
                   </label>
                   <details class="easy-advanced">
-                    <summary>Advanced options</summary>
-                    <label class="field">Administrator username
+                    <summary>{{ t('advancedOptions') }}</summary>
+                    <label class="field">{{ t('administratorUsername') }}
                       <input v-model.trim="adminUser" maxlength="60" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,59}" required>
                     </label>
                   </details>
@@ -254,28 +255,28 @@ function submit() {
               </template>
               <template v-else>
                 <dl class="guided-summary"><div v-for="row in summary" :key="row.label"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></div></dl>
-                <p v-if="app">The app uses one database from your hosting plan.</p>
-                <p v-if="!selectingExisting && secure">Your website address must point here before the certificate can be issued.</p>
+                <p v-if="app">{{ t('theAppUsesOneDatabaseFromYour') }}</p>
+                <p v-if="!selectingExisting && secure">{{ t('yourWebsiteAddressMustPointHereBefore') }}</p>
               </template>
             </div>
             <div class="actions form-action-bar">
-              <button class="primary" type="submit">{{ busy ? 'Setting up…' : step < 2 ? 'Continue' : selectingExisting ? 'Start installation' : 'Create website' }}</button>
-              <button v-if="step > 0" type="button" @click="back">Back</button>
-              <RouterLink v-else :to="{ name: 'home' }">Cancel</RouterLink>
+              <button class="primary" type="submit">{{ busy ? t('settingUp') : step < 2 ? t('continue') : selectingExisting ? t('startInstallation') : t('createWebsite') }}</button>
+              <button v-if="step > 0" type="button" @click="back">{{ t('back') }}</button>
+              <RouterLink v-else :to="{ name: 'home' }">{{ t('cancel') }}</RouterLink>
             </div>
           </fieldset>
         </form>
         <template v-else-if="created">
-          <h3>{{ selectingExisting ? 'Installation requested for' : 'Website created at' }} {{ created.domain }}</h3>
+          <h3>{{ selectingExisting ? t('installationRequestedFor') : t('websiteCreatedAt') }} {{ created.domain }}</h3>
           <p v-if="appIssue" class="notice" role="status">{{ appIssue }}</p>
           <p v-if="certIssue" class="notice" role="status">{{ certIssue }}</p>
-          <p v-if="certJob">We requested a free certificate. <RouterLink :to="siteRoute(created.id, 'ssl')">Check secure browsing</RouterLink>.</p>
+          <p v-if="certJob">{{ t('weRequestedAFreeCertificate') }} <RouterLink :to="siteRoute(created.id, 'ssl')">{{ t('checkSecureBrowsing') }}</RouterLink>.</p>
           <div class="actions">
             <template v-if="Number.isSafeInteger(created.id)">
-              <RouterLink class="button-link primary" :to="siteRoute(created.id, app ? 'apps' : 'overview')">Open website</RouterLink>
-              <RouterLink class="button-link" :to="{ name: 'connect-domain', query: { site: created.id } }">Connect domain</RouterLink>
+              <RouterLink class="button-link primary" :to="siteRoute(created.id, app ? 'apps' : 'overview')">{{ t('openWebsite') }}</RouterLink>
+              <RouterLink class="button-link" :to="{ name: 'connect-domain', query: { site: created.id } }">{{ t('connectDomain') }}</RouterLink>
             </template>
-            <RouterLink v-else class="button-link primary" :to="{ name: 'sites' }">View websites</RouterLink>
+            <RouterLink v-else class="button-link primary" :to="{ name: 'sites' }">{{ t('viewWebsites') }}</RouterLink>
           </div>
         </template>
       </WizardCard>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatNumber } from '../format'
 import { computed } from 'vue'
 
 const props = defineProps<{ label: string; percent: number | null; detail?: string; ring?: boolean }>()
@@ -9,8 +10,7 @@ const tone = computed(() => {
   if (percent.value >= 90) return 'danger'
   return percent.value >= 70 ? 'warning' : 'success'
 })
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
-const value = computed(() => percent.value === null ? '—' : `${number.format(Math.floor(percent.value * 10) / 10)}%`)
+const value = computed(() => percent.value === null ? '—' : `${formatNumber(Math.floor(percent.value * 10) / 10, { maximumFractionDigits: 1 })}%`)
 </script>
 
 <template>

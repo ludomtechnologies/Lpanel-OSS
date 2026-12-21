@@ -1,3 +1,5 @@
+import { t } from './i18n'
+
 import { computed, onMounted, onScopeDispose, shallowRef, watch, type Ref } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
@@ -21,8 +23,8 @@ export function usePasswordCredential<T extends { password: string }>(
   function allowNavigation() {
     if (!passwordProtected.value) return true
     toast.show(credential.value
-      ? `Copy the ${subject} password and select Done before leaving.`
-      : `Wait for the ${subject} password request to finish before leaving.`, 'error')
+      ? t('copyTheSubjectPasswordAndSelectDone', { subject })
+      : t('waitForTheSubjectPasswordRequestTo', { subject }), 'error')
     return false
   }
 
@@ -59,9 +61,9 @@ export function usePasswordCredential<T extends { password: string }>(
     if (!current) return
     try {
       await globalThis.navigator.clipboard.writeText(current.password)
-      if (credential.value === current) toast.show('Password copied.')
+      if (credential.value === current) toast.show(t('passwordCopied'))
     } catch {
-      if (credential.value === current) toast.show('Clipboard access failed. Select the password to copy it manually.', 'error')
+      if (credential.value === current) toast.show(t('clipboardAccessFailedSelectThePasswordTo'), 'error')
     }
   }
 

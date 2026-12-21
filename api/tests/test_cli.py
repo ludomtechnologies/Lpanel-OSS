@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, DnsZone, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0088"
+HEAD_REVISION = "0089"
 runner = CliRunner()
 
 

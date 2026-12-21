@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { ListChecks, PanelLeftClose, PanelLeftOpen, Terminal } from '@lucide/vue'
 import { computed, inject, nextTick, onMounted, onScopeDispose, ref, watch, watchEffect } from 'vue'
 import { isNavigationFailure, NavigationFailureType, RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
@@ -17,6 +18,7 @@ import TerminalJobModal from './TerminalJobModal.vue'
 import AppDialog from './AppDialog.vue'
 import BrandMark from './BrandMark.vue'
 import CommandPalette from './CommandPalette.vue'
+import LanguagePicker from './LanguagePicker.vue'
 import SidebarNav from './SidebarNav.vue'
 import ThemeControl from './ThemeControl.vue'
 import ToastRegion from './ToastRegion.vue'
@@ -44,14 +46,16 @@ const toast = useToasts()
 const theme = useTheme()
 const loggedIn = computed(() => Boolean(session.user))
 const authPage = computed(() => !loggedIn.value || route.name === 'login' || route.meta.public === true)
-const area = computed(() => api.role === 'admin' ? 'Administration' : session.user?.role === 'reseller' ? 'Reseller panel' : 'Client panel')
+const area = computed(() => api.role === 'admin' ? t('administration') : session.user?.role === 'reseller' ? t('resellerPanel') : t('clientPanel'))
 const branding = inject(panelBrandingKey, null)
 const brandName = computed(() => branding?.data.value?.brand_name?.trim() || DEFAULT_BRAND_NAME)
 const brandLogo = computed(() => sameOriginLogo(branding?.data.value?.logo_url, globalThis.location?.origin ?? ''))
 const customBrandName = computed(() => brandName.value.toUpperCase() !== DEFAULT_BRAND_NAME ? brandName.value : undefined)
 const shellTitle = computed(() => props.title.replace(DEFAULT_BRAND_NAME, () => brandName.value))
-const title = computed(() => String(props.pageLabel ?? route.meta.label ?? (route.name === 'job' ? 'Job progress' : route.name === 'login' ? 'Sign in' : shellTitle.value)))
-const roleLabel = computed(() => api.role === 'admin' ? 'Administrator' : session.user?.role === 'reseller' ? 'Reseller' : 'Client')
+const title = computed(() => String(props.pageLabel
+  ?? route.matched.slice().reverse().find(({ meta }) => meta.label)?.meta.label
+  ?? (route.name === 'job' ? t('jobProgress') : route.name === 'login' ? t('signIn') : shellTitle.value)))
+const roleLabel = computed(() => api.role === 'admin' ? t('administrator') : session.user?.role === 'reseller' ? t('reseller') : t('client'))
 const userName = computed(() => session.user?.name || session.user?.email || '')
 const userKey = () => session.user ? `${session.user.role}.${session.user.id}` : null
 const terminal = provideTerminalJobs(userKey, api.job, props.loadUpdate)
@@ -77,7 +81,7 @@ const contextualCommands = provideContextCommands(userKey)
 const trackedJobs = computed(() => [...terminalEntries.values()].flatMap(({ snapshot, unavailable }) => {
   const job = snapshot?.job
   return !job || unavailable ? [] : [{
-    label: `Job #${job.id}`, to: { name: 'job', params: { id: job.id } }, icon: ListChecks, keywords: 'job progress',
+    label: t('jobId', { id: job.id }), to: { name: 'job', params: { id: job.id } }, icon: ListChecks, keywords: 'job progress',
   }]
 }))
 function commands(loaded: Command[], features: readonly CommandFeature[]) {
@@ -147,9 +151,9 @@ async function signOut() {
   try {
     await session.signOut(api)
     await router.replace({ name: 'login' })
-    toast.show('Signed out.')
+    toast.show(t('signedOut'))
   } catch (error) {
-    toast.show(apiErrorMessage(error, 'Could not sign out. Please try again.'), 'error')
+    toast.show(apiErrorMessage(error, t('couldNotSignOutPleaseTryAgain')), 'error')
   } finally {
     session.signingOut = false
   }
@@ -158,8 +162,8 @@ async function signOut() {
 
 <template>
   <div :class="{ 'app-shell': loggedIn, 'sidebar-collapsed': loggedIn && collapsed }">
-    <a v-if="loggedIn" class="skip-link" href="#main-content" @click.prevent="main?.focus()">Skip to content</a>
-    <aside v-if="loggedIn" class="sidebar" aria-label="Sidebar">
+    <a v-if="loggedIn" class="skip-link" href="#main-content" @click.prevent="main?.focus()">{{ t('skipToContent') }}</a>
+    <aside v-if="loggedIn" class="sidebar" :aria-label="t('sidebar')">
       <RouterLink class="brand sidebar-brand" :to="{ name: 'home' }" :aria-label="customBrandName">
         <BrandMark :logo="brandLogo" :name="brandName" :compact="collapsed" />
         <span v-if="!collapsed" class="brand-copy">
@@ -170,12 +174,14 @@ async function signOut() {
         :expanded="expanded" @toggle="setExpanded($event, !expanded($event))" @expand="expandFromRail" />
       <div class="sidebar-footer">
         <UserMenu :name="userName" :role="roleLabel" :collapsed="collapsed"
-          :signing-out="session.signingOut" :sign-out-blocked="session.signOutBlocked" @sign-out="signOut" />
+          :signing-out="session.signingOut" :sign-out-blocked="session.signOutBlocked" @sign-out="signOut">
+          <template #preferences><LanguagePicker /></template>
+        </UserMenu>
         <button
           class="collapse-trigger icon-button"
           type="button"
-          :aria-label="collapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-          :title="collapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+          :aria-label="collapsed ? t('expandSidebar') : t('collapseSidebar')"
+          :title="collapsed ? t('expandSidebar') : t('collapseSidebar')"
           :aria-expanded="!collapsed"
           @click="toggleSidebar"
         >
@@ -190,8 +196,8 @@ async function signOut() {
       v-model:theme="theme"
       :title="title"
       :area="area"
-      :parent="route.meta.nav === 'settings' ? { label: 'Settings', to: { name: 'settings-general' } }
-        : route.meta.nav === 'sites' ? { label: 'Sites', to: { name: 'sites' } } : undefined"
+      :parent="route.meta.nav === 'settings' ? { label: t('settings'), to: { name: 'settings-general' } }
+        : route.meta.nav === 'sites' ? { label: t('sites'), to: { name: 'sites' } } : undefined"
       :home="route.name === 'home'"
       :show-settings="router.hasRoute('settings-general')"
       :show-search="!authPage"
@@ -201,7 +207,9 @@ async function signOut() {
       @menu="drawerOpen = true"
       @search="commandOpen = true"
       @sign-out="signOut"
-    />
+    >
+      <template #preferences><LanguagePicker /></template>
+    </TopBar>
     <main id="main-content" ref="main" :class="authPage ? 'auth-page' : 'page'" tabindex="-1">
       <ThemeControl v-if="!loggedIn" v-model="theme" class="auth-theme" />
       <div :class="{ 'auth-stack': authPage }">
@@ -215,7 +223,7 @@ async function signOut() {
       </div>
     </main>
 
-    <AppDialog v-if="drawerOpen" class="mobile-drawer" label="Panel navigation" close-button @close="drawerOpen = false">
+    <AppDialog v-if="drawerOpen" class="mobile-drawer" :label="t('panelNavigation')" close-button @close="drawerOpen = false">
       <RouterLink class="brand sidebar-brand" :to="{ name: 'home' }" :aria-label="customBrandName" @click="drawerOpen = false">
         <BrandMark :logo="brandLogo" :name="brandName" />
         <span class="brand-copy">
@@ -226,7 +234,9 @@ async function signOut() {
         @toggle="setExpanded($event, !expanded($event))" @navigate="drawerOpen = false" />
       <div class="sidebar-footer">
         <UserMenu :name="userName" :role="roleLabel" :signing-out="session.signingOut"
-          :sign-out-blocked="session.signOutBlocked" @sign-out="signOut" />
+          :sign-out-blocked="session.signOutBlocked" @sign-out="signOut">
+          <template #preferences><LanguagePicker /></template>
+        </UserMenu>
       </div>
     </AppDialog>
 
@@ -234,12 +244,12 @@ async function signOut() {
       @select="runCommand" @close="commandOpen = false" />
   </div>
   <template v-if="!authPage && terminalEntries.size">
-    <aside v-if="!selectedTerminal" class="terminal-chips" aria-label="Tracked operations">
+    <aside v-if="!selectedTerminal" class="terminal-chips" :aria-label="t('trackedOperations')">
       <button v-for="[key, entry] in terminalEntries" :key="key" :data-terminal-chip="key"
-        type="button" :aria-label="`Open terminal for ${terminalTitle(entry)}`" @click="activeTerminal = key">
+        type="button" :aria-label="t('openTerminalForTerminaltitle', { terminalTitle: terminalTitle(entry) })" @click="activeTerminal = key">
         <Terminal :size="16" aria-hidden="true" />
-        <span><strong>{{ entry.unavailable ? 'Unavailable' : terminalPending(entry.snapshot) ? 'Installing…' :
-          entry.snapshot?.status === 'ok' ? 'Completed' : 'Failed' }}</strong> {{ terminalTitle(entry) }}</span>
+        <span><strong>{{ entry.unavailable ? t('unavailable') : terminalPending(entry.snapshot) ? t('installing') :
+          entry.snapshot?.status === 'ok' ? t('completed') : t('failed') }}</strong> {{ terminalTitle(entry) }}</span>
       </button>
     </aside>
     <TerminalJobModal v-else :key="activeTerminal" :entry="selectedTerminal" :keep="selectedTerminal.id === keepTerminalId"

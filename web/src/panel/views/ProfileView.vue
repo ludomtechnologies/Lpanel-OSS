@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
@@ -13,7 +14,7 @@ import { useClientApi, type ClientSchema } from '../api'
 const api = useClientApi()
 const session = useSessionStore()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.profile, 'Could not load your profile.')
+const { data, pending, error, refresh } = useResource(api.profile, t('couldNotLoadYourProfile'))
 const { busy, run } = useAction()
 const sessionRejected = ref(false)
 const profile = computed(() => {
@@ -71,19 +72,19 @@ function saveProfile() {
     data.value = { ...loaded, user }
     session.user = user
     name.value = user.name
-    toast.show('Profile saved.')
-  }, 'Could not save your profile.')
+    toast.show(t('profileSaved'))
+  }, t('couldNotSaveYourProfile'))
 }
 
 function savePassword() {
   passwordError.value = ''
   if (newPassword.value !== confirmation.value) {
-    passwordError.value = 'Enter the same new password in both fields.'
+    passwordError.value = t('enterTheSameNewPasswordInBoth')
     return
   }
   if (!currentPassword.value) return
   if ([...currentPassword.value].length > MAX_PASSWORD_LENGTH) {
-    passwordError.value = 'Use 1,024 characters or fewer for your current password.'
+    passwordError.value = t('use1024CharactersOrFewerFor')
     return
   }
   passwordError.value = validateNewPassword(newPassword.value)
@@ -93,53 +94,53 @@ function savePassword() {
     await api.changePassword(body, loaded.csrf_token, signal)
     if (signal.aborted || profile.value !== loaded) return
     clearPasswords()
-    toast.show('Password changed. Your API keys were revoked.')
-  }, 'Could not change your password. Check your current password and try again.', false)
+    toast.show(t('passwordChangedYourApiKeysWereRevoked'))
+  }, t('couldNotChangeYourPasswordCheckYour'), false)
 }
 </script>
 
 <template>
   <section aria-labelledby="profile-title">
-    <PageHeader title="Profile" description="Manage your personal details and password." heading-id="profile-title" />
+    <PageHeader :title="t('profile')" :description="t('manageYourPersonalDetailsAndPassword')" heading-id="profile-title" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <div v-if="profile" class="client-grid">
         <form class="client-surface" @submit.prevent="saveProfile">
-          <h3>Personal details</h3>
+          <h3>{{ t('personalDetails') }}</h3>
           <dl class="client-details">
-            <dt>Email address</dt><dd>{{ profile.user.email }}</dd>
-            <template v-if="profile.user.username"><dt>Username</dt><dd>{{ profile.user.username }}</dd></template>
+            <dt>{{ t('emailAddress') }}</dt><dd>{{ profile.user.email }}</dd>
+            <template v-if="profile.user.username"><dt>{{ t('username') }}</dt><dd>{{ profile.user.username }}</dd></template>
           </dl>
           <fieldset :disabled="busy">
             <div class="form-scroll-area">
-              <label class="field">Name<input id="profile-name" v-model.trim="name" required autocomplete="name"></label>
+              <label class="field">{{ t('name') }}<input id="profile-name" v-model.trim="name" required autocomplete="name"></label>
             </div>
             <div class="actions form-action-bar">
-              <button class="primary" type="submit" :disabled="name === profile.user.name">Save profile</button>
+              <button class="primary" type="submit" :disabled="name === profile.user.name">{{ t('saveProfile') }}</button>
             </div>
           </fieldset>
         </form>
         <form class="client-surface" method="post" @submit.prevent="savePassword">
-          <h3 id="change-password" tabindex="-1">Change password</h3>
+          <h3 id="change-password" tabindex="-1">{{ t('changePassword') }}</h3>
           <fieldset :disabled="busy">
             <div class="form-scroll-area">
-              <label class="field">Current password
+              <label class="field">{{ t('currentPassword') }}
                 <input id="current-password" v-model="currentPassword" type="password" required autocomplete="current-password">
               </label>
-              <label class="field">New password
+              <label class="field">{{ t('newPassword') }}
                 <input id="new-password" v-model="newPassword" type="password" required autocomplete="new-password">
               </label>
-              <label class="field">Confirm new password
+              <label class="field">{{ t('confirmNewPassword') }}
                 <input id="confirm-password" v-model="confirmation" type="password" required autocomplete="new-password">
               </label>
             </div>
             <p v-if="passwordError" class="error" role="alert">{{ passwordError }}</p>
             <div class="actions form-action-bar">
-              <button class="primary" type="submit">Change password</button>
+              <button class="primary" type="submit">{{ t('changePassword') }}</button>
             </div>
           </fieldset>
         </form>
       </div>
-      <p v-else class="error" role="alert">Your session changed. Reload this page before editing your profile.</p>
+      <p v-else class="error" role="alert">{{ t('yourSessionChangedReloadThisPageBefore') }}</p>
     </ResourceState>
   </section>
 </template>

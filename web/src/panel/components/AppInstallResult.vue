@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed } from 'vue'
 
 import CopyText from '../../shared/components/CopyText.vue'
@@ -30,21 +31,21 @@ const adminUrl = computed(() => {
 <template>
   <div v-if="job?.status === 'ok' && siteUrl" class="app-terminal-links">
     <a :href="siteUrl" target="_blank" rel="noopener noreferrer">{{ siteUrl }}</a>
-    <a v-if="adminUrl" :href="adminUrl" target="_blank" rel="noopener noreferrer">Administrator login</a>
+    <a v-if="adminUrl" :href="adminUrl" target="_blank" rel="noopener noreferrer">{{ t('administratorLogin') }}</a>
   </div>
   <div v-if="receipt" class="app-terminal-password">
-    <p v-if="receipt.username">Save the password for <strong>{{ receipt.username }}</strong> before selecting Done.</p>
-    <label class="field">{{ receipt.websiteWizard ? 'Save your website administrator password' : 'Generated administrator password' }}
+    <p v-if="receipt.username">{{ t('saveThePasswordFor') }} <strong>{{ receipt.username }}</strong> {{ t('beforeSelectingDone') }}</p>
+    <label class="field">{{ receipt.websiteWizard ? t('saveYourWebsiteAdministratorPassword') : t('generatedAdministratorPassword') }}
       <input :value="receipt.password" readonly autocomplete="off" spellcheck="false">
     </label>
     <div class="actions">
-      <CopyText :text="receipt.password" label="Copy password" />
-      <button type="button" @click="credential = null">{{ receipt.websiteWizard ? 'I saved it' : 'Done' }}</button>
+      <CopyText :text="receipt.password" :label="t('copyPassword')" />
+      <button type="button" @click="credential = null">{{ receipt.websiteWizard ? t('iSavedIt') : t('done') }}</button>
     </div>
   </div>
   <div v-else-if="canRecover" class="app-terminal-password">
-    <button type="button" :disabled="passwordProtected" @click="recover(entry.id)">Recover administrator password</button>
-    <p v-if="recoveryErrorId === entry.id" role="alert">Could not recover the app administrator password.</p>
+    <button type="button" :disabled="passwordProtected" @click="recover(entry.id)">{{ t('recoverAdministratorPassword') }}</button>
+    <p v-if="recoveryErrorId === entry.id" role="alert">{{ t('couldNotRecoverTheAppAdministratorPassword') }}</p>
   </div>
 </template>
 

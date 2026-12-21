@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatDate } from '../format'
+import { t } from '../i18n'
 import { computed, ref, watch } from 'vue'
 
 import type { components } from '../api/schema'
@@ -25,7 +27,7 @@ watch(() => props.zone.revision, () => {
 })
 
 function date(seconds: number) {
-  return new Date(seconds * 1000).toLocaleString()
+  return formatDate(seconds * 1000)
 }
 
 function disable() {
@@ -38,33 +40,33 @@ function disable() {
 <template>
   <section v-if="visible" aria-labelledby="dnssec-title" class="dnssec-settings">
     <h4 id="dnssec-title">DNSSEC</h4>
-    <p v-if="zone.dnssec.disable_at">Signing continues until at least {{ date(zone.dnssec.disable_at) }}.</p>
+    <p v-if="zone.dnssec.disable_at">{{ t('signingContinuesUntilAtLeastDate', { date: date(zone.dnssec.disable_at) }) }}</p>
     <template v-else-if="zone.dnssec.ds">
-      <p v-if="zone.status === 'withdrawing'">Remove this DS record at your registrar before withdrawing the zone.</p>
-      <p v-else>Publish this DS record at your registrar after checking the public nameservers.</p>
+      <p v-if="zone.status === 'withdrawing'">{{ t('removeThisDsRecordAtYourRegistrar') }}</p>
+      <p v-else>{{ t('publishThisDsRecordAtYourRegistrar') }}</p>
       <pre class="dnssec-ds"><code>{{ zone.dnssec.ds }}</code></pre>
-      <p v-if="zone.dnssec.next_rollover_at">Next signing-key rollover step {{ date(zone.dnssec.next_rollover_at) }}</p>
+      <p v-if="zone.dnssec.next_rollover_at">{{ t('nextSigningKeyRolloverStepDate', { date: date(zone.dnssec.next_rollover_at) }) }}</p>
     </template>
-    <p v-else-if="zone.status === 'withdrawing' && zone.dnssec.enabled">Confirm removal of any parent DS record before withdrawing this zone.</p>
-    <p v-else-if="zone.dnssec.ds_available_at">The DS record will be available after {{ date(zone.dnssec.ds_available_at) }}.</p>
-    <p v-else-if="zone.dnssec.enabled">Waiting for verified DNSSEC publication.</p>
-    <p v-else>DNSSEC is disabled for this zone.</p>
-    <p v-if="zone.dnssec.failed" role="status">DNS publication failed and will retry.</p>
+    <p v-else-if="zone.status === 'withdrawing' && zone.dnssec.enabled">{{ t('confirmRemovalOfAnyParentDsRecord') }}</p>
+    <p v-else-if="zone.dnssec.ds_available_at">{{ t('theDsRecordWillBeAvailableAfter', { date: date(zone.dnssec.ds_available_at) }) }}</p>
+    <p v-else-if="zone.dnssec.enabled">{{ t('waitingForVerifiedDnssecPublication') }}</p>
+    <p v-else>{{ t('dnssecIsDisabledForThisZone') }}</p>
+    <p v-if="zone.dnssec.failed" role="status">{{ t('dnsPublicationFailedAndWillRetry') }}</p>
     <div v-if="canEnable || (admin && zone.dnssec.enabled && !confirming)" class="actions">
       <button v-if="canEnable" type="button" :disabled="busy" @click="emit('change', { action: 'enable', revision: zone.revision })">
-        {{ zone.dnssec.disable_at ? 'Keep signing' : 'Enable DNSSEC' }}
+        {{ zone.dnssec.disable_at ? t('keepSigning') : t('enableDnssec') }}
       </button>
-      <button v-if="admin && zone.dnssec.enabled && !confirming" type="button" :disabled="busy" @click="confirming = true">Disable DNSSEC</button>
+      <button v-if="admin && zone.dnssec.enabled && !confirming" type="button" :disabled="busy" @click="confirming = true">{{ t('disableDnssec') }}</button>
     </div>
     <form v-if="admin && zone.dnssec.enabled && confirming" @submit.prevent="disable">
-      <p>Remove the DS record at the registrar and verify the parent zone no longer serves it. Enter 0 if a DS record was never published.</p>
+      <p>{{ t('removeTheDsRecordAtTheRegistrar') }}</p>
       <label class="field">
-        Previous DS TTL (seconds)
+        {{ t('previousDsTtlSeconds') }}
         <input v-model.number="previousTtl" type="number" min="0" max="2147483647" step="1" required :disabled="busy">
       </label>
       <div class="actions">
-        <button type="submit" :disabled="busy">Confirm DS removal</button>
-        <button type="button" :disabled="busy" @click="confirming = false">Cancel</button>
+        <button type="submit" :disabled="busy">{{ t('confirmDsRemoval') }}</button>
+        <button type="button" :disabled="busy" @click="confirming = false">{{ t('cancel') }}</button>
       </div>
     </form>
   </section>

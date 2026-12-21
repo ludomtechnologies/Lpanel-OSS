@@ -27,7 +27,8 @@ const technicalPanelNames = [
   /\blpanel:(?:admin|client)-setup:/g,
   /\blpanel-terminal-v1\b/g,
   /\bX-Lpanel-Signature\b/g,
-  /("code",null,)"lpanel"(?=\))/g, // Git's literal username in a code element.
+  /("code",null,)"lpanel"(?=(?:,-1)?\))/g, // Git's literal username in a code element.
+  /<code>lpanel<\/code>/g,
 ]
 const brandAssets = [
   'brand/wordmark-light.webp', 'brand/wordmark-light@2x.webp',
@@ -79,10 +80,15 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
     const files = await readdir(output, { recursive: true })
     const assets = files.filter((file) => /\.(?:html|css|js)$/.test(file))
     expect(assets.some((file) => file.endsWith('.js'))).toBe(true)
+    const localeChunk = assets.find((file) => /^assets\/en-GB-.*\.js$/.test(file))
+    expect(localeChunk).toBeDefined()
     let hasBundledBrand = false
     for (const file of assets) {
       const source = await readFile(join(output, file), 'utf8')
       expect(externalUrls(source, file), file).toEqual([])
+      if (file.endsWith('.js')) {
+        expect(source, file).not.toMatch(/\b(?:eval\s*\(|new\s+Function\s*\()/)
+      }
       const visible = technicalPanelNames.reduce((content, allowed) => content.replace(allowed, ''), source)
       expect(visible.match(/\blpanel\b/gi), file).toBeNull()
       if (file.endsWith('.js') && source.includes('LUDOM PANEL')) hasBundledBrand = true
@@ -91,6 +97,7 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
       }
     }
     const html = await readFile(join(output, 'index.html'), 'utf8')
+    expect(html).not.toContain(localeChunk)
     expect(html).toMatch(/<title>[^<]*LUDOM PANEL[^<]*<\/title>/)
     expect(hasBundledBrand).toBe(true)
     expect(files).toEqual(expect.arrayContaining(brandAssets))

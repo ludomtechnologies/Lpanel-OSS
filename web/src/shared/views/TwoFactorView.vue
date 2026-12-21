@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -18,7 +19,7 @@ const api = usePanelApi()
 const route = useRoute()
 const router = useRouter()
 const session = useSessionStore()
-const { data, pending, error, refresh } = useResource(api.twoFactorStatus, 'Could not load two-factor settings.')
+const { data, pending, error, refresh } = useResource(api.twoFactorStatus, t('couldNotLoadTwoFactorSettings'))
 const { busy, run } = useAction()
 
 const action = ref<'setup' | 'disable'>()
@@ -49,7 +50,7 @@ function startSetup() {
     } finally {
       password.value = ''
     }
-  }, 'Could not start authenticator setup.')
+  }, t('couldNotStartAuthenticatorSetup'))
 }
 
 function confirmSetup() {
@@ -70,7 +71,7 @@ function confirmSetup() {
       code.value = ''
       currentCode.value = ''
     }
-  }, 'Could not confirm authenticator setup.')
+  }, t('couldNotConfirmAuthenticatorSetup'))
 }
 
 function disable() {
@@ -87,14 +88,14 @@ function disable() {
       password.value = ''
       currentCode.value = ''
     }
-  }, 'Could not disable two-factor sign-in.')
+  }, t('couldNotDisableTwoFactorSignIn'))
 }
 
 function backToSignIn() {
   void run(async () => {
     await session.signOut(api)
     await router.replace({ name: 'login', query: { next: route.query.next } })
-  }, 'Could not cancel sign-in.')
+  }, t('couldNotCancelSignIn'))
 }
 
 async function finish() {
@@ -105,61 +106,61 @@ async function finish() {
 
 <template>
   <section class="two-factor">
-    <PageHeader :title="forced ? 'Set up two-factor sign-in' : 'Two-factor sign-in'"
-      :description="forced ? 'Your panel requires an authenticator app before you can continue.' : undefined" />
+    <PageHeader :title="forced ? t('setUpTwoFactorSignIn') : t('twoFactorSignIn')"
+      :description="forced ? t('yourPanelRequiresAnAuthenticatorAppBefore') : undefined" />
     <Card v-if="recoveryCodes.length" aria-labelledby="recovery-title">
-      <h3 id="recovery-title">Save your recovery codes</h3>
-      <p>Store these codes somewhere safe. You can use each code once if you lose access to your authenticator.</p>
+      <h3 id="recovery-title">{{ t('saveYourRecoveryCodes') }}</h3>
+      <p>{{ t('storeTheseCodesSomewhereSafeYouCan') }}</p>
       <ul class="recovery-codes">
         <li v-for="value in recoveryCodes" :key="value"><code>{{ value }}</code></li>
       </ul>
-      <Button variant="primary" type="button" @click="finish">{{ forced ? 'Continue to panel' : 'Done' }}</Button>
+      <Button variant="primary" type="button" @click="finish">{{ forced ? t('continueToPanel') : t('done') }}</Button>
     </Card>
     <ResourceState v-else :pending="pending" :error="error" @retry="refresh">
       <Card v-if="data" aria-labelledby="authenticator-title">
-        <h3 id="authenticator-title">Authenticator app</h3>
-        <p v-if="!forced">{{ data.enabled ? 'Two-factor sign-in is enabled.' : 'Two-factor sign-in is disabled.' }}</p>
-        <p v-if="!forced && !data.enabled && data.deadline">Enroll by {{ formatDate(data.deadline) }} to retain access to the panel.</p>
+        <h3 id="authenticator-title">{{ t('authenticatorApp') }}</h3>
+        <p v-if="!forced">{{ data.enabled ? t('twoFactorSignInIsEnabled') : t('twoFactorSignInIsDisabled') }}</p>
+        <p v-if="!forced && !data.enabled && data.deadline">{{ t('enrollByFormatdateToRetainAccessTo', { formatDate: formatDate(data.deadline) }) }}</p>
         <form v-if="setup" method="post" @submit.prevent="confirmSetup">
-          <p>Scan the QR code in your authenticator app or enter the setup key manually.</p>
-          <svg class="setup-qr" role="img" aria-label="Authenticator setup QR code"
+          <p>{{ t('scanTheQrCodeInYourAuthenticator') }}</p>
+          <svg class="setup-qr" role="img" :aria-label="t('authenticatorSetupQrCode')"
             :viewBox="`0 0 ${setup.qr.length} ${setup.qr.length}`" shape-rendering="crispEdges">
             <rect width="100%" height="100%" fill="white" />
             <path :d="qrPath" fill="black" />
           </svg>
-          <p>Setup key <code>{{ setup.secret }}</code></p>
-          <label v-if="data.enabled" class="field">Current authenticator code
+          <p>{{ t('setupKey') }} <code>{{ setup.secret }}</code></p>
+          <label v-if="data.enabled" class="field">{{ t('currentAuthenticatorCode') }}
             <input v-model="currentCode" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required>
           </label>
-          <label class="field">{{ data.enabled ? 'New authenticator code' : 'Authenticator code' }}
+          <label class="field">{{ data.enabled ? t('newAuthenticatorCode') : t('authenticatorCode') }}
             <input v-model="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
           </label>
           <div class="actions">
-            <Button variant="primary" type="submit" :loading="busy">Confirm authenticator</Button>
-            <Button type="button" :disabled="busy" @click="cancelAction">Start over</Button>
+            <Button variant="primary" type="submit" :loading="busy">{{ t('confirmAuthenticator') }}</Button>
+            <Button type="button" :disabled="busy" @click="cancelAction">{{ t('startOver') }}</Button>
           </div>
         </form>
         <form v-else-if="action || forced" method="post" @submit.prevent="action === 'disable' ? disable() : startSetup()">
-          <label class="field">Your password
+          <label class="field">{{ t('yourPassword') }}
             <input v-model="password" type="password" autocomplete="current-password" maxlength="1024" required>
           </label>
-          <label v-if="action === 'disable'" class="field">Current authenticator code
+          <label v-if="action === 'disable'" class="field">{{ t('currentAuthenticatorCode') }}
             <input v-model="currentCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
           </label>
           <div class="actions">
             <Button :variant="action === 'disable' ? 'danger' : 'primary'" type="submit" :loading="busy">
-              {{ action === 'disable' ? 'Disable two-factor sign-in' : 'Show setup code' }}
+              {{ action === 'disable' ? t('disableTwoFactorSignIn') : t('showSetupCode') }}
             </Button>
-            <Button v-if="!forced" type="button" :disabled="busy" @click="cancelAction">Cancel</Button>
+            <Button v-if="!forced" type="button" :disabled="busy" @click="cancelAction">{{ t('cancel') }}</Button>
           </div>
         </form>
         <div v-else class="actions">
-          <Button variant="primary" type="button" @click="action = 'setup'">{{ data.enabled ? 'Replace authenticator' : 'Set up authenticator' }}</Button>
-          <Button v-if="data.enabled && !required" type="button" @click="action = 'disable'">Disable two-factor sign-in</Button>
+          <Button variant="primary" type="button" @click="action = 'setup'">{{ data.enabled ? t('replaceAuthenticator') : t('setUpAuthenticator') }}</Button>
+          <Button v-if="data.enabled && !required" type="button" @click="action = 'disable'">{{ t('disableTwoFactorSignIn') }}</Button>
         </div>
       </Card>
     </ResourceState>
-    <Button v-if="forced && !recoveryCodes.length" type="button" :disabled="busy" @click="backToSignIn">Back to sign-in</Button>
+    <Button v-if="forced && !recoveryCodes.length" type="button" :disabled="busy" @click="backToSignIn">{{ t('backToSignIn') }}</Button>
     <TwoFactorPolicy v-if="!forced && api.role === 'admin' && !recoveryCodes.length" />
   </section>
 </template>

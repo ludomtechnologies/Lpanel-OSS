@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import { computed, inject, provide, ref, type InjectionKey } from 'vue'
 
 import { usePasswordCredential } from '../shared/databaseCredential'
@@ -14,7 +16,7 @@ export function provideAppInstallPassword() {
   const { busy, run } = useAction()
   const submitting = ref(0)
   const loading = computed(() => busy.value || submitting.value > 0)
-  const { credential, passwordProtected } = usePasswordCredential<AppPassword>(undefined, loading, 'app administrator')
+  const { credential, passwordProtected } = usePasswordCredential<AppPassword>(undefined, loading, t('appAdministrator'))
   const recoveredId = ref('')
   const recoveryErrorId = ref('')
 
@@ -43,7 +45,7 @@ export function provideAppInstallPassword() {
       } catch {
         if (!signal.aborted) recoveryErrorId.value = id
       }
-    }, 'Could not recover the app administrator password.', false)
+    }, t('couldNotRecoverTheAppAdministratorPassword'), false)
   }
 
   const result = { credential, passwordProtected, receive, recover, recoveredId, recoveryErrorId, protectRequest }
@@ -53,6 +55,6 @@ export function provideAppInstallPassword() {
 
 export function useAppInstallPassword() {
   const result = inject(passwordKey)
-  if (!result) throw new Error('App installation password handoff is unavailable.')
+  if (!result) throw new Error(t('appInstallationPasswordHandoffIsUnavailable'))
   return result
 }

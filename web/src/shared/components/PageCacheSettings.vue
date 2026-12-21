@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { ref } from 'vue'
 
 import { checkResponse, responseData, usePanelApi } from '../api/panel'
@@ -19,7 +20,7 @@ const params = { path: { id: siteId } }
 const helperPath = '/api/' + role + '/sites/' + String(siteId) + '/page-cache/wordpress-helper'
 const { data, pending, error, refresh } = useResource(async (signal) =>
   responseData(await client.GET(settingsPath, { params, signal })),
-'Could not load the page cache.')
+t('couldNotLoadThePageCache'))
 const { busy, run } = useAction()
 const toast = useToasts()
 const url = ref('')
@@ -28,52 +29,52 @@ function save(enabled: boolean, wordpress: boolean) {
   void run(async (signal) => {
     data.value = responseData(await client.PUT(settingsPath, { params, body: { enabled, wordpress }, signal }))
     emit('changed')
-    toast.show('Page cache settings saved.')
-  }, 'Could not save the page cache setting.')
+    toast.show(t('pageCacheSettingsSaved'))
+  }, t('couldNotSaveThePageCacheSetting'))
 }
 
 function purge(requested: string | null) {
   void run(async (signal) => {
     checkResponse(await client.POST(purgePath, { params, body: { url: requested }, signal }))
     url.value = ''
-    toast.show(requested === null ? 'Page cache purged.' : 'Cached URL purged.')
-  }, 'Could not purge the page cache.')
+    toast.show(requested === null ? t('pageCachePurged') : t('cachedUrlPurged'))
+  }, t('couldNotPurgeThePageCache'))
 }
 </script>
 
 <template>
   <section :class="role === 'admin' ? 'admin-surface' : 'client-surface'">
-    <h3 id="site-page-cache">Page cache</h3>
+    <h3 id="site-page-cache">{{ t('pageCache') }}</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <div v-if="data">
-        <p v-if="!data.available">Page cache requires an active site on nginx with PHP-FPM.</p>
-        <p v-else>Cache public PHP pages for anonymous visitors. This plan allows {{ data.plan_size_mb }} MiB per site. Applications can mark responses with <code>Cache-Control: public</code>, <code>s-maxage</code>, or <code>X-Accel-Expires</code>.</p>
+        <p v-if="!data.available">{{ t('pageCacheRequiresAnActiveSiteOn') }}</p>
+        <p v-else>{{ t('cachePublicPhpPagesForAnonymousVisitors', { planSizeMb: data.plan_size_mb }) }} <code>Cache-Control: public</code>, <code>s-maxage</code>{{ t('or') }} <code>X-Accel-Expires</code>.</p>
         <button v-if="data.available" type="button" :disabled="busy" @click="save(!data.enabled, data.wordpress)">
-          {{ data.enabled ? 'Disable page cache' : 'Enable page cache' }}
+          {{ data.enabled ? t('disablePageCache') : t('enablePageCache') }}
         </button>
         <p v-if="data.error" role="status">{{ data.error }}</p>
         <label v-if="data.available && data.enabled" class="field">
-          Cache profile
+          {{ t('cacheProfile') }}
           <select :value="data.wordpress ? 'wordpress' : 'application'" :disabled="busy"
             @change="save(true, ($event.target as HTMLSelectElement).value === 'wordpress')">
-            <option value="application">Application opt-in</option>
+            <option value="application">{{ t('applicationOptIn') }}</option>
             <option value="wordpress">WordPress</option>
           </select>
         </label>
-        <p v-if="data.enabled && data.paused_for_protection">Caching is paused while directory password protection is active.</p>
+        <p v-if="data.enabled && data.paused_for_protection">{{ t('cachingIsPausedWhileDirectoryPasswordProtection') }}</p>
         <template v-if="data.available && data.enabled && !data.paused_for_protection && !data.pending">
           <form @submit.prevent="purge(url.trim())">
-            <label class="field">Exact URL or path
+            <label class="field">{{ t('exactUrlOrPath') }}
               <input :value="url" type="text" maxlength="2048" placeholder="/example/" required :disabled="busy"
                 @input="url = ($event.target as HTMLInputElement).value">
             </label>
             <div class="actions">
-              <button type="submit" :disabled="busy || !url.trim()">Purge URL</button>
-              <button type="button" :disabled="busy" @click="purge(null)">Purge all</button>
+              <button type="submit" :disabled="busy || !url.trim()">{{ t('purgeUrl') }}</button>
+              <button type="button" :disabled="busy" @click="purge(null)">{{ t('purgeAll') }}</button>
             </div>
           </form>
-          <p><a :href="helperPath" download>Download WordPress purge helper</a></p>
-          <p>Put the PHP file in <code>wp-content/mu-plugins/</code>, then open Tools → LUDOM PANEL Page Cache in WordPress.</p>
+          <p><a :href="helperPath" download>{{ t('downloadWordpressPurgeHelper') }}</a></p>
+          <p>{{ t('putThePhpFileIn') }} <code>wp-content/mu-plugins/</code>{{ t('thenOpenToolsLudomPanelPageCache') }}</p>
         </template>
       </div>
     </ResourceState>

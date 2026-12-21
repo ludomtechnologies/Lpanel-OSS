@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import Card from '../../shared/components/PanelCard.vue'
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
@@ -15,7 +16,7 @@ const session = useSessionStore()
 const toast = useToasts()
 const requesting = computed(() => route.name === 'forgot-password')
 const resetting = computed(() => route.name === 'reset-password')
-const title = computed(() => requesting.value ? 'Request a password reset' : resetting.value ? 'Reset your password' : 'Verify your email')
+const title = computed(() => requesting.value ? t('requestAPasswordReset') : resetting.value ? t('resetYourPassword') : t('verifyYourEmail'))
 const token = computed(() => /^#token=([a-f0-9]{64})$/.exec(route.hash)?.[1])
 const email = ref('')
 const password = ref('')
@@ -39,7 +40,7 @@ async function submit() {
   const proof = token.value
   if (!requesting.value && !proof) return
   if (resetting.value && (!password.value || [...password.value].length > MAX_PASSWORD_LENGTH)) {
-    error.value = 'Enter a password of up to 1,024 characters.'
+    error.value = t('enterAPasswordOfUpTo1')
     return
   }
 
@@ -70,12 +71,12 @@ async function submit() {
     if (signal.aborted) return
     password.value = ''
     await router.replace({ name: 'login' })
-    toast.show(reset ? 'Password reset. You can now sign in.' : 'Email verified.')
+    toast.show(reset ? t('passwordResetYouCanNowSignIn') : t('emailVerified'))
   } catch (failure) {
     if (signal.aborted) return
     error.value = !requesting.value && failure instanceof ApiError && failure.status === 400
-      ? 'This email link has expired or already been used.'
-      : apiErrorMessage(failure, 'Could not complete your request. Please try again.')
+      ? t('thisEmailLinkHasExpiredOrAlready')
+      : apiErrorMessage(failure, t('couldNotCompleteYourRequestPleaseTry'))
   } finally {
     if (!signal.aborted) pending.value = false
   }
@@ -85,21 +86,21 @@ async function submit() {
 <template>
   <Card aria-labelledby="email-link-title">
     <h2 id="email-link-title">{{ title }}</h2>
-    <p v-if="sent" role="status">If the address belongs to an administrator, a reset link will be sent.</p>
+    <p v-if="sent" role="status">{{ t('ifTheAddressBelongsToAnAdministrator') }}</p>
     <form v-else-if="requesting || token" method="post" @submit.prevent="submit">
-      <label v-if="requesting" class="field">Administrator email
+      <label v-if="requesting" class="field">{{ t('administratorEmail') }}
         <input v-model.trim="email" type="email" autocomplete="email" maxlength="254" :disabled="pending" required>
       </label>
-      <label v-else-if="resetting" class="field">New password
+      <label v-else-if="resetting" class="field">{{ t('newPassword') }}
         <input v-model="password" type="password" autocomplete="new-password" :disabled="pending" required>
       </label>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <button class="primary" type="submit" :disabled="pending">
-        {{ pending ? 'Submitting…' : requesting ? 'Send reset link' : resetting ? 'Reset password' : 'Verify email' }}
+        {{ pending ? t('submitting') : requesting ? t('sendResetLink') : resetting ? t('resetPassword') : t('verifyEmail') }}
       </button>
     </form>
-    <p v-else role="alert">Open the link from your email to continue.</p>
-    <p v-if="resetting"><RouterLink :to="{ name: 'forgot-password' }" replace>Request a new reset link</RouterLink></p>
-    <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
+    <p v-else role="alert">{{ t('openTheLinkFromYourEmailTo') }}</p>
+    <p v-if="resetting"><RouterLink :to="{ name: 'forgot-password' }" replace>{{ t('requestANewResetLink') }}</RouterLink></p>
+    <p><RouterLink :to="{ name: 'login' }" replace>{{ t('backToSignIn') }}</RouterLink></p>
   </Card>
 </template>

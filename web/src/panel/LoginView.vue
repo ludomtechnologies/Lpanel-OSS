@@ -1,15 +1,16 @@
 <script setup lang="ts">
+import { t } from '../shared/i18n'
 import { RouterLink } from 'vue-router'
 
 import LoginForm from '../shared/components/LoginForm.vue'
 </script>
 
 <template>
-  <LoginForm title="Panel sign-in" identifier-label="Email address or username">
+  <LoginForm :title="t('panelSignIn')" :identifier-label="t('emailAddressOrUsername')">
     <template #help>
       <p class="actions">
-        <RouterLink :to="{ name: 'forgot-password' }">Forgot your password?</RouterLink>
-        <RouterLink :to="{ name: 'request-verification' }">Request a verification email</RouterLink>
+        <RouterLink :to="{ name: 'forgot-password' }">{{ t('forgotYourPassword') }}</RouterLink>
+        <RouterLink :to="{ name: 'request-verification' }">{{ t('requestAVerificationEmail') }}</RouterLink>
       </p>
     </template>
   </LoginForm>

@@ -47,7 +47,7 @@ export const adminSections = [
   ] }, component: () => import('./views/LicenseView.vue') },
   { path: '/api-keys', name: 'api-keys', meta: { label: 'API keys' }, component: () => import('../shared/views/ApiKeysView.vue') },
   { path: '/two-factor', name: 'two-factor', meta: { label: 'Two-factor sign-in', keywords: twoFactorKeywords, settings: [
-    ...twoFactorSettings, ['Require two-factor sign-in for admins', 'require-admin-2fa', '2fa policy enforcement'],
+    ...twoFactorSettings(), ['Require two-factor sign-in for admins', 'require-admin-2fa', '2fa policy enforcement'],
     ['Require two-factor sign-in for clients', 'require-client-2fa', '2fa policy enforcement'],
     ['Grace period', 'two-factor-grace-period', '2fa policy enrollment deadline'],
   ] }, component: () => import('../shared/views/TwoFactorView.vue') },

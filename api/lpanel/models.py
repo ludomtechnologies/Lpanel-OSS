@@ -225,6 +225,7 @@ class User(Base):
         Enum("admin", "client", "reseller", name="user_role", create_constraint=True)
     )
     name: Mapped[str]
+    locale: Mapped[str | None]
     email_verified_at: Mapped[datetime | None]
     totp_secret: Mapped[str | None]
     totp_last_step: Mapped[int | None]

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, ref, watch } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -14,7 +15,7 @@ import { useClientApi, type ClientSchema } from '../api'
 
 const api = useClientApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.sshAccounts, 'Could not load SSH keys.')
+const { data, pending, error, refresh } = useResource(api.sshAccounts, t('couldNotLoadSshKeys'))
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const accountId = ref('')
@@ -41,36 +42,36 @@ function add() {
     if (signal.aborted) return
     label.value = ''
     publicKey.value = ''
-    toast.show('SSH key added.')
+    toast.show(t('sshKeyAdded'))
     await refresh()
-  }, 'Could not add the SSH key.')
+  }, t('couldNotAddTheSshKey'))
 }
 
 function revoke(key: ClientSchema['SshKeyView']) {
   const selected = account.value
   if (!selected) return
   confirmation.value = {
-    title: 'Revoke SSH key',
-    message: `Revoke “${key.label}” for ${selected.username}? Existing SSH connections can stay open.`,
-    action: 'Revoke key',
+    title: t('revokeSshKey'),
+    message: t('revokeLabelForUsernameExistingSshConnections', { label: key.label, username: selected.username }),
+    action: t('revokeKey'),
     danger: true,
     run: () => run(async (signal) => {
       await api.revokeSshKey(selected.id, key.id, signal)
       if (signal.aborted) return
-      toast.show('SSH key revoked.')
+      toast.show(t('sshKeyRevoked'))
       await refresh()
-    }, 'Could not revoke the SSH key.'),
+    }, t('couldNotRevokeTheSshKey')),
   }
 }
 </script>
 
 <template>
   <section>
-    <PageHeader title="SSH keys" description="Manage SSH keys and the PHP version for your hosting account’s shell." />
+    <PageHeader :title="t('sshKeys')" :description="t('manageSshKeysAndThePhpVersion')" />
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
-      <EmptyState v-if="!data?.accounts?.length" title="You have no hosting accounts." />
+      <EmptyState v-if="!data?.accounts?.length" :title="t('youHaveNoHostingAccounts')" />
       <div v-else class="surface ssh-keys">
-        <label class="field">Hosting account
+        <label class="field">{{ t('hostingAccount') }}
           <select v-model="accountId" :disabled="busy">
             <option v-for="entry in data.accounts" :key="entry.id" :value="entry.id">{{ entry.username }}</option>
           </select>
@@ -79,31 +80,31 @@ function revoke(key: ClientSchema['SshKeyView']) {
           :load="signal => api.cliPhp(accountId, signal)"
           :save="(version, signal) => api.setCliPhp(accountId, version, signal)" />
         <template v-if="account">
-          <p v-if="!account.available">SSH is unavailable for this account.</p>
-          <p v-else-if="!account.enabled">Your hosting plan does not include SSH access.</p>
-          <p v-else>Connect with <code>ssh -p {{ data.port }} {{ account.username }}@{{ data.host }}</code></p>
-          <DataTable v-if="account.keys.length" :label="`SSH keys for ${account.username}`" :rows="account.keys" :search-text="key => key.label" :sort-text="key => key.label" v-slot="{ rows }">
-            <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Label</th><th role="columnheader" scope="col">Fingerprint</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+          <p v-if="!account.available">{{ t('sshIsUnavailableForThisAccount') }}</p>
+          <p v-else-if="!account.enabled">{{ t('yourHostingPlanDoesNotIncludeSsh') }}</p>
+          <p v-else>{{ t('connectWith') }} <code>ssh -p {{ data.port }} {{ account.username }}@{{ data.host }}</code></p>
+          <DataTable v-if="account.keys.length" :label="t('sshKeysForUsername', { username: account.username })" :rows="account.keys" :search-text="key => key.label" :sort-text="key => key.label" v-slot="{ rows }">
+            <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('label') }}</th><th role="columnheader" scope="col">{{ t('fingerprint') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th></tr></thead>
             <tbody role="rowgroup">
               <tr role="row" v-for="key in rows" :key="key.id">
-                <td role="cell" data-label="Label">{{ key.label }}</td>
-                <td role="cell" data-label="Fingerprint"><code>{{ key.fingerprint }}</code></td>
-                <td role="cell" data-label="Actions"><button class="danger" type="button" :disabled="busy" @click="revoke(key)">Revoke</button></td>
+                <td role="cell" :data-label="t('label')">{{ key.label }}</td>
+                <td role="cell" :data-label="t('fingerprint')"><code>{{ key.fingerprint }}</code></td>
+                <td role="cell" :data-label="t('actions')"><button class="danger" type="button" :disabled="busy" @click="revoke(key)">{{ t('revoke') }}</button></td>
               </tr>
             </tbody>
           </DataTable>
-          <p v-else>No SSH keys registered.</p>
+          <p v-else>{{ t('noSshKeysRegistered') }}</p>
           <form v-if="account.enabled && account.available" class="ssh-key-form" @submit.prevent="add">
             <div class="form-scroll-area">
-              <label class="field">Key label
+              <label class="field">{{ t('keyLabel') }}
                 <input v-model="label" required maxlength="80" :disabled="busy">
               </label>
-              <label class="field">OpenSSH Ed25519 public key
+              <label class="field">{{ t('opensshEd25519PublicKey') }}
                 <textarea v-model="publicKey" rows="3" maxlength="512" required spellcheck="false" :disabled="busy" />
               </label>
             </div>
             <div class="actions form-action-bar">
-              <button class="primary" type="submit" :disabled="busy">Add key</button>
+              <button class="primary" type="submit" :disabled="busy">{{ t('addKey') }}</button>
             </div>
           </form>
         </template>

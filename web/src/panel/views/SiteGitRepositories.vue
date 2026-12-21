@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, ref } from 'vue'
 
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -11,7 +12,7 @@ const props = defineProps<{ siteId: number, active: boolean }>()
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(
   (signal) => api.gitRepositories(props.siteId, signal),
-  'Could not load the repositories.',
+  t('couldNotLoadTheRepositories'),
   { keepDataOnError: true },
 )
 const { busy, run } = useAction()
@@ -28,7 +29,7 @@ function create(input: ClientSchema['GitRepositoryInput']) {
     } finally {
       if (!signal.aborted) await refresh()
     }
-  }, 'Could not initialize the repository. Refresh to check its status.')
+  }, t('couldNotInitializeTheRepositoryRefreshTo'))
 }
 </script>
 
@@ -37,29 +38,29 @@ function create(input: ClientSchema['GitRepositoryInput']) {
   <template v-else>
     <div v-if="error" role="alert">
       {{ error }}
-      <button type="button" @click="refresh">Retry</button>
+      <button type="button" @click="refresh">{{ t('retry') }}</button>
     </div>
     <form v-if="active" class="client-surface client-form" @submit.prevent="create({ name: name.trim() })">
-      <label class="field">New repository name
+      <label class="field">{{ t('newRepositoryName') }}
         <input v-model="name" required maxlength="48" pattern="[a-z][a-z0-9\-]{0,47}" placeholder="my-project">
       </label>
-      <button class="primary" type="submit" :disabled="busy">Create repository</button>
+      <button class="primary" type="submit" :disabled="busy">{{ t('createRepository') }}</button>
     </form>
     <template v-if="selected">
       <div class="client-surface client-form">
-        <label class="field">Repository
+        <label class="field">{{ t('repository') }}
           <select :value="selected.id" @change="selectedId = ($event.target as HTMLSelectElement).value">
             <option v-for="repo in data" :key="repo.id" :value="repo.id">{{ repo.name }}</option>
           </select>
         </label>
-        <button type="button" :disabled="pending" @click="refresh">Refresh</button>
+        <button type="button" :disabled="pending" @click="refresh">{{ t('refresh') }}</button>
         <button v-if="active && selected.status === 'initializing'" type="button" :disabled="busy"
           @click="create({ name: selected.name, https_enabled: selected.https_enabled, deploy_on_push: selected.deploy_on_push })">
-          Retry initialization
+          {{ t('retryInitialization') }}
         </button>
       </div>
       <GitRepositoryDetails :key="selected.id" :repository="selected" :site-id="siteId" :active="active" @changed="refresh" />
     </template>
-    <EmptyState v-else title="No Git repositories for this site." />
+    <EmptyState v-else :title="t('noGitRepositoriesForThisSite')" />
   </template>
 </template>

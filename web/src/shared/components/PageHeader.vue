@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import RowActions from './RowActions.vue'
 
 defineProps<{ title: string; description?: string; headingId?: string }>()
@@ -12,7 +13,7 @@ defineProps<{ title: string; description?: string; headingId?: string }>()
     </div>
     <div v-if="$slots.default || $slots.secondary" class="page-header-actions actions">
       <slot />
-      <RowActions v-if="$slots.secondary" class="page-overflow" :label="`More actions for ${title}`"><slot name="secondary" /></RowActions>
+      <RowActions v-if="$slots.secondary" class="page-overflow" :label="t('moreActionsForTitle', { title })"><slot name="secondary" /></RowActions>
     </div>
   </header>
 </template>

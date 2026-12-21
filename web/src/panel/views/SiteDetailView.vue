@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { ArrowUpRight, ChevronDown } from '@lucide/vue'
 import { computed, defineAsyncComponent, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
@@ -39,7 +40,7 @@ const tab = computed(() => siteTabs.find(({ id }) => id === route.params.tab) ??
 const { data, pending, error, refresh } = useResource(async (signal) => {
   const [accounts, sites] = await Promise.all([api.accounts(signal), api.sites(signal)])
   return { accounts, sites }
-}, 'Could not load this site.', { keepDataOnError: true })
+}, t('couldNotLoadThisSite'), { keepDataOnError: true })
 const site = computed(() => data.value?.sites.find((site) => site.id === id.value))
 const account = computed(() => data.value?.accounts.find(({ id }) => id === site.value?.account_id))
 const active = computed(() => account.value?.status === 'active')
@@ -56,7 +57,7 @@ const visitUrl = computed(() => {
   url.port = ''
   return url.hostname === site.value.domain ? url.href : undefined
 })
-const groups = siteTabGroups.map(({ label, tabs }) => ({ label, tabs: tabs as readonly SiteTab[] }))
+const groups = siteTabGroups.map(group => ({ get label() { return group.label }, tabs: group.tabs as readonly SiteTab[] }))
 const activeGroup = computed(() => groups.find(({ tabs }) => tabs.includes(tab.value.id)))
 const openGroup = shallowRef<typeof groups[number]>()
 watch([id, tab], () => {
@@ -77,16 +78,16 @@ function installerClosed() {
 
 <template>
   <section class="easy-touch">
-    <PageHeader :title="site?.domain ?? 'Site details'" :description="site ? `Hosting account ${account?.username ?? site.account_id}` : 'Manage a hosted site and its services.'">
+    <PageHeader :title="site?.domain ?? t('siteDetails')" :description="site ? t('hostingAccountAccountid', { accountId: account?.username ?? site.account_id }) : t('manageAHostedSiteAndItsServices')">
       <a v-if="visitUrl && ready" class="button-link primary" :href="visitUrl" target="_blank" rel="noopener noreferrer">
-        Visit site <ArrowUpRight :size="15" aria-hidden="true" />
+        {{ t('visitSite') }} <ArrowUpRight :size="15" aria-hidden="true" />
       </a>
     </PageHeader>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <template v-if="site && account">
-        <nav class="site-tabs" :aria-label="`Sections for ${site.domain}`">
+        <nav class="site-tabs" :aria-label="t('sectionsForDomain', { domain: site.domain })">
           <div class="site-tab-groups">
-            <template v-for="group in groups" :key="group.label">
+            <template v-for="group in groups" :key="group.tabs[0]">
               <RouterLink v-if="group.tabs.length === 1" :to="siteRoute(site.id, group.tabs[0])">{{ group.label }}</RouterLink>
               <button v-else type="button" class="ghost" :class="{ 'site-group-active': activeGroup === group }"
                 :aria-expanded="openGroup === group" aria-controls="site-tab-links"
@@ -97,7 +98,7 @@ function installerClosed() {
           </div>
           <div id="site-tab-links" :hidden="!openGroup" class="site-tab-links" role="group" :aria-label="openGroup?.label">
             <RouterLink v-for="item in groupTabs" :key="item.id" :to="siteRoute(site.id, item.id)" :data-site-tab="item.id">
-              {{ item.id === 'runtime' ? 'PHP settings' : item.label }}
+              {{ item.id === 'runtime' ? t('phpSettings') : item.label }}
             </RouterLink>
           </div>
         </nav>
@@ -108,8 +109,8 @@ function installerClosed() {
           </template>
           <template v-else-if="tab.id === 'domains'">
             <SiteEditing :scope="{ id: site.id, editor: 'domains' }" @changed="refresh" />
-            <RouterLink class="button-link primary" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>
-            <details class="easy-advanced" :open="route.hash === '#dns-title' || undefined"><summary>Advanced domain settings</summary>
+            <RouterLink class="button-link primary" :to="{ name: 'connect-domain', query: { site: site.id } }">{{ t('connectDomain') }}</RouterLink>
+            <details class="easy-advanced" :open="route.hash === '#dns-title' || undefined"><summary>{{ t('advancedDomainSettings') }}</summary>
               <Dns :domain="site.domain" />
               <Tools :site-id="site.id" />
             </details>
@@ -119,11 +120,11 @@ function installerClosed() {
             <SiteEditing :scope="{ id: site.id, editor: 'php' }" @changed="refresh" />
             <PageCache v-if="ready || site.pending_action === 'configure_page_cache'" :site-id="site.id" @changed="refresh" />
             <Images v-if="ready" :site-id="site.id" :active="active" />
-            <RouterLink :to="siteRoute(site.id, 'apps')">Manage hosted apps and Redis</RouterLink>
+            <RouterLink :to="siteRoute(site.id, 'apps')">{{ t('manageHostedAppsAndRedis') }}</RouterLink>
           </template>
           <template v-else-if="tab.id === 'apps'">
             <Runtime :key="site.id" :site-id="site.id" :active="active && ready" />
-            <button v-if="active" class="primary" type="button" @click="installing = true">Install app</button>
+            <button v-if="active" class="primary" type="button" @click="installing = true">{{ t('installApp') }}</button>
             <Apps :site="site" :active="active" />
             <InstallAppWizard v-if="active && installing" :site="site" @close="installerClosed" />
           </template>
@@ -137,8 +138,8 @@ function installerClosed() {
           <ErrorLogs v-else-if="tab.id === 'error-logs'" :site-id="String(site.id)" />
         </div>
       </template>
-      <EmptyState v-else title="Site unavailable" text="This site could not be found in your hosting accounts.">
-        <RouterLink class="button-link primary" :to="{ name: 'sites' }">View your sites</RouterLink>
+      <EmptyState v-else :title="t('siteUnavailable')" :text="t('thisSiteCouldNotBeFoundIn')">
+        <RouterLink class="button-link primary" :to="{ name: 'sites' }">{{ t('viewYourSites') }}</RouterLink>
       </EmptyState>
     </ResourceState>
   </section>

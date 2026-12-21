@@ -11,6 +11,7 @@ export type ZoneStatus = { label: string; tone: 'success' | 'warning' | 'danger'
 </script>
 
 <script setup lang="ts">
+import { t } from '../i18n'
 import DataTable from '../components/DataTable.vue'
 import DnsRecords from '../components/DnsRecords.vue'
 import DnssecSettings from '../components/DnssecSettings.vue'
@@ -23,24 +24,24 @@ defineEmits<{
 }>()
 
 const replicaLabels: Record<Schemas['ReplicaView']['status'], string> = {
-  joining: 'Joining', serving: 'Serving', stale: 'Stale', draining: 'Draining', withdrawn: 'Withdrawn',
+  get joining() { return t('joining') }, get serving() { return t('serving') }, get stale() { return t('stale') }, get draining() { return t('draining') }, get withdrawn() { return t('withdrawn') },
 }
 </script>
 
 <template>
-  <p v-if="detail.type === 'template'">Changes apply to newly created zones.</p>
+  <p v-if="detail.type === 'template'">{{ t('changesApplyToNewlyCreatedZones') }}</p>
   <p v-if="status"><StatusPill :tone="status.tone">{{ status.label }}</StatusPill></p>
-  <p><strong>Nameservers (NS)</strong> {{ detail.data.nameservers.join(', ') }}</p>
+  <p><strong>{{ t('nameserversNs') }}</strong> {{ detail.data.nameservers.join(', ') }}</p>
   <p v-if="detail.type === 'zone' && detail.published">
-    <strong>Last verified SOA serial</strong> {{ detail.published.serial }}
+    <strong>{{ t('lastVerifiedSoaSerial') }}</strong> {{ detail.published.serial }}
   </p>
-  <DataTable v-if="detail.type === 'zone' && detail.replicas?.length" label="DNS replicas">
-    <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Nameserver</th><th role="columnheader" scope="col">SOA serial</th><th role="columnheader" scope="col">Status</th></tr></thead>
+  <DataTable v-if="detail.type === 'zone' && detail.replicas?.length" :label="t('dnsReplicas')">
+    <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('nameserver2') }}</th><th role="columnheader" scope="col">{{ t('soaSerial') }}</th><th role="columnheader" scope="col">{{ t('status') }}</th></tr></thead>
     <tbody role="rowgroup">
       <tr role="row" v-for="replica in detail.replicas" :key="replica.nameserver">
-        <td role="cell" data-label="Nameserver">{{ replica.nameserver }}</td>
-        <td role="cell" data-label="SOA serial">{{ replica.serial ?? 'Awaiting verification' }}</td>
-        <td role="cell" data-label="Status">
+        <td role="cell" :data-label="t('nameserver2')">{{ replica.nameserver }}</td>
+        <td role="cell" :data-label="t('soaSerial')">{{ replica.serial ?? t('awaitingVerification') }}</td>
+        <td role="cell" :data-label="t('status')">
           <StatusPill :tone="replica.status === 'serving' ? 'success' : replica.error ? 'danger' : 'info'">{{ replicaLabels[replica.status] }}</StatusPill>
           <p v-if="replica.error">{{ replica.error }}</p>
         </td>
@@ -57,8 +58,8 @@ const replicaLabels: Record<Schemas['ReplicaView']['status'], string> = {
     @change="$emit('changeDnssec', $event)"
   />
   <details v-if="detail.type === 'zone' && detail.published && detail.data.status !== 'published'">
-    <summary>Last verified records</summary>
-    <p><strong>Nameservers (NS)</strong> {{ detail.published.nameservers.join(', ') }}</p>
+    <summary>{{ t('lastVerifiedRecords') }}</summary>
+    <p><strong>{{ t('nameserversNs') }}</strong> {{ detail.published.nameservers.join(', ') }}</p>
     <DnsRecords :records="detail.published.records" :limit="0" :editable="false" :busy="false" button-label="" />
   </details>
   <DnsRecords
@@ -66,7 +67,7 @@ const replicaLabels: Record<Schemas['ReplicaView']['status'], string> = {
     :limit="detail.data.record_limit ?? 100"
     :editable="editable"
     :busy="busy"
-    :button-label="detail.type === 'template' ? 'Save template' : 'Save records'"
+    :button-label="detail.type === 'template' ? t('saveTemplate') : t('saveRecords')"
     @save="$emit('save', $event)"
   />
 </template>

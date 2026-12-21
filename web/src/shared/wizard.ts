@@ -1,3 +1,5 @@
+import { t } from './i18n'
+
 import { ApiError } from './api/panel'
 
 export function websiteAddress(value: string) {
@@ -13,11 +15,11 @@ export function websiteAddress(value: string) {
   }
 }
 
-export function wizardError(error: unknown, fallback: string, conflict = 'This changed while you were working. Refresh the page and check your choices.') {
+export function wizardError(error: unknown, fallback: string, conflict = t('thisChangedWhileYouWereWorkingRefresh')) {
   if (!(error instanceof ApiError)) return fallback
-  if (error.status === 401) return 'Your session ended. Sign in again and retry.'
-  if (error.status === 402) return 'Your hosting provider needs to renew the panel license before you can continue.'
-  if (error.status === 429) return 'Too many requests were made. Wait a few minutes and try again.'
+  if (error.status === 401) return t('yourSessionEndedSignInAgainAnd')
+  if (error.status === 402) return t('yourHostingProviderNeedsToRenewThe')
+  if (error.status === 429) return t('tooManyRequestsWereMadeWaitA')
   if (error.status === 409) return conflict
   return fallback
 }

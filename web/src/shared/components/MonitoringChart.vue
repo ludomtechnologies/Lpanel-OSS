@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatDate } from '../format'
+import { t } from '../i18n'
 import { computed, onMounted, onScopeDispose, ref, watchEffect } from 'vue'
 
 import type { components } from '../api/schema'
@@ -13,9 +15,8 @@ const maximum = computed(() => {
   if (selectedMetric.value.startsWith('cpu.') || selectedMetric.value.endsWith('.percent')) return 100
   return Math.max(1, ...props.history.points.map(({ value }) => value))
 })
-const clock = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 function label(at: number) {
-  return clock.format(at * 1000)
+  return formatDate(at * 1000, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
 function draw() {
@@ -72,7 +73,7 @@ onScopeDispose(() => observer?.disconnect())
   <figure v-if="history.points.length" class="metric-figure">
     <figcaption>
       <strong>{{ description }}</strong>
-      <span v-if="last !== undefined">{{ formatMetric(selectedMetric, last) }} in latest bucket</span>
+      <span v-if="last !== undefined">{{ t('formatmetricInLatestBucket', { formatMetric: formatMetric(selectedMetric, last) }) }}</span>
     </figcaption>
     <div class="metric-plot">
       <div class="metric-scale" aria-hidden="true">
@@ -80,14 +81,14 @@ onScopeDispose(() => observer?.disconnect())
         <span>{{ formatMetric(selectedMetric, maximum / 2) }}</span>
         <span>{{ formatMetric(selectedMetric, 0) }}</span>
       </div>
-      <canvas ref="chart" width="920" height="260" role="img" :aria-label="`${description} from ${label(history.start)} to ${label(history.end)}`" />
+      <canvas ref="chart" width="920" height="260" role="img" :aria-label="t('descriptionFromLabelToLabel2', { description, label: label(history.start), label2: label(history.end) })" />
       <div class="metric-time" aria-hidden="true">
         <time :datetime="new Date(history.start * 1000).toISOString()">{{ label(history.start) }}</time>
         <time :datetime="new Date(history.end * 1000).toISOString()">{{ label(history.end) }}</time>
       </div>
     </div>
   </figure>
-  <p v-else>No samples for the selected period.</p>
+  <p v-else>{{ t('noSamplesForTheSelectedPeriod') }}</p>
 </template>
 
 <style scoped>

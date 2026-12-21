@@ -5,6 +5,7 @@ import { RouterLink, RouterView, useRoute } from 'vue-router'
 
 import BrandMark from '../shared/components/BrandMark.vue'
 import { DEFAULT_BRAND_NAME } from '../shared/branding'
+import { followLocale } from '../shared/i18n'
 import { useTheme } from '../shared/preferences'
 import { useResource } from '../shared/resource'
 import { useLandingApi } from './api'
@@ -16,6 +17,7 @@ const settings = useResource(useLandingApi().site, 'Could not load site settings
 provide(landingSiteKey, settings)
 
 const { data: site, pending, error, refresh } = settings
+followLocale(() => site.value?.default_locale)
 const brand = computed(() => site.value?.brand_name.trim() || DEFAULT_BRAND_NAME)
 const customBrandName = computed(() => brand.value.toUpperCase() !== DEFAULT_BRAND_NAME ? brand.value : undefined)
 const home = computed(() => route.name === 'home')

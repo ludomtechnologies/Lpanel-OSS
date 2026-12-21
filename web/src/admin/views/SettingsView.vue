@@ -3,6 +3,7 @@ import { computed, inject, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
 import { panelBrandingKey } from '../../shared/branding'
+import { defaultLocale, localeLabels, t, type Locale } from '../../shared/i18n'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
@@ -24,6 +25,7 @@ const brandName = ref('')
 const logoUrl = ref('')
 const brandColor = ref('#c63131')
 const signupsOpen = ref(false)
+const language = ref<Locale>(defaultLocale)
 const landing = ref<LandingDraft>()
 const stale = ref(false)
 const update = computed<AdminSchema['SiteSettingsInput'] | null>(() => {
@@ -36,6 +38,7 @@ const update = computed<AdminSchema['SiteSettingsInput'] | null>(() => {
     const logo = logoUrl.value || null
     if (logo !== current.logo_url) changes.logo_url = logo
     if (signupsOpen.value !== current.signups_open) changes.signups_open = signupsOpen.value
+    if (language.value !== (current.default_locale ?? defaultLocale)) changes.default_locale = language.value
   } else {
     for (const [key, draft] of Object.entries(landing.value ?? {})) {
       const field = key as keyof LandingDraft
@@ -52,6 +55,7 @@ function restoreDraft(current = settings.value) {
   logoUrl.value = current.logo_url ?? ''
   brandColor.value = current.brand_color
   signupsOpen.value = current.signups_open
+  language.value = current.default_locale ?? defaultLocale
   landing.value = landingDraft(current)
 }
 watch(settings, restoreDraft)
@@ -65,7 +69,7 @@ function saveSettings() {
       const current = await api.saveSettings(changes, signal)
       if (signal.aborted) return
       settings.value = current
-      if ('brand_name' in changes || 'logo_url' in changes) void branding?.refresh()
+      if ('brand_name' in changes || 'logo_url' in changes || 'default_locale' in changes) void branding?.refresh()
       toast.show('Settings saved.')
     } catch (error) {
       if (!signal.aborted && error instanceof ApiError && error.status === 409) stale.value = true
@@ -98,6 +102,11 @@ async function reloadSettings() {
             </SettingsField>
             <SettingsField label="Client signups" help="Let new clients register from the public landing page.">
               <input id="client-signups" v-model="signupsOpen" type="checkbox" role="switch" aria-label="Open signups to clients">
+            </SettingsField>
+            <SettingsField :label="t('defaultLanguage')" :help="t('defaultLanguageHelp')">
+              <select id="default-language" v-model="language">
+                <option v-for="(label, locale) in localeLabels" :key="locale" :value="locale" :lang="locale">{{ label }}</option>
+              </select>
             </SettingsField>
           </section>
           <LandingContentFields v-else v-model="landing" />

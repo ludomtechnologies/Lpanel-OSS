@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { computed, ref, shallowRef, watch } from 'vue'
 
 import { createAdminApi } from '../../admin/api'
@@ -25,27 +26,27 @@ const admin = panel.role === 'admin' ? createAdminApi(panel) : null
 const useDnsResource = admin ? useSettingsResource : useResource
 const client = panel.role === 'client' ? createClientApi(panel) : null
 const clientApi = () => {
-  if (!client) throw new Error('Client DNS API unavailable.')
+  if (!client) throw new Error(t('clientDnsApiUnavailable'))
   return client
 }
 const toast = useToasts()
 const start = ref<string | undefined>()
 const selection = ref<{ type: 'template' } | { type: 'zone'; domain: string } | null>(props.domain ? { type: 'zone', domain: props.domain } : null)
 const zoneStatuses: Record<DnsStatus, ZoneStatus> = {
-  published: { label: 'Published', tone: 'success' },
-  pending: { label: 'Pending publication', tone: 'info' },
-  failed: { label: 'Publication failed', tone: 'danger' },
-  withdrawing: { label: 'Withdrawing', tone: 'warning' },
-  withdrawn: { label: 'Withdrawn', tone: 'info' },
+  published: { get label() { return t('published') }, tone: 'success' },
+  pending: { get label() { return t('pendingPublication') }, tone: 'info' },
+  failed: { get label() { return t('publicationFailed') }, tone: 'danger' },
+  withdrawing: { get label() { return t('withdrawing') }, tone: 'warning' },
+  withdrawn: { get label() { return t('withdrawn') }, tone: 'info' },
 }
 
-const setup = useDnsResource(async (signal) => admin?.dnsStatus(signal) ?? null, 'Could not load authoritative DNS settings.')
+const setup = useDnsResource(async (signal) => admin?.dnsStatus(signal) ?? null, t('couldNotLoadAuthoritativeDnsSettings'))
 const showZones = computed(() => !admin || Boolean(setup.data.value?.enabled))
 const zones = useDnsResource(async (signal) => {
   if (props.domain || !showZones.value) return null
   if (admin) return admin.dnsZones(start.value, signal)
   return { items: await clientApi().dnsZones(signal), next_after: null }
-}, 'Could not load DNS zones.')
+}, t('couldNotLoadDnsZones'))
 async function loadDetails(selected: NonNullable<typeof selection.value>, signal: globalThis.AbortSignal): Promise<Details | null> {
   if (selected.type === 'template' && admin) {
     return { type: 'template', data: await admin.dnsTemplate(signal) }
@@ -67,7 +68,7 @@ const details = useDnsResource(async (signal) => {
   const [view, data] = await Promise.all([import('./DnsDetails.vue'), loadDetails(selected, signal)])
   detailsView.value = view.default
   return data
-}, 'Could not load DNS records.')
+}, t('couldNotLoadDnsRecords'))
 const { busy, run } = useAction()
 watch(showZones, (enabled) => {
   if (!enabled) {
@@ -102,15 +103,15 @@ function save(records: DnsRecord[]) {
       const data = await admin.saveDnsTemplate({ records }, signal)
       if (signal.aborted) return
       details.data.value = { type: 'template', data }
-      toast.show('DNS template saved.')
+      toast.show(t('dnsTemplateSaved'))
     } else if (client && selected.type === 'zone' && current.type === 'zone') {
       const data = await client.saveDnsZone(selected.domain, { records, revision: current.data.revision }, signal)
       if (signal.aborted) return
       details.data.value = { type: 'zone', data, published: null }
-      toast.show('DNS records saved.')
+      toast.show(t('dnsRecordsSaved'))
       await zones.refresh()
     }
-  }, 'Could not save DNS records.')
+  }, t('couldNotSaveDnsRecords'))
 }
 
 function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable']) {
@@ -121,18 +122,18 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
     const data = await admin.changeDnssec(selected.domain, request, signal)
     if (signal.aborted) return
     details.data.value = { type: 'zone', data, published: data.published, replicas: data.replicas }
-    toast.show(request.action === 'enable' ? 'DNSSEC signing queued.' : 'DNSSEC withdrawal scheduled.')
+    toast.show(request.action === 'enable' ? t('dnssecSigningQueued') : t('dnssecWithdrawalScheduled'))
     await zones.refresh()
-  }, 'Could not change DNSSEC.')
+  }, t('couldNotChangeDnssec'))
 }
 </script>
 
 <template>
   <section aria-labelledby="dns-title">
-    <PageHeader title="Domain settings" :description="admin ? 'Manage domain records and choose which records new domains start with.' : 'Manage the records for your website addresses.'" heading-id="dns-title">
-      <button v-if="admin && showZones && zones.data.value" id="default-zone-template" type="button" :disabled="busy" @click="select({ type: 'template' })">Default zone template</button>
+    <PageHeader :title="t('domainSettings')" :description="admin ? t('manageDomainRecordsAndChooseWhichRecords') : t('manageTheRecordsForYourWebsiteAddresses')" heading-id="dns-title">
+      <button v-if="admin && showZones && zones.data.value" id="default-zone-template" type="button" :disabled="busy" @click="select({ type: 'template' })">{{ t('defaultZoneTemplate') }}</button>
       <template #secondary>
-        <button type="button" :disabled="busy || setup.pending.value || zones.pending.value || details.pending.value" @click="refresh">Refresh</button>
+        <button type="button" :disabled="busy || setup.pending.value || zones.pending.value || details.pending.value" @click="refresh">{{ t('refresh') }}</button>
       </template>
     </PageHeader>
     <ResourceState v-if="admin" :pending="setup.pending.value && !setup.data.value" :error="setup.error.value" @retry="setup.refresh">
@@ -140,25 +141,25 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
     </ResourceState>
     <ResourceState v-if="!domain && showZones" :pending="zones.pending.value" :error="zones.error.value" @retry="zones.refresh">
       <template v-if="zones.data.value?.items.length">
-        <DataTable label="DNS zones" :rows="zones.data.value.items" :search-text="zone => zone.domain" :sort-text="zone => zone.domain"
+        <DataTable :label="t('dnsZones')" :rows="zones.data.value.items" :search-text="zone => zone.domain" :sort-text="zone => zone.domain"
           :server-page="Boolean(admin)" v-slot="{ rows }">
-          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Status</th></tr></thead>
+          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('domain') }}</th><th role="columnheader" scope="col">{{ t('status') }}</th></tr></thead>
           <tbody role="rowgroup">
             <tr role="row" v-for="zone in rows" :key="zone.domain">
-              <td role="cell" data-label="Domain"><button type="button" :disabled="busy" :aria-pressed="selection?.type === 'zone' && selection.domain === zone.domain" @click="select({ type: 'zone', domain: zone.domain })">{{ zone.domain }}</button></td>
-              <td role="cell" data-label="Status"><StatusPill :tone="zoneStatuses[zone.status].tone">{{ zoneStatuses[zone.status].label }}</StatusPill></td>
+              <td role="cell" :data-label="t('domain')"><button type="button" :disabled="busy" :aria-pressed="selection?.type === 'zone' && selection.domain === zone.domain" @click="select({ type: 'zone', domain: zone.domain })">{{ zone.domain }}</button></td>
+              <td role="cell" :data-label="t('status')"><StatusPill :tone="zoneStatuses[zone.status].tone">{{ zoneStatuses[zone.status].label }}</StatusPill></td>
             </tr>
           </tbody>
         </DataTable>
         <div v-if="start || zones.data.value.next_after" class="actions dns-pagination">
-          <button v-if="start" type="button" :disabled="busy" @click="page()">First page</button>
-          <button v-if="zones.data.value.next_after" type="button" :disabled="busy" @click="page(zones.data.value.next_after)">Next page</button>
+          <button v-if="start" type="button" :disabled="busy" @click="page()">{{ t('firstPage') }}</button>
+          <button v-if="zones.data.value.next_after" type="button" :disabled="busy" @click="page(zones.data.value.next_after)">{{ t('nextPage') }}</button>
         </div>
       </template>
-      <EmptyState v-else title="No DNS zones" />
+      <EmptyState v-else :title="t('noDnsZones')" />
     </ResourceState>
     <section v-if="selection && showZones" :class="admin ? 'admin-surface' : 'client-surface'" class="dns-details" aria-labelledby="dns-records-title">
-      <h3 id="dns-records-title">{{ selection.type === 'template' ? 'Default zone template' : selection.domain }}</h3>
+      <h3 id="dns-records-title">{{ selection.type === 'template' ? t('defaultZoneTemplate') : selection.domain }}</h3>
       <ResourceState :pending="details.pending.value" :error="details.error.value" @retry="details.refresh">
         <component
           :is="detailsView"

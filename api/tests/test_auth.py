@@ -109,6 +109,141 @@ def mail_token(settings: Settings, template: str) -> str:
         return token
 
 
+def test_language_preference_and_default(settings: Settings) -> None:
+    with (
+        browser(settings, "admin") as admin,
+        browser(settings, "client") as client,
+        TestClient(create_app(settings), base_url="https://example.test") as public,
+    ):
+        assert public.get("/api/public/site").json()["default_locale"] == "en"
+        assert login(admin, "administrator", "admin-password").status_code == 200
+        assert (
+            login(client, "customer@example.test", "customer-password").status_code
+            == 200
+        )
+        assert client.get("/api/auth/me").json()["locale"] is None
+        admin_settings = admin.get("/api/admin/settings").json()
+        change = {"revision": admin_settings["revision"], "default_locale": "en-GB"}
+        assert admin.put("/api/admin/settings", json=change).status_code == 403
+        assert (
+            client.put(
+                "/api/admin/settings", json=change, headers=csrf(client)
+            ).status_code
+            == 403
+        )
+        assert (
+            admin.put("/api/admin/settings", json=change, headers=csrf(admin)).json()[
+                "default_locale"
+            ]
+            == "en-GB"
+        )
+        assert public.get("/api/public/site").json()["default_locale"] == "en-GB"
+
+        path = "/api/auth/me/locale"
+        assert client.put(path, json={"locale": "en"}).status_code == 403
+        assert (
+            client.put(path, json={"locale": "es"}, headers=csrf(client)).status_code
+            == 422
+        )
+        assert (
+            client.put(
+                path, json={"locale": "en", "user_id": 1}, headers=csrf(client)
+            ).status_code
+            == 422
+        )
+        assert (
+            client.put(path, json={"locale": "en"}, headers=csrf(client)).json()[
+                "locale"
+            ]
+            == "en"
+        )
+        assert admin.get("/api/admin/me").json()["locale"] is None
+        assert client.get("/api/auth/me").json()["locale"] == "en"
+        assert (
+            admin.put(path, json={"locale": "en-GB"}, headers=csrf(admin)).json()[
+                "locale"
+            ]
+            == "en-GB"
+        )
+        assert (
+            client.put(path, json={"locale": None}, headers=csrf(client)).json()[
+                "locale"
+            ]
+            is None
+        )
+        assert public.put(path, json={"locale": "en"}).status_code == 403
+
+    with Session(create_db_engine(settings.db_url)) as db:
+        entries = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "auth.locale.update")
+            .order_by(AuditLog.id)
+        ).all()
+        assert [entry.details for entry in entries] == [
+            {"locale": "en"},
+            {"locale": "en-GB"},
+            {"locale": None},
+        ]
+
+
+def test_locale_write_rejects_a_stale_client_session_after_account_switch(
+    settings: Settings,
+) -> None:
+    with Session(create_db_engine(settings.db_url)) as db, db.begin():
+        db.add(
+            User(
+                email="other@example.test",
+                password_hash=auth.password_hasher.hash("other-password"),
+                role="client",
+                name="Other customer",
+                email_verified_at=auth.utcnow(),
+            )
+        )
+
+    with browser(settings, "client") as client:
+        assert (
+            login(client, "customer@example.test", "customer-password").status_code
+            == 200
+        )
+        first_session = client.get("/api/auth/me")
+        assert first_session.status_code == 200
+        first_token = first_session.headers[CSRF_HEADER]
+
+        assert login(client, "other@example.test", "other-password").status_code == 200
+        second_session = client.get("/api/auth/me")
+        assert second_session.status_code == 200
+        second_token = second_session.headers[CSRF_HEADER]
+        assert first_session.json()["id"] != second_session.json()["id"]
+        assert first_token != second_token
+
+        path = "/api/auth/me/locale"
+        assert (
+            client.put(
+                path, json={"locale": "en-GB"}, headers={CSRF_HEADER: first_token}
+            ).status_code
+            == 403
+        )
+        with Session(create_db_engine(settings.db_url)) as db:
+            assert db.scalars(
+                select(User.locale).where(User.role == "client")
+            ).all() == [
+                None,
+                None,
+            ]
+            assert (
+                db.scalar(
+                    select(AuditLog.id).where(AuditLog.action == "auth.locale.update")
+                )
+                is None
+            )
+
+        saved = client.put(
+            path, json={"locale": "en-GB"}, headers={CSRF_HEADER: second_token}
+        )
+        assert saved.status_code == 200
+        assert saved.json() == {**second_session.json(), "locale": "en-GB"}
+
+
 def test_login_errors_and_csrf(settings: Settings) -> None:
     with browser(settings, "admin") as client:
         credentials = {"identifier": "administrator", "password": "admin-password"}
@@ -143,7 +278,9 @@ def test_session_cookies_logout_and_audit(settings: Settings) -> None:
             assert attrs[0].startswith("__host-lpanel-")
             assert {"httponly", "secure", "samesite=lax", "path=/"} <= set(attrs)
             assert not any(attr.startswith("domain=") for attr in attrs)
-        assert client.get("/api/admin/me").json() == response.json()["user"]
+        current = client.get("/api/admin/me")
+        assert current.json() == response.json()["user"]
+        assert current.headers[CSRF_HEADER] == csrf_token
 
         with Session(create_db_engine(settings.db_url)) as db:
             session = db.scalars(select(LoginSession)).one()

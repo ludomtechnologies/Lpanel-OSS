@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -24,17 +25,17 @@ function confirm() {
       confirmed.value = true
       await router.replace({ name: 'confirm-mail-list' })
     }
-  }, 'Could not confirm this subscription.')
+  }, t('couldNotConfirmThisSubscription'))
 }
 </script>
 
 <template>
   <Card aria-labelledby="list-confirm-title">
-    <h2 id="list-confirm-title">Confirm mailing list subscription</h2>
-    <p v-if="confirmed" role="status">Your subscription is confirmed.</p>
+    <h2 id="list-confirm-title">{{ t('confirmMailingListSubscription') }}</h2>
+    <p v-if="confirmed" role="status">{{ t('yourSubscriptionIsConfirmed') }}</p>
     <button v-else-if="token" type="button" class="primary" :disabled="action.busy.value" @click="confirm">
-      Confirm subscription
+      {{ t('confirmSubscription') }}
     </button>
-    <p v-else>Open the link from your invitation email.</p>
+    <p v-else>{{ t('openTheLinkFromYourInvitationEmail') }}</p>
   </Card>
 </template>

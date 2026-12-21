@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import { CSRF_HEADER, checkResponse, responseData, usePanelApi, type PanelApi } from '../shared/api/panel'
 import type { components } from '../shared/api/schema'
 
@@ -14,7 +16,7 @@ function databaseId({ id, id_exact: exact }: ClientSchema['ClientDatabaseView'])
 }
 
 export function createClientApi({ role, client: api }: PanelApi) {
-  if (role !== 'client') throw new Error('Client API requires the client panel.')
+  if (role !== 'client') throw new Error(t('clientApiRequiresTheClientPanel'))
 
   return {
     async cliPhp(account_id: string | number, signal: AbortSignal) {
@@ -363,7 +365,7 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async profile(signal: AbortSignal) {
       const profile = responseData(await api.GET('/api/client/profile', { cache: 'no-store', signal }))
       if (profile.user?.role !== 'client' || typeof profile.csrf_token !== 'string' || !profile.csrf_token.trim()) {
-        throw new Error('Expected an authenticated client profile.')
+        throw new Error(t('expectedAnAuthenticatedClientProfile'))
       }
       return profile
     },

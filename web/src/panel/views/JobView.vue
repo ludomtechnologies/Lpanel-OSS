@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed } from 'vue'
 
 import type { Job, PanelApi } from '../../shared/api/panel'
@@ -20,8 +21,8 @@ async function load(id: string, signal: globalThis.AbortSignal) {
 
 <template>
   <section v-if="install" class="card">
-    <h2>Installation job #{{ jobId }}</h2>
-    <button type="button" @click="terminal.track(jobId)">Open installation terminal</button>
+    <h2>{{ t('installationJobJobid', { jobId }) }}</h2>
+    <button type="button" @click="terminal.track(jobId)">{{ t('openInstallationTerminal') }}</button>
   </section>
   <JobProgress v-else :job-id="jobId" :load-job="load" />
 </template>

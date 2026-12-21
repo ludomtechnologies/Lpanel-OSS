@@ -1,3 +1,5 @@
+import { t } from './i18n'
+
 import { onMounted, onScopeDispose, ref, shallowRef } from 'vue'
 
 import { ApiError, apiErrorMessage } from './api/panel'
@@ -18,7 +20,7 @@ export function useResource<T>(
     const current = new globalThis.AbortController()
     request = current
     const timer = timeoutMs === undefined ? undefined : globalThis.setTimeout(
-      () => current.abort(new ApiError(408, 'The request timed out.')),
+      () => current.abort(new ApiError(408, t('theRequestTimedOut'))),
       timeoutMs,
     )
     const cancelled = new Promise<never>((_, reject) => {
@@ -33,7 +35,7 @@ export function useResource<T>(
       if (request !== current) return
       if (!keepDataOnError) data.value = null
       error.value = failure instanceof ApiError && [404, 501].includes(failure.status)
-        ? 'This feature is unavailable on this server.'
+        ? t('thisFeatureIsUnavailableOnThisServer')
         : apiErrorMessage(failure, fallback)
     } finally {
       globalThis.clearTimeout(timer)
@@ -75,11 +77,4 @@ export function useAction() {
   return { busy, run }
 }
 
-export function panelDate(value: string) {
-  // The panel database stores UTC. Its older rows carry no timezone suffix.
-  return new Date(/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : `${value}Z`)
-}
-
-export function formatDate(value: string | null) {
-  return value ? panelDate(value).toLocaleString() : '—'
-}
+export { formatDate, panelDate } from './format'

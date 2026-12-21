@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { X } from '@lucide/vue'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 
@@ -32,7 +33,7 @@ function keepFocus(event: globalThis.KeyboardEvent) {
 <template>
   <dialog ref="dialog" class="app-dialog" :aria-label="label" @cancel="dismiss" @keydown.tab="keepFocus">
     <div class="dialog-body">
-      <button v-if="closeButton" class="icon-button ghost dialog-close" type="button" aria-label="Close dialog" @click="$emit('close')">
+      <button v-if="closeButton" class="icon-button ghost dialog-close" type="button" :aria-label="t('closeDialog')" @click="$emit('close')">
         <X :size="18" aria-hidden="true" />
       </button>
       <slot />

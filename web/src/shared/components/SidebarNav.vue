@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { ChevronDown } from '@lucide/vue'
 import { RouterLink } from 'vue-router'
 
@@ -15,14 +16,14 @@ defineEmits<{ navigate: []; toggle: [label: string]; expand: [label: string] }>(
 </script>
 
 <template>
-  <nav class="sidebar-nav" aria-label="Panel">
+  <nav class="sidebar-nav" :aria-label="t('panel')">
     <div v-for="group in groups" :key="group.label" class="nav-group" :aria-label="group.label" role="group">
       <button
         v-if="collapsed && group.items.length > 1"
         type="button"
         :class="['nav-link', { 'nav-current': activeGroup === group.label }]"
         :title="group.label"
-        :aria-label="group.items.some(({ badge }) => badge) ? `${group.label} (has alerts)` : group.label"
+        :aria-label="group.items.some(({ badge }) => badge) ? t('labelHasAlerts', { label: group.label }) : group.label"
         :aria-expanded="false"
         @click="$emit('expand', group.label)"
       >
@@ -38,7 +39,7 @@ defineEmits<{ navigate: []; toggle: [label: string]; expand: [label: string] }>(
       >
         {{ group.label }}
         <span v-if="!expanded(group.label) && group.items.some(({ badge }) => badge)" class="nav-group-alert">
-          Alerts
+          {{ t('alerts') }}
         </span>
         <ChevronDown :size="15" aria-hidden="true" />
       </button>

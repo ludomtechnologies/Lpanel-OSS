@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import UptimeReport from '../../shared/components/UptimeReport.vue'
 import { useClientApi } from '../api'
@@ -13,8 +14,8 @@ const load: typeof api.uptimeReport = (month, before, signal) => props.siteId ==
 
 <template>
   <section>
-    <PageHeader v-if="siteId === undefined" title="Site uptime" description="Review availability and incidents for your sites.">
-      <RouterLink class="button-link" :to="{ name: 'sites' }">Back to sites</RouterLink>
+    <PageHeader v-if="siteId === undefined" :title="t('siteUptime')" :description="t('reviewAvailabilityAndIncidentsForYourSites')">
+      <RouterLink class="button-link" :to="{ name: 'sites' }">{{ t('backToSites') }}</RouterLink>
     </PageHeader>
     <div class="client-surface">
       <UptimeReport :load="load" :load-incidents="api.uptimeIncidents" />

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../i18n'
 import { Check, Clipboard, Terminal, X } from '@lucide/vue'
 import { computed, nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
 
@@ -27,8 +28,8 @@ const elapsed = computed(() => {
   const seconds = Number.isFinite(start) ? Math.max(0, Math.floor(((Number.isFinite(finish) ? finish : now.value) - start) / 1000)) : 0
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 })
-const stateLabel = computed(() => props.entry.unavailable ? 'Unavailable' : ({
-  queued: 'Queued', running: 'Running', ok: 'Completed', failed: 'Failed',
+const stateLabel = computed(() => props.entry.unavailable ? t('unavailable') : ({
+  queued: t('queued'), running: t('running'), ok: t('completed'), failed: t('failed'),
 })[status.value ?? 'queued'])
 
 watch(pending, (running, _, onCleanup) => {
@@ -64,9 +65,9 @@ async function copyLog() {
   ].join('\n') : lines.value.map(({ at, text, label }) => `[${lineTime(at)}] ${text}${label ? `  ${label}` : ''}`).join('\n')
   try {
     await globalThis.navigator.clipboard.writeText(text)
-    copyStatus.value = 'Log copied'
+    copyStatus.value = t('logCopied')
   } catch {
-    copyStatus.value = 'Clipboard unavailable. Select the log to copy it.'
+    copyStatus.value = t('clipboardUnavailableSelectTheLogToCopy')
   }
   globalThis.clearTimeout(copyTimer)
   copyTimer = globalThis.setTimeout(() => { copyStatus.value = '' }, 3000)
@@ -88,7 +89,7 @@ async function retryLocal() {
     <div class="terminal-titlebar">
       <Terminal :size="19" aria-hidden="true" />
       <h2>{{ terminalTitle(entry) }}</h2>
-      <button type="button" aria-label="Close installation terminal" @click="emit('close')">
+      <button type="button" :aria-label="t('closeInstallationTerminal')" @click="emit('close')">
         <X :size="19" aria-hidden="true" />
       </button>
     </div>
@@ -99,14 +100,14 @@ async function retryLocal() {
         <X v-else :size="16" aria-hidden="true" />
         <span>{{ stateLabel }}</span>
       </div>
-      <span class="terminal-elapsed" :aria-label="`Elapsed time ${elapsed}`">{{ elapsed }}</span>
+      <span class="terminal-elapsed" :aria-label="t('elapsedTimeElapsed', { elapsed })">{{ elapsed }}</span>
       <button class="terminal-copy" type="button" @click="copyLog">
-        <Clipboard :size="15" aria-hidden="true" /> Copy log
+        <Clipboard :size="15" aria-hidden="true" /> {{ t('copyLog') }}
       </button>
     </div>
 
-    <p v-if="trimmed" class="terminal-trimmed" role="status">{{ trimmed }} older lines trimmed</p>
-    <div ref="log" class="terminal-log" role="log" aria-label="Installation log" aria-live="polite"
+    <p v-if="trimmed" class="terminal-trimmed" role="status">{{ t('trimmedOlderLinesTrimmed', { trimmed }) }}</p>
+    <div ref="log" class="terminal-log" role="log" :aria-label="t('installationLog')" aria-live="polite"
       aria-relevant="additions" tabindex="0" @scroll="scrolled">
       <ol v-if="packageLines.length" class="package-output">
         <li v-for="(line, index) in packageLines" :key="(trimmed + index)" :class="line.kind">{{ line.text }}</li>
@@ -120,36 +121,36 @@ async function retryLocal() {
       </ol>
     </div>
     <div class="terminal-log-controls">
-      <button type="button" :aria-pressed="!following" @click="toggleScroll">{{ following ? 'Pause scrolling' : 'Resume scrolling' }}</button>
+      <button type="button" :aria-pressed="!following" @click="toggleScroll">{{ following ? t('pauseScrolling') : t('resumeScrolling') }}</button>
       <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
-      <span v-else-if="packageOutput">{{ packageLines.length }} lines</span>
+      <span v-else-if="packageOutput">{{ t('lengthLines', { length: packageLines.length }) }}</span>
     </div>
 
     <div v-if="entry.error" class="terminal-notice" role="status">{{ entry.error }}</div>
     <div v-if="status === 'ok'" class="terminal-result terminal-success">
       <Check :size="21" aria-hidden="true" />
-      <div><h3>{{ entry.localSite ? 'Your website is ready' : 'Completed successfully' }}</h3>
-        <a v-if="entry.localSite" :href="entry.localSite" target="_blank" rel="noopener noreferrer">Open website</a>
+      <div><h3>{{ entry.localSite ? t('yourWebsiteIsReady') : t('completedSuccessfully') }}</h3>
+        <a v-if="entry.localSite" :href="entry.localSite" target="_blank" rel="noopener noreferrer">{{ t('openWebsite') }}</a>
         <p v-else-if="entry.snapshot?.summary">{{ entry.snapshot.summary }}</p>
       </div>
     </div>
     <div v-else-if="status === 'failed'" class="terminal-result terminal-failure" role="status">
       <X :size="21" aria-hidden="true" />
-      <div><h3>{{ entry.source === 'local' ? 'Website creation failed' : 'The operation couldn’t finish' }}</h3>
-        <p>{{ entry.snapshot?.failure || (entry.href && entry.snapshot?.job?.error) || (target?.is_copy ? 'Check the source and destination websites before trying again.' :
-          entry.snapshot?.job?.kind === 'appinstall.run' ? 'Check the install path and database capacity before trying again.' :
-          'Review the current settings and try again.') }}</p>
+      <div><h3>{{ entry.source === 'local' ? t('websiteCreationFailed') : t('theOperationCouldntFinish') }}</h3>
+        <p>{{ entry.snapshot?.failure || (entry.href && entry.snapshot?.job?.error) || (target?.is_copy ? t('checkTheSourceAndDestinationWebsitesBefore') :
+          entry.snapshot?.job?.kind === 'appinstall.run' ? t('checkTheInstallPathAndDatabaseCapacity') :
+          t('reviewTheCurrentSettingsAndTryAgain')) }}</p>
       </div>
     </div>
 
     <slot :job="entry.snapshot?.job" />
     <div class="terminal-footer">
       <slot name="actions" />
-      <button v-if="status === 'failed' && entry.retryAction" type="button" @click="retryLocal">Try again</button>
+      <button v-if="status === 'failed' && entry.retryAction" type="button" @click="retryLocal">{{ t('tryAgain') }}</button>
       <RouterLink v-else-if="status === 'failed' && retryHref && !keep" class="button-link"
-        :to="retryHref" @click="emit('dismiss')">Try again</RouterLink>
-      <button v-if="pending || keep" type="button" @click="emit('close')">Hide terminal</button>
-      <button v-else type="button" @click="emit('dismiss')">Dismiss</button>
+        :to="retryHref" @click="emit('dismiss')">{{ t('tryAgain') }}</RouterLink>
+      <button v-if="pending || keep" type="button" @click="emit('close')">{{ t('hideTerminal') }}</button>
+      <button v-else type="button" @click="emit('dismiss')">{{ t('dismiss') }}</button>
     </div>
   </AppDialog>
 </template>

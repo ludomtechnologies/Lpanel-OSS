@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../shared/i18n'
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 
@@ -21,8 +22,8 @@ const cancellation = useAction()
 function cancelBuild(job: string) {
   void cancellation.run(async (signal) => {
     await api.cancelRuntimeJob(job, signal)
-    if (!signal.aborted) toast.show('Cancellation requested.')
-  }, 'Could not cancel the app job.')
+    if (!signal.aborted) toast.show(t('cancellationRequested'))
+  }, t('couldNotCancelTheAppJob'))
 }
 
 const { credential } = provideAppInstallPassword()
@@ -38,13 +39,13 @@ function useCommandSources() {
 
 <template>
   <div class="client-panel">
-    <AppShell :title="reseller ? 'LUDOM PANEL Reseller Panel' : 'LUDOM PANEL Client Panel'" :page-label="pageLabel"
+    <AppShell :title="reseller ? t('ludomPanelResellerPanel') : t('ludomPanelClientPanel')" :page-label="pageLabel"
       :groups="reseller ? resellerGroups : groups" :actions="reseller ? [] : actions"
       :use-command-sources="session.user?.role === 'client' ? useCommandSources : undefined"
       :keep-terminal-id="credential?.id">
       <template #terminal-actions="{ entry }">
         <button v-if="entry.snapshot?.job?.kind === 'runtime.build' && terminalPending(entry.snapshot)" type="button"
-          :disabled="cancellation.busy.value" @click="cancelBuild(entry.id)">Cancel job</button>
+          :disabled="cancellation.busy.value" @click="cancelBuild(entry.id)">{{ t('cancelJob') }}</button>
       </template>
       <template #terminal-details="{ entry }"><AppInstallResult :entry="entry" /></template>
     </AppShell>

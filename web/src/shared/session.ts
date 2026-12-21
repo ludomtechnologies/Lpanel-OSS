@@ -1,10 +1,17 @@
+import { t } from './i18n'
+
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 
 import { ApiError, type LoginData, type PanelApi, type PanelUser, type TwoFactorStep } from './api/panel'
 
 export const useSessionStore = defineStore('session', () => {
   const user = ref<PanelUser | null>(null)
+  const preferenceSession = shallowRef<{ userId: number; csrfToken: string } | null>(null)
+  const csrfToken = computed(() => {
+    const current = preferenceSession.value
+    return current && current.userId === user.value?.id ? current.csrfToken : null
+  })
   const restoreError = ref('')
   const signingOut = ref(false)
   const signOutBlocked = ref(false)
@@ -18,13 +25,18 @@ export const useSessionStore = defineStore('session', () => {
     restoreError.value = ''
     twoFactorStep.value = null
     try {
-      const account = await api.currentUser(signal)
-      if (!signal?.aborted) user.value = matchesPanel(account, api) ? account : null
+      const { user: account, csrfToken: token } = await api.currentUser(signal)
+      if (!signal?.aborted) {
+        user.value = matchesPanel(account, api) ? account : null
+        preferenceSession.value = user.value && token?.trim()
+          ? { userId: account.id, csrfToken: token } : null
+      }
     } catch (error) {
       if (signal?.aborted) return user.value !== null
       user.value = null
+      preferenceSession.value = null
       if (!(error instanceof ApiError && (error.status === 401 || error.status === 403))) {
-        restoreError.value = 'Could not verify your session. Please try again.'
+        restoreError.value = t('couldNotVerifyYourSessionPleaseTry')
       } else {
         twoFactorStep.value = error.twoFactorStep ?? null
       }
@@ -35,12 +47,13 @@ export const useSessionStore = defineStore('session', () => {
   async function signIn(api: PanelApi, data: LoginData) {
     restoreError.value = ''
     const account = await api.login(data)
+    preferenceSession.value = null
     if (typeof account === 'string') {
       user.value = null
       twoFactorStep.value = account
       return account
     }
-    if (!matchesPanel(account, api)) throw new Error('Unexpected panel role.')
+    if (!matchesPanel(account, api)) throw new Error(t('unexpectedPanelRole'))
   }
 
   async function signOut(api: PanelApi) {
@@ -50,8 +63,9 @@ export const useSessionStore = defineStore('session', () => {
       if (!(error instanceof ApiError && error.status === 401)) throw error
     }
     user.value = null
+    preferenceSession.value = null
     twoFactorStep.value = null
   }
 
-  return { user, restoreError, signingOut, signOutBlocked, twoFactorStep, restore, signIn, signOut }
+  return { user, csrfToken, restoreError, signingOut, signOutBlocked, twoFactorStep, restore, signIn, signOut }
 })

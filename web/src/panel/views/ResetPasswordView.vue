@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import Card from '../../shared/components/PanelCard.vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
@@ -36,11 +37,11 @@ async function reset() {
   const value = token.value
   if (pending.value || expired.value || !value) return
   if (!password.value || [...password.value].length > MAX_PASSWORD_LENGTH) {
-    error.value = 'Enter a password of up to 1,024 characters.'
+    error.value = t('enterAPasswordOfUpTo1')
     return
   }
   if (password.value !== confirmation.value) {
-    error.value = 'Enter the same password in both fields.'
+    error.value = t('enterTheSamePasswordInBothFields')
     return
   }
   const { signal } = controller
@@ -59,16 +60,16 @@ async function reset() {
     }
     if (signal.aborted) return
     await router.replace({ name: 'login' })
-    toast.show('Password reset. Sign in with your new password.')
+    toast.show(t('passwordResetSignInWithYourNew'))
   } catch (failure) {
     if (signal.aborted) return
     expired.value = failure instanceof ApiError && failure.status === 400
     if (expired.value) {
       password.value = ''
       confirmation.value = ''
-      error.value = 'This password reset link has expired or already been used.'
+      error.value = t('thisPasswordResetLinkHasExpiredOr')
     } else {
-      error.value = 'Could not reset your password. Please try again.'
+      error.value = t('couldNotResetYourPasswordPleaseTry')
     }
   } finally {
     if (!signal.aborted) pending.value = false
@@ -78,23 +79,23 @@ async function reset() {
 
 <template>
   <Card aria-labelledby="reset-password-title">
-    <h2 id="reset-password-title">Reset your password</h2>
+    <h2 id="reset-password-title">{{ t('resetYourPassword') }}</h2>
     <form v-if="token && !expired" method="post" @submit.prevent="reset">
       <fieldset :disabled="pending">
-        <label class="field">New password
+        <label class="field">{{ t('newPassword') }}
           <input v-model="password" type="password" autocomplete="new-password" required>
         </label>
-        <label class="field">Confirm new password
+        <label class="field">{{ t('confirmNewPassword') }}
           <input v-model="confirmation" type="password" autocomplete="new-password" required>
         </label>
-        <button class="primary" type="submit">{{ pending ? 'Resetting…' : 'Reset password' }}</button>
+        <button class="primary" type="submit">{{ pending ? t('resetting') : t('resetPassword') }}</button>
       </fieldset>
     </form>
-    <p v-else-if="!error" role="alert">Open the password reset link from your email to continue.</p>
+    <p v-else-if="!error" role="alert">{{ t('openThePasswordResetLinkFromYour') }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="!token || expired">
-      <RouterLink :to="{ name: 'forgot-password' }" replace>Request a password reset email</RouterLink>
+      <RouterLink :to="{ name: 'forgot-password' }" replace>{{ t('requestAPasswordResetEmail') }}</RouterLink>
     </p>
-    <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
+    <p><RouterLink :to="{ name: 'login' }" replace>{{ t('backToSignIn') }}</RouterLink></p>
   </Card>
 </template>

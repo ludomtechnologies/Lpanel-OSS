@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, reactive, ref, useId } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
@@ -17,7 +18,7 @@ const emit = defineEmits<{ close: []; settled: [] }>()
 const api = useClientApi()
 const { job } = usePanelApi()
 const { data, pending, error, refresh } = useResource(
-  signal => api.wordpress(props.siteId, props.installationId, signal), 'Could not load WordPress.',
+  signal => api.wordpress(props.siteId, props.installationId, signal), t('couldNotLoadWordpress'),
 )
 const { busy, run } = useAction()
 const titleId = useId()
@@ -29,20 +30,20 @@ type CopyMode = ClientSchema['WordPressCopyRequest']['mode']
 const copyMode = ref<CopyMode>()
 const destination = ref<number>()
 const confirmed = ref(false)
-const sites = useResource(signal => copyMode.value ? api.sites(signal) : Promise.resolve([]), 'Could not load destination sites.')
+const sites = useResource(signal => copyMode.value ? api.sites(signal) : Promise.resolve([]), t('couldNotLoadDestinationSites'))
 const destinations = computed(() => sites.data.value?.filter(site =>
   site.id !== props.siteId && site.account_id === props.accountId && site.ssl_enabled && !site.pending_action
   && (copyMode.value !== 'staging' || site.domain.endsWith(`.${props.domain}`))
   && (copyMode.value !== 'push' || site.domain === props.stagingFor),
 ) ?? [])
 const sections = computed(() => [
-  { kind: 'plugin' as const, title: 'Plugins', items: data.value?.plugins ?? [] },
-  { kind: 'theme' as const, title: 'Themes', items: data.value?.themes ?? [] },
+  { kind: 'plugin' as const, title: t('plugins'), items: data.value?.plugins ?? [] },
+  { kind: 'theme' as const, title: t('themes'), items: data.value?.themes ?? [] },
 ])
 const coreModes = [
-  { value: 'off', label: 'Disabled' },
-  { value: 'minor', label: 'Minor releases only' },
-  { value: 'all', label: 'Major and minor releases' },
+  { value: 'off', get label() { return t('disabled') } },
+  { value: 'minor', get label() { return t('minorReleasesOnly') } },
+  { value: 'all', get label() { return t('majorAndMinorReleases') } },
 ] as const
 
 function setCoreAutoUpdates(event: { target: unknown }) {
@@ -59,7 +60,7 @@ function change(action: ClientSchema['WordPressManagementRequest']['change']) {
     if (signal.aborted) return
     jobPending.value = true
     jobId.value = queued.id
-  }, 'Could not queue the WordPress change.')
+  }, t('couldNotQueueTheWordpressChange'))
 }
 
 function settled() {
@@ -88,7 +89,7 @@ function copy() {
     copyMode.value = undefined
     jobPending.value = true
     jobId.value = queued.id
-  }, 'Could not queue the WordPress copy.')
+  }, t('couldNotQueueTheWordpressCopy'))
 }
 
 </script>
@@ -97,115 +98,115 @@ function copy() {
   <PanelCard :aria-labelledby="titleId">
     <div class="client-heading">
       <h2 :id="titleId">WordPress <span class="mono">{{ path }}</span></h2>
-      <button type="button" @click="emit('close')">Close manager</button>
+      <button type="button" @click="emit('close')">{{ t('closeManager') }}</button>
     </div>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data && !data.ready">
-        <p>Install WP-CLI to manage this WordPress site.</p>
-        <button type="button" :disabled="locked" @click="change({ action: 'prepare' })">Set up WP-CLI</button>
+        <p>{{ t('installWpCliToManageThisWordpress') }}</p>
+        <button type="button" :disabled="locked" @click="change({ action: 'prepare' })">{{ t('setUpWpCli') }}</button>
       </template>
       <template v-else-if="data?.ready">
         <div class="client-heading">
-          <button type="button" :disabled="locked" @click="change({ action: 'update_core' })">Update WordPress core</button>
+          <button type="button" :disabled="locked" @click="change({ action: 'update_core' })">{{ t('updateWordpressCore') }}</button>
           <template v-if="path === '/'">
-            <button type="button" :disabled="locked" @click="openCopy('clone')">Clone WordPress</button>
-            <button v-if="!stagingFor" type="button" :disabled="locked" @click="openCopy('staging')">Create staging copy</button>
-            <button v-if="stagingFor" type="button" :disabled="locked" @click="openCopy('push')">Push to live</button>
+            <button type="button" :disabled="locked" @click="openCopy('clone')">{{ t('cloneWordpress') }}</button>
+            <button v-if="!stagingFor" type="button" :disabled="locked" @click="openCopy('staging')">{{ t('createStagingCopy') }}</button>
+            <button v-if="stagingFor" type="button" :disabled="locked" @click="openCopy('push')">{{ t('pushToLive') }}</button>
           </template>
         </div>
         <form v-if="copyMode" method="post" @submit.prevent="copy">
           <fieldset :disabled="locked">
-            <legend>{{ copyMode === 'push' ? 'Push to live' : copyMode === 'staging' ? 'Create staging copy' : 'Clone WordPress' }}</legend>
+            <legend>{{ copyMode === 'push' ? t('pushToLive') : copyMode === 'staging' ? t('createStagingCopy') : t('cloneWordpress') }}</legend>
             <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
               <template v-if="destinations.length">
                 <template v-if="copyMode === 'push'">
-                  <p>LUDOM PANEL backs up your account, then replaces WordPress on {{ stagingFor }} with this copy. The push uses another database slot and keeps the former live database.</p>
-                  <label><input v-model="confirmed" type="checkbox" required> Replace the live WordPress files and database content</label>
+                  <p>{{ t('ludomPanelBacksUpYourAccountThen', { stagingFor }) }}</p>
+                  <label><input v-model="confirmed" type="checkbox" required> {{ t('replaceTheLiveWordpressFilesAndDatabase') }}</label>
                 </template>
-                <label v-else class="field">Destination site
+                <label v-else class="field">{{ t('destinationSite') }}
                   <select v-model="destination" required>
-                    <option :value="undefined" disabled>Select a site</option>
+                    <option :value="undefined" disabled>{{ t('selectASite') }}</option>
                     <option v-for="site in destinations" :key="site.id" :value="site.id">{{ site.domain }}</option>
                   </select>
                 </label>
-                <button class="primary" type="submit">{{ copyMode === 'push' ? 'Back up and push' : 'Copy WordPress' }}</button>
+                <button class="primary" type="submit">{{ copyMode === 'push' ? t('backUpAndPush') : t('copyWordpress') }}</button>
               </template>
-              <p v-else>{{ copyMode === 'staging' ? 'Create an empty HTTPS subdomain of this site first.' : 'No eligible HTTPS destination sites.' }}</p>
+              <p v-else>{{ copyMode === 'staging' ? t('createAnEmptyHttpsSubdomainOfThis') : t('noEligibleHttpsDestinationSites') }}</p>
             </ResourceState>
-            <button type="button" @click="copyMode = undefined">Cancel</button>
+            <button type="button" @click="copyMode = undefined">{{ t('cancel') }}</button>
           </fieldset>
         </form>
         <section v-if="data.object_cache" :aria-labelledby="`${titleId}-cache`">
-          <h3 :id="`${titleId}-cache`">Redis object cache</h3>
-          <p v-if="data.object_cache === 'unavailable'">Enable Redis for this hosting account in Hosted apps and Redis.</p>
-          <p v-else-if="data.object_cache === 'occupied'">This installation already has an object-cache drop-in.</p>
-          <p v-else-if="data.object_cache === 'needs_reconnect'">Disable the drop-in and enable it again after checking the hosting account’s Redis instance.</p>
-          <p v-else>{{ data.object_cache === 'enabled' ? 'Enabled' : 'Disabled' }}</p>
+          <h3 :id="`${titleId}-cache`">{{ t('redisObjectCache') }}</h3>
+          <p v-if="data.object_cache === 'unavailable'">{{ t('enableRedisForThisHostingAccountIn') }}</p>
+          <p v-else-if="data.object_cache === 'occupied'">{{ t('thisInstallationAlreadyHasAnObjectCache') }}</p>
+          <p v-else-if="data.object_cache === 'needs_reconnect'">{{ t('disableTheDropInAndEnableIt') }}</p>
+          <p v-else>{{ data.object_cache === 'enabled' ? t('enabled') : t('disabled') }}</p>
           <div class="client-heading">
-            <button v-if="data.object_cache === 'disabled'" type="button" :disabled="locked" @click="change({ action: 'object_cache_enable' })">Enable object cache</button>
-            <button v-if="data.object_cache === 'enabled'" type="button" :disabled="locked" @click="change({ action: 'object_cache_flush' })">Flush object cache</button>
-            <button v-if="data.object_cache === 'enabled' || data.object_cache === 'needs_reconnect'" type="button" :disabled="locked" @click="change({ action: 'object_cache_disable' })">Disable object cache</button>
+            <button v-if="data.object_cache === 'disabled'" type="button" :disabled="locked" @click="change({ action: 'object_cache_enable' })">{{ t('enableObjectCache') }}</button>
+            <button v-if="data.object_cache === 'enabled'" type="button" :disabled="locked" @click="change({ action: 'object_cache_flush' })">{{ t('flushObjectCache') }}</button>
+            <button v-if="data.object_cache === 'enabled' || data.object_cache === 'needs_reconnect'" type="button" :disabled="locked" @click="change({ action: 'object_cache_disable' })">{{ t('disableObjectCache') }}</button>
           </div>
         </section>
         <div v-if="data.native_updates === 'on'" class="client-heading">
-          <p>WordPress native automatic updates are enabled.</p>
-          <button type="button" :disabled="locked" @click="change({ action: 'disable_native_updates' })">Disable native updates</button>
+          <p>{{ t('wordpressNativeAutomaticUpdatesAreEnabled') }}</p>
+          <button type="button" :disabled="locked" @click="change({ action: 'disable_native_updates' })">{{ t('disableNativeUpdates') }}</button>
         </div>
         <label>
-          LUDOM PANEL core automatic updates
+          {{ t('ludomPanelCoreAutomaticUpdates') }}
           <select :value="data.core_auto_updates" :disabled="locked || (data.native_updates !== 'off' && data.core_auto_updates === 'off')" @change="setCoreAutoUpdates">
             <option v-for="mode in coreModes" :key="mode.value" :value="mode.value">{{ mode.label }}</option>
           </select>
         </label>
         <section v-for="section in sections" :key="section.kind">
           <h3>{{ section.title }}</h3>
-          <p v-if="section.kind === 'theme'">Activating a theme deactivates the current theme.</p>
+          <p v-if="section.kind === 'theme'">{{ t('activatingAThemeDeactivatesTheCurrentTheme') }}</p>
           <DataTable v-if="section.items.length" :label="section.title">
             <thead role="rowgroup">
               <tr role="row">
-                <th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Version</th>
-                <th role="columnheader" scope="col">LUDOM PANEL automatic updates</th>
-                <th role="columnheader" scope="col">Actions</th>
+                <th role="columnheader" scope="col">{{ t('name') }}</th><th role="columnheader" scope="col">{{ t('status') }}</th><th role="columnheader" scope="col">{{ t('version') }}</th>
+                <th role="columnheader" scope="col">{{ t('ludomPanelAutomaticUpdates') }}</th>
+                <th role="columnheader" scope="col">{{ t('actions') }}</th>
               </tr>
             </thead>
             <tbody role="rowgroup">
               <tr v-for="item in section.items" :key="item.name" role="row">
                 <th role="rowheader" scope="row">{{ item.name }}</th>
-                <td role="cell" data-label="Status">{{ item.status }}</td>
-                <td role="cell" data-label="Version">{{ item.version || 'Unknown' }}</td>
-                <td role="cell" data-label="Automatic updates">{{ item.scheduled ? 'Enabled' : 'Disabled' }}</td>
-                <td role="cell" data-label="Actions">
-                  <RowActions :label="`Actions for ${item.name}`">
+                <td role="cell" :data-label="t('status')">{{ item.status }}</td>
+                <td role="cell" :data-label="t('version')">{{ item.version || t('unknown') }}</td>
+                <td role="cell" :data-label="t('automaticUpdates')">{{ item.scheduled ? t('enabled') : t('disabled') }}</td>
+                <td role="cell" :data-label="t('actions')">
+                  <RowActions :label="t('actionsForName', { name: item.name })">
                     <button
                       v-if="item.status === 'inactive' || (section.kind === 'theme' && item.status === 'parent')"
                       type="button" :disabled="locked"
                       @click="change({ action: 'activate', kind: section.kind, slug: item.name })"
-                    >Activate</button>
+                    >{{ t('activate') }}</button>
                     <button
                       v-if="section.kind === 'plugin' && item.status === 'active'"
                       type="button" :disabled="locked"
                       @click="change({ action: 'deactivate', slug: item.name })"
-                    >Deactivate</button>
+                    >{{ t('deactivate') }}</button>
                     <button
                       v-if="item.update_version" type="button" :disabled="locked"
                       @click="change({ action: 'update', kind: section.kind, slug: item.name })"
-                    >{{ item.update_version ? `Update to ${item.update_version}` : 'Check and update' }}</button>
+                    >{{ item.update_version ? t('updateToUpdateversion', { updateVersion: item.update_version }) : t('checkAndUpdate') }}</button>
                     <button
                       type="button" :disabled="locked || (!item.scheduled && data.native_updates !== 'off')"
                       @click="change({ action: 'auto_updates', kind: section.kind, slug: item.name, enabled: !item.scheduled })"
-                    >{{ item.scheduled ? 'Disable' : 'Enable' }} LUDOM PANEL automatic updates</button>
+                    >{{ t('valueLudomPanelAutomaticUpdates', { value: item.scheduled ? t('disable') : t('enable') }) }}</button>
                   </RowActions>
                 </td>
               </tr>
             </tbody>
           </DataTable>
-          <p v-else>No {{ section.title.toLowerCase() }} installed.</p>
+          <p v-else>{{ t('noValueInstalled', { value: section.title.toLowerCase() }) }}</p>
           <form class="client-heading" @submit.prevent="change({ action: 'install', kind: section.kind, slug: slugs[section.kind] })">
             <label>
-              WordPress.org {{ section.kind }} slug
+              {{ t('wordpressOrgKindSlug', { kind: section.kind }) }}
               <input v-model="slugs[section.kind]" required maxlength="100" pattern="[a-z0-9][a-z0-9_\-]{0,99}" :disabled="locked">
             </label>
-            <button type="submit" :disabled="locked">Install {{ section.kind }}</button>
+            <button type="submit" :disabled="locked">{{ t('installKind', { kind: section.kind }) }}</button>
           </form>
         </section>
       </template>

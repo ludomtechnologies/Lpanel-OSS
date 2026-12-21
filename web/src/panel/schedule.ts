@@ -1,4 +1,6 @@
-export const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+import { t } from '../shared/i18n'
+
+export const weekdayLabels = () => [t('sunday'), t('monday'), t('tuesday'), t('wednesday'), t('thursday'), t('friday'), t('saturday')]
 type Frequency = 'hour' | 'day' | 'week'
 
 export function readSchedule(value: string): { type: Frequency | 'custom'; time: string; day: number } {

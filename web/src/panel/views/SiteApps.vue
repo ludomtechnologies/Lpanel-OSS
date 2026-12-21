@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -16,7 +17,7 @@ const props = defineProps<{ site: ClientSchema['SiteView']; active: boolean }>()
 const api = useClientApi()
 const terminal = useTerminalJobs()
 const { data, pending, error, refresh } = useResource(
-  (signal) => api.installedApps(props.site.id, signal), 'Could not load installed apps.',
+  (signal) => api.installedApps(props.site.id, signal), t('couldNotLoadInstalledApps'),
 )
 const { busy, run } = useAction()
 const jobId = ref('')
@@ -32,8 +33,8 @@ function update(app: ClientSchema['InstalledApp']) {
     const queued = await api.updateApp(props.site.id, app.path, signal)
     if (signal.aborted) return
     jobId.value = queued.id
-    terminal.track(queued.id, `Updating ${appLabels[app.app]} on ${props.site.domain}`)
-  }, 'Could not queue the app update.')
+    terminal.track(queued.id, t('updatingValueOnDomain', { value: appLabels[app.app], domain: props.site.domain }))
+  }, t('couldNotQueueTheAppUpdate'))
 }
 
 watch(updating, (pending) => { if (!pending) void refresh() })
@@ -52,43 +53,43 @@ function login(app: ClientSchema['InstalledApp']) {
     if (signal.aborted) return
     const target = new globalThis.URL(url)
     if (target.host !== props.site.domain || target.username || target.password || target.protocol !== 'https:') {
-      throw new Error('Invalid app login URL.')
+      throw new Error(t('invalidAppLoginUrl'))
     }
     if (note) {
       loginFallback.value = { url: target.href, note }
       return
     }
     globalThis.location.assign(target.href)
-  }, 'Could not open the app login.')
+  }, t('couldNotOpenTheAppLogin'))
 }
 </script>
 
 <template>
   <div class="client-heading">
-    <p v-if="!active">This account is inactive.</p>
-    <p v-else-if="data?.length && !site.ssl_enabled">Issue SSL first to open app login for this site.</p>
-    <button type="button" :disabled="pending || busy" @click="refresh">Refresh apps</button>
+    <p v-if="!active">{{ t('thisAccountIsInactive') }}</p>
+    <p v-else-if="data?.length && !site.ssl_enabled">{{ t('issueSslFirstToOpenAppLogin') }}</p>
+    <button type="button" :disabled="pending || busy" @click="refresh">{{ t('refreshApps') }}</button>
   </div>
   <ResourceState :pending="pending" :error="error" @retry="refresh">
-    <DataTable v-if="data?.length" label="Installed quick apps">
-      <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Path</th><th role="columnheader" scope="col">Version</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+    <DataTable v-if="data?.length" :label="t('installedQuickApps')">
+      <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('app2') }}</th><th role="columnheader" scope="col">{{ t('path') }}</th><th role="columnheader" scope="col">{{ t('version') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th></tr></thead>
       <tbody role="rowgroup">
         <tr role="row" v-for="app in data" :key="app.path">
           <th role="rowheader" scope="row">{{ appLabels[app.app] }}</th>
-          <td class="mono" role="cell" data-label="Path">{{ app.path }}</td>
-          <td role="cell" data-label="Version">{{ app.version ?? 'Unknown' }}</td>
-          <td role="cell" data-label="Actions"><RowActions :label="`Actions for ${appLabels[app.app]}`">
-            <button v-if="app.installation_id" type="button" :disabled="busy || !active" @click="wordpressId = app.installation_id">Manage WordPress</button>
-            <button v-if="app.app !== 'wordpress'" type="button" :disabled="busy || updating || !active" @click="update(app)">Update</button>
-            <button type="button" :disabled="busy || !active || !site.ssl_enabled" @click="login(app)">Log in as admin</button>
+          <td class="mono" role="cell" :data-label="t('path')">{{ app.path }}</td>
+          <td role="cell" :data-label="t('version')">{{ app.version ?? t('unknown') }}</td>
+          <td role="cell" :data-label="t('actions')"><RowActions :label="t('actionsForValue', { value: appLabels[app.app] })">
+            <button v-if="app.installation_id" type="button" :disabled="busy || !active" @click="wordpressId = app.installation_id">{{ t('manageWordpress') }}</button>
+            <button v-if="app.app !== 'wordpress'" type="button" :disabled="busy || updating || !active" @click="update(app)">{{ t('update') }}</button>
+            <button type="button" :disabled="busy || !active || !site.ssl_enabled" @click="login(app)">{{ t('logInAsAdmin') }}</button>
           </RowActions></td>
         </tr>
       </tbody>
     </DataTable>
-    <EmptyState v-else title="This site has no installed quick apps." />
+    <EmptyState v-else :title="t('thisSiteHasNoInstalledQuickApps')" />
   </ResourceState>
   <p v-if="loginFallback" role="status">
-    {{ loginFallback.note }} <a :href="loginFallback.url">Open site</a>
+    {{ loginFallback.note }} <a :href="loginFallback.url">{{ t('openSite') }}</a>
   </p>
   <WordPressManager
     v-if="active && wordpressApp"

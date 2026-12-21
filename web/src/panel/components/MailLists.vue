@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
 import { computed, ref, watch } from 'vue'
 
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -18,7 +19,7 @@ const action = useAction()
 const previewAction = useAction()
 const { data, pending, error, refresh } = useResource(
   (signal) => local.value ? api.mailList(props.siteId, local.value, signal) : Promise.resolve(undefined),
-  'Could not load the mailing list.',
+  t('couldNotLoadTheMailingList'),
 )
 
 watch(local, () => {
@@ -34,10 +35,10 @@ function invite() {
     await api.inviteListMember(props.siteId, list, email.value, signal)
     if (!signal.aborted && local.value === list) {
       email.value = ''
-      toast.show('Invitation sent. The member must confirm by email.')
+      toast.show(t('invitationSentTheMemberMustConfirmBy'))
       await refresh()
     }
-  }, 'Could not send the invitation.')
+  }, t('couldNotSendTheInvitation'))
 }
 
 function remove(address: string) {
@@ -45,7 +46,7 @@ function remove(address: string) {
   void action.run(async (signal) => {
     await api.removeListMember(props.siteId, list, address, signal)
     if (!signal.aborted && local.value === list) await refresh()
-  }, 'Could not remove the member.')
+  }, t('couldNotRemoveTheMember'))
 }
 
 function openPost(id: string) {
@@ -53,7 +54,7 @@ function openPost(id: string) {
   void previewAction.run(async (signal) => {
     const result = await api.listPost(props.siteId, list, id, signal)
     if (!signal.aborted && local.value === list) preview.value = { id, text: result.text }
-  }, 'Could not load the pending post.')
+  }, t('couldNotLoadThePendingPost'))
 }
 
 function moderate(id: string, operation: ClientSchema['ModeratePost']['action']) {
@@ -64,12 +65,12 @@ function moderate(id: string, operation: ClientSchema['ModeratePost']['action'])
       if (!signal.aborted && local.value === list) {
         preview.value = undefined
         refusedMembers.value = result.refused_members
-        toast.show(operation === 'approve' ? 'Post submitted for delivery.' : 'Post rejected.')
+        toast.show(operation === 'approve' ? t('postSubmittedForDelivery') : t('postRejected'))
       }
     } finally {
       if (!signal.aborted && local.value === list) await refresh()
     }
-  }, 'Could not moderate the post.')
+  }, t('couldNotModerateThePost'))
 }
 
 function downloadUrl(id: string) {
@@ -79,50 +80,50 @@ function downloadUrl(id: string) {
 
 <template>
   <section class="client-surface client-form" aria-labelledby="mail-list-title">
-    <h3 id="mail-list-title">Mailing lists</h3>
-    <label class="field">List
+    <h3 id="mail-list-title">{{ t('mailingLists') }}</h3>
+    <label class="field">{{ t('list') }}
       <select v-model="selected">
-        <option value="">Select a list</option>
+        <option value="">{{ t('selectAList') }}</option>
         <option v-for="name in lists" :key="name" :value="name">{{ name }}@{{ domain }}</option>
       </select>
     </label>
     <template v-if="local">
       <p v-if="refusedMembers.length" role="status">
-        Postfix permanently refused delivery to {{ refusedMembers.join(', ') }}. The post was submitted for the other members.
+        {{ t('postfixPermanentlyRefusedDeliveryToValueThe', { value: refusedMembers.join(', ') }) }}
       </p>
-      <button type="button" :disabled="pending" @click="refresh">Refresh list</button>
+      <button type="button" :disabled="pending" @click="refresh">{{ t('refreshList') }}</button>
       <ResourceState :pending="pending" :error="error" @retry="refresh">
         <template v-if="data">
-          <h4>Members</h4>
+          <h4>{{ t('members') }}</h4>
           <form @submit.prevent="invite">
-            <label class="field">Member email
+            <label class="field">{{ t('memberEmail') }}
               <input v-model.trim="email" type="email" maxlength="254" required>
             </label>
-            <button type="submit" :disabled="action.busy.value">Send invitation</button>
+            <button type="submit" :disabled="action.busy.value">{{ t('sendInvitation') }}</button>
           </form>
           <ul v-if="data.members.length">
             <li v-for="member in data.members" :key="member.address">
-              {{ member.address }} · {{ member.confirmed ? 'Confirmed' : 'Awaiting confirmation' }}
-              <button class="danger" type="button" :disabled="action.busy.value" @click="remove(member.address)">Remove member</button>
+              {{ member.address }} · {{ member.confirmed ? t('confirmed') : t('awaitingConfirmation') }}
+              <button class="danger" type="button" :disabled="action.busy.value" @click="remove(member.address)">{{ t('removeMember') }}</button>
             </li>
           </ul>
-          <p v-else>No members yet.</p>
-          <h4>Moderation</h4>
-          <p v-if="!data.posts.length">No posts awaiting moderation.</p>
+          <p v-else>{{ t('noMembersYet') }}</p>
+          <h4>{{ t('moderation') }}</h4>
+          <p v-if="!data.posts.length">{{ t('noPostsAwaitingModeration') }}</p>
           <ul v-else>
             <li v-for="post in data.posts" :key="post.queue_id">
               <p>{{ post.subject }}</p>
               <template v-if="post.state === 'pending'">
-                <button type="button" :disabled="previewAction.busy.value" @click="openPost(post.queue_id)">Review post</button>
+                <button type="button" :disabled="previewAction.busy.value" @click="openPost(post.queue_id)">{{ t('reviewPost') }}</button>
                 <template v-if="preview?.id === post.queue_id">
                   <pre v-if="preview.text" class="mail-post-preview">{{ preview.text }}</pre>
-                  <p v-else>The post has no plain-text preview.</p>
-                  <a :href="downloadUrl(post.queue_id)" download>Download original message</a>
-                  <button type="button" :disabled="action.busy.value" @click="moderate(post.queue_id, 'approve')">Approve and send</button>
-                  <button type="button" :disabled="action.busy.value" @click="moderate(post.queue_id, 'reject')">Reject post</button>
+                  <p v-else>{{ t('thePostHasNoPlainTextPreview') }}</p>
+                  <a :href="downloadUrl(post.queue_id)" download>{{ t('downloadOriginalMessage') }}</a>
+                  <button type="button" :disabled="action.busy.value" @click="moderate(post.queue_id, 'approve')">{{ t('approveAndSend') }}</button>
+                  <button type="button" :disabled="action.busy.value" @click="moderate(post.queue_id, 'reject')">{{ t('rejectPost') }}</button>
                 </template>
               </template>
-              <p v-else>Submission unconfirmed. Check the delivery status before reposting.</p>
+              <p v-else>{{ t('submissionUnconfirmedCheckTheDeliveryStatusBefore') }}</p>
             </li>
           </ul>
         </template>

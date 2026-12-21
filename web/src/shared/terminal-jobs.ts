@@ -1,3 +1,5 @@
+import { t } from './i18n'
+
 import { computed, onScopeDispose, provide, inject, ref, shallowReactive, watch, type InjectionKey } from 'vue'
 
 import { ApiError, type Job, type PanelApi } from './api/panel'
@@ -100,11 +102,11 @@ function createTerminalJobs(loadJob: PanelApi['job'], loadUpdate?: UpdateLoader)
       } catch (error) {
         if (signal.aborted) return
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-          change(current, { error: 'This job is no longer available.', unavailable: true })
+          change(current, { error: t('thisJobIsNoLongerAvailable'), unavailable: true })
           pollers.delete(key)
           return
         }
-        change(current, { error: 'Connection interrupted. Reconnecting to check progress…' })
+        change(current, { error: t('connectionInterruptedReconnectingToCheckProgress') })
       }
       timer = globalThis.setTimeout(() => {
         const latest = entries.get(key)
@@ -210,7 +212,7 @@ export function provideTerminalJobs(userKey: () => string | null, loadJob: Panel
 
 export function useTerminalJobs() {
   const terminal = inject(terminalKey)
-  if (!terminal) throw new Error('The install terminal is unavailable.')
+  if (!terminal) throw new Error(t('theInstallTerminalIsUnavailable'))
   return terminal
 }
 
