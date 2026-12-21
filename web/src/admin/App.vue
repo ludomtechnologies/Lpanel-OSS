@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { Activity } from '@lucide/vue'
 import { computed, onMounted, onScopeDispose, provide, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
 import AppShell from '../shared/components/AppShell.vue'
+import type { CommandSources } from '../shared/command-search'
 import { useSessionStore } from '../shared/session'
 import { attentionKey, useAttentionResources } from './attention'
 import { guardFindingsKey } from '../shared/api/guard'
@@ -10,6 +12,7 @@ import { useAdminApi } from './api'
 import { licenseKey, licenseStateLabel } from './license'
 import { useResource } from './resource'
 import { actions, groups } from './navigation'
+import { adminSiteErrorLogs } from './routes'
 import { updateProgress } from './update'
 import './styles.css'
 
@@ -19,6 +22,22 @@ function reloadPanel() { globalThis.location.reload() }
 const session = useSessionStore()
 const route = useRoute()
 const authenticated = computed(() => Boolean(session.user && route.name && route.name !== 'login' && !route.meta.public))
+
+function useCommandSources(): CommandSources {
+  const sites = useResource(api.sites, 'Could not load sites.', { timeoutMs: 5000 })
+  const dns = useResource(api.dnsStatus, 'Could not load authoritative DNS settings.', { timeoutMs: 5000 })
+  return {
+    commands: computed(() => sites.data.value?.filter(({ id, pending_action }) => Number.isSafeInteger(id) && id > 0
+      && pending_action !== 'create' && pending_action !== 'delete').map(({ id, domain }) => ({
+      label: adminSiteErrorLogs.meta.label, keywords: adminSiteErrorLogs.meta.keywords,
+      to: { name: adminSiteErrorLogs.name, params: { id } }, icon: Activity, context: domain, site: true,
+    })) ?? []),
+    features: computed(() => dns.data.value?.enabled === true ? ['dns'] : []),
+    pending: computed(() => sites.pending.value || dns.pending.value),
+    error: sites.error,
+  }
+}
+
 const license = useResource(
   (signal) => authenticated.value ? api.license(signal) : Promise.resolve(null),
   'Could not load the license.',
@@ -66,7 +85,8 @@ onScopeDispose(() => globalThis.clearInterval(poll))
 
 <template>
   <div class="admin">
-    <AppShell title="LUDOM PANEL Admin" :groups="navGroups" :actions="actions" :load-update="loadUpdate">
+    <AppShell title="LUDOM PANEL Admin" :groups="navGroups" :actions="actions" :load-update="loadUpdate"
+      :use-command-sources="session.user?.role === 'admin' ? useCommandSources : undefined">
       <template #terminal-actions="{ entry }">
         <button v-if="entry.snapshot?.reload" type="button" @click="reloadPanel">Reload panel</button>
       </template>

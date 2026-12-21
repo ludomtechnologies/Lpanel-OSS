@@ -1,6 +1,7 @@
 import type { RouteLocationNormalized, RouteRecordRaw } from 'vue-router'
 
 import { dnsKeywords, notificationKeywords, notificationSettings, twoFactorKeywords, twoFactorSettings } from '../shared/settings-search'
+import { siteToolsSettings, wafSettings } from './site-settings'
 import { siteTabs } from './site-tabs'
 
 function siteSettingsQuery(route: RouteLocationNormalized) {
@@ -22,7 +23,7 @@ export const clientRoutes = [
   { path: '/sites', name: 'sites', meta: { label: 'Websites', keywords: 'site php fpm domain app cache error logs' }, component: () => import('./views/SitesView.vue') },
   { path: '/traffic', name: 'traffic', meta: { nav: 'sites', label: 'Traffic reports' }, component: () => import('../shared/views/TrafficView.vue') },
   { path: '/resource-usage', name: 'resource-usage', meta: { label: 'Resource usage' }, component: () => import('./views/ResourceUsageView.vue') },
-  { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
+  { path: '/files', name: 'files', meta: { label: 'Files', keywords: 'file manager' }, component: () => import('../shared/components/FileManager.vue') },
   { path: '/disk-usage', name: 'disk-usage', meta: { label: 'Disk usage' }, component: () => import('../shared/views/DiskUsageView.vue') },
   { path: '/ssh', name: 'ssh', meta: { label: 'SSH keys' }, component: () => import('./views/SshKeysView.vue') },
   { path: '/terminal', name: 'terminal', sensitive: true, strict: true, meta: { label: 'Web terminal', documentPolicy: 'terminal' }, component: () => import('./views/TerminalView.vue') },
@@ -33,16 +34,13 @@ export const clientRoutes = [
   { path: '/ftp', name: 'ftp', meta: { label: 'FTP accounts' }, component: () => import('./views/FtpView.vue') },
   { path: '/webdav', name: 'webdav', meta: { label: 'WebDAV accounts' }, component: () => import('./views/WebdavView.vue') },
   { path: '/cron-jobs', name: 'cron-jobs', meta: { label: 'Scheduled tasks' }, component: () => import('./views/CronJobsView.vue') },
-  { path: '/site-tools', name: 'site-tools', props: siteSettingsProps, meta: { nav: 'sites', label: 'Site tools', settingsQuery: siteSettingsQuery, settings: [
-    ['Redirects', 'site-redirects', '301 302 rewrite'], ['Custom error pages', 'site-error-pages', '404 500'],
-    ['Directory protection', 'site-directory-protection', 'password basic auth'],
-  ] }, component: () => import('./views/SiteToolsView.vue') },
-  { path: '/waf', name: 'waf', props: siteSettingsProps, meta: { nav: 'sites', label: 'Web firewall', keywords: 'waf modsecurity owasp crs', settingsQuery: siteSettingsQuery, settings: [
-    ['Firewall mode', 'waf-mode', 'waf blocking detection'], ['Paranoia level', 'waf-paranoia', 'waf crs'],
-    ['Excluded rule IDs', 'waf-exclusions', 'waf exceptions'],
-  ] }, component: () => import('./views/WafView.vue') },
+  { path: '/site-tools', name: 'site-tools', props: siteSettingsProps, meta: { nav: 'sites', label: 'Site tools', settingsQuery: siteSettingsQuery, settings: siteToolsSettings },
+    component: () => import('./views/SiteToolsView.vue') },
+  { path: '/waf', name: 'waf', props: siteSettingsProps, meta: { nav: 'sites', label: 'Web firewall', keywords: 'waf modsecurity owasp crs', searchRequires: 'waf',
+    settingsQuery: siteSettingsQuery, settings: wafSettings }, component: () => import('./views/WafView.vue') },
   { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
-  { path: '/mail', name: 'mail', meta: { label: 'Email', keywords: 'mailbox forwarders aliases webmail', settings: [
+  { path: '/mail', name: 'mail', props: (route: RouteLocationNormalized) => ({ openDns: route.hash === '#mail-dns' }),
+    meta: { label: 'Email', keywords: 'mailbox forwarders aliases webmail', settings: [
     ['Mail server settings', 'mail-server-settings', 'smtp imap pop3 ports'], ['Mail DNS and deliverability', 'mail-dns', 'spf dkim dmarc mx'],
   ] }, component: () => import('./views/MailView.vue') },
   { path: '/git', name: 'git', meta: { nav: 'sites', label: 'Git repositories' }, component: () => import('./views/GitRepositoriesView.vue') },

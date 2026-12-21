@@ -5,9 +5,9 @@ import { isNavigationFailure, NavigationFailureType, RouterLink, RouterView, use
 
 import { apiErrorMessage, usePanelApi } from '../api/panel'
 import { DEFAULT_BRAND_NAME, panelBrandingKey, sameOriginLogo } from '../branding'
-import { panelCommands, provideContextCommands } from '../command-search'
+import { panelCommands, provideContextCommands, type CommandSources } from '../command-search'
 import { useCommandTarget } from '../command-target'
-import type { Command, NavigationGroup } from '../navigation'
+import type { Command, CommandFeature, NavigationGroup } from '../navigation'
 import { useNavigationPreference, useSidebarPreference, useTheme } from '../preferences'
 import { useSessionStore } from '../session'
 import { useToasts } from '../toasts'
@@ -28,7 +28,7 @@ const props = withDefaults(defineProps<{
   pageLabel?: string
   groups?: NavigationGroup[]
   actions?: Command[]
-  loadCommands?: (signal: globalThis.AbortSignal) => Promise<Command[]>
+  useCommandSources?: () => CommandSources
   loadUpdate?: UpdateLoader
   keepTerminalId?: string
 }>(), {
@@ -80,10 +80,10 @@ const trackedJobs = computed(() => [...terminalEntries.values()].flatMap(({ snap
     label: `Job #${job.id}`, to: { name: 'job', params: { id: job.id } }, icon: ListChecks, keywords: 'job progress',
   }]
 }))
-function commands(loaded: Command[]) {
+function commands(loaded: Command[], features: readonly CommandFeature[]) {
   if (!session.user || authPage.value) return []
   return panelCommands(router, session.user.role, groupsItems.value,
-    [...contextualCommands.value, ...trackedJobs.value, ...loaded], props.actions)
+    [...contextualCommands.value, ...trackedJobs.value, ...loaded], props.actions, features)
 }
 
 function expandFromRail(label: string) {
@@ -230,7 +230,7 @@ async function signOut() {
       </div>
     </AppDialog>
 
-    <CommandPalette v-if="commandOpen && !authPage" :key="userKey() ?? undefined" :commands="commands" :load-commands="loadCommands"
+    <CommandPalette v-if="commandOpen && !authPage" :key="userKey() ?? undefined" :commands="commands" :use-command-sources="useCommandSources"
       @select="runCommand" @close="commandOpen = false" />
   </div>
   <template v-if="!authPage && terminalEntries.size">

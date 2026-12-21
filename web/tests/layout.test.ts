@@ -13,6 +13,7 @@ import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
 import { actions as clientActions, groups as clientGroups, resellerGroups } from '../src/panel/navigation'
 import { clientPanelRoutes, clientRoutes } from '../src/panel/routes'
+import { siteCommands } from '../src/panel/site-settings'
 import { siteRoute, siteTabGroups, siteTabs } from '../src/panel/site-tabs'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { panelCommands, searchCommands } from '../src/shared/command-search'
@@ -43,7 +44,7 @@ test('the command index covers static panel routes and settings sections for eac
   const resellerItems = resellerGroups.flatMap(({ items }) => items)
   const clientItems = clientGroups.flatMap(({ items }) => items)
   const adminIndex = panelCommands(admin, 'admin', adminItems, [], adminActions)
-  const clientIndex = panelCommands(client, 'client', [...clientItems, ...resellerItems], [], clientActions)
+  const clientIndex = panelCommands(client, 'client', [...clientItems, ...resellerItems], [], clientActions, ['waf'])
   const resellerIndex = panelCommands(client, 'reseller', [...clientItems, ...resellerItems], [], clientActions)
   expect(new Set(adminIndex.filter(({ action, context }) => !action && !context).map(({ to }) => admin.resolve(to).fullPath)))
     .toEqual(new Set([...adminSections.map(({ path }) => path), ...settingsSections.map(({ id }) => `/settings/${id}`),
@@ -66,6 +67,30 @@ test('the command index covers static panel routes and settings sections for eac
   expect(search('panel defaults', clientIndex, client)).toEqual([])
   expect(search('require admins', clientIndex, client)).toEqual([])
   expect(search('2fa', resellerIndex, client)).toEqual([])
+  expect(search('default zone template')).toEqual([])
+  expect(search('default zone template', panelCommands(admin, 'admin', adminItems, [], adminActions, ['dns'])))
+    .toEqual(['/dns#default-zone-template'])
+  expect(search('wordpress default version')[0]).toBe('/settings/quick-apps#wordpress-default-version')
+  expect(search('payment grace period')[0]).toBe('/billing#payment-grace-period')
+})
+
+test('the site index covers the tab registry and caps ranked site matches without losing the generic page', () => {
+  const router = createPanelRouter(createMemoryHistory(), ClientLogin, createPanelApi('client', 'https://panel.example.test'),
+    useSessionStore(createPinia()), clientPanelRoutes)
+  const sites = Array.from({ length: 25 }, (_, index) => ({
+    id: index + 1, domain: index === 24 ? 'example.test' : `site-${index}-example.test`, pending_action: null,
+  }))
+  const commands = sites.flatMap((site) => siteCommands(site))
+  const index = panelCommands(router, 'client', [], commands, [], ['waf'])
+  expect(index.filter(({ context }) => context === 'example.test').map(({ to }) => router.resolve(to).fullPath))
+    .toEqual(expect.arrayContaining(siteTabs.map(({ id }) => router.resolve(siteRoute(25, id)).fullPath)))
+  expect(searchCommands(index, 'error logs')).toHaveLength(21)
+  expect(searchCommands(index, 'error logs').at(-1)?.label).toBe('Websites')
+  const [exact] = searchCommands(index, 'error logs example.test')
+  expect(router.resolve(exact.to).fullPath).toBe('/sites/25/error-logs')
+  const [dns] = searchCommands(index, 'dns records example.test')
+  expect(router.resolve(dns.to).fullPath).toBe('/sites/25/domains#dns-title')
+  expect(panelCommands(router, 'reseller', [], commands, [], ['waf']).every(({ site }) => !site)).toBe(true)
 })
 
 test('settings bookmarks resolve to the same section with their query intact', async () => {
@@ -137,9 +162,9 @@ test('client site tabs are directly addressable, scope actions to the URL site, 
   root.button('Retry').click()
   await vi.waitFor(() => expect(root.content).toContain('selected.example.test'))
   await vi.waitFor(() => expect(root.content).toContain('Get free certificate'))
-  expect(await search('php current site')).toContain('PHP and apps (current site)')
-  expect(await search('selected.example.test error logs')).toContain('Error logs (current site)')
-  expect(await search('other.example.test error logs')).toEqual([])
+  expect(await search('php current site')).toContain('PHP and appsselected.example.test')
+  expect(await search('selected.example.test error logs')).toContain('Error logsselected.example.test')
+  expect(await search('other.example.test error logs current site')).toEqual([])
   const session = useSessionStore(pinia)
   const original = session.user!
   session.user = { ...original, id: 8 }

@@ -1,6 +1,8 @@
 import type { Component } from 'vue'
 import type { RouteLocationRaw } from 'vue-router'
 
+export type CommandFeature = 'dns' | 'waf'
+
 export interface Command {
   label: string
   to: RouteLocationRaw
@@ -8,6 +10,8 @@ export interface Command {
   action?: boolean
   keywords?: string
   context?: string
+  site?: boolean
+  requires?: CommandFeature
 }
 
 export interface NavigationItem extends Command {

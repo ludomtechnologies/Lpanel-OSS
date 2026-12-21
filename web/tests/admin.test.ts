@@ -47,6 +47,74 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+test('admin dashboard search opens site logs and value fields, with the DNS template gated by availability', async () => {
+  let dnsEnabled = false
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    switch (new URL((input as Request).url).pathname) {
+      case '/api/admin/me': return Response.json({ id: 1, role: 'admin' })
+      case '/api/admin/sites': return Response.json([
+        { id: 1, domain: 'ready.example.test', pending_action: null },
+        { id: 2, domain: 'creating.example.test', pending_action: 'create' },
+      ])
+      case '/api/admin/dns/status': return Response.json({ enabled: dnsEnabled })
+      case '/api/admin/sites/1/error-logs': return Response.json({ entries: [{ level: 'error', text: 'Selected site log' }], limited: false })
+      case '/api/admin/apps': return Response.json([{ app: 'wordpress', enabled: true, default_version: '7.0' }])
+      case '/api/admin/billing': return Response.json({ totals: [], plan_warnings: [], settings: { tax_basis_points: 0, suspend_overdue: false, grace_days: 14 } })
+      default: return new Response(null, { status: 404 })
+    }
+  })
+  const api = createPanelApi('admin', origin)
+  const pinia = createPinia()
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), adminRoutes)
+  const app = renderer.createApp(Admin)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push('/')
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  async function openPalette() {
+    root.findAll('button').find(({ props }) => props['aria-keyshortcuts'] === 'Meta+K Control+K')!.click()
+    await nextTick()
+    return root.findAll('dialog').find(({ props }) => props['aria-label'] === 'Command palette')!
+  }
+  async function search(dialog: TestNode, query: string) {
+    const [input] = dialog.findAll('input')
+    input.value = query
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+  }
+  const disabled = await openPalette()
+  await search(disabled, 'default zone template')
+  await vi.waitFor(() => expect(disabled.content).toContain('No matching pages, settings, or actions.'))
+  const dismiss = disabled.props.onCancel as (event: Event) => void
+  dismiss(new Event('cancel', { cancelable: true }))
+  await nextTick()
+
+  dnsEnabled = true
+  const enabled = await openPalette()
+  await search(enabled, 'default zone template')
+  await vi.waitFor(() => expect(enabled.findAll('button')[0]?.content).toContain('Default zone template'))
+  await search(enabled, 'error logs')
+  expect(enabled.findAll('button').map(({ content }) => content.trim())).toEqual(['Error logsready.example.test', 'Websites'])
+  await search(enabled, 'error logs ready.example.test')
+  expect(enabled.findAll('button')).toHaveLength(1)
+  enabled.findAll('button')[0].click()
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/sites/1/error-logs'))
+  await vi.waitFor(() => expect(root.content).toContain('Selected site log'))
+
+  for (const [query, path, field, type] of [
+    ['wordpress default version', '/settings/quick-apps', 'wordpress-default-version', 'text'],
+    ['payment grace period', '/billing', 'payment-grace-period', 'number'],
+  ]) {
+    const dialog = await openPalette()
+    await search(dialog, query)
+    dialog.findAll('button')[0].click()
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(`${path}#${field}`))
+    await vi.waitFor(() => expect(root.findAll('input').find(({ props }) => props.id === field)?.props.type).toBe(type))
+  }
+})
+
 test('Backups shows why database restore is unavailable alongside backup schedules', async () => {
   const reason = 'an enforced XFS project quota is unavailable on /var/lib/mariadb'
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {

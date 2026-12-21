@@ -1,35 +1,37 @@
 <script setup lang="ts">
 import { ArrowUpRight, Search } from '@lucide/vue'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
-import { commandKey, searchCommands } from '../command-search'
-import type { Command } from '../navigation'
-import { useResource } from '../resource'
+import { commandKey, searchCommands, type CommandSources } from '../command-search'
+import type { Command, CommandFeature } from '../navigation'
 import AppDialog from './AppDialog.vue'
 
 const props = defineProps<{
-  commands: (loaded: Command[]) => Command[]
-  loadCommands?: (signal: globalThis.AbortSignal) => Promise<Command[]>
+  commands: (loaded: Command[], features: readonly CommandFeature[]) => Command[]
+  useCommandSources?: () => CommandSources
 }>()
 const emit = defineEmits<{ select: [command: Command]; close: [] }>()
 const router = useRouter()
 const query = ref('')
 const active = ref(0)
 const list = ref<globalThis.HTMLElement>()
-const loaded = props.loadCommands ? useResource(props.loadCommands, 'Could not load site settings.', { timeoutMs: 5000 }) : null
+const loaded = props.useCommandSources?.()
 const loading = computed(() => loaded?.pending.value ?? false)
-const commands = computed(() => props.commands(loaded?.data.value ?? []))
+const commands = computed(() => props.commands(loaded?.commands.value ?? [], loaded?.features.value ?? []))
 const results = computed(() => searchCommands(commands.value, query.value).map((command) => ({
   command, key: commandKey(command, router.resolve(command.to).fullPath),
 })))
 const activeResult = computed(() => results.value[active.value])
 const optionId = (index: number) => `command-option-${index}`
 watch([query, results], ([value, next], [previous, old]) => {
-  active.value = value !== previous || (!old.length && loading.value) ? 0
+  active.value = value !== previous || !old.length ? 0
     : next.findIndex(({ key }) => key === old[active.value]?.key)
 }, { flush: 'sync' })
 watch(query, () => { if (list.value) list.value.scrollTop = 0 }, { flush: 'post' })
+watch([results, active], () => {
+  if (activeResult.value) globalThis.document?.getElementById(optionId(active.value))?.scrollIntoView?.({ block: 'nearest' })
+}, { flush: 'post' })
 
 function navigate(event: globalThis.KeyboardEvent) {
   if (event.isComposing) return
@@ -43,7 +45,6 @@ function navigate(event: globalThis.KeyboardEvent) {
     const step = event.key === 'ArrowDown' ? 1 : -1
     const start = active.value < 0 && step < 0 ? 0 : active.value
     active.value = (start + step + count) % count
-    void nextTick(() => globalThis.document?.getElementById(optionId(active.value))?.scrollIntoView?.({ block: 'nearest' }))
   }
 }
 </script>

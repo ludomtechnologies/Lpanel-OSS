@@ -14,7 +14,8 @@ export const adminSections = [
   { path: '/billing', name: 'billing', meta: { label: 'Billing', keywords: 'invoices payments stripe paypal', settings: [
     ['Issue invoices', 'issue-invoices', 'enable billing'], ['Tax rate', 'billing-tax-rate', 'vat sales tax'],
     ['Require admin approval for paid orders', 'paid-order-approval', 'automatic provisioning'],
-    ['Renewal reminders', 'renewal-reminders', 'email dunning'], ['Suspend overdue hosting', 'suspend-overdue-hosting', 'payment grace period'],
+    ['Renewal reminders', 'renewal-reminders', 'email dunning'], ['Suspend overdue hosting', 'suspend-overdue-hosting', 'dunning'],
+    ['Payment grace period', 'payment-grace-period', 'dunning overdue suspension days'],
   ] }, component: () => import('./views/BillingView.vue') },
   { path: '/plans', name: 'plans', meta: { label: 'Plans', keywords: 'packages quota resource limits cpu memory storage bandwidth permissions' }, component: () => import('./views/PlansView.vue') },
   { path: '/accounts', name: 'accounts', meta: { label: 'Accounts' }, props: { section: 'accounts' }, component: () => import('./views/DirectoryView.vue') },
@@ -22,7 +23,7 @@ export const adminSections = [
   { path: '/sites', name: 'sites', meta: { label: 'Websites', keywords: 'site domains ssl tls https certificates error logs' }, component: () => import('./views/SitesView.vue') },
   { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
   { path: '/dns', name: 'dns', meta: { label: 'Domain settings', keywords: dnsKeywords, settings: [
-    ['Authoritative DNS', 'authoritative-dns', 'nameserver powerdns'], ['Default zone template', 'default-zone-template', 'dns records'],
+    ['Authoritative DNS', 'authoritative-dns', 'nameserver powerdns'], ['Default zone template', 'default-zone-template', 'dns records', 'dns'],
   ] }, component: () => import('../shared/views/DnsView.vue') },
   { path: '/databases', name: 'databases', meta: { label: 'Databases', keywords: 'sql mysql mariadb', settings: [
     ['PostgreSQL', 'postgresql-heading', 'postgres enable'], ['Remote MySQL access', 'remote-mysql-heading', 'mariadb listener port 3306'],
@@ -55,12 +56,18 @@ export const adminSections = [
   { path: '/jobs', name: 'jobs', meta: { label: 'Jobs' }, props: { section: 'jobs' }, component: () => import('./views/DirectoryView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]
 
+export const adminSiteErrorLogs = {
+  path: '/sites/:id(\\d+)/error-logs', name: 'admin-site-error-logs',
+  meta: { label: 'Error logs', nav: 'sites', keywords: 'nginx php-fpm fastcgi' },
+  props: route => ({ siteId: String(route.params.id) }), component: () => import('../shared/views/SiteErrorLogs.vue'),
+} as const satisfies RouteRecordRaw
+
 export const adminRoutes = [
   ...adminSections,
   { path: '/backups/cpanel-import', name: 'cpanel-import', meta: { label: 'Import from cPanel', nav: 'backups' }, component: () => import('./views/CpanelImportView.vue') },
   { path: '/customers/new', name: 'new-customer', meta: { label: 'New customer', nav: 'clients' }, component: () => import('./views/NewCustomerView.vue') },
   { path: '/sites/new', name: 'admin-new-website', meta: { label: 'Create website', nav: 'sites' }, props: { websiteOnly: true }, component: () => import('./views/NewCustomerView.vue') },
-  { path: '/sites/:id(\\d+)/error-logs', name: 'admin-site-error-logs', meta: { label: 'Error logs', nav: 'sites' }, props: route => ({ siteId: String(route.params.id) }), component: () => import('../shared/views/SiteErrorLogs.vue') },
+  adminSiteErrorLogs,
   {
     path: '/settings',
     component: () => import('./views/SettingsHub.vue'),

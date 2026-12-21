@@ -79,7 +79,7 @@ function save() {
               <StatusPill :tone="app.enabled ? 'success' : undefined">{{ app.enabled ? 'Enabled' : 'Disabled' }}</StatusPill>
             </SettingsField>
             <SettingsField label="Default version">
-              <input v-model="app.default_version" type="text" maxlength="128" :placeholder="app.app === 'laravel' ? 'e.g. ^12.0' : 'Choose at install time'">
+              <input :id="`${app.app}-default-version`" v-model="app.default_version" type="text" maxlength="128" :placeholder="app.app === 'laravel' ? 'e.g. ^12.0' : 'Choose at install time'">
             </SettingsField>
             <template v-if="app.app === 'wordpress'">
               <fieldset v-for="(set, index) in sets" :key="index" class="form-grid">

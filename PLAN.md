@@ -1305,9 +1305,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from R11.3 review) **P3 — Remote MySQL status can report support on NAT deployments.** Resolved by using the local DNS listen-address selection for status and enablement. The client still receives the advertised public address.
 - (from R11.3 review) **P3 — Retired remote MySQL logins can consume grant capacity after their last stored object is removed.** Resolved by having the periodic sweep drop globally unused retired accounts and release their registry capacity.
 - (from R11.3 verification, resolved) **Idle job workers delayed WordPress and SSL jobs under load.** Dedicated lanes and the shared lane now use one read-only SQLite poll to find queued work. The WordPress job wait timed out under contention, and the SSL test ran long enough for an unrelated monitoring call to reach the scripted agent.
-- R20.1 review (P3) — Hide Default zone template and Web firewall setting results when authoritative DNS or ModSecurity is disabled, respectively.
-- R20.1 review (P3) — Point searches for the WordPress default version and payment grace period to their value inputs.
-- R20.1 review (P3) — Select an eligible mail domain when opening the Mail DNS search result.
 
 ## MR2 — Feature roadmap, remaining items (owner 2026-12-04: "start all of them"; spam = rspamd; no MongoDB)
 

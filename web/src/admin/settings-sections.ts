@@ -53,7 +53,8 @@ export const settingsSections = [
   {
     id: 'quick-apps', label: 'Quick apps', description: 'Configure the available installers and WordPress sets.',
     component: () => import('./views/QuickAppSettings.vue'), keywords: 'wordpress laravel joomla installer',
-    settings: [['WordPress installer', 'wordpress-installer', 'offer enable default version'],
+    settings: [['WordPress installer', 'wordpress-installer', 'offer enable'],
+      ['WordPress default version', 'wordpress-default-version', 'quick app installer'],
       ['Laravel installer', 'laravel-installer', 'offer enable default version'], ['Joomla installer', 'joomla-installer', 'offer enable default version']],
   },
   {

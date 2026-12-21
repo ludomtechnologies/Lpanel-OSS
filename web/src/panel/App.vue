@@ -11,7 +11,7 @@ import { useSessionStore } from '../shared/session'
 import { actions, groups, resellerGroups } from './navigation'
 import { provideAppInstallPassword } from './app-install-password'
 import AppInstallResult from './components/AppInstallResult.vue'
-import { loadSiteSettingCommands } from './site-settings'
+import { useSiteCommandSources } from './site-settings'
 import { siteTabs } from './site-tabs'
 import './styles.css'
 
@@ -31,8 +31,8 @@ const session = useSessionStore()
 const reseller = computed(() => session.user?.role === 'reseller')
 const pageLabel = computed(() => route.name === 'site-tab' ? siteTabs.find(({ id }) => id === route.params.tab)?.label : undefined)
 
-function loadCommands(signal: globalThis.AbortSignal) {
-  return loadSiteSettingCommands(api, signal)
+function useCommandSources() {
+  return useSiteCommandSources(api)
 }
 </script>
 
@@ -40,7 +40,7 @@ function loadCommands(signal: globalThis.AbortSignal) {
   <div class="client-panel">
     <AppShell :title="reseller ? 'LUDOM PANEL Reseller Panel' : 'LUDOM PANEL Client Panel'" :page-label="pageLabel"
       :groups="reseller ? resellerGroups : groups" :actions="reseller ? [] : actions"
-      :load-commands="session.user?.role === 'client' ? loadCommands : undefined"
+      :use-command-sources="session.user?.role === 'client' ? useCommandSources : undefined"
       :keep-terminal-id="credential?.id">
       <template #terminal-actions="{ entry }">
         <button v-if="entry.snapshot?.job?.kind === 'runtime.build' && terminalPending(entry.snapshot)" type="button"

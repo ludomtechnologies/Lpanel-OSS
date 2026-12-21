@@ -211,8 +211,8 @@ function cancelSubscription(invoice: Invoice) {
             <label><input id="paid-order-approval" v-model="form.requireApproval" type="checkbox" :disabled="busy"> Require admin approval for paid orders</label>
             <label><input id="renewal-reminders" v-model="form.reminders" type="checkbox" :disabled="busy"> Email renewal reminders before, on and after the due date</label>
             <label><input id="suspend-overdue-hosting" v-model="form.suspend" type="checkbox" :disabled="busy"> Suspend hosting after the payment grace period</label>
-            <label v-if="form.suspend" class="field">Grace period in days
-              <input v-model.number="form.grace" type="number" min="1" max="90" step="1" required :disabled="busy">
+            <label class="field">Payment grace period (days)
+              <input id="payment-grace-period" v-model.number="form.grace" type="number" min="1" max="90" step="1" required :disabled="busy">
             </label>
             <div class="actions"><button class="primary" type="submit" :disabled="busy">Save billing settings</button></div>
           </form>

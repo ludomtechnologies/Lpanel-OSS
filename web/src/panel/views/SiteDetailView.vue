@@ -9,7 +9,7 @@ import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
 import { useClientApi } from '../api'
-import { siteSettingCommands } from '../site-settings'
+import { siteCommands } from '../site-settings'
 import { siteRoute, siteTabGroups, siteTabs, type SiteTab } from '../site-tabs'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
 import SiteOverview from './SiteOverview.vue'
@@ -46,12 +46,7 @@ const active = computed(() => account.value?.status === 'active')
 const ready = computed(() => site.value?.pending_action === null)
 useContextCommands(() => {
   const current = site.value
-  if (!current || !account.value || error.value) return []
-  return [
-    ...siteTabs.map((tab) => ({ label: `${tab.label} (current site)`, to: siteRoute(current.id, tab.id), icon: tab.icon,
-      keywords: `${current.domain} ${'keywords' in tab ? tab.keywords : ''}` })),
-    ...siteSettingCommands(current, `${current.domain} (current site)`),
-  ]
+  return current && active.value && !error.value ? siteCommands(current, true) : []
 })
 const visitUrl = computed(() => {
   if (!site.value || !globalThis.location?.origin) return undefined
@@ -114,7 +109,7 @@ function installerClosed() {
           <template v-else-if="tab.id === 'domains'">
             <SiteEditing :scope="{ id: site.id, editor: 'domains' }" @changed="refresh" />
             <RouterLink class="button-link primary" :to="{ name: 'connect-domain', query: { site: site.id } }">Connect domain</RouterLink>
-            <details class="easy-advanced"><summary>Advanced domain settings</summary>
+            <details class="easy-advanced" :open="route.hash === '#dns-title' || undefined"><summary>Advanced domain settings</summary>
               <Dns :domain="site.domain" />
               <Tools :site-id="site.id" />
             </details>
