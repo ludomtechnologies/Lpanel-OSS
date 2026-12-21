@@ -475,7 +475,12 @@ fn prepare_transaction(
             ..Default::default()
         },
     )?;
-    crate::traffic::preserve_logging(&mut rendered.contents, &domain, site.traffic_id.as_deref())?;
+    crate::traffic::preserve_logging(
+        fs,
+        &mut rendered.contents,
+        &domain,
+        site.traffic_id.as_deref(),
+    )?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());
     txn.stage(&site.path, rendered.contents, 0o644, agent_owner())
         .map_err(fs_error)?;

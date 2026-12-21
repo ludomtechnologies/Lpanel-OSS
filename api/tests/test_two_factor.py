@@ -18,11 +18,11 @@ from typer.testing import CliRunner
 from lpanel import cli
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migration_config
-from lpanel.models import AuditLog, LoginEvent, User
+from lpanel.models import AuditLog, LoginEvent, NotificationDelivery, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.auth import REMEMBERED_DEVICE_COOKIE
 from lpanel.routers.dependencies import CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import api_keys, auth, terminal
+from lpanel.services import api_keys, auth, notifications, terminal
 
 FACTOR = "/api/auth/two-factor"
 POLICY = "/api/admin/two-factor/policy"
@@ -136,6 +136,36 @@ def test_enroll_verify_and_rotate_challenge(
                 .where(LoginEvent.two_factor_result.is_not(None))
                 .order_by(LoginEvent.id)
             ).all() == ["invalid", "verified", "invalid"]
+
+
+def test_new_ip_alert_requires_completed_two_factor_sign_in(settings: Settings) -> None:
+    owner = browser(settings, "client")
+    new_ip = browser(settings, "client", "192.0.2.5")
+    assert login(owner, *CLIENT).status_code == 200
+    _, codes = enroll(owner, CLIENT[1])
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        user = db.scalar(select(User).where(User.email == CLIENT[0]))
+        assert user is not None
+        notifications.save_preferences(
+            db,
+            user,
+            notifications.PreferencesEdit(
+                email=True, events={notifications.EventKind.LOGIN_NEW_IP: True}
+            ),
+            settings.secret_key.get_secret_value(),
+            "192.0.2.1",
+        )
+
+    assert login(new_ip, *CLIENT).json()["next_step"] == "verify"
+    with Session(engine) as db:
+        assert db.scalar(select(NotificationDelivery.id)) is None
+
+    assert change(new_ip, "verify", code=codes[0]).status_code == 200
+    with Session(engine) as db:
+        delivery = db.scalars(select(NotificationDelivery)).one()
+        assert delivery.kind == notifications.EventKind.LOGIN_NEW_IP
+        assert "192.0.2.5" in delivery.message
 
 
 def test_recovery_codes_are_single_use_across_concurrent_challenges(

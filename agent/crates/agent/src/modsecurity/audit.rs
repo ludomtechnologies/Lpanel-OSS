@@ -33,7 +33,7 @@ const READ_BYTES: u64 = 1024 * 1024;
 const RECORD_BYTES: u64 = 256 * 1024;
 const EMPTY_ENTRY_AGE: Duration = Duration::from_secs(2);
 
-pub(super) fn worker_uid(fs: &FsRoot) -> io::Result<u32> {
+pub(crate) fn worker_uid(fs: &FsRoot) -> io::Result<u32> {
     let passwd = fs.open_trusted_file(Path::new("/etc/passwd"), 0o022)?;
     for line in BufReader::new(passwd).lines() {
         let line = line?;

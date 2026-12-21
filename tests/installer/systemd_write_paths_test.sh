@@ -16,8 +16,11 @@ requirements = {
     "/opt/lpanel/current/bin/lpanel-agent cleanup-phpmyadmin-logins": (
         {"/var/lib/lpanel-agent/databases"}, set(), {"lpanel-agent/databases"}
     ),
-    # Certificate renewal delegates filesystem writes to the agent.
-    "/opt/lpanel/current/venv/bin/lpanel ssl renew": (set(), set(), set()),
+    # The timer records the panel audit in SQLite and delegates renewal to the agent.
+    "/opt/lpanel/current/venv/bin/lpanel ssl renew": ({"/var/lib/lpanel"}, set(), set()),
+    "/opt/lpanel/current/bin/lpanel-agent rotate-site-logs": (
+        {"-/var/log/lpanel-site-errors"}, set(), set()
+    ),
 }
 checked = set()
 for unit in Path(sys.argv[1]).rglob("lpanel-*.service"):

@@ -1,7 +1,14 @@
 import asyncio
+import logging
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from math import ceil
+from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, JsonValue
@@ -19,11 +26,13 @@ from sqlalchemy import (
     select,
     tuple_,
 )
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
 from lpanel.models import Account, AuditLog, Certificate, Job, Site, User
+from lpanel.services import notifications
 from lpanel.services.audit import audit
 from lpanel.services.client_budgets import RateLimited
 from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
@@ -33,6 +42,8 @@ PREPARE = "ssl.prepare_issue"
 RECOVER = "ssl.recover_issue"
 # The agent allows 30 seconds for preflight, 180 for ACME and 30 for install.
 ISSUE_RESPONSE_TIMEOUT = 270.0
+RENEWAL_RESPONSE_TIMEOUT = 6 * 60 * 60
+logger = logging.getLogger(__name__)
 CLIENT_ISSUE_LIMIT = 3
 CLIENT_ISSUE_WINDOW = timedelta(days=1)
 CLIENT_ISSUE_COOLDOWN = timedelta(minutes=15)
@@ -287,6 +298,283 @@ async def renew_due(
                 for item in results
             )
     raise AgentProtocolError("invalid agent response")
+
+
+class RenewalBatch(BaseModel):
+    result: dict[str, JsonValue] | None = None
+    failed: bool = False
+    persistence_failed: bool = False
+    error: str | None = None
+
+
+async def renew_and_record(
+    agent: AgentClient,
+    engine: Engine | None,
+    *,
+    source: Literal["socket", "cli"],
+    response_timeout: float = RENEWAL_RESPONSE_TIMEOUT,
+) -> RenewalBatch:
+    batch_id = uuid4().hex
+    targets = None
+    if engine is not None:
+        try:
+            targets = await run_db_operation(begin_renewal, engine, batch_id, source)
+        except (OSError, SQLAlchemyError):
+            pass
+    persistence_failed = targets is None
+    if persistence_failed:
+        logger.warning(
+            "Certificate renewal %s via %s proceeding without panel database audit",
+            batch_id,
+            source,
+        )
+    result, failed = await renew_due(agent, response_timeout=response_timeout)
+    if engine is not None and targets is not None:
+        try:
+            await run_db_operation(record_renewals, engine, result, targets, batch_id)
+        except (OSError, SQLAlchemyError, AgentError):
+            persistence_failed = True
+    # The inventory is for DB reconciliation. Keep the timer output limited
+    # to the orders and discovery errors for this run.
+    result.pop("installed", None)
+    return RenewalBatch(
+        result=result, failed=failed, persistence_failed=persistence_failed
+    )
+
+
+@asynccontextmanager
+async def renewal_listener(
+    path: Path | None, engine: Engine, agent: AgentClient
+) -> AsyncIterator[None]:
+    if path is None:
+        yield
+        return
+
+    active: tuple[asyncio.Task[None], asyncio.StreamWriter] | None = None
+    closing = False
+
+    async def reply(writer: asyncio.StreamWriter) -> None:
+        try:
+            try:
+                batch = await renew_and_record(agent, engine, source="socket")
+            except AgentError as error:
+                batch = RenewalBatch(error=str(error))
+            async with asyncio.timeout(30):
+                writer.write(batch.model_dump_json().encode())
+                writer.close()
+                await writer.wait_closed()
+        except OSError:
+            return
+        finally:
+            writer.transport.abort()
+
+    def connected(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal active
+        if closing:
+            writer.transport.abort()
+            return
+        if active is not None and not active[0].done():
+            writer.write(
+                RenewalBatch(error="A certificate renewal is already running.")
+                .model_dump_json()
+                .encode()
+            )
+            writer.close()
+            return
+        active = asyncio.create_task(reply(writer)), writer
+
+    # Only the API user and root can connect. Set the mode before accepting
+    # connections. nginx uses the separate proxy socket.
+    server = await asyncio.start_unix_server(connected, path, start_serving=False)
+    try:
+        path.chmod(0o600)
+        await server.start_serving()
+        yield
+    finally:
+        closing = True
+        server.close()
+        if active is not None:
+            task, writer = active
+            writer.transport.abort()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await server.wait_closed()
+        path.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class RenewalTarget:
+    site_id: int
+    account_id: int
+    user: str
+    created_at: datetime
+    expires_at: datetime | None
+    last_error: str | None
+
+
+def begin_renewal(
+    engine: Engine, batch_id: str, source: Literal["socket", "cli"]
+) -> dict[str, RenewalTarget]:
+    with Session(engine) as db, write_transaction(db):
+        audit(
+            db, "ssl.renew_due", f"ssl-renewal:{batch_id}", details={"source": source}
+        )
+        return {
+            domain: RenewalTarget(
+                site_id, account_id, user, created_at, expires_at, error
+            )
+            for domain, site_id, account_id, user, created_at, expires_at, error in db.execute(
+                select(
+                    Site.domain,
+                    Site.id,
+                    Site.account_id,
+                    Account.username,
+                    Site.created_at,
+                    Certificate.expires_at,
+                    Certificate.last_error,
+                )
+                .join(Account, Account.id == Site.account_id)
+                .outerjoin(Certificate, Certificate.site_id == Site.id)
+                .where(Site.ssl_enabled.is_(True))
+            )
+        }
+
+
+def record_renewals(
+    engine: Engine,
+    result: dict[str, JsonValue],
+    targets: dict[str, RenewalTarget],
+    batch_id: str,
+) -> None:
+    items = result.get("results")
+    installed = result.get("installed", {})
+    if not isinstance(items, list) or not isinstance(installed, dict):
+        raise AgentProtocolError("Invalid certificate renewal report.")
+    updates: dict[str, tuple[str, datetime | None]] = {}
+    for installed_domain, observed in installed.items():
+        original = targets.get(installed_domain)
+        if (
+            original is None
+            or not isinstance(observed, dict)
+            or observed.get("user") != original.user
+        ):
+            continue
+        expiry = parse_timestamp(observed, "expires_at")
+        # An unchanged certificate can have a later renewal error in SQLite.
+        if (
+            original.expires_at is None
+            or expiry.replace(tzinfo=None) > original.expires_at
+        ):
+            updates[installed_domain] = ("reconciled", expiry)
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(
+            domain := item.get("domain"), str
+        ):
+            raise AgentProtocolError("Invalid certificate renewal result.")
+        original = targets.get(domain)
+        if original is None:
+            continue
+        status = item.get("status")
+        if status == "renewed":
+            expiry = parse_timestamp(item, "expires_at")
+            if (
+                original.expires_at is None
+                or expiry.replace(tzinfo=None) >= original.expires_at
+            ):
+                updates[domain] = (status, expiry)
+        elif status == "failed":
+            # Keep the installed expiry if a previously unrecorded renewal
+            # succeeded and this batch's order failed.
+            _, observed_expiry = updates.get(domain, ("", None))
+            updates[domain] = (status, observed_expiry)
+        else:
+            raise AgentProtocolError("Invalid certificate renewal status.")
+    for entries in batched(updates.items(), 50):
+        with Session(engine) as db, write_transaction(db):
+            for domain, (status, expires_at) in entries:
+                original = targets[domain]
+                target = find_target(db, original.site_id)
+                if target is None or (
+                    target.domain,
+                    target.account_id,
+                    target.user,
+                    target.site_created_at,
+                ) != (domain, original.account_id, original.user, original.created_at):
+                    continue
+                if not db.get_one(Site, target.site_id).ssl_enabled:
+                    continue
+                cert = db.scalar(
+                    select(Certificate).where(Certificate.site_id == target.site_id)
+                )
+                stored = (cert.expires_at, cert.last_error) if cert else (None, None)
+                if stored != (original.expires_at, original.last_error):
+                    continue
+                message = (
+                    f"Could not renew the HTTPS certificate for {domain}."
+                    if status == "failed"
+                    else None
+                )
+                if not record_outcome(db, target, expires_at, message):
+                    continue
+                audit(
+                    db,
+                    "ssl.renewal_result",
+                    f"site:{target.site_id}",
+                    details={"batch_id": batch_id, "status": status},
+                )
+                if message is not None:
+                    account = db.get_one(Account, target.account_id)
+                    notifications.publish(
+                        db,
+                        notifications.EventKind.SSL_RENEWAL_FAILED,
+                        f"site:{target.site_id}",
+                        notifications.now().date().isoformat(),
+                        message,
+                        account=account,
+                    )
+
+
+def publish_expirations(engine: Engine) -> None:
+    current = notifications.now()
+    after = 0
+    eligible = (
+        select(Certificate, Site, Account)
+        .join(Site, Certificate.site_id == Site.id)
+        .join(Account, Site.account_id == Account.id)
+        .where(
+            Site.ssl_enabled.is_(True),
+            Account.status == "active",
+            Account.deletion_pending.is_(False),
+            Certificate.expires_at > current,
+            Certificate.expires_at <= current + timedelta(days=14),
+        )
+        .order_by(Certificate.id)
+        .limit(50)
+    )
+    while True:
+        with Session(engine) as db:
+            if db.scalar(eligible.where(Certificate.id > after)) is None:
+                return
+        with Session(engine) as db, write_transaction(db):
+            for cert, site, account in db.execute(
+                eligible.where(Certificate.id > after)
+            ):
+                after = cert.id
+                if cert.expires_at is None or site.pending_action in (
+                    "create",
+                    "delete",
+                ):
+                    continue
+                expiry = cert.expires_at.isoformat()
+                notifications.publish(
+                    db,
+                    notifications.EventKind.SSL_EXPIRING,
+                    f"site:{site.id}",
+                    expiry,
+                    f"The HTTPS certificate for {site.domain} expires on "
+                    f"{cert.expires_at.date().isoformat()} UTC.",
+                    account=account,
+                )
 
 
 def target_is_current(engine: Engine, target: IssueTarget) -> bool:

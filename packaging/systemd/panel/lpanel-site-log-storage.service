@@ -1,0 +1,16 @@
+[Unit]
+Description=Prepare capped hosted-site log storage
+DefaultDependencies=no
+After=local-fs.target
+Before=basic.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/opt/lpanel/current /var/log
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-agent prepare-site-logs
+TimeoutStartSec=15s
+
+[Install]
+WantedBy=basic.target

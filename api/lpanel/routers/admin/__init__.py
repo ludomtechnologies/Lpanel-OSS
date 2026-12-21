@@ -6,7 +6,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import Job, User
-from lpanel.routers import activity, dns, files, guard, resellers, traffic, two_factor
+from lpanel.routers import (
+    activity,
+    dns,
+    files,
+    guard,
+    notifications,
+    resellers,
+    site_error_logs,
+    traffic,
+    two_factor,
+)
 from lpanel.routers.admin import (
     accounts,
     apps,
@@ -71,6 +81,7 @@ router.include_router(system.router)
 router.include_router(license.router)
 router.include_router(monitoring.router)
 router.include_router(traffic.admin_router)
+router.include_router(site_error_logs.admin_router)
 router.include_router(settings.router)
 router.include_router(runtime.router)
 router.include_router(tools.router)
@@ -83,6 +94,8 @@ router.include_router(guard.admin_router)
 router.include_router(mail_router)
 router.include_router(activity.admin_router)
 router.include_router(two_factor.admin_router)
+router.include_router(notifications.router)
+router.include_router(notifications.admin_defaults_router)
 
 
 class ClientView(UserProfile):

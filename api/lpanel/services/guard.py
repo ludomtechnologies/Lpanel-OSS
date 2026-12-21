@@ -24,7 +24,8 @@ from lpanel.agent import (
     AgentProtocolError,
 )
 from lpanel.db import write_transaction
-from lpanel.models import Account, AuditLog, GuardAlert, Job, OutboxEmail, Setting, User
+from lpanel.models import Account, AuditLog, GuardAlert, Job, Setting
+from lpanel.services import notifications
 from lpanel.services.audit import audit
 from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 
@@ -283,7 +284,6 @@ def _record_alerts(
     engine: Engine,
     account_id: int,
     username: str,
-    admin_email: str,
     items: list[GuardFinding],
     *,
     busy_timeout_ms: int | None,
@@ -292,12 +292,6 @@ def _record_alerts(
         target = account(db, account_id)
         if target is None or target.username != username:
             return False
-        owner = db.get(User, target.owner_user_id)
-        recipients = {
-            address
-            for address in (admin_email, owner.email if owner else None)
-            if address
-        }
         known = set(
             db.scalars(
                 select(GuardAlert.finding_id).where(
@@ -324,24 +318,16 @@ def _record_alerts(
                 },
             )
         if new:
-            for recipient in sorted(recipients):
-                db.add(
-                    OutboxEmail(
-                        to=recipient,
-                        template="guard_findings",
-                        context={
-                            "account": username,
-                            "findings": [
-                                {
-                                    "path": item.path,
-                                    "severity": item.severity,
-                                    "status": item.status,
-                                }
-                                for item in new
-                            ],
-                        },
-                    )
-                )
+            paths = ", ".join(item.path[:300] for item in new[:3])
+            more = f" and {len(new) - 3} more" if len(new) > 3 else ""
+            notifications.publish(
+                db,
+                notifications.EventKind.GUARD_FINDING,
+                f"account:{account_id}",
+                new[0].id,
+                f"Guard found suspicious files for {username}: {paths}{more}.",
+                account=target,
+            )
         return True
 
 
@@ -350,7 +336,6 @@ async def _deliver_alerts(
     agent: AgentClient,
     account_id: int,
     username: str,
-    admin_email: str,
     *,
     incarnation: str | None = None,
 ) -> bool:
@@ -364,7 +349,6 @@ async def _deliver_alerts(
             engine,
             account_id,
             username,
-            admin_email,
             page.items,
             busy_timeout_ms=250 if incarnation is not None else None,
         ):
@@ -400,6 +384,21 @@ def _record_quarantine(engine: Engine, event: QuarantineAudit) -> None:
                     "status": "quarantined",
                 },
             )
+
+            current = account(db, event.account_id)
+            if current is not None and current.username == event.user:
+                notify_quarantine(db, current, event.id, event.path)
+
+
+def notify_quarantine(db: Session, current: Account, key: str, path: str) -> None:
+    notifications.publish(
+        db,
+        notifications.EventKind.GUARD_QUARANTINE,
+        f"account:{current.id}",
+        key,
+        f"Guard quarantined {path[:800]} for {current.username}.",
+        account=current,
+    )
 
 
 async def _deliver_quarantine_audit(engine: Engine, agent: AgentClient) -> bool:
@@ -495,9 +494,7 @@ async def run_uploads(engine: Engine, agent: AgentClient, stop: asyncio.Event) -
             continue
 
 
-async def _upload_alert_turn(
-    engine: Engine, agent: AgentClient, admin_email: str
-) -> bool:
+async def _upload_alert_turn(engine: Engine, agent: AgentClient) -> bool:
     async with asyncio.timeout(UPLOAD_ALERT_TIMEOUT):
         pending = UploadAlertResult.model_validate(
             await agent.call("guard.upload_alert_pending", {})
@@ -510,7 +507,6 @@ async def _upload_alert_turn(
             agent,
             alert.account_id,
             alert.user,
-            admin_email,
             incarnation=alert.incarnation,
         ):
             await agent.call(
@@ -527,13 +523,13 @@ async def _upload_alert_turn(
 
 
 async def run_upload_alerts(
-    engine: Engine, agent: AgentClient, admin_email: str, stop: asyncio.Event
+    engine: Engine, agent: AgentClient, stop: asyncio.Event
 ) -> None:
     while not stop.is_set():
         delay = 1.0
         try:
             value = await run_db_operation(_upload_policy, engine)
-            if value.on_upload and await _upload_alert_turn(engine, agent, admin_email):
+            if value.on_upload and await _upload_alert_turn(engine, agent):
                 delay = 0.1
         except (AgentConflictError, AgentNotFoundError, TimeoutError):
             # The agent rotates to the next account before retrying this receipt.
@@ -568,7 +564,6 @@ def _store_progress(engine: Engine, job: Job, progress: dict[str, object]) -> No
 async def run_scan(
     engine: Engine,
     agent: AgentClient,
-    admin_email: str,
     job: Job,
     *,
     start: bool = True,
@@ -658,9 +653,7 @@ async def run_scan(
     # List durable records even after an interrupted batch. Queue account-scoped
     # alerts and their deduplication markers in the same transaction.
     try:
-        if not await _deliver_alerts(
-            engine, agent, job.account_id, username, admin_email
-        ):
+        if not await _deliver_alerts(engine, agent, job.account_id, username):
             return JobOutcome(
                 error="Guard account changed before alerts could be queued."
             )
@@ -675,9 +668,9 @@ async def run_scan(
 
 
 async def resume_scan(
-    engine: Engine, agent: AgentClient, admin_email: str, job: Job
+    engine: Engine, agent: AgentClient, job: Job
 ) -> JobOutcome | None:
-    outcome = await run_scan(engine, agent, admin_email, job, start=False)
+    outcome = await run_scan(engine, agent, job, start=False)
     return None if outcome.reconcile else outcome
 
 

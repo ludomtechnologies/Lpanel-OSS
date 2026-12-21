@@ -131,6 +131,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::files::worker(env::args().skip(2))?;
             return Ok(());
         }
+        Some(action) if action == "prepare-site-logs" => {
+            lpanel_agent::prepare_site_logs(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
+            return Ok(());
+        }
+        Some(action) if action == "detach-site-logs" => {
+            lpanel_agent::detach_site_logs(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
+            return Ok(());
+        }
+        Some(action) if action == "rotate-site-logs" => {
+            lpanel_agent::rotate_site_logs(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
+            return Ok(());
+        }
         Some(action) if action == "prepare-phpmyadmin-storage" => {
             lpanel_agent::prepare_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
             return Ok(());

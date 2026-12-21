@@ -10,11 +10,13 @@ Type=oneshot
 User=lpanel
 Group=lpanel
 EnvironmentFile=/etc/lpanel/lpanel.conf
+UnsetEnvironment=LPANEL_SSL_RENEW_SOCKET
 ExecStart=/opt/lpanel/current/venv/bin/lpanel ssl renew
 # Leave the next daily timer run available if a batch never returns.
 TimeoutStartSec=6h
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=/var/lib/lpanel
 ProtectHome=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX

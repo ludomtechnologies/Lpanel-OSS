@@ -1256,6 +1256,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preferences */
+        get: operations["preferences_api_admin_notifications_get"];
+        /** Change Preferences */
+        put: operations["change_preferences_api_admin_notifications_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/notifications/defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Defaults */
+        get: operations["defaults_api_admin_notifications_defaults_get"];
+        /** Change Defaults */
+        put: operations["change_defaults_api_admin_notifications_defaults_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/notifications/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Deliveries */
+        get: operations["deliveries_api_admin_notifications_deliveries_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/orders": {
         parameters: {
             query?: never;
@@ -1535,6 +1588,40 @@ export interface paths {
         head?: never;
         /** Set Aliases */
         patch: operations["set_aliases_api_admin_sites__id__aliases_patch"];
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/error-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Site Error Logs */
+        get: operations["admin_site_error_logs_api_admin_sites__id__error_logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/error-logs/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Download Site Error Logs */
+        get: operations["admin_download_site_error_logs_api_admin_sites__id__error_logs_download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/admin/sites/{id}/php": {
@@ -3202,6 +3289,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preferences */
+        get: operations["preferences_api_client_notifications_get"];
+        /** Change Preferences */
+        put: operations["change_preferences_api_client_notifications_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/notifications/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Deliveries */
+        get: operations["deliveries_api_client_notifications_deliveries_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/orders/replacement": {
         parameters: {
             query?: never;
@@ -3440,6 +3562,40 @@ export interface paths {
         head?: never;
         /** Set Site Domains */
         patch: operations["set_site_domains_api_client_sites__id__domains_patch"];
+        trace?: never;
+    };
+    "/api/client/sites/{id}/error-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Site Error Logs */
+        get: operations["client_site_error_logs_api_client_sites__id__error_logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/error-logs/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Download Site Error Logs */
+        get: operations["client_download_site_error_logs_api_client_sites__id__error_logs_download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/client/sites/{id}/php": {
@@ -5454,6 +5610,18 @@ export interface components {
             /** Pending Action */
             pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
         };
+        /** Defaults */
+        Defaults: {
+            /**
+             * Email
+             * @default true
+             */
+            email?: boolean;
+            /** Events */
+            events?: {
+                [key: string]: boolean;
+            };
+        };
         /** DeliveryEvent */
         DeliveryEvent: {
             /** Dsn */
@@ -5476,6 +5644,44 @@ export interface components {
             events: components["schemas"]["DeliveryEvent"][];
             /** Truncated */
             truncated: boolean;
+        };
+        /** DeliveryPage */
+        DeliveryPage: {
+            /** Items */
+            items: components["schemas"]["DeliveryView"][];
+            /** Next Before */
+            next_before: string | null;
+        };
+        /** DeliveryView */
+        DeliveryView: {
+            /** Attempts */
+            attempts: number;
+            /**
+             * Channel
+             * @enum {string}
+             */
+            channel: "email" | "telegram" | "webhook";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Finished At */
+            finished_at: string | null;
+            /** Id */
+            id: string;
+            kind: components["schemas"]["EventKind"];
+            /** Last Error */
+            last_error: string | null;
+            /** Message */
+            message: string;
+            /** Retry At */
+            retry_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "sending" | "sent" | "failed" | "cancelled";
         };
         /** DetectedFramework */
         DetectedFramework: {
@@ -5753,6 +5959,21 @@ export interface components {
             path: string;
             /** Status */
             status: number;
+        };
+        /**
+         * EventKind
+         * @enum {string}
+         */
+        EventKind: "disk_quota" | "inode_quota" | "backup_failed" | "ssl_expiring" | "ssl_renewal_failed" | "guard_finding" | "guard_quarantine" | "site_down" | "site_recovered" | "service_down" | "update_available" | "login_new_ip";
+        /** EventPreference */
+        EventPreference: {
+            /** Default */
+            default: boolean;
+            kind: components["schemas"]["EventKind"];
+            /** Label */
+            label: string;
+            /** Override */
+            override: boolean | null;
         };
         /** FileAccountView */
         FileAccountView: {
@@ -6658,6 +6879,16 @@ export interface components {
             members: components["schemas"]["MemberView"][];
             /** Posts */
             posts: components["schemas"]["PostView"][];
+        };
+        /** LogEntry */
+        LogEntry: {
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "debug" | "info" | "notice" | "warn" | "error" | "crit" | "alert" | "emerg";
+            /** Text */
+            text: string;
         };
         /** LoginEventView */
         LoginEventView: {
@@ -7645,6 +7876,32 @@ export interface components {
             /** Ping */
             ping: boolean;
         };
+        /** PreferencesEdit */
+        PreferencesEdit: {
+            /** Email */
+            email: boolean | null;
+            /** Events */
+            events: {
+                [key: string]: boolean;
+            };
+            telegram?: components["schemas"]["TelegramInput"] | null;
+            webhook?: components["schemas"]["WebhookInput"] | null;
+        };
+        /** PreferencesView */
+        PreferencesView: {
+            /** Email */
+            email: boolean | null;
+            /** Email Address */
+            email_address: string | null;
+            /** Email Default */
+            email_default: boolean;
+            /** Events */
+            events: components["schemas"]["EventPreference"][];
+            /** Telegram Configured */
+            telegram_configured: boolean;
+            /** Webhook Configured */
+            webhook_configured: boolean;
+        };
         /** PublicPlanDetailView */
         PublicPlanDetailView: {
             /** Bandwidth Gb */
@@ -8534,6 +8791,13 @@ export interface components {
              */
             php_version?: string | null;
         };
+        /** SiteErrorLog */
+        SiteErrorLog: {
+            /** Entries */
+            entries: components["schemas"]["LogEntry"][];
+            /** Limited */
+            limited: boolean;
+        };
         /** SitePhp */
         SitePhp: {
             /**
@@ -8746,6 +9010,16 @@ export interface components {
             uptime_seconds: number | null;
             /** Version */
             version: string | null;
+        };
+        /** TelegramInput */
+        TelegramInput: {
+            /** Chat Id */
+            chat_id: string;
+            /**
+             * Token
+             * Format: password
+             */
+            token: string;
         };
         /** TokenRequest */
         TokenRequest: {
@@ -9141,6 +9415,19 @@ export interface components {
             domain: string;
             /** Id */
             id: number;
+        };
+        /** WebhookInput */
+        WebhookInput: {
+            /**
+             * Secret
+             * Format: password
+             */
+            secret: string;
+            /**
+             * Url
+             * Format: password
+             */
+            url: string;
         };
         /** WordPressCopyRequest */
         WordPressCopyRequest: {
@@ -11739,6 +12026,143 @@ export interface operations {
             };
         };
     };
+    preferences_api_admin_notifications_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreferencesView"];
+                };
+            };
+        };
+    };
+    change_preferences_api_admin_notifications_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreferencesEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreferencesView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    defaults_api_admin_notifications_defaults_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Defaults"];
+                };
+            };
+        };
+    };
+    change_defaults_api_admin_notifications_defaults_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Defaults"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Defaults"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deliveries_api_admin_notifications_deliveries_get: {
+        parameters: {
+            query?: {
+                before?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_orders_api_admin_orders_get: {
         parameters: {
             query?: {
@@ -12537,6 +12961,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminSiteView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_site_error_logs_api_admin_sites__id__error_logs_get: {
+        parameters: {
+            query?: {
+                kib?: number;
+                level?: ("debug" | "info" | "notice" | "warn" | "error" | "crit" | "alert" | "emerg") | null;
+                search?: string;
+                source?: "nginx" | "php";
+            };
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteErrorLog"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_download_site_error_logs_api_admin_sites__id__error_logs_download_get: {
+        parameters: {
+            query?: {
+                kib?: number;
+                source?: "nginx" | "php";
+            };
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
                 };
             };
             /** @description Validation Error */
@@ -15821,6 +16315,90 @@ export interface operations {
             };
         };
     };
+    preferences_api_client_notifications_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreferencesView"];
+                };
+            };
+        };
+    };
+    change_preferences_api_client_notifications_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreferencesEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreferencesView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deliveries_api_client_notifications_deliveries_get: {
+        parameters: {
+            query?: {
+                before?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     request_replacement_api_client_orders_replacement_post: {
         parameters: {
             query?: never;
@@ -16395,6 +16973,76 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    client_site_error_logs_api_client_sites__id__error_logs_get: {
+        parameters: {
+            query?: {
+                kib?: number;
+                level?: ("debug" | "info" | "notice" | "warn" | "error" | "crit" | "alert" | "emerg") | null;
+                search?: string;
+                source?: "nginx" | "php";
+            };
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteErrorLog"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_download_site_error_logs_api_client_sites__id__error_logs_download_get: {
+        parameters: {
+            query?: {
+                kib?: number;
+                source?: "nginx" | "php";
+            };
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

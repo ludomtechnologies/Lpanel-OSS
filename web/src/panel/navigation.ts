@@ -1,4 +1,4 @@
-import { Activity, ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Package, Settings2, ShieldCheck, Terminal, UserRound, Users } from '@lucide/vue'
+import { Activity, ArrowUpCircle, Bell, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Package, Settings2, ShieldCheck, Terminal, UserRound, Users } from '@lucide/vue'
 
 import type { Command, NavigationGroup, NavigationItem } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -27,6 +27,7 @@ const icons = {
   git: GitBranch,
   backups: Database,
   profile: UserRound,
+  notifications: Bell,
   'login-logs': ShieldCheck,
   'two-factor': ShieldCheck,
   'api-keys': KeyRound,
@@ -47,7 +48,7 @@ export const groups = [
   group('Usage', ['resource-usage', 'disk-usage']),
   group('Security', ['guard', 'two-factor', 'login-logs']),
   group('Advanced', ['ssh', 'terminal', 'git']),
-  group('Account', ['profile', 'api-keys', 'upgrade']),
+  group('Account', ['profile', 'notifications', 'api-keys', 'upgrade']),
 ]
 
 export const extraCommands: Command[] = [

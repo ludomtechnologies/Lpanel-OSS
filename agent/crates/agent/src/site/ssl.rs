@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, Read},
     os::unix::fs::MetadataExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
@@ -337,14 +337,8 @@ fn recovered_certificate(
     fs.open_trusted_file(&path, 0o022)
         .and_then(|mut file| file.read_to_string(&mut vhost))
         .map_err(fs_error)?;
-    for (directive, name) in [
-        ("ssl_certificate", TLS_CERT_FILE),
-        ("ssl_certificate_key", TLS_KEY_FILE),
-    ] {
-        let expected = format!("{directive} {};", directory.join(name).display());
-        if !vhost.lines().any(|line| line.trim() == expected) {
-            return Ok(absent());
-        }
+    if !vhost_uses_certificate(&vhost, &directory) {
+        return Ok(absent());
     }
     let expires_at = installed_expiry(fs, domain)?
         .map(format_expiry)
@@ -360,6 +354,18 @@ fn recovered_certificate(
         result["installed_at"] = json!(format_expiry(written.into())?);
     }
     Ok(result)
+}
+
+fn vhost_uses_certificate(vhost: &str, directory: &Path) -> bool {
+    [
+        ("ssl_certificate", TLS_CERT_FILE),
+        ("ssl_certificate_key", TLS_KEY_FILE),
+    ]
+    .into_iter()
+    .all(|(directive, name)| {
+        let expected = format!("{directive} {};", directory.join(name).display());
+        vhost.lines().any(|line| line.trim() == expected)
+    })
 }
 
 pub(crate) async fn set_aliases(
@@ -769,6 +775,7 @@ impl Site {
         )?;
         if !self.suspended {
             crate::traffic::preserve_logging(
+                fs,
                 &mut vhost.contents,
                 domain,
                 self.traffic_id.as_deref(),
@@ -836,6 +843,7 @@ impl Site {
                 render_vhost_with_tls(fs, &self.user, domain, attachments, self.suspended, true)?;
             if !self.suspended {
                 crate::traffic::preserve_logging(
+                    fs,
                     &mut live.contents,
                     domain,
                     self.traffic_id.as_deref(),
@@ -848,6 +856,7 @@ impl Site {
             let mut saved =
                 render_vhost_with_tls(fs, &self.user, domain, attachments, false, true)?;
             crate::traffic::preserve_logging(
+                fs,
                 &mut saved.contents,
                 domain,
                 self.traffic_id.as_deref(),

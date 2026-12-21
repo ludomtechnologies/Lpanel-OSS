@@ -46,6 +46,7 @@ from lpanel.services import (
     mail_spam,
     mailer,
     node_health,
+    notification_worker,
     orders,
     php_versions,
     phpmyadmin,
@@ -83,7 +84,7 @@ def create_app(
     node_joins = JoinAdmission()
     wordpress_job = partial(wordpress.run_job, engine, agent)
     waf_enable_job = partial(waf.run_enable, agent)
-    guard_scan = partial(guard.run_scan, engine, agent, settings.admin_email)
+    guard_scan = partial(guard.run_scan, engine, agent)
     backup_secret = settings.secret_key.get_secret_value()
     backup_args = (
         engine,
@@ -191,9 +192,7 @@ def create_app(
                         phpmyadmin.recover_install, recovery_agent
                     ),
                     phpmyadmin.CHECK: phpmyadmin.run_check,
-                    guard.SCAN: partial(
-                        guard.resume_scan, engine, agent, settings.admin_email
-                    ),
+                    guard.SCAN: partial(guard.resume_scan, engine, agent),
                     mail.APPLY: partial(mail.recover, engine, agent),
                     mail_spam.CONFIGURE: partial(mail_spam.recover, recovery_agent),
                     appinstall.INSTALL: partial(
@@ -207,6 +206,9 @@ def create_app(
         )
         mail_worker = asyncio.create_task(
             mailer.supervise_worker(engine, database_path, settings, stop)
+        )
+        notification_delivery = asyncio.create_task(
+            notification_worker.run(engine, settings, stop)
         )
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
@@ -239,7 +241,7 @@ def create_app(
             guard.run_quarantine_audits(engine, agent, stop)
         )
         guard_upload_alerts = asyncio.create_task(
-            guard.run_upload_alerts(engine, agent, settings.admin_email, stop)
+            guard.run_upload_alerts(engine, agent, stop)
         )
         metrics_worker = asyncio.create_task(
             metrics.run(engine, recovery_agent, settings, stop)
@@ -252,7 +254,8 @@ def create_app(
             backups.run_remote(engine, database_path, backup_secret)
         )
         try:
-            yield
+            async with ssl.renewal_listener(settings.ssl_renew_socket, engine, agent):
+                yield
         finally:
             stop.set()
             dns_worker.cancel()
@@ -277,6 +280,7 @@ def create_app(
                 await asyncio.gather(backup_remote, return_exceptions=True)
                 await asyncio.gather(
                     mail_worker,
+                    notification_delivery,
                     license_worker,
                     signup_cleanup,
                     mail_list_cleanup,

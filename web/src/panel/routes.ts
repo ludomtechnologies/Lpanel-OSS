@@ -25,6 +25,7 @@ export const clientRoutes = [
   { path: '/git', name: 'git', meta: { nav: 'sites', label: 'Git repositories' }, component: () => import('./views/GitRepositoriesView.vue') },
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
+  { path: '/notifications', name: 'notifications', meta: { label: 'Notifications' }, component: () => import('../shared/views/NotificationSettings.vue') },
   { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
   { path: '/api-keys', name: 'api-keys', meta: { label: 'API keys' }, component: () => import('../shared/views/ApiKeysView.vue') },
   { path: '/two-factor', name: 'two-factor', meta: { label: 'Two-factor sign-in' }, component: () => import('../shared/views/TwoFactorView.vue') },

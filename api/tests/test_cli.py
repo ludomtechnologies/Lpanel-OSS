@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0073"
+HEAD_REVISION = "0075"
 runner = CliRunner()
 
 
@@ -192,6 +192,8 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "monitoring_incidents",
             "jobs",
             "outbox_emails",
+            "notification_preferences",
+            "notification_deliveries",
             "phpmyadmin_update",
             "audit_log",
             "guard_alerts",
@@ -254,6 +256,45 @@ def test_migrate_from_r7_4_indexes_quarantine_receipts(db_path: Path) -> None:
         assert connection.execute(lookup, params).fetchone() == (1,)
         plan = connection.execute(f"EXPLAIN QUERY PLAN {lookup}", params).fetchall()
         assert any("ix_audit_log_action_target" in row[3] for row in plan), plan
+
+
+def test_notification_retry_migration_preserves_deliveries_and_ids(
+    db_path: Path,
+) -> None:
+    db_url = f"sqlite:///{db_path}"
+    engine = db.create_db_engine(db_url, mode="rwc")
+    config = db.migration_config()
+    insert_delivery = """
+        INSERT INTO notification_deliveries
+            (user_id, role, channel, kind, subject, event_key, message, status,
+             attempts, created_at, finished_at)
+        VALUES (1, 'admin', 'webhook', 'update_available', 'panel', ?, 'Update', ?,
+                1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    """
+    with db.migration_transaction(engine) as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0073")
+        connection.exec_driver_sql(
+            "INSERT INTO users (id, role, username, password_hash, name) "
+            "VALUES (1, 'admin', 'admin', '', 'Test')"
+        )
+        connection.exec_driver_sql(insert_delivery, ("1.0.0", "failed"))
+        connection.exec_driver_sql(insert_delivery, ("2.0.0", "sent"))
+        connection.exec_driver_sql("DELETE FROM notification_deliveries WHERE id = 2")
+
+    db.migrate(db_url)
+    with db.migration_transaction(engine) as connection:
+        retry = connection.exec_driver_sql(insert_delivery, ("1.0.0", "sent"))
+        assert retry.lastrowid == 3
+        assert connection.exec_driver_sql(
+            "SELECT id, status FROM notification_deliveries ORDER BY id"
+        ).all() == [(1, "failed"), (3, "sent")]
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0073")
+        assert connection.exec_driver_sql(
+            "SELECT id, status FROM notification_deliveries"
+        ).all() == [(3, "sent")]
+    engine.dispose()
 
 
 def test_migrate_from_live_fix_node_release(db_path: Path) -> None:

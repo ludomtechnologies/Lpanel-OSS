@@ -146,6 +146,7 @@ function issue(site: AdminSchema['AdminSiteView']) {
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${site.domain}`">
                 <button type="button" :disabled="busy || !!editing" @click="edit(site)">Edit</button>
+                <RouterLink :to="{ name: 'admin-site-error-logs', params: { id: site.id } }">Error logs</RouterLink>
                 <button type="button" :disabled="busy || !!editing" @click="issue(site)">{{ site.ssl_enabled ? 'Renew certificate' : 'Get free certificate' }}</button>
               </RowActions>
             </td>

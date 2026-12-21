@@ -605,8 +605,13 @@ async fn create_and_delete_share_a_pool_and_preserve_customer_files() {
     let vhost = fs::read_to_string(fixture.path(VHOST)).unwrap();
     assert!(vhost.starts_with("# managed-by: lpanel\n# lpanel-account: alice\n"));
     assert!(vhost.contains("server_name example.com www.example.com;"));
+    let id = crate::traffic::logging_id(vhost.as_bytes()).unwrap();
+    assert!(error_logs::configured(&vhost, id));
     let pool = fixture.path(POOL);
-    assert!(fs::read(&pool).unwrap().starts_with(POOL_MARKER));
+    let pool_config = fs::read_to_string(&pool).unwrap();
+    assert!(pool_config.as_bytes().starts_with(POOL_MARKER));
+    assert!(error_logs::pool_enabled(&pool_config, fixture.owner.uid));
+    assert!(pool_config.contains(&format!("[lp-alice-{}]", fixture.owner.uid)));
     let index = fixture.path(DOCROOT).join("index.html");
     for (path, mode) in [(fixture.path(DOCROOT), 0o755), (index.clone(), 0o644)] {
         let metadata = fs::metadata(&path).unwrap();

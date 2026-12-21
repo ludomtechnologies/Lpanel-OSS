@@ -1642,6 +1642,56 @@ pub fn site_delete_params<'a>(
     site_identity(params, passwd_path)
 }
 
+pub const MAX_SITE_LOG_KIB: usize = 128;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteLogSource {
+    Nginx,
+    Php,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteLogLevel {
+    Debug,
+    Info,
+    Notice,
+    Warn,
+    Error,
+    Crit,
+    Alert,
+    Emerg,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteLogRead {
+    pub user: String,
+    pub domain: String,
+    pub source: SiteLogSource,
+    pub kib: usize,
+    pub level: Option<SiteLogLevel>,
+    pub search: String,
+}
+
+pub fn site_log_params(
+    params: &Map<String, Value>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<SiteLogRead, ResponseError> {
+    let mut input: SiteLogRead = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid site error log parameters"))?;
+    username(&input.user)?;
+    input.domain = domain_with_env(&input.domain, read_env)?;
+    if !(1..=MAX_SITE_LOG_KIB).contains(&input.kib)
+        || input.search.len() > 256
+        || input.search.chars().any(char::is_control)
+    {
+        return Err(invalid("invalid site error log budget or filter"));
+    }
+    Ok(input)
+}
+
 pub fn traffic_report_params(
     params: &Map<String, Value>,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,

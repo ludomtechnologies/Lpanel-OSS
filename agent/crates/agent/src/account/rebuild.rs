@@ -15,7 +15,7 @@ use super::{
     STATE_DIR, account_not_found, check_deadline, conflict, decode_account, fs_error, identity,
     login, open_local_db, owned_entry, ready_record, verify_owner,
 };
-use crate::fs_root::FsRoot;
+use crate::{fs_root::FsRoot, rebuild::run_plan_workers};
 
 pub(crate) fn verify_rebuild_accounts(
     fs: &FsRoot,
@@ -39,7 +39,7 @@ pub(crate) fn verify_rebuild_accounts(
     }
 
     // The planner holds the configuration lock throughout these reads.
-    let mut passwd = index_local_db(fs, "/etc/passwd", &users, deadline)?;
+    let passwd = index_local_db(fs, "/etc/passwd", &users, deadline)?;
     let shadow = index_local_db(fs, login::SHADOW, &users, deadline)?;
     let groups = index_local_db(fs, "/etc/group", &users, deadline)?;
     let records = fs
@@ -51,22 +51,25 @@ pub(crate) fn verify_rebuild_accounts(
                 fs_error(error)
             }
         })?;
-    for account in accounts {
-        check_deadline(deadline)?;
-        let user = account.user.as_str();
-        let name = format!("{user}.json");
-        let record = FsRoot::open_trusted_file_at(&records, OsStr::new(&name), 0o7077);
-        let (owner, suspended) = ready_record(decode_account(record)?)?;
-        verify_owner(
-            owned_entry(passwd.remove(user), &format!("/home/{user}"))?,
-            owner,
-        )?;
-        login::parse_expiry(shadow.get(user).map(Vec::as_slice))?;
-        identity::verify_group(groups.get(user).map(Vec::as_slice), owner)?;
-        if suspended != account.suspended {
-            return Err(conflict("hosting account suspension state does not match"));
+    run_plan_workers(accounts.len(), |index, workers| {
+        for account in accounts.iter().skip(index).step_by(workers) {
+            check_deadline(deadline)?;
+            let user = account.user.as_str();
+            let name = format!("{user}.json");
+            let record = FsRoot::open_trusted_file_at(&records, OsStr::new(&name), 0o7077);
+            let (owner, suspended) = ready_record(decode_account(record)?)?;
+            verify_owner(
+                owned_entry(passwd.get(user).cloned(), &format!("/home/{user}"))?,
+                owner,
+            )?;
+            login::parse_expiry(shadow.get(user).map(Vec::as_slice))?;
+            identity::verify_group(groups.get(user).map(Vec::as_slice), owner)?;
+            if suspended != account.suspended {
+                return Err(conflict("hosting account suspension state does not match"));
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 

@@ -1206,6 +1206,7 @@ dependencies = [
  "pem-rfc7468",
  "pkcs8",
  "rcgen",
+ "regex",
  "ring",
  "rusqlite",
  "rustix",

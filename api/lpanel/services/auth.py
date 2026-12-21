@@ -25,13 +25,14 @@ from lpanel.models import (
     AuthAttempt,
     EmailToken,
     LoginEvent,
+    NotificationPreference,
     OutboxEmail,
     RememberedDevice,
     TwoFactorResult,
     User,
 )
 from lpanel.models import Session as LoginSession
-from lpanel.services import login_history, two_factor_policy
+from lpanel.services import login_history, notifications, two_factor_policy
 from lpanel.services.audit import audit
 
 Role = Literal["admin", "client"]
@@ -379,6 +380,8 @@ def record_login_result(
     user_agent: str = "",
     two_factor_result: TwoFactorResult | None = None,
 ) -> None:
+    if success and user is not None:
+        _notify_new_login_ip(db, user, ip)
     now = utcnow()
     login_history.record(
         db,
@@ -712,6 +715,35 @@ def issue_session(
         )
     )
     return SignIn(user, token, csrf_token, pending)
+
+
+def _notify_new_login_ip(db: Session, user: User, ip: str) -> None:
+    if ip == "unknown" or user.role not in ("admin", "client"):
+        return
+    kind = notifications.EventKind.LOGIN_NEW_IP
+    if not notifications.enabled(
+        db.get(NotificationPreference, user.id), notifications.defaults(db), kind
+    ):
+        return
+    recent = select(LoginEvent.id).where(
+        LoginEvent.user_id == user.id,
+        LoginEvent.source == "panel",
+        LoginEvent.success.is_(True),
+        LoginEvent.ip.is_not(None),
+        LoginEvent.occurred_at >= utcnow() - login_history.RETENTION,
+    )
+    if (
+        db.scalar(recent.limit(1)) is not None
+        and db.scalar(recent.where(LoginEvent.ip == ip).limit(1)) is None
+    ):
+        notifications.publish(
+            db,
+            kind,
+            f"user:{user.id}",
+            f"{ip}:{utcnow().date().isoformat()}",
+            f"Your panel account signed in from {ip}, an IP not seen in the last 30 days.",
+            user=user,
+        )
 
 
 def find_session(

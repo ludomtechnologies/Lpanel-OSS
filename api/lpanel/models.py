@@ -39,6 +39,63 @@ class Setting(Base):
     value: Mapped[JsonValue] = mapped_column(JSON, nullable=False)
 
 
+class NotificationPreference(Base):
+    __tablename__ = "notification_preferences"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    email: Mapped[bool | None]
+    events: Mapped[dict[str, bool]] = mapped_column(JSON)
+    telegram: Mapped[str | None]
+    webhook: Mapped[str | None]
+
+
+class NotificationDelivery(Base):
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (
+        Index(
+            "ix_notification_delivery_event",
+            "user_id",
+            "channel",
+            "kind",
+            "subject",
+            "event_key",
+            unique=True,
+            sqlite_where=text(
+                "kind != 'update_available' OR status NOT IN ('failed', 'cancelled')"
+            ),
+        ),
+        Index(
+            "ix_notification_delivery_subject",
+            "user_id",
+            "channel",
+            "kind",
+            "subject",
+        ),
+        Index("ix_notification_delivery_user", "user_id", "id"),
+        Index("ix_notification_delivery_due", "due_at", "id"),
+        Index("ix_notification_delivery_age", "created_at"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    account_id: Mapped[int | None]
+    role: Mapped[str]
+    channel: Mapped[str]
+    kind: Mapped[str]
+    subject: Mapped[str]
+    event_key: Mapped[str]
+    message: Mapped[str]
+    status: Mapped[str]
+    attempts: Mapped[int]
+    created_at: Mapped[datetime]
+    due_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    last_error: Mapped[str | None]
+
+
 class Node(Base):
     __tablename__ = "nodes"
 
@@ -696,6 +753,7 @@ class MonitorTarget(Base):
     )
     checked_at: Mapped[int]
     up: Mapped[bool | None]
+    last_confirmed_up: Mapped[bool | None]
     reason: Mapped[str]
     incident_start: Mapped[int | None]
 

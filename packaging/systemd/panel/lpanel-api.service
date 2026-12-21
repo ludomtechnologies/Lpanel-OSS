@@ -15,6 +15,7 @@ SupplementaryGroups=lpanel-proxy
 RuntimeDirectory=lpanel-api
 RuntimeDirectoryMode=0755
 Environment=LPANEL_API_PROXY_SOCKET=/run/lpanel-api/proxy.sock
+Environment=LPANEL_SSL_RENEW_SOCKET=/run/lpanel-api/ssl-renew.sock
 EnvironmentFile=/etc/lpanel/lpanel.conf
 EnvironmentFile=/etc/lpanel/secrets.env
 ExecStart=/opt/lpanel/current/venv/bin/lpanel serve

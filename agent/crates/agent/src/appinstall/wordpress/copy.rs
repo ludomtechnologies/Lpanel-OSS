@@ -737,7 +737,12 @@ impl Prepared<'_> {
             (&worker_log, &install.pending.id),
         )?;
         let traffic_id = site::traffic_identity(&ops.fs, &site.user, &site.domain)?;
-        crate::traffic::preserve_logging(&mut vhost.contents, &site.domain, traffic_id.as_deref())?;
+        crate::traffic::preserve_logging(
+            &ops.fs,
+            &mut vhost.contents,
+            &site.domain,
+            traffic_id.as_deref(),
+        )?;
         txn.stage(&worker_log, Vec::new(), 0o600, site::agent_owner())
             .map_err(fs_error)?;
         if let Some(live) = &self.live_root

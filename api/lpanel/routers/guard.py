@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import (
@@ -237,9 +238,16 @@ async def change(
             )
         return username
 
-    def record_completion() -> None:
+    def record_completion(username: str) -> None:
         with Session(engine) as audit_db, write_transaction(audit_db):
             audit(audit_db, event, target_id, user_id=actor_id, ip=ip, details=details)
+            path = details.get("path")
+            if data.action == "quarantine" and isinstance(path, str):
+                current = guard.account(audit_db, account_id, owner_id)
+                if current is not None and current.username == username:
+                    guard.notify_quarantine(
+                        audit_db, current, f"{data.id}:{uuid4().hex}", path
+                    )
 
     async with limits.slot(owner_id, remediation=True):
         username = await run_db_operation(record_request)
@@ -271,5 +279,5 @@ async def change(
             details.update(account=username, path=finding.path, status=finding.status)
             if finding.recovered_path is not None:
                 details["recovered_path"] = finding.recovered_path
-        await run_db_operation(record_completion)
+        await run_db_operation(record_completion, username)
     return Response(status_code=204)

@@ -6,13 +6,15 @@ use time::{Duration, OffsetDateTime};
 use tokio::time::Instant;
 
 use super::{
-    ACME_ISSUANCE_TIMEOUT, Order, Site, conflict, fs_error, installed_expiry, lock_config,
+    ACME_ISSUANCE_TIMEOUT, Order, Site, conflict, format_expiry, fs_error, installed_expiry,
+    lock_config, vhost_uses_certificate,
 };
 use crate::{
     REQUEST_TIMEOUT,
     fs_root::FsRoot,
     operations::{Operations, timed_out},
     site::{agent_owner, hosted_vhost_paths, parse_vhost, vhost_path},
+    templates::{certificate_dir, has_tls},
 };
 
 const RENEWAL_WINDOW: Duration = Duration::days(30);
@@ -49,19 +51,26 @@ pub(in crate::site) async fn renew_due_with_env(
             .try_lock()
             .map_err(|_| conflict("a scheduled certificate renewal is already running"))?;
         let cutoff = OffsetDateTime::now_utc() + RENEWAL_WINDOW;
-        let ((mut candidates, discovery_errors), cursor) = {
+        let (
+            Discovery {
+                mut due,
+                installed,
+                errors,
+            },
+            cursor,
+        ) = {
             let _guard = lock_config(&ops, deadline).await?;
             let fs = ops.fs.clone();
             tokio::task::spawn_blocking(move || {
                 let cursor = load_cursor(&fs).map_err(fs_error)?;
-                Ok::<_, ResponseError>((candidates(&fs, cutoff, deadline)?, cursor))
+                Ok::<_, ResponseError>((discover(&fs, cutoff, deadline)?, cursor))
             })
             .await
             .map_err(|error| fs_error(error.into()))??
         };
         // Use a lower bound so a site leaving the due set cannot reset the rotation.
-        let prioritized = cursor.map_or_else(BTreeMap::new, |domain| candidates.split_off(&domain));
-        let mut pending = prioritized.into_iter().chain(candidates).peekable();
+        let prioritized = cursor.map_or_else(BTreeMap::new, |domain| due.split_off(&domain));
+        let mut pending = prioritized.into_iter().chain(due).peekable();
         let mut results = BTreeMap::new();
         // Keep the per-order deadlines intact through installation and rollback.
         while let Some((domain, user)) = pending
@@ -93,8 +102,11 @@ pub(in crate::site) async fn renew_due_with_env(
             }
         }
         let mut reply = json!({"results": results.into_values().collect::<Vec<_>>()});
-        if !discovery_errors.is_empty() {
-            reply["discovery_errors"] = json!(discovery_errors);
+        if !installed.is_empty() {
+            reply["installed"] = json!(installed);
+        }
+        if !errors.is_empty() {
+            reply["discovery_errors"] = json!(errors);
         }
         Ok(reply)
     })
@@ -138,15 +150,19 @@ fn store_cursor(fs: &FsRoot, domain: &str) -> io::Result<()> {
     )
 }
 
-type Candidates = (BTreeMap<String, String>, Vec<Value>);
+#[derive(Default)]
+struct Discovery {
+    due: BTreeMap<String, String>,
+    installed: BTreeMap<String, Value>,
+    errors: Vec<Value>,
+}
 
-fn candidates(
+fn discover(
     fs: &FsRoot,
     cutoff: OffsetDateTime,
     deadline: Instant,
-) -> Result<Candidates, ResponseError> {
-    let mut candidates = BTreeMap::new();
-    let mut errors = Vec::new();
+) -> Result<Discovery, ResponseError> {
+    let mut discovery = Discovery::default();
     for path in hosted_vhost_paths(fs)? {
         if Instant::now() >= deadline {
             return Err(timed_out());
@@ -157,25 +173,52 @@ fn candidates(
             .and_then(|mut file| file.read_to_string(&mut contents))
         {
             tracing::warn!(path = %path.display(), %error, "skipping vhost during certificate renewal discovery");
-            errors.push(json!({"path": path.display().to_string(), "error": fs_error(error)}));
+            discovery
+                .errors
+                .push(json!({"path": path.display().to_string(), "error": fs_error(error)}));
             continue;
         }
         let vhost = parse_vhost(path, &contents);
         let (Some(user), Some(domain)) = (vhost.owner, vhost.names.first()) else {
             continue;
         };
-        if vhost.managed
-            && !vhost.suspended
-            && validate::account_name(&user).is_ok()
-            && validate::normalize_domain(domain).as_ref().ok() == Some(domain)
-            && vhost.path.with_extension("conf") == vhost_path(domain)
-            // Include read errors so the batch can report them per domain.
-            && !matches!(is_due(fs, domain, cutoff), Ok(false))
+        if !vhost.managed
+            || vhost.suspended
+            || validate::account_name(&user).is_err()
+            || validate::normalize_domain(domain).as_ref().ok() != Some(domain)
+            || vhost.path.with_extension("conf") != vhost_path(domain)
         {
-            candidates.insert(domain.clone(), user);
+            continue;
+        }
+        let expiry = installed_expiry(fs, domain);
+        if let Ok(Some(expiry)) = &expiry {
+            // A previous batch can commit after its caller disconnects. Report
+            // the installed certificate even when it is no longer due.
+            let directory = certificate_dir(domain);
+            if vhost.path == vhost_path(domain) && vhost_uses_certificate(&contents, &directory) {
+                match has_tls(fs, &directory)
+                    .map_err(fs_error)
+                    .and_then(|present| present.then(|| format_expiry(*expiry)).transpose())
+                {
+                    Ok(Some(expires_at)) => {
+                        discovery.installed.insert(
+                            domain.clone(),
+                            json!({"user": user, "expires_at": expires_at}),
+                        );
+                    }
+                    Ok(None) => (),
+                    Err(error) => discovery
+                        .errors
+                        .push(json!({"domain": domain, "error": error})),
+                }
+            }
+        }
+        // Include read errors so the batch can report them per domain.
+        if !matches!(expiry, Ok(None)) && !matches!(expiry, Ok(Some(expiry)) if expiry > cutoff) {
+            discovery.due.insert(domain.clone(), user);
         }
     }
-    Ok((candidates, errors))
+    Ok(discovery)
 }
 
 async fn renew_site(

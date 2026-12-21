@@ -1,0 +1,13 @@
+[Unit]
+Description=Rotate hosted site error logs
+After=nginx.service
+
+[Service]
+Type=oneshot
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=-/var/log/lpanel-site-errors
+RestrictAddressFamilies=AF_UNIX
+ExecStart=/opt/lpanel/current/bin/lpanel-agent rotate-site-logs

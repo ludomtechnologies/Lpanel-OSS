@@ -239,6 +239,8 @@ fixture() {
   mkdir -p "$uninstall_root"/etc/systemd/system/{nginx.service.d,timers.target.wants,multi-user.target.wants}
   mkdir -p "$uninstall_root"/run/systemd/system/local.target.wants
   mkdir -p "$uninstall_root"/{var/log/lpanel,var/log/nginx/domains,var/lib/lpanel-acme,var/cache/lpanel,root}
+  install -d -m 0700 "$uninstall_root/var/lib/lpanel-site-logrotate"
+  touch "$uninstall_root/var/lib/lpanel-site-logrotate/status"
   mkdir -p "$uninstall_root"/run/lpanel{,-api,-nginx,-pma} "$uninstall_root"/identities/{passwd,group}
   chmod 0700 "$uninstall_root/run/lpanel-nginx"
   mkfifo "$uninstall_root/run/lpanel-update.live"
@@ -276,6 +278,7 @@ STUB
   done
   ln -s ../lpanel-update.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-update.timer"
   ln -s ../lpanel-renew.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-renew.timer"
+  ln -s ../lpanel-site-logrotate.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-site-logrotate.timer"
   ln -s ../lpanel-api.service "$uninstall_root/etc/systemd/system/multi-user.target.wants/lpanel-api.service"
   mkdir "$uninstall_root/etc/systemd/system/sysinit.target.requires"
   ln -s ../lpanel-panel-firewall.service \
@@ -302,6 +305,7 @@ EOF
   printf 'active\n' >"$uninstall_root/nginx.state"
   printf '0123456789abcdef0123456789abcdef\n' >"$uninstall_root/nginx.loaded"
   touch "$uninstall_root/active/"{lpanel-api.service,lpanel-agent.service,lpanel-update.timer,lpanel-cloudflare-ips.timer}
+  touch "$uninstall_root/active/lpanel-site-logrotate.timer"
   touch "$uninstall_root/active/"{lpanel-phpmyadmin-exchange.socket,lpanel-ssh.socket,lpanel-ssh.slice,lpanel-ssh-verify.socket,lpanel-sshverify.slice}
   touch "$uninstall_root/home/alice/index.php" "$uninstall_root/var/lib/lpanel/panel.db" \
     "$uninstall_root/var/lib/lpanel-agent/accounts/alice.json" \
@@ -327,6 +331,7 @@ assert_removed() {
   [[ ! -e "$uninstall_root/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf" &&
      ! -L "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-update.timer" &&
      ! -L "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-renew.timer" &&
+     ! -L "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-site-logrotate.timer" &&
      ! -L "$uninstall_root/etc/systemd/system/multi-user.target.wants/lpanel-api.service" &&
      ! -L "$uninstall_root/etc/systemd/system/sysinit.target.requires/lpanel-panel-firewall.service" &&
      ! -L "$uninstall_root/run/systemd/system/local.target.wants/lpanel-cloudflare-ips.timer" &&
@@ -347,7 +352,7 @@ assert_removed() {
 
 assert_purged() {
   local path
-  for path in opt/lpanel var/lib/lpanel{,-agent,-acme,-uninstall} var/cache/lpanel var/log/lpanel \
+  for path in opt/lpanel var/lib/lpanel{,-agent,-acme,-uninstall,-site-logrotate} var/cache/lpanel var/log/lpanel \
     var/log/nginx/{domains,lpanel-admin.access.log.1} run/lpanel{,-api,-nginx,-pma,-update.live,-update.lock} \
     run/php/lpanel-pma.sock root/lpanel-credentials.txt etc/nginx/lpanel \
     etc/systemd/system/nginx.service.d identities/{passwd,group}/{lpanel,lpanel-proxy,lpanel-pma}; do

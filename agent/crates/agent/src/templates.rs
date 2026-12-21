@@ -35,6 +35,11 @@ pub(crate) fn access_log_path(domain: &str) -> String {
     format!("/var/log/nginx/domains/{stem}{ACCESS_LOG_SUFFIX}")
 }
 
+pub(crate) fn legacy_error_log_path(domain: &str) -> String {
+    let stem = file_stem(domain, ACCESS_LOG_SUFFIX);
+    format!("/var/log/nginx/domains/{stem}.error.log")
+}
+
 pub(crate) fn traffic_log_path(domain: &str, id: &str) -> String {
     // The underscore keeps this name distinct from every legacy domain log.
     let suffix = format!(".traffic_{id}{ACCESS_LOG_SUFFIX}");
@@ -451,7 +456,6 @@ fn render_hosted_vhost(
     {
         return Err(render_error("invalid API proxy socket for hosted HTTPS"));
     }
-    let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let policy = rules.waf.filter(|_| !suspended);
     let active_policy = policy.filter(|policy| policy.mode != validate::waf::Mode::Off);
     let (waf_include, waf_acme) = match active_policy {
@@ -496,7 +500,7 @@ fn render_hosted_vhost(
         address => address,
         dedicated_hosts => dedicated_hosts,
         dedicated_pointers => dedicated_pointers,
-        error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
+        error_log => legacy_error_log_path(domain),
     };
     let name = if suspended { "suspended" } else { "site" };
     let contents = template_environment()?
