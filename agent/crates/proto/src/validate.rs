@@ -19,6 +19,7 @@ pub mod files;
 mod firewall;
 pub mod git;
 pub mod hosting_tools;
+pub mod images;
 pub mod page_cache;
 pub mod waf;
 pub use firewall::*;
@@ -736,6 +737,9 @@ pub enum WordPressAction {
         minor_only: bool,
     },
     DisableNativeUpdates {},
+    ObjectCacheEnable {},
+    ObjectCacheDisable {},
+    ObjectCacheFlush {},
     Install {
         kind: WordPressExtension,
         slug: String,

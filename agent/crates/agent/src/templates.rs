@@ -218,6 +218,7 @@ pub(crate) struct VhostRules<'a> {
     pub waf: Option<&'a validate::waf::Policy>,
     pub waf_enabled: bool,
     pub page_cache: Option<&'a page_cache::Policy>,
+    pub webp: Option<bool>,
 }
 
 pub(crate) fn render_vhost_with_saved_rules(
@@ -254,6 +255,14 @@ pub(crate) fn render_vhost_with_saved_policy(
     rules: VhostRules<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
+    let webp = if suspended {
+        false
+    } else {
+        match rules.webp {
+            Some(enabled) => enabled,
+            None => crate::site::images::webp_enabled(fs, user, domain)?,
+        }
+    };
     render_hosted_vhost(
         user,
         domain,
@@ -264,6 +273,7 @@ pub(crate) fn render_vhost_with_saved_policy(
             has_tls: hosted_tls(fs, domain)?,
             rules: VhostRules {
                 waf_enabled: modsecurity::enabled(fs)?,
+                webp: Some(webp),
                 ..rules
             },
             quota: account_quota::vhost_quota(fs, user)?,
@@ -365,6 +375,7 @@ fn render_using_site_policy(
                 tools: tools.as_ref(),
                 waf: policy.as_ref(),
                 page_cache: cache.as_ref(),
+                webp: Some(!suspended && crate::site::images::webp_enabled(fs, user, domain)?),
                 waf_enabled: modsecurity::enabled(fs)?,
             },
             ..options
@@ -414,6 +425,11 @@ pub(crate) fn render_wordpress_cutover_vhost(
         tools: Some(&tools),
         waf: policy.as_ref(),
         page_cache: cache.as_ref(),
+        webp: Some(crate::site::images::webp_enabled(
+            fs,
+            &site.user,
+            &site.domain,
+        )?),
         waf_enabled: modsecurity::enabled(fs)?,
     };
     render_hosted_vhost(
@@ -505,6 +521,9 @@ fn render_hosted_vhost(
             && rules.tools.is_none_or(|tools| tools.protection.is_empty())
     });
     let context = context! {
+        webp_marker => (!suspended && rules.webp == Some(true)).then_some(crate::site::images::WEBP_MARKER),
+        webp_key => (!suspended && rules.webp == Some(true)).then(|| format!("lpimg_{}", page_cache::cache_id(user, domain))),
+        webp_handler => crate::site::images::VARIANT_HANDLER,
         cache_marker => cache.map(page_cache::Policy::marker).transpose()?,
         cache => cache_active.map(|policy| page_cache::nginx_policy(user, domain, policy)),
         user => user,
@@ -556,6 +575,7 @@ pub(crate) fn render_php_pool(user: &str, php: &str) -> Result<RenderedConfig, R
         user => user,
         home => format!("/home/{user}"),
         socket => php_socket(user),
+        webp_handler => crate::site::images::VARIANT_HANDLER,
     };
     let contents = template_environment()?
         .get_template("pool")

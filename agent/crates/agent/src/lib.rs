@@ -27,6 +27,7 @@ mod guard;
 mod hosted_runtime;
 pub use hosted_runtime::network::serve as launch_hosted_network;
 pub use hosted_runtime::{launch as launch_hosted_app, launch_project as launch_hosted_project};
+pub use site::images::run_worker as run_image_worker;
 mod license;
 mod login_events;
 mod mail;
@@ -264,13 +265,20 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
+        "site.optimize_images" => Duration::from_secs(105),
         "runtime.manage"
             if matches!(
                 request
                     .params
                     .get("action")
                     .and_then(serde_json::Value::as_str),
-                Some("node_install" | "node_remove" | "redis_install" | "network_install")
+                Some(
+                    "node_install"
+                        | "node_remove"
+                        | "redis_install"
+                        | "network_install"
+                        | "image_install"
+                )
             ) =>
         {
             php_versions::PACKAGE_TIMEOUT
@@ -304,7 +312,13 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
                 .params
                 .get("action")
                 .and_then(serde_json::Value::as_str),
-            Some("node_install" | "node_remove" | "redis_install" | "network_install")
+            Some(
+                "node_install"
+                    | "node_remove"
+                    | "redis_install"
+                    | "network_install"
+                    | "image_install"
+            )
         ),
         _ => false,
     };

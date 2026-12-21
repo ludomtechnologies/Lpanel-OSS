@@ -468,7 +468,7 @@ async fn inventory_probes_system_versions_without_inheriting_the_agent_environme
             {"kind": "node", "version": "22.5.1", "managed": false},
             {"kind": "node", "version": "22.6.0", "managed": false},
             {"kind": "python", "version": "3.12.0", "managed": false}
-        ], "redis_available": true, "redis_version": "7.0.15", "port_network_available": false, "node_lts": [22,24,26]})
+        ], "redis_available": true, "redis_version": "7.0.15", "image_tools_available": false, "port_network_available": false, "node_lts": [22,24,26]})
     );
 }
 

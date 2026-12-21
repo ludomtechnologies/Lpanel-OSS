@@ -67,6 +67,9 @@ async fn apply_change(
         RuntimeAction::RedisInstall => {
             crate::php_versions::redis_package::install(ops, deadline).await
         }
+        RuntimeAction::ImageInstall => {
+            crate::php_versions::image_package::install(ops, deadline).await
+        }
         RuntimeAction::NetworkInstall => {
             crate::php_versions::hosted_network_package::install(ops, deadline).await
         }

@@ -127,6 +127,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::ssh::serve_terminal(user.uid.as_raw()).await?;
             return Ok(());
         }
+        Some(action) if action == "image-worker" => {
+            lpanel_agent::run_image_worker(env::args_os().skip(2)).await?;
+            return Ok(());
+        }
         Some(action) if action == "files-worker" => {
             lpanel_agent::files::worker(env::args().skip(2))?;
             return Ok(());

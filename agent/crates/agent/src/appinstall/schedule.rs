@@ -603,6 +603,16 @@ pub(super) fn lock_site_job(fs: &FsRoot, user: &str, domain: &str) -> io::Result
     fs.lock_app_schedule(&account_dir(user).join(state::site_key(user, domain)))
 }
 
+pub(crate) fn lock_site_for_image_job(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+) -> Result<(Flock<File>, Flock<File>), ResponseError> {
+    let account = lock_account_for_launch(fs, user).map_err(schedule_busy)?;
+    let site = lock_site_job(fs, user, domain).map_err(schedule_busy)?;
+    Ok((account, site))
+}
+
 pub(super) fn schedule_busy(error: io::Error) -> ResponseError {
     if error.kind() == io::ErrorKind::WouldBlock {
         ResponseError::new(ErrorCode::Conflict, "site app command is busy")

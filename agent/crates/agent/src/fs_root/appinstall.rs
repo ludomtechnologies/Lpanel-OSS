@@ -1021,24 +1021,29 @@ pub(crate) fn publish_wordpress_login_plugin(
     bytes: &str,
 ) -> io::Result<()> {
     let directory = open_directory(app, Path::new("wp-content/mu-plugins"))?;
+    publish_wordpress_file(fs, &directory, owner, WORDPRESS_LOGIN_PLUGIN, bytes, 0o644)
+}
+
+pub(crate) fn publish_wordpress_file(
+    fs: &FsRoot,
+    directory: &File,
+    owner: Owner,
+    filename: &str,
+    bytes: &str,
+    mode: u32,
+) -> io::Result<()> {
     if owner_of(&directory.metadata()?) != owner {
         return Err(io::Error::other(
             "unexpected WordPress plugin directory owner",
         ));
     }
-    if current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)?.is_some() {
-        if read_app_metadata(
-            &directory,
-            Path::new(WORDPRESS_LOGIN_PLUGIN),
-            owner,
-            bytes.len() as u64,
-        )? == bytes
-        {
+    if current_entry(directory, filename)?.is_some() {
+        if read_app_metadata(directory, Path::new(filename), owner, bytes.len() as u64)? == bytes {
             return Ok(());
         }
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "unexpected WordPress login plugin",
+            "unexpected WordPress drop-in or plugin",
         ));
     }
 
@@ -1046,33 +1051,29 @@ pub(crate) fn publish_wordpress_login_plugin(
     // final rename publishes the exact inode and refuses to replace a site file.
     let staging = fs.durable_protected_directory(Path::new(STAGING))?;
     let temporary = tempfile::Builder::new()
-        .prefix("wordpress-login-")
+        .prefix("wordpress-file-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(directory_path(&staging))?;
     let staged = File::open(temporary.path())?;
-    let name = OsStr::new(WORDPRESS_LOGIN_PLUGIN);
+    let name = OsStr::new(filename);
     let mut file = File::create_new(directory_path(&staged).join(name))?;
     file.write_all(bytes.as_bytes())?;
-    set_attributes(&file, 0o644, owner)?;
+    set_attributes(&file, mode, owner)?;
     file.sync_all()?;
     let identity = Identity::of(&file.metadata()?);
-    rename_noreplace(&staged, name, &directory, name)?;
+    rename_noreplace(&staged, name, directory, name)?;
     let verified = directory.sync_all().and_then(|()| {
-        if current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? == Some(identity) {
+        if current_entry(directory, name)? == Some(identity) {
             Ok(())
         } else {
             Err(io::Error::other(
-                "WordPress login plugin changed during publication",
+                "WordPress drop-in or plugin changed during publication",
             ))
         }
     });
     if let Err(error) = verified {
-        if current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? == Some(identity) {
-            unlinkat(
-                &directory,
-                WORDPRESS_LOGIN_PLUGIN,
-                UnlinkatFlags::NoRemoveDir,
-            )?;
+        if current_entry(directory, name)? == Some(identity) {
+            unlinkat(directory, name, UnlinkatFlags::NoRemoveDir)?;
             directory.sync_all()?;
         }
         return Err(error);
@@ -1090,27 +1091,122 @@ pub(crate) fn remove_wordpress_login_plugin(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let Some(identity) = current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? else {
+    remove_wordpress_file(&directory, owner, WORDPRESS_LOGIN_PLUGIN, bytes)
+}
+
+pub(crate) fn remove_wordpress_file(
+    directory: &File,
+    owner: Owner,
+    name: &str,
+    bytes: &str,
+) -> io::Result<()> {
+    let Some(identity) = current_entry(directory, name)? else {
         return Ok(());
     };
-    // Never remove a tenant's replacement for the managed plugin.
-    if read_app_metadata(
-        &directory,
-        Path::new(WORDPRESS_LOGIN_PLUGIN),
-        owner,
-        bytes.len() as u64,
-    )
-    .is_ok_and(|contents| contents == bytes)
-        && current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? == Some(identity)
+    // Never remove a tenant's replacement for the managed file.
+    if read_app_metadata(directory, Path::new(name), owner, bytes.len() as u64)
+        .is_ok_and(|contents| contents == bytes)
+        && current_entry(directory, name)? == Some(identity)
     {
-        unlinkat(
-            &directory,
-            WORDPRESS_LOGIN_PLUGIN,
-            UnlinkatFlags::NoRemoveDir,
-        )?;
+        unlinkat(directory, name, UnlinkatFlags::NoRemoveDir)?;
         directory.sync_all()?;
     }
     Ok(())
+}
+
+pub(crate) fn remove_wordpress_cache_file(
+    fs: &FsRoot,
+    directory: &File,
+    owner: Owner,
+    name: &str,
+    bytes: &str,
+) -> io::Result<()> {
+    remove_wordpress_cache_file_with_sync(fs, directory, owner, name, bytes, |from, to| {
+        to.sync_all()?;
+        from.sync_all()
+    })
+}
+
+fn remove_wordpress_cache_file_with_sync(
+    fs: &FsRoot,
+    directory: &File,
+    owner: Owner,
+    name: &str,
+    bytes: &str,
+    sync: impl FnOnce(&File, &File) -> io::Result<()>,
+) -> io::Result<()> {
+    let identity = current_entry(directory, name)?;
+    if identity.is_none()
+        || read_app_metadata(directory, Path::new(name), owner, bytes.len() as u64)? != bytes
+    {
+        return Err(io::Error::other("WordPress cache changed before removal"));
+    }
+    let staging = fs.durable_protected_directory(Path::new(STAGING))?;
+    let temporary = tempfile::Builder::new()
+        .prefix("wordpress-cache-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(directory_path(&staging))?;
+    let backup = File::open(temporary.path())?;
+    staging.sync_all()?;
+    if current_entry(directory, name)? != identity {
+        return Err(io::Error::other("WordPress cache changed before removal"));
+    }
+    let name = OsStr::new(name);
+    rename_noreplace(directory, name, &backup, name)?;
+    let committed = (|| {
+        if current_entry(&backup, name)? != identity
+            || read_app_metadata(&backup, Path::new(name), owner, bytes.len() as u64)? != bytes
+        {
+            return Err(io::Error::other("WordPress cache changed during removal"));
+        }
+        sync(directory, &backup)
+    })();
+    if let Err(error) = committed {
+        if let Err(restore) = rename_noreplace(&backup, name, directory, name) {
+            // A new tenant entry may occupy the destination. Keep the moved
+            // file in protected storage instead of replacing that entry.
+            let _ = temporary.keep();
+            return Err(io::Error::other(format!(
+                "WordPress cache rollback failed: {restore}"
+            )));
+        }
+        directory.sync_all()?;
+        backup.sync_all()?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn failed_wordpress_cache_removal_sync_restores_the_live_inode() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(temp.path()).unwrap();
+    fs::create_dir(temp.path().join("home")).unwrap();
+    let content = temp.path().join("wp-content");
+    fs::create_dir(&content).unwrap();
+    let directory = File::open(&content).unwrap();
+    let owner = owner_of(&directory.metadata().unwrap());
+    let name = "object-cache.php";
+    let bytes = "<?php // verified cache";
+    publish_wordpress_file(&fs, &directory, owner, name, bytes, 0o600).unwrap();
+    let identity = current_entry(&directory, name).unwrap();
+    let error = remove_wordpress_cache_file_with_sync(
+        &fs,
+        &directory,
+        owner,
+        name,
+        bytes,
+        |live, backup| {
+            assert!(current_entry(live, name).unwrap().is_none());
+            assert!(current_entry(backup, name).unwrap() == identity);
+            Err(io::Error::other("injected directory sync error"))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "injected directory sync error");
+    assert!(current_entry(&directory, name).unwrap() == identity);
+    assert_eq!(fs::read_to_string(content.join(name)).unwrap(), bytes);
 }
 
 pub(crate) fn read_app_metadata(

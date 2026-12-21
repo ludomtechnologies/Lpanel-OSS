@@ -17,6 +17,7 @@ from lpanel.routers.client import (
     ftp,
     git_repositories,
     hosting_tools,
+    images,
     monitoring,
     orders,
     resources,
@@ -47,6 +48,7 @@ http_router.include_router(resources.router)
 http_router.include_router(dns.client_router)
 http_router.include_router(orders.router)
 http_router.include_router(wordpress.router)
+http_router.include_router(images.router)
 http_router.include_router(appinstall.router)
 http_router.include_router(apps.router)
 http_router.include_router(files.router)

@@ -600,6 +600,30 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("site.image_settings", |ops, params, deadline| {
+        Box::pin(site::images::dispatch(
+            ops,
+            params,
+            site::images::Action::Status,
+            deadline,
+        ))
+    }),
+    ("site.optimize_images", |ops, params, deadline| {
+        Box::pin(site::images::dispatch(
+            ops,
+            params,
+            site::images::Action::Optimize,
+            deadline,
+        ))
+    }),
+    ("site.configure_webp", |ops, params, deadline| {
+        Box::pin(site::images::dispatch(
+            ops,
+            params,
+            site::images::Action::Webp,
+            deadline,
+        ))
+    }),
     ("site.configure_page_cache", |ops, params, deadline| {
         Box::pin(site::page_cache::dispatch(ops, params, false, deadline))
     }),

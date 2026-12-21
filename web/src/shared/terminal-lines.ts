@@ -30,6 +30,7 @@ const runtimePhases = new Map([
   ['apt_plan', 'Checking the distribution package plan'],
   ['apt_install', 'Installing Redis with the default service disabled'],
   ['network_install', 'Installing the distribution slirp4netns package'],
+  ['image_install', 'Installing the distribution image optimizer packages'],
   ['redis_verify', 'Checking Redis ACLs and systemd readiness'],
 ])
 const dnsPhases = new Map([

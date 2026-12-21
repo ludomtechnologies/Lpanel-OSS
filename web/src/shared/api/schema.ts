@@ -3374,6 +3374,41 @@ export interface paths {
         patch: operations["set_site_domains_api_client_sites__id__domains_patch"];
         trace?: never;
     };
+    "/api/client/sites/{id}/images": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Image Settings */
+        get: operations["image_settings_api_client_sites__id__images_get"];
+        put?: never;
+        /** Optimize Images */
+        post: operations["optimize_images_api_client_sites__id__images_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/images/webp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set Webp Serving */
+        put: operations["set_webp_serving_api_client_sites__id__images_webp_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{id}/page-cache": {
         parameters: {
             query?: never;
@@ -4311,6 +4346,11 @@ export interface components {
         };
         /** AdminInventory */
         AdminInventory: {
+            /**
+             * Image Tools Available
+             * @default false
+             */
+            image_tools_available?: boolean;
             /** Node Lts */
             node_lts?: (22 | 24 | 26)[];
             /**
@@ -6359,6 +6399,18 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** ImageJob */
+        ImageJob: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** ImageSettings */
+        ImageSettings: {
+            /** Available */
+            available: boolean;
+            /** Webp Enabled */
+            webp_enabled: boolean;
+        };
         /** IncidentPage */
         IncidentPage: {
             /** Items */
@@ -6397,6 +6449,14 @@ export interface components {
             staging_for?: string | null;
             /** Version */
             version: string | null;
+        };
+        /** InstallImageTools */
+        InstallImageTools: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "image_install";
         };
         /** InstallNode */
         InstallNode: {
@@ -7051,6 +7111,18 @@ export interface components {
             types: ("app" | "web" | "lb")[];
             /** Version */
             version: string;
+        };
+        /** OptimizeImages */
+        OptimizeImages: {
+            /** Dry Run */
+            dry_run: boolean;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset?: number;
+            /** Webp */
+            webp: boolean;
         };
         /** OrderApproval */
         OrderApproval: {
@@ -8167,6 +8239,11 @@ export interface components {
         };
         /** RuntimeInventory */
         RuntimeInventory: {
+            /**
+             * Image Tools Available
+             * @default false
+             */
+            image_tools_available?: boolean;
             /** Redis Available */
             redis_available: boolean;
             /** Runtimes */
@@ -9044,6 +9121,11 @@ export interface components {
             /** Id */
             id: number;
         };
+        /** WebpSettings */
+        WebpSettings: {
+            /** Enabled */
+            enabled: boolean;
+        };
         /** WordPressCopyRequest */
         WordPressCopyRequest: {
             /** Destination Site Id */
@@ -9142,6 +9224,12 @@ export interface components {
             core_auto_updates?: "off" | "minor" | "all";
             /** Native Updates */
             native_updates: ("on" | "off") | null;
+            /**
+             * Object Cache
+             * @default unavailable
+             * @enum {string}
+             */
+            object_cache?: "unavailable" | "disabled" | "enabled" | "occupied" | "needs_reconnect";
             /** Plugins */
             plugins: components["schemas"]["WordPressExtensionView"][];
             /** Ready */
@@ -9152,9 +9240,17 @@ export interface components {
         /** WordPressManagementRequest */
         WordPressManagementRequest: {
             /** Change */
-            change: components["schemas"]["WordPressSimpleAction"] | components["schemas"]["WordPressExtensionAction"] | components["schemas"]["WordPressDeactivatePlugin"] | components["schemas"]["WordPressCoreAutoUpdates"] | components["schemas"]["WordPressExtensionAutoUpdates"];
+            change: components["schemas"]["WordPressSimpleAction"] | components["schemas"]["WordPressObjectCacheAction"] | components["schemas"]["WordPressExtensionAction"] | components["schemas"]["WordPressDeactivatePlugin"] | components["schemas"]["WordPressCoreAutoUpdates"] | components["schemas"]["WordPressExtensionAutoUpdates"];
             /** Installation Id */
             installation_id: string;
+        };
+        /** WordPressObjectCacheAction */
+        WordPressObjectCacheAction: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "object_cache_disable" | "object_cache_enable" | "object_cache_flush";
         };
         /** WordPressSet */
         WordPressSet: {
@@ -12158,7 +12254,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["InstallNode"] | components["schemas"]["RemoveNode"] | components["schemas"]["InstallRedis"] | components["schemas"]["InstallPortNetwork"];
+                "application/json": components["schemas"]["InstallNode"] | components["schemas"]["RemoveNode"] | components["schemas"]["InstallRedis"] | components["schemas"]["InstallPortNetwork"] | components["schemas"]["InstallImageTools"];
             };
         };
         responses: {
@@ -16173,6 +16269,121 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    image_settings_api_client_sites__id__images_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageSettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    optimize_images_api_client_sites__id__images_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OptimizeImages"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    set_webp_serving_api_client_sites__id__images_webp_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebpSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageJob"];
+                };
             };
             /** @description Validation Error */
             422: {

@@ -135,6 +135,18 @@ function copy() {
             <button type="button" @click="copyMode = undefined">Cancel</button>
           </fieldset>
         </form>
+        <section v-if="data.object_cache" :aria-labelledby="`${titleId}-cache`">
+          <h3 :id="`${titleId}-cache`">Redis object cache</h3>
+          <p v-if="data.object_cache === 'unavailable'">Enable Redis for this hosting account in Hosted apps and Redis.</p>
+          <p v-else-if="data.object_cache === 'occupied'">This installation already has an object-cache drop-in.</p>
+          <p v-else-if="data.object_cache === 'needs_reconnect'">Disable the drop-in and enable it again after checking the hosting account’s Redis instance.</p>
+          <p v-else>{{ data.object_cache === 'enabled' ? 'Enabled' : 'Disabled' }}</p>
+          <div class="client-heading">
+            <button v-if="data.object_cache === 'disabled'" type="button" :disabled="locked" @click="change({ action: 'object_cache_enable' })">Enable object cache</button>
+            <button v-if="data.object_cache === 'enabled'" type="button" :disabled="locked" @click="change({ action: 'object_cache_flush' })">Flush object cache</button>
+            <button v-if="data.object_cache === 'enabled' || data.object_cache === 'needs_reconnect'" type="button" :disabled="locked" @click="change({ action: 'object_cache_disable' })">Disable object cache</button>
+          </div>
+        </section>
         <div v-if="data.native_updates === 'on'" class="client-heading">
           <p>WordPress native automatic updates are enabled.</p>
           <button type="button" :disabled="locked" @click="change({ action: 'disable_native_updates' })">Disable native updates</button>

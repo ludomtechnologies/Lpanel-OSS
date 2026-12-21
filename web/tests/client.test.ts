@@ -1029,6 +1029,9 @@ test('site tools submit redirects, error pages and protection and clear the pass
 test.each([
   { action: 'activate', kind: 'plugin', slug: 'sample-plugin' },
   { action: 'disable_native_updates' },
+  { action: 'object_cache_enable' },
+  { action: 'object_cache_flush' },
+  { action: 'object_cache_disable' },
   { action: 'core_auto_updates', mode: 'all' },
   { action: 'auto_updates', kind: 'plugin', slug: 'sample-plugin', enabled: true },
   { action: 'auto_updates', kind: 'theme', slug: 'sample-theme', enabled: false },
@@ -1049,6 +1052,7 @@ test.each([
       case `/api/client/sites/12/wordpress/${installation_id}`:
         return Response.json({
           ready: true,
+          object_cache: change.action === 'object_cache_enable' && !changed ? 'disabled' : 'enabled',
           native_updates: change.action === 'disable_native_updates' && !changed ? 'on' : 'off',
           core_auto_updates: changed && change.action === 'core_auto_updates' ? 'all' : 'minor',
           plugins: [{ name: 'sample-plugin', status: changed ? 'active' : 'inactive', version: '1.0', update_version: '', auto_update: 'off', scheduled: false }],
@@ -1074,6 +1078,12 @@ test.each([
     root.button(`${change.enabled ? 'Enable' : 'Disable'} LUDOM PANEL automatic updates`).click()
   } else if (change.action === 'disable_native_updates') {
     root.button('Disable native updates').click()
+  } else if (change.action === 'object_cache_enable') {
+    root.button('Enable object cache').click()
+  } else if (change.action === 'object_cache_flush') {
+    root.button('Flush object cache').click()
+  } else if (change.action === 'object_cache_disable') {
+    root.button('Disable object cache').click()
   } else {
     root.button('Activate').click()
   }

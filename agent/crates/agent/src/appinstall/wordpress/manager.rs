@@ -50,6 +50,43 @@ $extensions = get_site_option('auto_update_plugins', []) || get_site_option('aut
 echo wp_json_encode($core || $extensions ? 'on' : 'off');
 "#;
 
+const CACHE_LIVE: &[u8] = b"lpanel-cache-live\n";
+const CACHE_PROBE_LOAD: &str = r#"--exec=WP_CLI::add_wp_hook('enable_loading_object_cache_dropin', static function () {
+    $candidate = stream_get_contents(STDIN, 32769);
+    if (!$candidate || strlen($candidate) > 32768
+        || WP_CONTENT_DIR !== ABSPATH . 'wp-content'
+        || file_exists(WP_CONTENT_DIR . '/object-cache.php')) {
+        WP_CLI::error('Could not load the private object-cache candidate.');
+    }
+    eval('?>' . $candidate);
+    if (function_exists('wp_cache_init')) {
+        wp_using_ext_object_cache(true);
+    }
+    return false;
+});"#;
+
+fn cache_probe(namespace: &str) -> String {
+    // The namespace contains only the fixed prefix and generated hex digits.
+    format!(
+        r#"if (wp_using_ext_object_cache()
+            && ($GLOBALS['wp_object_cache'] ?? null) instanceof Lpanel_Redis_Object_Cache
+            && $GLOBALS['wp_object_cache']->lpanel_is_live('{namespace}')) {{
+            echo "lpanel-cache-live\n";
+        }}"#
+    )
+}
+
+fn cache_probe_result(stdout: &[u8]) -> Result<(), ResponseError> {
+    if stdout == CACHE_LIVE {
+        Ok(())
+    } else {
+        Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "WordPress did not verify the private Redis cache.",
+        ))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Extension {
     name: String,
@@ -133,13 +170,17 @@ pub(crate) async fn inspect(
     let base = app_root(app.project.as_deref(), app.base.as_deref());
     let directory = site.app_directory(fs, &app.path, &base).map_err(fs_error)?;
     let root = Identity::of(&directory.metadata().map_err(fs_error)?);
+    let (mut object_cache, cache_namespace) =
+        super::object_cache::status(fs, user, &directory, site.owner);
     if let Some(discovered) = &discovered
         && discovered.identity != root
     {
         return Err(update_conflict("WordPress installation directory changed"));
     }
     if !tools::wordpress_ready(fs) {
-        return Ok(json!({"ready": false, "native_updates": null, "plugins": [], "themes": []}));
+        return Ok(
+            json!({"ready": false, "native_updates": null, "plugins": [], "themes": [], "object_cache": object_cache}),
+        );
     }
     drop(config);
     check_update_recovery(fs, user, domain)?;
@@ -163,17 +204,22 @@ pub(crate) async fn inspect(
     };
     let plugins = parse_extensions(&run(list_args(WordPressExtension::Plugin)).await?)?;
     let themes = parse_extensions(&run(list_args(WordPressExtension::Theme)).await?)?;
-    let native_updates: String = parse(
-        &run(wp([
-            "eval",
-            NATIVE_UPDATE_STATUS,
-            "--skip-plugins",
-            "--skip-themes",
-        ]))
-        .await?,
-    )?;
+    let code = match &cache_namespace {
+        Some(namespace) => format!("{}\n{NATIVE_UPDATE_STATUS}", cache_probe(namespace)),
+        None => NATIVE_UPDATE_STATUS.to_owned(),
+    };
+    let status = run(wp(["eval", &code, "--skip-plugins", "--skip-themes"])).await?;
+    let native_status = if let Some(status) = status.strip_prefix(CACHE_LIVE)
+        && cache_namespace.is_some()
+    {
+        object_cache = "enabled";
+        status
+    } else {
+        &status
+    };
+    let native_updates: String = parse(native_status)?;
     Ok(
-        json!({"ready": true, "native_updates": native_updates, "plugins": plugins, "themes": themes}),
+        json!({"ready": true, "native_updates": native_updates, "plugins": plugins, "themes": themes, "object_cache": object_cache}),
     )
 }
 
@@ -293,6 +339,67 @@ async fn run(
         if matches!(change, WordPressAction::Prepare {}) {
             drop(account);
             tools::ensure_wordpress(&ops, deadline).await?;
+            return Ok(json!({"changed": true}));
+        }
+        if matches!(
+            change,
+            WordPressAction::ObjectCacheEnable {}
+                | WordPressAction::ObjectCacheDisable {}
+                | WordPressAction::ObjectCacheFlush {}
+        ) {
+            check_update_recovery(fs, user, domain)?;
+            if crate::appinstall::wordpress_copy_gate_pending(fs, user)? {
+                return Err(update_conflict("WordPress copy recovery is pending."));
+            }
+            let base = app_root(app.project.as_deref(), app.base.as_deref());
+            let directory = site.app_directory(fs, &app.path, &base).map_err(fs_error)?;
+            let root = Identity::of(&directory.metadata().map_err(fs_error)?);
+            if expected_root.is_some_and(|expected| expected != root) {
+                return Err(update_conflict("WordPress installation directory changed."));
+            }
+            if matches!(change, WordPressAction::ObjectCacheDisable {}) {
+                super::check_deadline(deadline)?;
+                super::object_cache::configure(fs, user, &directory, site.owner, &change)?;
+            } else {
+                let unit = schedule::site_unit(user, domain);
+                if !schedule::scope_idle(&ops, &unit).await {
+                    return Err(update_conflict("site app command is busy"));
+                }
+                let workdir = schedule::workdir(fs, &site, &app)?;
+                let command = |code: &str, candidate: Option<&str>| {
+                    let mut argv = bound_argv(wp(["eval", code, "--skip-plugins", "--skip-themes"]), root);
+                    if candidate.is_some() {
+                        argv.push(CACHE_PROBE_LOAD.into());
+                    }
+                    let argv = site_argv(
+                        fs,
+                        &app,
+                        argv,
+                    )?;
+                    let mut command = wp_command(&workdir, Path::new("/nonexistent"), site.owner, argv);
+                    command.seconds = 15;
+                    command.input = candidate.map(|bytes| zeroize::Zeroizing::new(bytes.as_bytes().to_vec()));
+                    Ok::<_, ResponseError>(command)
+                };
+                if matches!(change, WordPressAction::ObjectCacheFlush {}) {
+                    super::object_cache::configure(fs, user, &directory, site.owner, &change)?;
+                    command("if (!($GLOBALS['wp_object_cache'] instanceof Lpanel_Redis_Object_Cache) || !wp_cache_flush()) { WP_CLI::error('The private Redis cache could not be reached.'); }", None)?
+                        .run(&ops, deadline, &unit, &mut false)
+                        .await?;
+                } else {
+                    command("if (WP_CONTENT_DIR !== ABSPATH . 'wp-content' || !class_exists('Redis', false) || version_compare(get_bloginfo('version'), '6.1', '<')) { WP_CLI::error('The object cache requires WordPress 6.1 or later, the default content directory and the PHP Redis extension.'); }", None)?
+                        .run(&ops, deadline, &unit, &mut false)
+                        .await?;
+                    super::check_deadline(deadline)?;
+                    super::object_cache::enable(fs, user, &directory, site.owner, async |namespace, candidate| {
+                        let code = cache_probe(namespace);
+                        let output = command(&code, candidate)?.run(&ops, deadline, &unit, &mut false).await?;
+                        super::check_deadline(deadline)?;
+                        cache_probe_result(&output.stdout)
+                    })
+                    .await?;
+                }
+            }
             return Ok(json!({"changed": true}));
         }
         let unit = schedule::site_unit(user, domain);
@@ -444,7 +551,10 @@ impl Update<'_> {
         external: bool,
     ) -> Result<(), ResponseError> {
         match change {
-            WordPressAction::Prepare {} => {
+            WordPressAction::Prepare {}
+            | WordPressAction::ObjectCacheEnable {}
+            | WordPressAction::ObjectCacheDisable {}
+            | WordPressAction::ObjectCacheFlush {} => {
                 unreachable!("tool setup happens before starting a site operation")
             }
             WordPressAction::UpdateCore { minor_only } => {

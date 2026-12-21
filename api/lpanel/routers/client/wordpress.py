@@ -15,7 +15,7 @@ from lpanel.routers.dependencies import (
     get_license,
     require_license_active,
 )
-from lpanel.services import appinstall, wordpress
+from lpanel.services import appinstall, sites, wordpress
 from lpanel.services.quick_apps import (
     AppUpdateJob,
     WordPressInstallationId,
@@ -30,6 +30,11 @@ Slug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 class WordPressSimpleAction(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     action: Literal["prepare", "update_core", "disable_native_updates"]
+
+
+class WordPressObjectCacheAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["object_cache_enable", "object_cache_disable", "object_cache_flush"]
 
 
 class WordPressExtensionAction(BaseModel):
@@ -62,6 +67,7 @@ class WordPressExtensionAutoUpdates(BaseModel):
 class WordPressManagementRequest(WordPressTarget):
     change: Annotated[
         WordPressSimpleAction
+        | WordPressObjectCacheAction
         | WordPressExtensionAction
         | WordPressDeactivatePlugin
         | WordPressCoreAutoUpdates
@@ -152,10 +158,13 @@ def manage(
                 active=True,
                 require_active_license=(
                     get_license(request).require_active
-                    if body.change.action in ("prepare", "install")
+                    if body.change.action
+                    in ("prepare", "install", "object_cache_enable")
                     else None
                 ),
             )
+    except sites.SiteConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except wordpress.QueueLimitReached as exc:
         raise HTTPException(429, "A WordPress change is already pending.") from exc
     if job is None:

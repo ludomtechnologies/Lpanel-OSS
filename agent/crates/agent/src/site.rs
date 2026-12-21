@@ -31,6 +31,7 @@ use crate::{
 mod tests;
 
 pub(crate) mod hosting_tools;
+pub(crate) mod images;
 pub(crate) mod page_cache;
 pub(crate) mod ssl;
 pub(crate) mod waf;

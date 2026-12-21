@@ -6,11 +6,28 @@
 {% if cache_marker %}
 {{ cache_marker }}
 {% endif %}
+{% if webp_marker %}
+{{ webp_marker }}
+{% endif %}
 {% if suspended %}
 {{ suspended }}
 {% endif %}
 {% if tls_dir and not suspended %}
 limit_conn_zone $server_name zone={{ webdav_zone }}:512k;
+{% endif %}
+{% if webp_key %}
+map "$request_method:$http_accept" ${{ webp_key }}_accepted {
+    "~*^(?:GET|HEAD):(?:[^,]*,)*[[:blank:]]*image/webp[[:blank:]]*(?:;[[:blank:]]*q=(?:1(?:[.]0{0,3})?|0[.](?!0{1,3}(?:[[:blank:]]*(?:,|$)))[0-9]{1,3}))?[[:blank:]]*(?:,|$)" 1;
+    default 0;
+}
+map "${{ webp_key }}_accepted:$uri" ${{ webp_key }}_representation {
+    "~*^1:(.*/)([^/]+[.](?:jpe?g|png))$" "$1.$2.lpanel-webp-v2";
+    default "";
+}
+map $uri ${{ webp_key }}_vary {
+    ~*[.](?:jpe?g|png)$ Accept;
+    default "";
+}
 {% endif %}
 {% if tools %}
 {% if tools.redirects %}
@@ -186,6 +203,10 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+{% if webp_key %}
+    set ${{ webp_key }}_vary_header ${{ webp_key }}_vary;
+    add_header Vary ${{ webp_key }}_vary_header always;
+{% endif %}
     disable_symlinks on;
 {% if cache %}
     set ${{ cache.key }}_sent_status "";
@@ -350,6 +371,55 @@ server {
         return 404;
     }
 
+{% if webp_key %}
+    location ~* [.]jpe?g$|[.]png$ {
+        set ${{ webp_key }}_source $uri;
+        set ${{ webp_key }}_candidate ${{ webp_key }}_representation;
+        open_file_cache off;
+        if (-f $document_root${{ webp_key }}_candidate) {
+            error_page 418 = @{{ webp_key }}_serve;
+            return 418;
+        }
+{% if front_controller %}
+        try_files $uri /index.php?$query_string;
+{% else %}
+        try_files $uri =404;
+{% endif %}
+    }
+
+    location @{{ webp_key }}_serve {
+        satisfy all;
+        auth_request /_{{ webp_key }}_source;
+        open_file_cache off;
+        fastcgi_intercept_errors on;
+        error_page 404 502 503 504 = @{{ webp_key }}_original;
+        fastcgi_pass_request_headers off;
+        fastcgi_pass_request_body off;
+        fastcgi_param REQUEST_METHOD $request_method;
+        fastcgi_param SCRIPT_FILENAME {{ webp_handler }};
+        fastcgi_param LPANEL_IMAGE_ROOT $document_root;
+        fastcgi_param LPANEL_IMAGE_SOURCE $document_root${{ webp_key }}_source;
+        fastcgi_param LPANEL_IMAGE_VARIANT $document_root${{ webp_key }}_candidate;
+        fastcgi_pass unix:{{ socket }};
+    }
+
+    location @{{ webp_key }}_original {
+        open_file_cache off;
+        try_files $uri =404;
+    }
+
+    # The header-only subrequest opens the original as the nginx worker.
+    location = /_{{ webp_key }}_source {
+        internal;
+        open_file_cache off;
+        alias {{ docroot }}${{ webp_key }}_source;
+        error_page 301 404 =403 @{{ webp_key }}_denied;
+    }
+
+    location @{{ webp_key }}_denied {
+        return 403;
+    }
+{% endif %}
     location ~* \.php$ {
         try_files $uri =404;
 {% if tools and tools.errors %}

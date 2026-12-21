@@ -20,4 +20,4 @@ pm.max_requests = 500
 
 security.limit_extensions = .php
 php_admin_flag[cgi.fix_pathinfo] = off
-php_admin_value[open_basedir] = /home/alice:/tmp
+php_admin_value[open_basedir] = /home/alice:/tmp:/etc/nginx/lpanel/image-variant.php

@@ -1,0 +1,112 @@
+<?php
+// Run on a test VM with PHP 8.1+ using php -n tests/e2e/image_and_object_cache.php.
+// The fake Redis keeps its data through simulated connection failures.
+function check($condition, $message) {
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+function is_multisite() {
+    return false;
+}
+
+class Redis {
+    public static $online = true;
+    public static $values = [];
+
+    public function connect(...$args) { return self::$online; }
+    public function auth($args) { return self::$online; }
+    public function clearLastError() {}
+    public function getLastError() { return null; }
+    public function ping() { return self::$online; }
+    public function get($key) { return self::$values[$key] ?? false; }
+    public function set($key, $value, $options) { self::$values[$key] = $value; return true; }
+    public function del($key) {
+        if (!self::$online) {
+            throw new RuntimeException('Redis disconnected');
+        }
+        unset(self::$values[$key]);
+        return 1;
+    }
+}
+
+class WP_Object_Cache {
+    private $local = [];
+    public function __construct() {}
+    protected function is_valid_key($key) { return is_string($key) && $key !== ''; }
+    public function set($key, $value, $group = '', $expire = 0) {
+        $this->local[$group][$key] = $value;
+        return true;
+    }
+    public function get($key, $group = '', $force = false, &$found = null) {
+        $found = isset($this->local[$group][$key]);
+        return $this->local[$group][$key] ?? false;
+    }
+    public function delete($key, $group = '') {
+        unset($this->local[$group][$key]);
+        return true;
+    }
+    public function flush() { $this->local = []; return true; }
+}
+
+$root = sys_get_temp_dir() . '/lpanel-cache-test-' . bin2hex(random_bytes(8));
+mkdir($root, 0700);
+register_shutdown_function(static function () use ($root) {
+    foreach (new FilesystemIterator($root) as $file) {
+        unlink($file->getPathname());
+    }
+    rmdir($root);
+});
+define('ABSPATH', $root . '/');
+define('WPINC', '.');
+define('WP_CONTENT_DIR', $root);
+touch($root . '/class-wp-object-cache.php');
+$sources = dirname(__DIR__, 2) . '/agent/crates/agent/src';
+$stat = stat(ABSPATH);
+$prefix = 'lpanel-wp:' . str_repeat('a', 32) . ':';
+$epochFile = WP_CONTENT_DIR . '/.lpanel-cache-' . str_repeat('a', 32) . '.generation';
+$lpanel_cache_config = base64_encode(json_encode([
+    'socket' => '/unused', 'password' => 'fixture', 'prefix' => $prefix,
+    'device' => $stat['dev'], 'inode' => $stat['ino'],
+]));
+eval(file_get_contents($sources . '/appinstall/wordpress/object_cache.php'));
+wp_cache_init();
+check(wp_cache_set('post', 'was public', 'fixture'), 'could not prime Redis');
+check(wp_cache_set('post', 'core post', 'posts'), 'could not prime the request-local cache');
+check(count(Redis::$values) === 1, 'core posts were persisted');
+
+Redis::$online = false;
+wp_cache_delete('post', 'fixture');
+check(count(Redis::$values) === 1, 'fixture did not retain the old Redis entry');
+Redis::$online = true;
+$reader = new Lpanel_Redis_Object_Cache(new Redis(), $prefix, lpanel_cache_epoch($epochFile), $epochFile);
+check($reader->get('post', 'fixture') === false, 'reconnect served an entry from the retired generation');
+$reader->set('post', 'new revision', 'fixture');
+
+$offline = new Lpanel_Redis_Object_Cache(null, $prefix, null, $epochFile);
+$offline->delete('post', 'fixture');
+$reader = new Lpanel_Redis_Object_Cache(new Redis(), $prefix, lpanel_cache_epoch($epochFile), $epochFile);
+check($reader->get('post', 'fixture') === false, 'an offline request lost a later invalidation');
+
+$source = $root . '/redacted.jpg';
+$variant = $root . '/.redacted.jpg.lpanel-webp-v2';
+$webp = 'RIFF....WEBPfixture';
+file_put_contents($source, 'public');
+file_put_contents($variant, hash('sha256', 'public') . $webp);
+$_SERVER['LPANEL_IMAGE_SOURCE'] = $source;
+$_SERVER['LPANEL_IMAGE_VARIANT'] = $variant;
+$_SERVER['LPANEL_IMAGE_ROOT'] = $root;
+$_SERVER['REQUEST_METHOD'] = 'GET';
+$serve = static function () use ($sources) {
+    ob_start();
+    include $sources . '/site/images/variant.php';
+    return [http_response_code(), ob_get_clean()];
+};
+check($serve() === [200, $webp], 'the current variant was not served');
+$mtime = filemtime($source);
+file_put_contents($source, 'hidden');
+touch($source, $mtime);
+check($serve() === [404, ''], 'a same-size replacement served the previous variant');
+file_put_contents($variant, $webp);
+check($serve() === [404, ''], 'an unbound legacy variant was served');

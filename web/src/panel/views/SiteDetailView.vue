@@ -22,6 +22,7 @@ const Git = defineAsyncComponent(() => import('./SiteGitRepositories.vue'))
 const Cron = defineAsyncComponent(() => import('./CronJobsView.vue'))
 const Backups = defineAsyncComponent(() => import('./BackupsView.vue'))
 const Waf = defineAsyncComponent(() => import('./WafView.vue'))
+const Images = defineAsyncComponent(() => import('../components/SiteImages.vue'))
 const PageCache = defineAsyncComponent(() => import('../../shared/components/PageCacheSettings.vue'))
 const Tools = defineAsyncComponent(() => import('./SiteToolsView.vue'))
 const Uptime = defineAsyncComponent(() => import('./UptimeView.vue'))
@@ -106,6 +107,7 @@ function installerClosed() {
           <template v-else-if="tab.id === 'runtime'">
             <SiteEditing :scope="{ id: site.id, editor: 'php' }" @changed="refresh" />
             <PageCache v-if="ready || site.pending_action === 'configure_page_cache'" :site-id="site.id" @changed="refresh" />
+            <Images v-if="ready" :site-id="site.id" :active="active" />
             <RouterLink :to="siteRoute(site.id, 'apps')">Manage hosted apps and Redis</RouterLink>
           </template>
           <template v-else-if="tab.id === 'apps'">
