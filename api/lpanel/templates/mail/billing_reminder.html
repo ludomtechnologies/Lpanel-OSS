@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<body>
+  <p>Hello{% if name %} {{ name }}{% endif %},</p>
+  {% if phase == 'before' %}
+  <p>Hosting invoice {{ invoice_number }} is due on {{ due_on }}.</p>
+  {% elif phase == 'due' %}
+  <p>Hosting invoice {{ invoice_number }} is due today.</p>
+  {% else %}
+  <p>Hosting invoice {{ invoice_number }} was due on {{ due_on }} and is still unpaid.</p>
+  {% endif %}
+  <p><a href="{{ panel_url }}">View your invoice and payment options</a>.</p>
+</body>
+</html>

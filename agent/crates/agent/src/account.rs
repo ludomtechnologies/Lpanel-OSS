@@ -147,10 +147,16 @@ async fn dispatch_with_quota(
             (user, None, force)
         }
     };
+    let suspension = if matches!(action, Action::Suspend | Action::Unsuspend) {
+        Some(ops.lock_account_suspension(user, deadline).await?)
+    } else {
+        None
+    };
     let user = user.to_owned();
     let ops = ops.clone();
     // Finish an in-flight command and any compensation even if the connection closes.
     tokio::spawn(async move {
+        let _suspension = suspension;
         let path = Path::new(STATE_DIR).join(format!("{user}.json"));
         // Revocation progress is written only after config deletion commits.
         // A staged record without progress still needs config recovery.
@@ -1031,6 +1037,21 @@ pub(crate) fn recorded_owner(fs: &FsRoot, user: &str) -> Result<Option<Owner>, R
             _ => None,
         }),
     )
+}
+
+pub(crate) async fn status(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let user = validate::account_state_params(params, &ops.fs.system_path("/etc/passwd"))?;
+    // A transition can still be waiting for a schedule or database lock.
+    let _suspension = ops.lock_account_suspension(user, deadline).await?;
+    let _guard = ConfigGuard::acquire_settled(&ops.fs, deadline)
+        .await
+        .map_err(config_error)?;
+    let (_, suspended) = ready_account(&ops.fs, user)?;
+    Ok(json!({"suspended": suspended}))
 }
 
 pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), ResponseError> {

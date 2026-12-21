@@ -756,6 +756,7 @@ def test_public_signup_can_claim_an_invited_address(app: FastAPI) -> None:
             assert (
                 orders.confirm_signup(
                     db,
+                    app.state.settings,
                     invitation_token(app, email),
                     "192.0.2.4",
                     password=PASSWORD,

@@ -33,6 +33,18 @@ class Settings(BaseSettings):
     smtp_port: int = 25
     smtp_from: str = ""
     secret_key: SecretStr = SecretStr("")
+    stripe_secret_key: SecretStr = SecretStr("")
+    stripe_webhook_secret: SecretStr = SecretStr("")
+    stripe_test_reconciliation_key: SecretStr = SecretStr("")
+    stripe_live_reconciliation_key: SecretStr = SecretStr("")
+    stripe_test_webhook_secret: SecretStr = SecretStr("")
+    stripe_live_webhook_secret: SecretStr = SecretStr("")
+    stripe_test_mode: bool = True
+    paypal_client_id: str = ""
+    paypal_client_secret: SecretStr = SecretStr("")
+    paypal_webhook_id: str = ""
+    paypal_product_id: str = ""
+    billing_bank_instructions: str = Field(default="", max_length=2000)
     repo: str = "ludomtechnologies/Lpanel-OSS"
     update_channel: Literal["stable", "beta"] = "stable"
     auto_update: bool = True

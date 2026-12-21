@@ -34,6 +34,7 @@ Operation = Literal[
     "mail_list_approve",
     "mail_list_reject",
     "terminal",
+    "billing",
 ]
 # (rolling window in seconds, maximum dispatches)
 LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
@@ -63,6 +64,7 @@ LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
     "mail_list_approve": ((60, 3), (86400, 20)),
     "mail_list_reject": ((60, 20), (86400, 200)),
     "terminal": ((60, 4), (3600, 24)),
+    "billing": ((60, 12), (3600, 60)),
 }
 TERMINAL_OWNER_LIMITS = ((60, 6), (3600, 60))
 
@@ -94,25 +96,25 @@ def _check_limits(
 class ReadBudget:
     """Apply the shared rolling-window policy without writing panel state."""
 
-    def __init__(self) -> None:
+    def __init__(self, operation: Operation = "wordpress_inspect") -> None:
+        self._limits = LIMITS[operation]
         self._attempts: dict[int, list[float]] = {}
         self._lock = Lock()
         self._sweep_at = 0.0
 
-    def reserve(self, account_id: int) -> None:
-        operation: Operation = "wordpress_inspect"
+    def reserve(self, resource_id: int) -> None:
         with self._lock:
             now = monotonic()
             if now >= self._sweep_at:
-                cutoff = now - max(window for window, _ in LIMITS[operation])
+                cutoff = now - max(window for window, _ in self._limits)
                 self._attempts = {
                     account: attempts
                     for account, attempts in self._attempts.items()
                     if attempts[-1] > cutoff
                 }
                 self._sweep_at = now + 60
-            self._attempts[account_id] = _check_limits(
-                self._attempts.get(account_id, []), LIMITS[operation], now
+            self._attempts[resource_id] = _check_limits(
+                self._attempts.get(resource_id, []), self._limits, now
             )
 
 

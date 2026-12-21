@@ -10,6 +10,7 @@ export const adminSections = [
   { path: '/clients', name: 'clients', meta: { label: 'Clients' }, props: { section: 'clients' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/resellers', name: 'resellers', meta: { label: 'Resellers' }, component: () => import('./views/ResellersView.vue') },
   { path: '/orders', name: 'orders', meta: { label: 'Orders' }, component: () => import('./views/OrdersView.vue') },
+  { path: '/billing', name: 'billing', meta: { label: 'Billing' }, component: () => import('./views/BillingView.vue') },
   { path: '/plans', name: 'plans', meta: { label: 'Plans' }, component: () => import('./views/PlansView.vue') },
   { path: '/accounts', name: 'accounts', meta: { label: 'Accounts' }, props: { section: 'accounts' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/disk-usage', name: 'disk-usage', meta: { label: 'Disk usage' }, component: () => import('../shared/views/DiskUsageView.vue') },

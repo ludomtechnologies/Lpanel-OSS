@@ -102,7 +102,7 @@ pub(crate) async fn dispatch_with_env(
     ops: &Operations,
     params: &Map<String, Value>,
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + Sync + 'static,
 ) -> Result<Value, ResponseError> {
     let mut params = params.clone();
     let deadline = match validate::take_dispatch_deadline(&mut params)? {
@@ -186,7 +186,7 @@ async fn apply(
     session_id: Option<String>,
     cache_only: bool,
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + Sync + 'static,
 ) -> Result<Value, ResponseError> {
     // Keep both configuration locks through rollback, even if the RPC times out.
     tokio::spawn(async move {
@@ -312,11 +312,16 @@ struct HostedSite {
 
 struct VhostInput<'a> {
     site: &'a RebuildSite,
-    domain: String,
-    aliases: Vec<String>,
-    pointers: Vec<String>,
     suspended: bool,
     quota: VhostQuota,
+}
+
+struct InspectedSite {
+    site: Arc<HostedSite>,
+    path: PathBuf,
+    traffic_id: Option<String>,
+    stage_rules: bool,
+    suspended: bool,
 }
 
 impl DesiredFile {
@@ -412,7 +417,7 @@ fn index_desired<'a>(
     state: &'a RebuildState,
     vhost_names: &[OsString],
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Sync,
 ) -> Result<Desired<'a>, ResponseError> {
     let owners = verify_rebuild_accounts(fs, &state.accounts, deadline)?;
     let mut accounts: HashMap<_, _> = state
@@ -425,7 +430,6 @@ fn index_desired<'a>(
     let mut desired = Desired::default();
     // The configuration locks also cover WAF enablement and account quotas.
     let waf_enabled = !state.sites.is_empty() && crate::modsecurity::enabled(fs)?;
-    let domains = validate::DomainValidator::new(read_env);
     let php_root = fs.system_path(PHP_ROOT);
     // A fresh rebuild has no existing error log configuration to preserve.
     // Check once instead of looking for old files for every site and pool.
@@ -453,22 +457,8 @@ fn index_desired<'a>(
                     "site refers to an account missing from desired state",
                 )
             })?;
-        let (domain, aliases) = domains.site_names(&site.domain, &site.aliases)?;
-        let pointers = site
-            .pointers
-            .iter()
-            .map(|name| domains.validate(name))
-            .collect::<Result<Vec<_>, _>>()?;
         if checked_php.insert(site.php.as_str()) {
             validate::php_version_at(&site.php, &php_root)?;
-        }
-        for name in std::iter::once(&domain).chain(&aliases).chain(&pointers) {
-            if !desired.names.insert(name.clone()) {
-                return Err(ResponseError::new(
-                    ErrorCode::Validation,
-                    format!("duplicate site name or alias: {name}"),
-                ));
-            }
         }
         let quota = match *account_pool {
             None => {
@@ -511,23 +501,27 @@ fn index_desired<'a>(
         };
         vhosts.push(VhostInput {
             site,
-            domain,
-            aliases,
-            pointers,
             suspended: *suspended,
             quota,
         });
     }
 
-    let saved = run_plan_workers(vhosts.len(), |index, workers| {
+    let inspected = run_plan_workers(vhosts.len(), |index, workers| {
+        let domains = validate::DomainValidator::new(&read_env);
         let size = vhosts.len().div_ceil(workers);
         let start = index * size;
         vhosts[start..(start + size).min(vhosts.len())]
             .iter()
             .map(|input| {
                 check_deadline(deadline)?;
-                let VhostInput { site, domain, .. } = input;
-                let path = vhost_path(domain);
+                let site = input.site;
+                let (domain, aliases) = domains.site_names(&site.domain, &site.aliases)?;
+                let pointers = site
+                    .pointers
+                    .iter()
+                    .map(|name| domains.validate(name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let path = vhost_path(&domain);
                 let saved = path.with_extension("off");
                 // Keep all candidates from the locked directory inventory.
                 // The readers still verify the configuration trust and owner.
@@ -540,7 +534,7 @@ fn index_desired<'a>(
                                 .is_ok()
                         })
                     });
-                let traffic_id = existing_traffic_id(fs, &site.user, domain, existing.clone())?;
+                let traffic_id = existing_traffic_id(fs, &site.user, &domain, existing.clone())?;
                 let (rules, stage_rules) = if has_rules_state
                     || site.site_tools.is_some()
                     || !site.protected_paths.is_empty()
@@ -548,7 +542,7 @@ fn index_desired<'a>(
                     hosting_tools::rebuild_rules(
                         fs,
                         &site.user,
-                        domain,
+                        &domain,
                         site.site_tools.as_ref(),
                         &site.protected_paths,
                         existing.clone(),
@@ -558,43 +552,56 @@ fn index_desired<'a>(
                 };
                 let page_cache = match site.page_cache_mb {
                     Some(size) if size != 0 => page_cache::configured(
-                        page_cache::read(fs, &site.user, domain)?,
+                        page_cache::read(fs, &site.user, &domain)?,
                         size,
                         site.page_cache_wordpress,
                     )?,
                     _ => None,
                 };
                 let webp = existing.count() != 0
-                    && crate::site::images::webp_enabled(fs, &site.user, domain)?;
-                Ok((path, traffic_id, rules, stage_rules, page_cache, webp))
+                    && crate::site::images::webp_enabled(fs, &site.user, &domain)?;
+                Ok(InspectedSite {
+                    site: Arc::new(HostedSite {
+                        user: site.user.clone(),
+                        rules,
+                        domain,
+                        aliases,
+                        pointers,
+                        waf: site.waf.clone(),
+                        preserve_logs,
+                        waf_enabled,
+                        quota: input.quota,
+                        page_cache,
+                        webp,
+                    }),
+                    path,
+                    traffic_id,
+                    stage_rules,
+                    suspended: input.suspended,
+                })
             })
             .collect::<Result<Vec<_>, _>>()
     })?;
-    for (input, (mut normal, traffic_id, rules, stage_rules, page_cache, webp)) in
-        vhosts.into_iter().zip(saved.into_iter().flatten())
+    for InspectedSite {
+        site: hosted,
+        path: mut normal,
+        traffic_id,
+        stage_rules,
+        suspended,
+    } in inspected.into_iter().flatten()
     {
         check_deadline(deadline)?;
-        let VhostInput {
-            site,
-            domain,
-            aliases,
-            pointers,
-            suspended,
-            quota,
-        } = input;
-        let hosted = Arc::new(HostedSite {
-            user: site.user.clone(),
-            rules,
-            domain,
-            aliases,
-            pointers,
-            waf: site.waf.clone(),
-            preserve_logs,
-            waf_enabled,
-            quota,
-            page_cache,
-            webp,
-        });
+        for name in std::iter::once(&hosted.domain)
+            .chain(&hosted.aliases)
+            .chain(&hosted.pointers)
+        {
+            if !desired.names.insert(name.clone()) {
+                return Err(ResponseError::new(
+                    ErrorCode::Validation,
+                    format!("duplicate site name or alias: {name}"),
+                ));
+            }
+        }
         if stage_rules {
             desired.rules.push(hosted.clone());
         }
@@ -692,7 +699,7 @@ fn plan(
     fs: &FsRoot,
     state: &RebuildState,
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Sync,
 ) -> Result<Plan, ResponseError> {
     let vhost_dir = Path::new(SITES_DIR);
     let vhost_names = config_names(fs, vhost_dir)?;

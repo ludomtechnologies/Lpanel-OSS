@@ -20,7 +20,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import orders, plans
+from lpanel.services import billing, orders, plans
 
 router = APIRouter(prefix="/orders")
 Admin = Annotated[User, Depends(require_admin)]
@@ -43,6 +43,7 @@ class OrderView(BaseModel):
     admin_note: str | None
     provision_error: str | None = None
     retry_mode: Literal["edit", "resume"] | None = None
+    billing_status: billing.InvoiceStatus | None = None
     created_at: datetime
 
 
@@ -97,6 +98,9 @@ def list_orders(
     def order_view(order: Order) -> OrderView:
         view = OrderView.model_validate(order)
         view.retry_mode = orders.failed_retry_mode(db, order)
+        invoice = billing.order_invoice(db, order)
+        if invoice is not None:
+            view.billing_status = billing.status(invoice)
         return view
 
     result = page(db, select(Order), Order.id, before_id, order_view, limit=limit)

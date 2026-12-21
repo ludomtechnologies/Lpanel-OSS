@@ -316,6 +316,176 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/billing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Billing Summary */
+        get: operations["billing_summary_api_admin_billing_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Invoices */
+        get: operations["admin_invoices_api_admin_billing_invoices_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices/{invoice_id}/{format}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Invoice Document */
+        get: operations["admin_invoice_document_api_admin_billing_invoices__invoice_id___format__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices/{invoice_id}/abandon-checkout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Abandon Checkout */
+        post: operations["abandon_checkout_api_admin_billing_invoices__invoice_id__abandon_checkout_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices/{invoice_id}/adjustments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Invoice Adjustment */
+        post: operations["invoice_adjustment_api_admin_billing_invoices__invoice_id__adjustments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices/{invoice_id}/bank-payment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Bank Payment */
+        post: operations["bank_payment_api_admin_billing_invoices__invoice_id__bank_payment_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices/{invoice_id}/correct": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Correct Invoice */
+        post: operations["correct_invoice_api_admin_billing_invoices__invoice_id__correct_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices/{invoice_id}/paypal/cancel-subscription": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Paypal Cancel Subscription */
+        post: operations["paypal_cancel_subscription_api_admin_billing_invoices__invoice_id__paypal_cancel_subscription_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/invoices/{invoice_id}/recover-paypal-capture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Recover Paypal Capture */
+        post: operations["recover_paypal_capture_api_admin_billing_invoices__invoice_id__recover_paypal_capture_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Billing Settings */
+        put: operations["billing_settings_api_admin_billing_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/clients": {
         parameters: {
             query?: never;
@@ -3001,6 +3171,142 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/billing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Billing */
+        get: operations["client_billing_api_client_billing_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/billing/invoices/{invoice_id}/{format}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Invoice Document */
+        get: operations["client_invoice_document_api_client_billing_invoices__invoice_id___format__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/billing/invoices/{invoice_id}/checkout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Checkout */
+        post: operations["checkout_api_client_billing_invoices__invoice_id__checkout_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/billing/invoices/{invoice_id}/paypal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Paypal Checkout */
+        post: operations["paypal_checkout_api_client_billing_invoices__invoice_id__paypal_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/billing/invoices/{invoice_id}/paypal/cancel-subscription": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Paypal Cancel Subscription */
+        post: operations["paypal_cancel_subscription_api_client_billing_invoices__invoice_id__paypal_cancel_subscription_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/billing/invoices/{invoice_id}/paypal/capture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Paypal Capture */
+        post: operations["paypal_capture_api_client_billing_invoices__invoice_id__paypal_capture_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/billing/invoices/{invoice_id}/verify-domain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify Domain */
+        post: operations["verify_domain_api_client_billing_invoices__invoice_id__verify_domain_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/billing/payment-methods": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Payment Methods */
+        post: operations["payment_methods_api_client_billing_payment_methods_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/databases": {
         parameters: {
             query?: never;
@@ -4930,6 +5236,46 @@ export interface components {
             findings: number | null;
             job: components["schemas"]["GuardScanJob"];
         };
+        /** Adjustment */
+        Adjustment: {
+            /** Amount Cents */
+            amount_cents: string;
+            /** Currency */
+            currency: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "refund" | "credit_note";
+            /** Note */
+            note: string;
+            /** Reference */
+            reference: string;
+        };
+        /** AdminBilling */
+        AdminBilling: {
+            /** Bank Transfer Ready */
+            bank_transfer_ready: boolean;
+            /** Paypal Ready */
+            paypal_ready: boolean;
+            /** Paypal Review Count */
+            paypal_review_count: number;
+            /** Paypal Webhook Url */
+            paypal_webhook_url: string | null;
+            /** Plan Warnings */
+            plan_warnings: components["schemas"]["PlanWarning"][];
+            /** Refund Alerts */
+            refund_alerts: number;
+            settings: components["schemas"]["BillingPolicy"];
+            /** Stripe Ready */
+            stripe_ready: boolean;
+            /** Test Mode */
+            test_mode: boolean;
+            /** Totals */
+            totals: components["schemas"]["CurrencyTotals"][];
+            /** Webhook Url */
+            webhook_url: string | null;
+        };
         /** AdminInventory */
         AdminInventory: {
             /**
@@ -4950,6 +5296,57 @@ export interface components {
             redis_version?: string | null;
             /** Runtimes */
             runtimes: components["schemas"]["AdminRuntimeVersion"][];
+        };
+        /** AdminInvoiceView */
+        AdminInvoiceView: {
+            /** Abandonable */
+            abandonable: boolean;
+            /** Can Mark Paid */
+            can_mark_paid: boolean;
+            /** Closing */
+            closing: boolean;
+            /** Correctable */
+            correctable: boolean;
+            /** Currency */
+            currency: string;
+            /** Customer Email */
+            customer_email: string;
+            /** Description */
+            description: string;
+            /**
+             * Due On
+             * Format: date
+             */
+            due_on: string;
+            /** Entries */
+            entries: components["schemas"]["EntryView"][];
+            /** Id */
+            id: string;
+            /** Number */
+            number: string;
+            /** Order Id */
+            order_id: string | null;
+            /** Paid Needs Refund */
+            paid_needs_refund: boolean;
+            /** Payable */
+            payable: boolean;
+            /** Paypal Capture Pending */
+            paypal_capture_pending: boolean;
+            /** Pdf Available */
+            pdf_available: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "paid" | "unpaid" | "void";
+            /** Subscription Status */
+            subscription_status: string | null;
+            /** Subtotal Cents */
+            subtotal_cents: number;
+            /** Test Mode */
+            test_mode: boolean;
+            /** Total Cents */
+            total_cents: string;
         };
         /** AdminMailOverview */
         AdminMailOverview: {
@@ -5608,6 +6005,67 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** BankPayment */
+        BankPayment: {
+            /** Amount Cents */
+            amount_cents: string;
+            /** Currency */
+            currency: string;
+            /** Reference */
+            reference: string;
+        };
+        /** BillingPolicy */
+        BillingPolicy: {
+            /** Enabled */
+            enabled: boolean;
+            /** Enabled Since */
+            enabled_since?: string | null;
+            /**
+             * Grace Days
+             * @default 14
+             */
+            grace_days?: number;
+            /**
+             * Reminders Enabled
+             * @default false
+             */
+            reminders_enabled?: boolean;
+            /** Require Approval */
+            require_approval: boolean;
+            /**
+             * Suspend Overdue
+             * @default false
+             */
+            suspend_overdue?: boolean;
+            /** Suspension Enabled On */
+            suspension_enabled_on?: string | null;
+            /** Tax Basis Points */
+            tax_basis_points: number;
+        };
+        /** BillingPolicyInput */
+        BillingPolicyInput: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Grace Days
+             * @default 14
+             */
+            grace_days?: number;
+            /**
+             * Reminders Enabled
+             * @default false
+             */
+            reminders_enabled?: boolean;
+            /** Require Approval */
+            require_approval: boolean;
+            /**
+             * Suspend Overdue
+             * @default false
+             */
+            suspend_overdue?: boolean;
+            /** Tax Basis Points */
+            tax_basis_points: number;
+        };
         /** BuildRequest */
         BuildRequest: {
             /**
@@ -5713,6 +6171,16 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** ClientBilling */
+        ClientBilling: {
+            /** Bank Instructions */
+            bank_instructions: string;
+            /** Can Manage Payment Methods */
+            can_manage_payment_methods: boolean;
+            invoices: components["schemas"]["Page_ClientInvoiceView_"];
+            /** Test Mode */
+            test_mode: boolean;
+        };
         /** ClientDatabaseCreate */
         ClientDatabaseCreate: {
             /** Account Id */
@@ -5756,6 +6224,60 @@ export interface components {
             pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
             /** Phpmyadmin Available */
             phpmyadmin_available: boolean;
+        };
+        /** ClientInvoiceView */
+        ClientInvoiceView: {
+            /** Can Pay Bank */
+            can_pay_bank: boolean;
+            /** Can Pay Paypal */
+            can_pay_paypal: boolean;
+            /** Can Resume Paypal */
+            can_resume_paypal: boolean;
+            /** Can Subscribe Paypal */
+            can_subscribe_paypal: boolean;
+            /** Closing */
+            closing: boolean;
+            /** Currency */
+            currency: string;
+            /** Customer Email */
+            customer_email: string;
+            /** Description */
+            description: string;
+            domain_proof: components["schemas"]["DomainProof"] | null;
+            /**
+             * Due On
+             * Format: date
+             */
+            due_on: string;
+            /** Entries */
+            entries: components["schemas"]["EntryView"][];
+            /** Id */
+            id: string;
+            /** Manual Domain Review */
+            manual_domain_review: boolean;
+            /** Number */
+            number: string;
+            /** Order Id */
+            order_id: string | null;
+            /** Paid Needs Refund */
+            paid_needs_refund: boolean;
+            /** Payable */
+            payable: boolean;
+            /** Paypal Capture Pending */
+            paypal_capture_pending: boolean;
+            /** Pdf Available */
+            pdf_available: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "paid" | "unpaid" | "void";
+            /** Subscription Status */
+            subscription_status: string | null;
+            /** Test Mode */
+            test_mode: boolean;
+            /** Total Cents */
+            total_cents: string;
         };
         /** ClientJobView */
         ClientJobView: {
@@ -6109,6 +6631,19 @@ export interface components {
         CsrfResponse: {
             /** Csrf Token */
             csrf_token: string;
+        };
+        /** CurrencyTotals */
+        CurrencyTotals: {
+            /** Currency */
+            currency: string;
+            /** Revenue Cents */
+            revenue_cents: string;
+            /** Test Mode */
+            test_mode: boolean;
+            /** Unpaid Cents */
+            unpaid_cents: string;
+            /** Upcoming Cents */
+            upcoming_cents: string;
         };
         /** DashboardBucket */
         DashboardBucket: {
@@ -6624,6 +7159,15 @@ export interface components {
              */
             status: "connected" | "waiting" | "unavailable";
         };
+        /** DomainProof */
+        DomainProof: {
+            /** Record Name */
+            record_name: string;
+            /** Record Value */
+            record_value: string;
+            /** Verified */
+            verified: boolean;
+        };
         /** DriveConfig */
         DriveConfig: {
             /** Client Id */
@@ -6674,6 +7218,30 @@ export interface components {
         EnableDns: {
             /** Nameservers */
             nameservers: string[];
+        };
+        /** EntryView */
+        EntryView: {
+            /** Amount Cents */
+            amount_cents: string;
+            /** Applied */
+            applied: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Currency */
+            currency: string;
+            /** Kind */
+            kind: string;
+            /** Method */
+            method: string;
+            /** Needs Review */
+            needs_review: boolean;
+            /** Note */
+            note: string | null;
+            /** Reference */
+            reference: string;
         };
         /** ErrorPageRule */
         ErrorPageRule: {
@@ -7358,6 +7926,11 @@ export interface components {
              */
             status: "queued" | "running" | "ok" | "failed";
         };
+        /** HostedPage */
+        HostedPage: {
+            /** Url */
+            url: string;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -7556,6 +8129,17 @@ export interface components {
             email: string;
             /** Name */
             name: string;
+        };
+        /** InvoiceCorrection */
+        InvoiceCorrection: {
+            /** Currency */
+            currency: string;
+            /** Previous Currency */
+            previous_currency: string;
+            /** Previous Subtotal Cents */
+            previous_subtotal_cents: number;
+            /** Subtotal Cents */
+            subtotal_cents: number;
         };
         /** JobSummary */
         JobSummary: {
@@ -8215,6 +8799,8 @@ export interface components {
         OrderView: {
             /** Admin Note */
             admin_note: string | null;
+            /** Billing Status */
+            billing_status?: ("paid" | "unpaid" | "void") | null;
             /** Confirmed At */
             confirmed_at: string | null;
             /**
@@ -8262,10 +8848,28 @@ export interface components {
             /** Trimmed */
             trimmed: number;
         };
+        /** Page[AdminInvoiceView] */
+        Page_AdminInvoiceView_: {
+            /** Items */
+            items: components["schemas"]["AdminInvoiceView"][];
+            /** Next Before Id */
+            next_before_id: string | null;
+            /** Next Cursor */
+            readonly next_cursor: string | null;
+        };
         /** Page[AuditEntry] */
         Page_AuditEntry_: {
             /** Items */
             items: components["schemas"]["AuditEntry"][];
+            /** Next Before Id */
+            next_before_id: string | null;
+            /** Next Cursor */
+            readonly next_cursor: string | null;
+        };
+        /** Page[ClientInvoiceView] */
+        Page_ClientInvoiceView_: {
+            /** Items */
+            items: components["schemas"]["ClientInvoiceView"][];
             /** Next Before Id */
             next_before_id: string | null;
             /** Next Cursor */
@@ -8706,6 +9310,13 @@ export interface components {
             sort_order?: number;
             /** Ssh Enabled */
             ssh_enabled?: boolean;
+        };
+        /** PlanWarning */
+        PlanWarning: {
+            /** Message */
+            message: string;
+            /** Plan Name */
+            plan_name: string;
         };
         /** Policy */
         Policy: {
@@ -11372,6 +11983,308 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    billing_summary_api_admin_billing_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminBilling"];
+                };
+            };
+        };
+    };
+    admin_invoices_api_admin_billing_invoices_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_AdminInvoiceView_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_invoice_document_api_admin_billing_invoices__invoice_id___format__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                format: "html" | "pdf";
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    abandon_checkout_api_admin_billing_invoices__invoice_id__abandon_checkout_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    invoice_adjustment_api_admin_billing_invoices__invoice_id__adjustments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Adjustment"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bank_payment_api_admin_billing_invoices__invoice_id__bank_payment_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BankPayment"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    correct_invoice_api_admin_billing_invoices__invoice_id__correct_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InvoiceCorrection"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    paypal_cancel_subscription_api_admin_billing_invoices__invoice_id__paypal_cancel_subscription_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recover_paypal_capture_api_admin_billing_invoices__invoice_id__recover_paypal_capture_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    billing_settings_api_admin_billing_settings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BillingPolicyInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillingPolicy"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };
@@ -16894,6 +17807,242 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DatabaseRestoreStatus"];
+                };
+            };
+        };
+    };
+    client_billing_api_client_billing_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientBilling"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_invoice_document_api_client_billing_invoices__invoice_id___format__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                format: "html" | "pdf";
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    checkout_api_client_billing_invoices__invoice_id__checkout_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    paypal_checkout_api_client_billing_invoices__invoice_id__paypal_post: {
+        parameters: {
+            query?: {
+                recurring?: boolean;
+            };
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    paypal_cancel_subscription_api_client_billing_invoices__invoice_id__paypal_cancel_subscription_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    paypal_capture_api_client_billing_invoices__invoice_id__paypal_capture_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verify_domain_api_client_billing_invoices__invoice_id__verify_domain_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainProof"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    payment_methods_api_client_billing_payment_methods_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedPage"];
                 };
             };
         };
