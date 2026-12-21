@@ -580,7 +580,10 @@ fn prepare_create(
     for existing in existing_vhosts {
         if existing.path == vhost.path
             || existing.path == disabled
-            || existing.overlaps(requested.iter().copied())
+            || existing.overlaps(
+                requested.iter().copied(),
+                crate::app_store::is_vhost(&existing.path),
+            )
         {
             return Err(conflict("domain or alias is already used by a hosted site"));
         }
@@ -785,8 +788,9 @@ fn alias_target<'a>(
     if vhosts.iter().any(|other| {
         other.path != site.path
             && suspended.is_none_or(|page| other.path != page.path)
-            && (other.overlaps(attachments.names().map(String::as_str))
-                || (other.owner.as_deref().is_some_and(|owner| owner != user)
+            && (other.overlaps(attachments.names().map(String::as_str), false)
+                || ((crate::app_store::is_vhost(&other.path)
+                    || other.owner.as_deref().is_some_and(|owner| owner != user))
                     && other.names.iter().any(|name| {
                         attachments
                             .names()
@@ -1012,6 +1016,12 @@ fn is_subdomain(name: &str, domain: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+fn name_hierarchy_overlaps(left: &str, right: &str) -> bool {
+    let left = wildcard_suffix(left).unwrap_or(left);
+    let right = wildcard_suffix(right).unwrap_or(right);
+    left == right || is_subdomain(left, right) || is_subdomain(right, left)
+}
+
 fn covers(pattern: &str, name: &str) -> bool {
     pattern == name
         || pattern
@@ -1061,11 +1071,16 @@ impl Vhost {
         }
     }
 
-    fn overlaps<'a>(&self, requested: impl Iterator<Item = &'a str> + Clone) -> bool {
+    fn overlaps<'a>(
+        &self,
+        requested: impl Iterator<Item = &'a str> + Clone,
+        include_hierarchy: bool,
+    ) -> bool {
         self.names.iter().any(|name| {
-            requested
-                .clone()
-                .any(|requested| hosted_names_overlap(name, requested))
+            requested.clone().any(|requested| {
+                hosted_names_overlap(name, requested)
+                    || (include_hierarchy && name_hierarchy_overlaps(name, requested))
+            })
         })
     }
 }
@@ -1096,6 +1111,24 @@ pub(crate) fn require_active_ftp_site(
     } else {
         Err(unavailable())
     }
+}
+
+pub(crate) fn check_app_store_domain(
+    fs: &FsRoot,
+    own: &Path,
+    domain: &str,
+    include_hierarchy: bool,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if hosted_vhosts(fs, deadline, None)?
+        .iter()
+        .any(|host| host.path != own && host.overlaps(std::iter::once(domain), include_hierarchy))
+    {
+        return Err(conflict(
+            "Domain is already in use by a hosted site or app.",
+        ));
+    }
+    Ok(())
 }
 
 fn hosted_vhosts(

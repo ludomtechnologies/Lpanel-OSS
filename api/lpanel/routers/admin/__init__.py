@@ -9,6 +9,7 @@ from lpanel.models import Job, User
 from lpanel.routers import activity, dns, files, guard, resellers, traffic
 from lpanel.routers.admin import (
     accounts,
+    app_store,
     apps,
     audit_log,
     backups,
@@ -57,6 +58,7 @@ versioned_router.include_router(license.versioned_router)
 router.include_router(accounts.router)
 router.include_router(dns.admin_router)
 router.include_router(apps.router)
+router.include_router(app_store.router)
 router.include_router(audit_log.router)
 router.include_router(backups.router)
 router.include_router(ftp.router)

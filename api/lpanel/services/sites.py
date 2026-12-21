@@ -40,6 +40,7 @@ from lpanel.models import (
 )
 from lpanel.services import (
     accounts,
+    app_store_domains,
     appinstall,
     client_budgets,
     dns,
@@ -139,6 +140,8 @@ def check_system_names(names: set[str], settings: Settings) -> None:
 
 def check_author_domain_available(db: Session, domain: str) -> None:
     name = _domain(domain)
+    if app_store_domains.overlaps(db, {name}):
+        raise SiteConflict("Author domain overlaps an app store domain.")
     wildcards = set(wildcard_keys(name, list(proper_suffixes(name))))
     # The namespace index contains primary names, current aliases, and
     # pending alias changes, including names on suspended sites.
@@ -230,6 +233,14 @@ def check_primary_domain_available(
     return normalized
 
 
+def check_app_store_domain_available(
+    db: Session, owner_id: int, domain: str, app: str, settings: Settings
+) -> str:
+    normalized = primary_domain(domain, settings)
+    _check_names(db, owner_id, normalized, [], settings, installing_app=app)
+    return normalized
+
+
 def _check_names(
     db: Session,
     owner_id: int,
@@ -240,11 +251,17 @@ def _check_names(
     account_id: int | None = None,
     site_id: int | None = None,
     retained_names: Sequence[str] = (),
+    installing_app: str | None = None,
 ) -> None:
     names = {domain, *aliases}
     if len(names) != 1 + len(aliases):
         raise SiteValidationError("The domain and aliases must be distinct.")
     check_system_names(names, settings)
+    introduced = names.difference(map(stored_name, retained_names))
+    if introduced and app_store_domains.overlaps(
+        db, introduced, installing_app=installing_app
+    ):
+        raise SiteConflict("Domain or alias overlaps an app store domain.")
     query = select(SiteName.name).limit(1)
     if site_id is not None:
         query = query.where(SiteName.site_id != site_id)
@@ -261,6 +278,22 @@ def _check_names(
     if db.scalar(query.where(_indexed_names("wildcard", wildcards))) is not None:
         raise SiteConflict("Domain or alias is already covered by a hosted wildcard.")
 
+    if (
+        installing_app is not None
+        and db.scalar(
+            query.where(
+                _indexed_names("name", suffixes)
+                | _indexed_names("descendant", names)
+                | (
+                    (SiteName.kind == "wildcard")
+                    & SiteName.name.endswith("." + domain, autoescape=True)
+                )
+            )
+        )
+        is not None
+    ):
+        raise SiteConflict("App store domain overlaps an existing hosted name.")
+
     # Two indexed ranges skip matches owned by this client, even when many
     # of their sites share the same suffix.
     for kind, keys in (("name", suffixes), ("descendant", names)):
@@ -273,7 +306,6 @@ def _check_names(
                 "Domain or alias overlaps a different client's hosted name."
             )
     if account_id is not None:
-        introduced = names.difference(map(stored_name, retained_names))
         introduced_suffixes = {
             suffix for name in introduced for suffix in proper_suffixes(name)
         }

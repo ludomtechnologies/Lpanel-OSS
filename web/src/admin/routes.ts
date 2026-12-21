@@ -20,6 +20,7 @@ export const adminSections = [
   { path: '/servers', name: 'servers', meta: { label: 'Servers' }, component: () => import('./views/ServersView.vue') },
   { path: '/mail', name: 'mail', meta: { label: 'Mailboxes' }, component: () => import('./views/MailView.vue') },
   { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('./views/GuardDashboardView.vue') },
+  { path: '/app-store', name: 'app-store', meta: { label: 'App store' }, component: () => import('./views/AppStore.vue') },
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
   { path: '/firewall', name: 'firewall', meta: { label: 'Firewall' }, component: () => import('./views/FirewallView.vue') },
   { path: '/updates', name: 'updates', meta: { label: 'Updates' }, component: () => import('./views/UpdatesView.vue') },

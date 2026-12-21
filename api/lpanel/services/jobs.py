@@ -183,6 +183,13 @@ def record_recovery_error(engine: Engine, job_id: int, error: str) -> None:
         )
 
 
+def queued_job_kinds(engine: Engine) -> set[str]:
+    with Session(engine) as db:
+        return set(
+            db.scalars(select(Job.kind).where(Job.status == "queued").distinct())
+        )
+
+
 async def execute_job(job: Job, handlers: Mapping[str, JobHandler]) -> JobOutcome:
     handler = handlers.get(job.kind)
     if handler is None:
@@ -294,12 +301,41 @@ async def process_queue(
     else:
         return
 
+    claim_lock = asyncio.Lock()
+    clock = asyncio.get_running_loop().time
+    dedicated_kinds = tuple(dedicated_workers)
+    queued_kinds: set[str] = set()
+    next_poll = 0.0
+
+    async def claim(kind: str | None = None) -> Job | None:
+        nonlocal queued_kinds, next_poll
+        # Share a read-only poll across all worker slots. Only a lane with
+        # queued work needs to try the atomic claim.
+        async with claim_lock:
+            if stop.is_set():
+                return None
+            if not dedicated_kinds:
+                return await run_db_operation(claim_next_job, engine)
+            if clock() >= next_poll:
+                queued_kinds = await run_db_operation(queued_job_kinds, engine)
+                next_poll = clock() + POLL_INTERVAL
+            if kind is None and queued_kinds.issubset(dedicated_workers):
+                return None
+            if kind is not None and kind not in queued_kinds:
+                return None
+            return await run_db_operation(
+                claim_next_job,
+                engine,
+                include_kind=kind,
+                exclude_kinds=dedicated_kinds if kind is None else (),
+            )
+
     if not dedicated_workers:
         await _process_jobs(
             engine,
             handlers,
             stop,
-            claim_next_job,
+            claim,
             recovery_handlers,
             deque(interrupted),
         )
@@ -311,13 +347,13 @@ async def process_queue(
                 engine,
                 handlers,
                 stop,
-                partial(claim_next_job, exclude_kinds=tuple(dedicated_workers)),
+                claim,
                 recovery_handlers,
                 deque(job for job in interrupted if job.kind not in dedicated_workers),
             )
         )
         for kind, count in dedicated_workers.items():
-            claim = partial(claim_next_job, include_kind=kind)
+            claim_lane = partial(claim, kind)
             # Give each interrupted job to one worker, just like a newly claimed job.
             lane = [job for job in interrupted if job.kind == kind]
             for slot in range(count):
@@ -326,7 +362,7 @@ async def process_queue(
                         engine,
                         handlers,
                         stop,
-                        claim,
+                        claim_lane,
                         recovery_handlers,
                         deque(lane[slot::count]),
                     )
@@ -337,7 +373,7 @@ async def _process_jobs(
     engine: Engine,
     handlers: Mapping[str, JobHandler],
     stop: asyncio.Event,
-    claim: Callable[[Engine], Job | None],
+    claim: Callable[[], Awaitable[Job | None]],
     recovery_handlers: Mapping[str, RecoveryHandler],
     pending: deque[Job],
 ) -> None:
@@ -384,7 +420,7 @@ async def _process_jobs(
                     continue
                 if stop.is_set():
                     return
-            job = await run_db_operation(claim, engine)
+            job = await claim()
         except SQLAlchemyError as exc:
             logger.error("Job queue database operation failed (%s)", type(exc).__name__)
             if stop.is_set():

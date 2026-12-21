@@ -2,16 +2,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
 use nix::{
     fcntl::{OFlag, openat},
-    libc,
     sys::{
         stat::{Mode, mkdirat},
-        statfs::{EXT4_SUPER_MAGIC, FsType, fstatfs},
+        statfs::{EXT4_SUPER_MAGIC, fstatfs},
         statvfs::{fstatvfs, statvfs},
     },
     unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat},
@@ -20,43 +19,18 @@ use nix::{
 use super::{
     Domains, HOME, MAX_STATE_BYTES, ResponseError, VMAIL, account, conflict, local_ids, read_file,
 };
-use crate::fs_root::{FsRoot, directory_path};
+#[cfg(test)]
+use crate::project_quota::{decode_quota, encode_quota};
+use crate::{
+    fs_root::{FsRoot, directory_path},
+    project_quota::{
+        Capacity, FS_XFLAG_PROJINHERIT, XFS_SUPER_MAGIC, attrs, enforced, get_quota, set_attrs,
+        set_quota,
+    },
+};
 
 const MIB: u64 = 1024 * 1024;
 const INODES_PER_MIB: u64 = 64;
-const PRJQUOTA: u32 = 2;
-const Q_XGETQSTATV: u32 = 0x5808;
-const PROJECT_QUOTA_ENFORCED: u16 = 1 << 5;
-const FS_XFLAG_PROJINHERIT: u32 = 1 << 9;
-// Linux magic.h defines the XFS identifier for both glibc and musl builds.
-const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
-
-// Linux fs_quota_statv v1 and fsxattr UAPI layouts.
-#[repr(C, align(8))]
-struct QuotaStatus {
-    version: u8,
-    padding: u8,
-    flags: u16,
-    rest: [u8; 156],
-}
-
-#[derive(Default)]
-#[repr(C)]
-struct ProjectAttrs {
-    flags: u32,
-    extent_size: u32,
-    extents: u32,
-    project: u32,
-    cow_extent_size: u32,
-    padding: [u8; 8],
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Capacity {
-    bytes: u64,
-    inodes: u64,
-}
-
 impl Capacity {
     fn for_account(mib: u64) -> Self {
         Self {
@@ -359,16 +333,9 @@ fn prepare_directory(dir: &File, project: u32, uid: u32, gid: u32) -> io::Result
     {
         attrs.project = project;
         attrs.flags |= FS_XFLAG_PROJINHERIT;
-        // SAFETY: dir is an open directory and attrs has the kernel fsxattr layout.
-        checked(unsafe {
-            libc::ioctl(
-                dir.as_raw_fd(),
-                libc::_IOW::<ProjectAttrs>(b'X'.into(), 32),
-                &attrs,
-            )
-        })?;
+        set_attrs(dir, &attrs)?;
     }
-    let actual = self::attrs(dir)?;
+    let actual = crate::project_quota::attrs(dir)?;
     if actual.project != project
         || actual.flags & FS_XFLAG_PROJINHERIT == 0
         || meta.mode() & 0o777 != 0o700
@@ -387,113 +354,10 @@ fn prepare_directory(dir: &File, project: u32, uid: u32, gid: u32) -> io::Result
     dir.sync_all()
 }
 
-fn attrs(dir: &File) -> io::Result<ProjectAttrs> {
-    let mut attrs = ProjectAttrs::default();
-    // SAFETY: dir stays open and attrs is writable ABI storage.
-    checked(unsafe {
-        libc::ioctl(
-            dir.as_raw_fd(),
-            libc::_IOR::<ProjectAttrs>(b'X'.into(), 31),
-            &mut attrs,
-        )
-    })?;
-    Ok(attrs)
-}
-
-fn enforced(store: &File) -> io::Result<bool> {
-    let mut status = QuotaStatus {
-        version: 1,
-        padding: 0,
-        flags: 0,
-        rest: [0; 156],
-    };
-    quota_call(store, Q_XGETQSTATV, 0, &mut status)?;
-    Ok(status.flags & PROJECT_QUOTA_ENFORCED != 0)
-}
-
-fn get_quota(store: &File, project: u32) -> io::Result<(Capacity, Capacity)> {
-    let mut usage = std::mem::MaybeUninit::<libc::dqblk>::zeroed();
-    quota_call(store, libc::Q_GETQUOTA as u32, project, usage.as_mut_ptr())?;
-    // SAFETY: the successful Q_GETQUOTA syscall filled the zeroed dqblk.
-    let usage = unsafe { usage.assume_init() };
-    decode_quota(usage)
-}
-
-fn decode_quota(usage: libc::dqblk) -> io::Result<(Capacity, Capacity)> {
-    let required = libc::QIF_BLIMITS | libc::QIF_ILIMITS | libc::QIF_SPACE | libc::QIF_INODES;
-    if usage.dqb_valid & required != required
-        || usage.dqb_bhardlimit == 0
-        || usage.dqb_ihardlimit == 0
-    {
-        return Err(io::Error::other(
-            "mail project is missing a hard block or inode quota",
-        ));
-    }
-    Ok((
-        Capacity {
-            bytes: usage.dqb_bhardlimit.saturating_mul(1024),
-            inodes: usage.dqb_ihardlimit,
-        },
-        Capacity {
-            bytes: usage.dqb_curspace,
-            inodes: usage.dqb_curinodes,
-        },
-    ))
-}
-
-fn set_quota(store: &File, project: u32, limits: Capacity) -> io::Result<()> {
-    let mut quota = encode_quota(limits);
-    quota_call(store, libc::Q_SETQUOTA as u32, project, &mut quota)?;
-    if get_quota(store, project)?.0 != limits {
-        return Err(io::Error::other(
-            "could not confirm hard mailbox filesystem quotas",
-        ));
-    }
-    Ok(())
-}
-
-fn encode_quota(limits: Capacity) -> libc::dqblk {
-    libc::dqblk {
-        dqb_bhardlimit: limits.bytes / 1024,
-        dqb_bsoftlimit: 0,
-        dqb_curspace: 0,
-        dqb_ihardlimit: limits.inodes,
-        dqb_isoftlimit: 0,
-        dqb_curinodes: 0,
-        dqb_btime: 0,
-        dqb_itime: 0,
-        dqb_valid: libc::QIF_BLIMITS | libc::QIF_ILIMITS,
-    }
-}
-
-fn quota_call<T>(store: &File, command: u32, project: u32, data: *mut T) -> io::Result<()> {
-    // SAFETY: callers pass the correct readable or writable ABI struct for
-    // the respective command. The borrowed fd identifies the dedicated mount.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_quotactl_fd,
-            store.as_raw_fd(),
-            (command << 8) | PRJQUOTA,
-            project,
-            data,
-        )
-    };
-    if result == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn checked(result: libc::c_int) -> io::Result<()> {
-    if result == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::libc;
 
     #[test]
     fn project_quota_requires_hard_block_and_inode_limits() {

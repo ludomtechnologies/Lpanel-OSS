@@ -38,6 +38,49 @@ const CHANGE_PREFLIGHT: [i32; 5] = [0; 5];
 const SUCCESSFUL_CHANGE_CALLS: usize = 11;
 const SHARED_POOL_CHANGE_CALLS: usize = 6;
 
+#[tokio::test]
+async fn app_store_and_hosted_sites_reject_parent_and_child_domains() {
+    let fixture = Fixture::with_outputs(successful_change());
+    fixture.create("unrelated.test", &[]).await.unwrap();
+    let app = "/etc/nginx/lpanel/sites/app-store-ghost.conf";
+    fs::write(
+        fixture.path(app),
+        "server { server_name store.example.test; }\n",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for domain in ["example.test", "child.store.example.test"] {
+        let error = fixture.create(domain, &[]).await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        let error = fixture.create("another.test", &[domain]).await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        let error = fixture
+            .set_site_aliases("unrelated.test", &[domain])
+            .await
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+    }
+    fs::remove_file(fixture.path(app)).unwrap();
+    fs::write(
+        fixture.path(VHOST),
+        "server { server_name store.example.test; }\n",
+    )
+    .unwrap();
+    for domain in ["example.test", "child.store.example.test"] {
+        let error = check_app_store_domain(&fixture.ops.fs, Path::new(app), domain, true, deadline)
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+    }
+    check_app_store_domain(
+        &fixture.ops.fs,
+        Path::new(app),
+        "store.another.test",
+        true,
+        deadline,
+    )
+    .unwrap();
+}
+
 fn output(code: i32) -> Output {
     Output {
         status: ExitStatus::from_raw(code << 8),
