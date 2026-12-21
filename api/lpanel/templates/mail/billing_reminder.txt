@@ -1,0 +1,8 @@
+Hello{% if name %} {{ name }}{% endif %},
+
+{% if phase == 'before' %}Hosting invoice {{ invoice_number }} is due on {{ due_on }}.
+{% elif phase == 'due' %}Hosting invoice {{ invoice_number }} is due today.
+{% else %}Hosting invoice {{ invoice_number }} was due on {{ due_on }} and is still unpaid.
+{% endif %}
+View your invoice and payment options:
+{{ panel_url }}

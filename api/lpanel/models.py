@@ -463,6 +463,7 @@ class Account(Base):
     )
     deletion_pending: Mapped[bool] = mapped_column(server_default="0")
     billing_cancel_requested_at: Mapped[datetime | None]
+    billing_suspension: Mapped[str | None]
     database_quota: Mapped[dict[str, object] | None] = mapped_column(JSON)
     hosting_quota: Mapped[dict[str, object] | None] = mapped_column(JSON)
     hosting_quota_reservation: Mapped[dict[str, object] | None] = mapped_column(
@@ -589,6 +590,75 @@ class StripeEvent(Base):
     id: Mapped[str] = mapped_column(primary_key=True)
     invoice_id: Mapped[int] = mapped_column(ForeignKey("billing_invoices.id"))
     received_at: Mapped[datetime]
+
+
+class PayPalCheckout(Base):
+    __tablename__ = "paypal_checkouts"
+    __table_args__ = (
+        UniqueConstraint("test_mode", "provider_id"),
+        Index(
+            "uq_paypal_open_invoice",
+            "invoice_id",
+            unique=True,
+            sqlite_where=text("state != 'closed'"),
+        ),
+        Index(
+            "uq_paypal_open_subscription",
+            "subscription_account_id",
+            unique=True,
+            sqlite_where=text("state != 'closed'"),
+        ),
+    )
+
+    token: Mapped[str] = mapped_column(primary_key=True)
+    invoice_id: Mapped[int] = mapped_column(
+        ForeignKey("billing_invoices.id"), index=True
+    )
+    subscription_account_id: Mapped[int | None]
+    test_mode: Mapped[bool]
+    started_at: Mapped[datetime]
+    state: Mapped[str]
+    provider_id: Mapped[str | None]
+    approval_url: Mapped[str | None]
+    plan_id: Mapped[str | None]
+
+
+class PayPalEvent(Base):
+    __tablename__ = "paypal_events"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    test_mode: Mapped[bool] = mapped_column(primary_key=True)
+    received_at: Mapped[datetime]
+
+
+class BillingEntry(Base):
+    __tablename__ = "billing_entries"
+    __table_args__ = (UniqueConstraint("method", "kind", "reference", "test_mode"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    invoice_id: Mapped[int] = mapped_column(
+        ForeignKey("billing_invoices.id"), index=True
+    )
+    kind: Mapped[str]
+    method: Mapped[str]
+    reference: Mapped[str]
+    test_mode: Mapped[bool]
+    currency: Mapped[str]
+    amount_cents: Mapped[int]
+    created_at: Mapped[datetime]
+    needs_review: Mapped[bool] = mapped_column(server_default="0")
+    note: Mapped[str | None]
+    related_reference: Mapped[str | None]
+    resolved_at: Mapped[datetime | None]
+
+
+class BillingReminder(Base):
+    __tablename__ = "billing_reminders"
+
+    invoice_id: Mapped[int] = mapped_column(
+        ForeignKey("billing_invoices.id"), primary_key=True
+    )
+    phase: Mapped[str] = mapped_column(primary_key=True)
 
 
 class AccountSshKey(Base):

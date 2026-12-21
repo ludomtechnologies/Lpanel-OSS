@@ -50,6 +50,7 @@ templates = Environment(
 SUBJECTS = {
     "verify_email": "Verify your {brand} email address",
     "password_reset": "Reset your {brand} password",
+    "billing_reminder": "Hosting invoice reminder from {brand}",
     "order_received": "Your {brand} order was received",
     "order_approved": "Your {brand} order was approved",
     "order_rejected": "Your {brand} order was rejected",
@@ -266,6 +267,10 @@ def _render(
         path = "confirm-order"
     if path is not None:
         context["action_url"] = _auth_url(settings, context, path)
+    if email.template == "billing_reminder":
+        if not settings.panel_domain:
+            raise MailError("LPANEL_PANEL_DOMAIN is required for billing mail.")
+        context["panel_url"] = f"https://{settings.panel_domain}/billing"
     if email.template == "order_approved":
         if not settings.panel_domain:
             raise MailError("LPANEL_PANEL_DOMAIN is required for order approval mail.")
@@ -458,6 +463,17 @@ def _process_due(
             if is_invitation and not _invitation_pending(db, settings, email):
                 _record_failure(email, INVITATION_UNAVAILABLE, retry=False)
                 return True
+            if email.template == "billing_reminder":
+                from lpanel.services import billing_dunning
+
+                invoice_id = email.context.get("invoice_id")
+                if not isinstance(
+                    invoice_id, int
+                ) or not billing_dunning.notice_pending(db, invoice_id, email.to):
+                    _record_failure(
+                        email, "Billing reminder is no longer due.", retry=False
+                    )
+                    return True
             if email.status == "sending":
                 # SMTP may already have accepted an interrupted invitation.
                 _record_failure(

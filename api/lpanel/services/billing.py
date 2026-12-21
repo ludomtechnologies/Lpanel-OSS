@@ -4,22 +4,24 @@ from secrets import token_hex
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, literal, or_, select
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import write_transaction
 from lpanel.models import (
     Account,
+    BillingEntry,
     BillingInvoice,
     BillingSchedule,
     Job,
     Order,
+    PayPalCheckout,
     Plan,
     Setting,
     User,
 )
-from lpanel.services import auth, site_settings, stripe
+from lpanel.services import auth, paypal, site_settings, stripe
 from lpanel.services.audit import audit
 
 POLICY_KEY = "billing_policy"
@@ -31,16 +33,24 @@ InvoiceStatus = Literal["paid", "unpaid", "void"]
 type InvoiceSource = Order | BillingSchedule
 
 
+class InvoicePaymentUnavailable(ValueError):
+    pass
+
+
 class BillingPolicyInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     enabled: bool
     tax_basis_points: int = Field(ge=0, le=10_000)
     require_approval: bool
+    reminders_enabled: bool = False
+    suspend_overdue: bool = False
+    grace_days: int = Field(default=14, ge=1, le=90)
 
 
 class BillingPolicy(BillingPolicyInput):
     enabled_since: date | None = None
+    suspension_enabled_on: date | None = None
 
 
 def policy(db: Session) -> BillingPolicy:
@@ -54,10 +64,26 @@ def save_policy(
     db: Session, data: BillingPolicyInput, user_id: int, ip: str
 ) -> BillingPolicy:
     with write_transaction(db):
-        enabled_since = policy(db).enabled_since
+        previous = policy(db)
+        enabled_since = previous.enabled_since
+        suspension_enabled_on = previous.suspension_enabled_on
+        options = previous.model_dump(include=set(BillingPolicyInput.model_fields))
+        options.update(data.model_dump(exclude_unset=True))
+        if (
+            data.enabled
+            and options["suspend_overdue"]
+            and suspension_enabled_on is None
+        ):
+            suspension_enabled_on = auth.utcnow().date()
+        elif not data.enabled or not options["suspend_overdue"]:
+            suspension_enabled_on = None
         if data.enabled and enabled_since is None:
             enabled_since = auth.utcnow().date()
-        result = BillingPolicy(**data.model_dump(), enabled_since=enabled_since)
+        result = BillingPolicy(
+            **options,
+            enabled_since=enabled_since,
+            suspension_enabled_on=suspension_enabled_on,
+        )
         value = result.model_dump(mode="json")
         db.merge(Setting(key=POLICY_KEY, value=value))
         audit(db, "billing.settings", POLICY_KEY, user_id=user_id, ip=ip, details=value)
@@ -126,12 +152,111 @@ def unpaid_renewals(account_id: int) -> Select[tuple[BillingInvoice]]:
     )
 
 
+def subscription(db: Session, account_id: int | None) -> PayPalCheckout | None:
+    if account_id is None:
+        return None
+    return db.scalar(
+        select(PayPalCheckout)
+        .execution_options(populate_existing=True)
+        .where(
+            PayPalCheckout.subscription_account_id == account_id,
+            PayPalCheckout.state != "closed",
+        )
+    )
+
+
+def subscription_for_invoice(
+    db: Session, invoice: BillingInvoice
+) -> PayPalCheckout | None:
+    if invoice.renewal_due_on is None:
+        return None
+    enrollment = subscription(db, invoice.account_id)
+    if enrollment is None:
+        return None
+    if enrollment.state == "awaiting_approval":
+        return enrollment if enrollment.invoice_id == invoice.id else None
+    anchor = db.get_one(BillingInvoice, enrollment.invoice_id)
+    return enrollment if invoice.due_on >= anchor.due_on else None
+
+
+def covering_subscription(
+    db: Session, invoice: BillingInvoice
+) -> PayPalCheckout | None:
+    enrollment = subscription_for_invoice(db, invoice)
+    # Legacy open links use PayPal-managed activation and can still charge.
+    return (
+        enrollment if enrollment and enrollment.state != "awaiting_approval" else None
+    )
+
+
+def paypal_capture_pending(db: Session, invoice_id: int) -> bool:
+    return (
+        db.scalar(
+            select(PayPalCheckout.token).where(
+                PayPalCheckout.invoice_id == invoice_id,
+                PayPalCheckout.state == "capturing",
+            )
+        )
+        is not None
+    )
+
+
+def paypal_blocks_payment(db: Session, invoice: BillingInvoice) -> bool:
+    return covering_subscription(db, invoice) is not None or paypal_capture_pending(
+        db, invoice.id
+    )
+
+
+def record_payment(
+    db: Session, invoice: BillingInvoice, now: datetime, *, needs_refund: bool = False
+) -> None:
+    invoice.paid_at = invoice.paid_at or now
+    invoice.paid_needs_refund = invoice.paid_needs_refund or needs_refund
+    invoice.auto_approve = (
+        invoice.order_id is not None
+        and not invoice.paid_needs_refund
+        and not policy(db).require_approval
+    )
+
+
 def invoice_tax(subtotal_cents: int, currency: str, tax_basis_points: int) -> int:
     stripe.stripe_amount(subtotal_cents, currency)
     tax_unit = stripe.currency_rules(currency).price_step
     scale = tax_unit * 10_000
     tax = ((subtotal_cents * tax_basis_points + scale // 2) // scale) * tax_unit
     stripe.checkout_amount(subtotal_cents + tax, currency)
+    return tax
+
+
+def payment_method_available(
+    settings: Settings, total_cents: int, currency: str
+) -> bool:
+    if settings.billing_bank_instructions.strip():
+        return True
+    # Both online checkout paths enforce the panel's invoice bounds.
+    try:
+        stripe.checkout_amount(total_cents, currency)
+    except stripe.StripeError:
+        return False
+    if stripe.configured(settings):
+        return True
+    if not paypal.configured(settings):
+        return False
+    try:
+        paypal.amount(total_cents, currency)
+    except ValueError:
+        return False
+    return True
+
+
+def payable_invoice_tax(
+    settings: Settings, subtotal_cents: int, currency: str, tax_basis_points: int
+) -> int:
+    tax = invoice_tax(subtotal_cents, currency, tax_basis_points)
+    if not payment_method_available(settings, subtotal_cents + tax, currency):
+        raise InvoicePaymentUnavailable(
+            f"No configured payment method accepts this {currency} invoice total."
+        )
     return tax
 
 
@@ -149,10 +274,19 @@ def _issue(
     start: date,
     end: date | None,
     now: datetime,
+    subscription_invoice: BillingInvoice | None = None,
 ) -> None:
     assert owner.email is not None
     renewal = isinstance(source, BillingSchedule)
-    tax_cents = invoice_tax(subtotal_cents, currency, rules.tax_basis_points)
+    if subscription_invoice is None:
+        rate = rules.tax_basis_points
+        tax_cents = payable_invoice_tax(settings, subtotal_cents, currency, rate)
+        test_mode = settings.stripe_test_mode
+    else:
+        # Existing subscriptions keep issuing invoices to match incoming sales.
+        rate = subscription_invoice.tax_basis_points
+        tax_cents = invoice_tax(subtotal_cents, currency, rate)
+        test_mode = subscription_invoice.test_mode
     invoice = BillingInvoice(
         owner_id=owner.id,
         account_id=source.account_id if isinstance(source, BillingSchedule) else None,
@@ -164,7 +298,7 @@ def _issue(
         description=plan_name,
         currency=currency,
         subtotal_cents=subtotal_cents,
-        tax_basis_points=rules.tax_basis_points,
+        tax_basis_points=rate,
         tax_cents=tax_cents,
         total_cents=subtotal_cents + tax_cents,
         issued_at=now,
@@ -173,7 +307,7 @@ def _issue(
         period_start=start if renewal else None,
         period_end=end,
         renewal_due_on=start if renewal else None,
-        test_mode=settings.stripe_test_mode,
+        test_mode=test_mode,
     )
     db.add(invoice)
     db.flush()
@@ -274,22 +408,37 @@ def _first_due(account: Account, plan: Plan, enabled_since: date) -> date:
     return first if first > cutoff else period_end(first, plan.period, anchor.day)
 
 
+RENEWING_PAYPAL_STATES = ("activating", "active", "suspended")
+
+
 def generate_renewals(
     db: Session, settings: Settings, now: datetime, after_account_id: int = 0
 ) -> int:
     # Avoid acquiring a write lock every time a disabled panel polls.
     with db.begin():
-        if not policy(db).enabled:
+        if (
+            not policy(db).enabled
+            and db.scalar(
+                select(PayPalCheckout.token)
+                .where(
+                    PayPalCheckout.subscription_account_id.is_not(None),
+                    PayPalCheckout.state.in_(RENEWING_PAYPAL_STATES),
+                )
+                .limit(1)
+            )
+            is None
+        ):
             return 0
     with write_transaction(db):
         rules = policy(db)
-        if not rules.enabled or rules.enabled_since is None:
+        if rules.enabled_since is None:
             return 0
         new_accounts = db.execute(
             _billable_accounts()
             .outerjoin(BillingSchedule, BillingSchedule.account_id == Account.id)
             .where(
                 BillingSchedule.account_id.is_(None),
+                literal(rules.enabled),
                 ~select(Job.id)
                 .join(Order, Order.id == Job.params["order_id"].as_integer())
                 .where(
@@ -328,10 +477,23 @@ def generate_renewals(
             .order_by(Account.id)
             .limit(SCHEDULE_BATCH)
         ).all()
-        for _account, plan, owner, schedule in due:
+        for account, plan, owner, schedule in due:
             start = schedule.next_due_on
-            end = period_end(start, plan.period, schedule.anchor_day)
-            if plan.price_cents > 0:
+            enrollment = subscription(db, account.id)
+            anchor = (
+                db.get_one(BillingInvoice, enrollment.invoice_id)
+                if enrollment and enrollment.state in RENEWING_PAYPAL_STATES
+                else None
+            )
+            if anchor is not None and start < anchor.due_on:
+                anchor = None
+            if not rules.enabled and anchor is None:
+                continue
+            period = anchor.billing_period if anchor else plan.period
+            subtotal = anchor.subtotal_cents if anchor else plan.price_cents
+            currency = anchor.currency if anchor else plan.currency
+            end = period_end(start, period, schedule.anchor_day)
+            if subtotal > 0:
                 try:
                     _issue(
                         db,
@@ -340,14 +502,15 @@ def generate_renewals(
                         owner,
                         schedule,
                         plan_name=plan.name,
-                        subtotal_cents=plan.price_cents,
-                        currency=plan.currency,
-                        period=plan.period,
+                        subtotal_cents=subtotal,
+                        currency=currency,
+                        period=period,
                         start=start,
                         end=end,
                         now=now,
+                        subscription_invoice=anchor,
                     )
-                except stripe.StripeError:
+                except (stripe.StripeError, InvoicePaymentUnavailable):
                     # Keep the due date. Admin Billing lists every incompatible plan.
                     continue
             schedule.next_due_on = end
@@ -360,7 +523,7 @@ class PlanWarning(BaseModel):
     message: str
 
 
-def plan_warnings(db: Session) -> list[PlanWarning]:
+def plan_warnings(db: Session, settings: Settings) -> list[PlanWarning]:
     rules = policy(db)
     if not rules.enabled:
         return []
@@ -371,8 +534,10 @@ def plan_warnings(db: Session) -> list[PlanWarning]:
         .order_by(Plan.id)
     ):
         try:
-            invoice_tax(plan.price_cents, plan.currency, rules.tax_basis_points)
-        except stripe.StripeError as exc:
+            payable_invoice_tax(
+                settings, plan.price_cents, plan.currency, rules.tax_basis_points
+            )
+        except (stripe.StripeError, InvoicePaymentUnavailable) as exc:
             warnings.append(PlanWarning(plan_name=plan.name, message=str(exc)))
     return warnings
 
@@ -408,6 +573,14 @@ def dashboard(db: Session, today: date) -> list[CurrencyTotals]:
             amounts[1] += cents
             if today < due_on <= today + RENEWAL_NOTICE:
                 amounts[2] += cents
+    for currency, test_mode, cents in db.execute(
+        select(
+            BillingEntry.currency,
+            BillingEntry.test_mode,
+            BillingEntry.amount_cents,
+        ).where(BillingEntry.kind == "refund", BillingEntry.needs_review.is_(False))
+    ):
+        totals[(currency, test_mode)][0] -= cents
     return [
         CurrencyTotals(
             currency=currency,

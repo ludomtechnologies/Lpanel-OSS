@@ -19,6 +19,7 @@ from lpanel.license.service import LicenseService
 from lpanel.models import (
     Account,
     AuditLog,
+    BillingInvoice,
     Database,
     Job,
     Order,
@@ -130,10 +131,13 @@ def signup(
         rules = billing.policy(db)
         if rules.enabled and snapshot.price_cents > 0:
             try:
-                billing.invoice_tax(
-                    snapshot.price_cents, snapshot.currency, rules.tax_basis_points
+                billing.payable_invoice_tax(
+                    settings,
+                    snapshot.price_cents,
+                    snapshot.currency,
+                    rules.tax_basis_points,
                 )
-            except stripe.StripeError as exc:
+            except (stripe.StripeError, billing.InvoicePaymentUnavailable) as exc:
                 raise OrderConflict(
                     "This plan is unavailable for payment. Contact the hosting provider."
                 ) from exc
@@ -448,7 +452,7 @@ def _issue_order_invoice(
 ) -> None:
     try:
         billing.issue_order_invoice(db, settings, order, owner)
-    except stripe.StripeError as exc:
+    except (stripe.StripeError, billing.InvoicePaymentUnavailable) as exc:
         raise OrderConflict(
             "This plan is unavailable for payment. Contact the hosting provider."
         ) from exc
@@ -747,6 +751,28 @@ def _approve_upgrade(
     return job, current.max_db_user_connections != plan.max_db_user_connections
 
 
+def _require_order_payment(
+    db: Session, order: Order, settings: Settings
+) -> BillingInvoice | None:
+    from lpanel.services import billing_ledger
+
+    invoice = billing.order_invoice(db, order)
+    if order.billing_closing_at is not None:
+        raise OrderConflict("This order is awaiting rejection.")
+    if invoice is not None:
+        if invoice.cancel_requested_at is not None or invoice.paid_needs_refund:
+            raise OrderConflict("This order's payment requires billing review.")
+        if billing.status(invoice) != "paid":
+            raise OrderConflict("The order's invoice must be paid before approval.")
+        if billing_ledger.net_paid(db, invoice) < invoice.total_cents:
+            raise OrderConflict(
+                "The order's payment was refunded and requires billing review."
+            )
+        if invoice.test_mode != settings.stripe_test_mode:
+            raise OrderConflict("The order was paid in a different billing mode.")
+    return invoice
+
+
 def approve(
     db: Session,
     order_id: int,
@@ -775,17 +801,7 @@ def approve(
             order = _reviewed_order(db, order_id, revision)
             if order.status not in ("pending", "failed"):
                 raise OrderConflict("This order has already been decided.")
-            invoice = billing.order_invoice(db, order)
-            if order.billing_closing_at is not None:
-                raise OrderConflict("This order is awaiting rejection.")
-            if invoice is not None and (
-                invoice.cancel_requested_at is not None or invoice.paid_needs_refund
-            ):
-                raise OrderConflict("This order's payment requires billing review.")
-            if invoice is not None and billing.status(invoice) != "paid":
-                raise OrderConflict("The order's invoice must be paid before approval.")
-            if invoice is not None and invoice.test_mode != settings.stripe_test_mode:
-                raise OrderConflict("The order was paid in a different Stripe mode.")
+            invoice = _require_order_payment(db, order, settings)
             if automatic_payment and (
                 invoice is None
                 or not invoice.auto_approve
@@ -978,8 +994,9 @@ def reject(
         elif order.status != "pending":
             raise OrderConflict("This order has already been decided.")
         invoice = billing.order_invoice(db, order)
-        waiting_for_checkout = (
-            invoice is not None and checkout_attempts.active(db, invoice.id) is not None
+        waiting_for_checkout = invoice is not None and (
+            checkout_attempts.active(db, invoice.id) is not None
+            or billing.paypal_blocks_payment(db, invoice)
         )
         if order.billing_closing_at is None:
             closing_at = auth.utcnow()
@@ -1196,6 +1213,7 @@ def _provision(
                 order = db.get(Order, request.order_id)
                 if order is None or order.status != "approved":
                     return _invalid_provision_job(job, settings)
+                _require_order_payment(db, order, settings)
                 _confirmed_client(db, order)
                 plan = (
                     db.get(Plan, order.plan_id) if order.plan_id is not None else None
@@ -1233,7 +1251,14 @@ def _provision(
                     )
 
             stage = "Account creation"
-            _require_provisioning_license(licensing)
+
+            def authorize_creation() -> None:
+                current = db.get_one(Order, request.order_id, populate_existing=True)
+                if current.status != "approved":
+                    raise OrderConflict("This order is no longer approved.")
+                _require_order_payment(db, current, settings)
+                _require_provisioning_license(licensing)
+
             account = accounts.create(
                 db,
                 agent,
@@ -1245,6 +1270,7 @@ def _provision(
                 ip=request.ip,
                 provision_job_id=job.id,
                 reserved_account_id=request.account_id,
+                authorize_creation=authorize_creation,
             )
             result["account_id"] = account.id
             stage = "Primary site creation"

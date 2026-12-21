@@ -23,7 +23,12 @@ const { data: invoices, pending, error, refresh } = useResource(async signal => 
   await api.GET('/api/admin/billing/invoices', { params: { query: { before_id: pages.value.at(-1) } }, signal }),
 ), 'Could not load invoices.')
 const { busy, run } = useAction()
-const form = reactive({ enabled: false, tax: 0, requireApproval: true })
+const form = reactive({ enabled: false, tax: 0, requireApproval: true, reminders: false, suspend: false, grace: 14 })
+type Invoice = components['schemas']['AdminInvoiceView']
+type EntryKind = 'payment' | 'credit_note' | 'refund'
+const entry = ref<{ invoice: Invoice; kind: EntryKind } | null>(null)
+const entryForm = reactive({ reference: '', amount: '', note: '' })
+const entryLabels = { payment: 'Record bank transfer', credit_note: 'Record credit note', refund: 'Record refund' }
 const correction = ref<components['schemas']['AdminInvoiceView'] | null>(null)
 const corrected = reactive({ currency: '', subtotal: 0 })
 
@@ -32,6 +37,9 @@ watch(summary, (data) => {
   form.enabled = data.settings.enabled
   form.tax = data.settings.tax_basis_points / 100
   form.requireApproval = data.settings.require_approval
+  form.reminders = data.settings.reminders_enabled ?? false
+  form.suspend = data.settings.suspend_overdue ?? false
+  form.grace = data.settings.grace_days ?? 14
 })
 
 function goTo(next: string | null) {
@@ -47,6 +55,9 @@ function save() {
         enabled: form.enabled,
         tax_basis_points: Math.round(Number(form.tax) * 100),
         require_approval: form.requireApproval,
+        reminders_enabled: form.reminders,
+        suspend_overdue: form.suspend,
+        grace_days: Number(form.grace),
       },
       signal,
     }))
@@ -58,6 +69,7 @@ function save() {
 }
 
 function editInvoice(invoice: components['schemas']['AdminInvoiceView']) {
+  entry.value = null
   corrected.currency = invoice.currency
   corrected.subtotal = invoice.subtotal_cents
   correction.value = invoice
@@ -95,6 +107,44 @@ function abandonCheckout(invoice: components['schemas']['AdminInvoiceView']) {
     }
   }, 'Could not abandon Checkout.')
 }
+function editEntry(invoice: Invoice, kind: EntryKind) {
+  correction.value = null
+  entry.value = { invoice, kind }
+  entryForm.reference = ''
+  entryForm.amount = kind === 'payment' ? invoice.total_cents : ''
+  entryForm.note = ''
+}
+
+function recordEntry() {
+  const action = entry.value
+  if (!action) return
+  const { invoice, kind } = action
+  void run(async signal => {
+    const params = { path: { invoice_id: invoice.id } }
+    const body = { currency: invoice.currency, amount_cents: entryForm.amount, reference: entryForm.reference }
+    const result = kind === 'payment'
+      ? await api.POST('/api/admin/billing/invoices/{invoice_id}/bank-payment', { params, body, signal })
+      : await api.POST('/api/admin/billing/invoices/{invoice_id}/adjustments', {
+        params, body: { ...body, kind, note: entryForm.note }, signal,
+      })
+    checkResponse(result)
+    if (!signal.aborted) {
+      entry.value = null
+      toast.show('Billing entry recorded.')
+      await Promise.all([refresh(), refreshSummary()])
+    }
+  }, 'Could not record the billing entry.')
+}
+
+function cancelSubscription(invoice: Invoice) {
+  if (!globalThis.confirm(`Cancel automatic PayPal renewals for ${invoice.number}?`)) return
+  void run(async signal => {
+    checkResponse(await api.POST('/api/admin/billing/invoices/{invoice_id}/paypal/cancel-subscription', {
+      params: { path: { invoice_id: invoice.id } }, signal,
+    }))
+    if (!signal.aborted) await refresh()
+  }, 'Could not cancel the PayPal subscription.')
+}
 </script>
 
 <template>
@@ -106,6 +156,9 @@ function abandonCheckout(invoice: components['schemas']['AdminInvoiceView']) {
       <template v-if="summary">
         <p v-if="summary.refund_alerts" class="admin-banner" role="alert">
           Invoices requiring a Stripe refund: {{ summary.refund_alerts }}
+        </p>
+        <p v-if="summary.paypal_review_count" class="admin-banner" role="alert">
+          PayPal payments recorded for review: {{ summary.paypal_review_count }}
         </p>
         <div v-if="summary.plan_warnings.length" class="admin-banner" role="alert">
           <strong>Invoice issuance is blocked for these plans</strong>
@@ -136,14 +189,20 @@ function abandonCheckout(invoice: components['schemas']['AdminInvoiceView']) {
         <PanelCard>
           <form class="admin-form" @submit.prevent="save">
             <h3>Billing settings</h3>
-            <p v-if="!summary.stripe_ready">Configure the Stripe API key and webhook secret on the server to enable billing.</p>
-            <p v-if="summary.test_mode">Stripe test mode is active.</p>
+            <p v-if="!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready">Configure Stripe, PayPal or bank transfer instructions on the server to enable billing.</p>
+            <p v-if="summary.test_mode">Billing test mode is active.</p>
             <p v-if="summary.webhook_url">Stripe webhook endpoint <code>{{ summary.webhook_url }}</code></p>
-            <label><input v-model="form.enabled" type="checkbox" :disabled="busy || (!summary.stripe_ready && !form.enabled)"> Issue invoices</label>
+            <p v-if="summary.paypal_webhook_url">PayPal webhook endpoint <code>{{ summary.paypal_webhook_url }}</code></p>
+            <label><input v-model="form.enabled" type="checkbox" :disabled="busy || (!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready && !form.enabled)"> Issue invoices</label>
             <label class="field">Tax rate (%)
               <input v-model.number="form.tax" type="number" min="0" max="100" step="0.01" required :disabled="busy">
             </label>
             <label><input v-model="form.requireApproval" type="checkbox" :disabled="busy"> Require admin approval for paid orders</label>
+            <label><input v-model="form.reminders" type="checkbox" :disabled="busy"> Email renewal reminders before, on and after the due date</label>
+            <label><input v-model="form.suspend" type="checkbox" :disabled="busy"> Suspend hosting after the payment grace period</label>
+            <label v-if="form.suspend" class="field">Grace period in days
+              <input v-model.number="form.grace" type="number" min="1" max="90" step="1" required :disabled="busy">
+            </label>
             <div class="actions"><button class="primary" type="submit" :disabled="busy">Save billing settings</button></div>
           </form>
         </PanelCard>
@@ -165,9 +224,37 @@ function abandonCheckout(invoice: components['schemas']['AdminInvoiceView']) {
           </div>
         </form>
       </PanelCard>
+      <PanelCard v-if="entry">
+        <form class="admin-form" @submit.prevent="recordEntry">
+          <h3>{{ entryLabels[entry.kind] }} · {{ entry.invoice.number }}</h3>
+          <p v-if="entry.kind === 'payment'">Confirm that the bank received {{ formatBillingAmount(entry.invoice.total_cents, entry.invoice.currency) }}.</p>
+          <p v-else-if="entry.kind === 'refund'">Record a refund already completed through the original payment method.</p>
+          <label class="field">Reference
+            <input v-model.trim="entryForm.reference" maxlength="128" required :disabled="busy">
+          </label>
+          <template v-if="entry.kind !== 'payment'">
+            <label class="field">Amount in hundredths of {{ entry.invoice.currency }}
+              <input v-model.trim="entryForm.amount" inputmode="numeric" pattern="[1-9][0-9]{0,15}" required :disabled="busy">
+            </label>
+            <label class="field">Reason
+              <textarea v-model.trim="entryForm.note" maxlength="500" required :disabled="busy" />
+            </label>
+          </template>
+          <div class="actions">
+            <button class="primary" type="submit" :disabled="busy">Save entry</button>
+            <button type="button" :disabled="busy" @click="entry = null">Cancel</button>
+          </div>
+        </form>
+      </PanelCard>
       <InvoiceTable :invoices="invoices?.items ?? []" role="admin">
         <template #actions="{ invoice }">
           <button v-if="'abandonable' in invoice && invoice.abandonable" type="button" :disabled="busy" @click="abandonCheckout(invoice)">Abandon Checkout</button>
+          <template v-if="'can_mark_paid' in invoice">
+            <button v-if="invoice.can_mark_paid" type="button" :disabled="busy" @click="editEntry(invoice, 'payment')">Record bank transfer</button>
+            <button v-if="invoice.status === 'paid'" type="button" :disabled="busy" @click="editEntry(invoice, 'credit_note')">Record credit note</button>
+            <button v-if="invoice.status === 'paid' && !invoice.entries?.some(item => item.method === 'paypal' && item.kind === 'payment' && item.applied)" type="button" :disabled="busy" @click="editEntry(invoice, 'refund')">Record refund</button>
+            <button v-if="invoice.subscription_status" type="button" :disabled="busy" @click="cancelSubscription(invoice)">Cancel PayPal subscription</button>
+          </template>
           <button v-if="'correctable' in invoice && invoice.correctable" type="button" :disabled="busy" @click="editInvoice(invoice)">Correct invoice</button>
         </template>
       </InvoiceTable>

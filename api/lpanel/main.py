@@ -319,7 +319,7 @@ def create_app(
     app.state.phpmyadmin_launches = LaunchLimiter()
     app.state.guard_request_limits = GuardRequestLimits()
     app.state.wordpress_reads = client_budgets.ReadBudget()
-    app.state.billing_requests = client_budgets.ReadBudget("stripe")
+    app.state.billing_requests = client_budgets.ReadBudget("billing")
     app.state.backup_downloads = backups.DownloadLimiter()
     app.state.api_key_sources = {"admin": SourceLimiter(), "client": SourceLimiter()}
     app.include_router(auth.router)

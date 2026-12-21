@@ -31,7 +31,7 @@ Operation = Literal[
     "mail_list_approve",
     "mail_list_reject",
     "terminal",
-    "stripe",
+    "billing",
 ]
 # (rolling window in seconds, maximum dispatches)
 LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
@@ -58,7 +58,7 @@ LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
     "mail_list_approve": ((60, 3), (86400, 20)),
     "mail_list_reject": ((60, 20), (86400, 200)),
     "terminal": ((60, 4), (3600, 24)),
-    "stripe": ((60, 12), (3600, 60)),
+    "billing": ((60, 12), (3600, 60)),
 }
 TERMINAL_OWNER_LIMITS = ((60, 6), (3600, 60))
 

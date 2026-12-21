@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 
-import { responseData, usePanelApi } from '../../shared/api/panel'
+import { checkResponse, responseData, usePanelApi } from '../../shared/api/panel'
 import InvoiceTable from '../../shared/components/InvoiceTable.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import PanelCard from '../../shared/components/PanelCard.vue'
@@ -35,6 +35,45 @@ function openStripe(invoiceId?: string) {
   }, 'Could not open Stripe.')
 }
 
+const paypalReturn = computed(() => {
+  if (route.query.payment !== 'paypal-approved') return undefined
+  return data.value?.invoices.items.find(invoice => invoice.id === route.query.invoice && invoice.status === 'unpaid')
+})
+const paypalSubscriptionReturn = computed(() => {
+  if (route.query.payment !== 'paypal-subscription') return undefined
+  return data.value?.invoices.items.find(invoice => invoice.id === route.query.invoice
+    && invoice.status === 'unpaid'
+    && (invoice.subscription_status === 'awaiting_approval' || invoice.subscription_status === 'activating'))
+})
+
+function openPayPal(invoiceId: string, recurring = false) {
+  void run(async signal => {
+    const { url } = responseData(await api.POST('/api/client/billing/invoices/{invoice_id}/paypal', {
+      params: { path: { invoice_id: invoiceId }, query: { recurring } }, signal,
+    }))
+    if (!signal.aborted) globalThis.location.assign(url)
+  }, 'Could not open PayPal.')
+}
+
+function capturePayPal(invoiceId: string) {
+  void run(async signal => {
+    checkResponse(await api.POST('/api/client/billing/invoices/{invoice_id}/paypal/capture', {
+      params: { path: { invoice_id: invoiceId } }, signal,
+    }))
+    if (!signal.aborted) await refresh()
+  }, 'Could not confirm with PayPal.')
+}
+
+function cancelSubscription(invoiceId: string) {
+  if (!globalThis.confirm('Cancel automatic renewals through PayPal?')) return
+  void run(async signal => {
+    checkResponse(await api.POST('/api/client/billing/invoices/{invoice_id}/paypal/cancel-subscription', {
+      params: { path: { invoice_id: invoiceId } }, signal,
+    }))
+    if (!signal.aborted) await refresh()
+  }, 'Could not cancel the PayPal subscription.')
+}
+
 function verifyDomain(invoiceId: string) {
   void run(async signal => {
     responseData(await api.POST('/api/client/billing/invoices/{invoice_id}/verify-domain', {
@@ -52,18 +91,37 @@ function verifyDomain(invoiceId: string) {
       <button type="button" :disabled="busy || pending" @click="refresh">Refresh</button>
     </PageHeader>
     <p v-if="data?.test_mode && (data.can_manage_payment_methods || data.invoices.items.length)" role="status">
-      Stripe test mode is active.
+      {{ data.can_manage_payment_methods ? 'Stripe test mode is active.' : 'Billing test mode is active.' }}
     </p>
     <p v-if="paymentPending" role="status">
       Stripe is confirming your payment. Refresh to see its current status.
     </p>
+    <p v-if="paypalReturn" role="status">
+      PayPal is confirming your payment.
+      <button type="button" :disabled="busy || pending" @click="capturePayPal(paypalReturn.id)">Confirm PayPal payment</button>
+    </p>
+    <p v-if="paypalSubscriptionReturn" role="status">
+      <button type="button" :disabled="busy || pending" @click="capturePayPal(paypalSubscriptionReturn.id)">Confirm automatic PayPal renewals</button>
+    </p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <PanelCard v-if="data?.bank_instructions && data.invoices.items.some(invoice => invoice.can_pay_bank)">
+        <h3>Pay by bank transfer</h3>
+        <p class="bank-instructions">{{ data.bank_instructions }}</p>
+        <p>Include the invoice number with your transfer. The administrator records payment after receiving it.</p>
+      </PanelCard>
       <InvoiceTable :invoices="data?.invoices.items ?? []" role="client">
         <template #actions="{ invoice }">
-          <p v-if="invoice.payable && 'manual_domain_review' in invoice && invoice.manual_domain_review">
+          <p v-if="'manual_domain_review' in invoice && invoice.manual_domain_review && (invoice.payable || invoice.can_pay_paypal)">
             Your domain is too long for automatic DNS verification. An admin will review the order after payment.
           </p>
           <button v-if="invoice.payable" class="primary" type="button" :disabled="busy" @click="openStripe(invoice.id)">Pay now</button>
+          <template v-if="'can_pay_paypal' in invoice">
+            <span v-if="invoice.can_pay_bank">Bank transfer available</span>
+            <button v-if="invoice.can_pay_paypal" type="button" :disabled="busy" @click="openPayPal(invoice.id)">Pay with PayPal</button>
+            <button v-if="invoice.can_subscribe_paypal" type="button" :disabled="busy" @click="openPayPal(invoice.id, true)">Set up automatic PayPal renewals</button>
+            <button v-if="invoice.can_resume_paypal" type="button" :disabled="busy" @click="openPayPal(invoice.id, true)">Resume PayPal setup</button>
+          </template>
+          <button v-if="invoice.subscription_status" type="button" :disabled="busy" @click="cancelSubscription(invoice.id)">Cancel PayPal subscription</button>
         </template>
       </InvoiceTable>
       <nav v-if="pages.length > 1 || data?.invoices.next_before_id != null" class="actions pagination" aria-label="Invoice pages">
@@ -88,3 +146,10 @@ function verifyDomain(invoiceId: string) {
     </ResourceState>
   </section>
 </template>
+
+<style scoped>
+.bank-instructions {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+</style>

@@ -47,13 +47,20 @@ def owned_invoice(db: Session, invoice_id: int, owner_id: int | None) -> Billing
 
 
 def correctable(db: Session, invoice: BillingInvoice) -> bool:
-    return billing.status(invoice) == "unpaid" and billing.payment_source_available(
-        db, invoice, allow_invoice_closing=True
+    return (
+        billing.status(invoice) == "unpaid"
+        and billing.payment_source_available(db, invoice, allow_invoice_closing=True)
+        and not billing.paypal_blocks_payment(db, invoice)
     )
 
 
 def correct_invoice(
-    db: Session, invoice_id: int, data: InvoiceCorrection, user_id: int, ip: str
+    db: Session,
+    settings: Settings,
+    invoice_id: int,
+    data: InvoiceCorrection,
+    user_id: int,
+    ip: str,
 ) -> None:
     with write_transaction(db):
         invoice = owned_invoice(db, invoice_id, None)
@@ -68,8 +75,8 @@ def correct_invoice(
             raise PaymentConflict(
                 "This invoice changed. Refresh billing and try again."
             )
-        tax = billing.invoice_tax(
-            data.subtotal_cents, data.currency, invoice.tax_basis_points
+        tax = billing.payable_invoice_tax(
+            settings, data.subtotal_cents, data.currency, invoice.tax_basis_points
         )
         waiting = checkout_attempts.active(db, invoice.id) is not None
         if invoice.cancel_requested_at is None:
@@ -225,7 +232,7 @@ def open_portal(db: Session, settings: Settings, owner_id: int, ip: str) -> str:
     return url
 
 
-def _payable(
+def require_payable(
     db: Session,
     invoice: BillingInvoice,
     settings: Settings,
@@ -233,7 +240,7 @@ def _payable(
     if billing.status(invoice) != "unpaid":
         raise PaymentConflict("This invoice is no longer payable.")
     if invoice.test_mode != settings.stripe_test_mode:
-        raise PaymentConflict("This invoice belongs to a different Stripe mode.")
+        raise PaymentConflict("This invoice belongs to a different billing mode.")
     if invoice.cancel_requested_at is not None:
         raise PaymentConflict("This invoice is closed to payments.")
     if not billing.payment_source_available(db, invoice):
@@ -257,7 +264,9 @@ def _payable(
 
 def payable(db: Session, invoice: BillingInvoice, settings: Settings) -> bool:
     try:
-        _payable(db, invoice, settings)
+        require_payable(db, invoice, settings)
+        if billing.paypal_blocks_payment(db, invoice):
+            return False
     except (PaymentConflict, stripe.StripeError):
         return False
     return True
@@ -295,7 +304,9 @@ def _open_checkout(
 ) -> str:
     with write_transaction(db):
         invoice = owned_invoice(db, invoice_id, owner_id)
-        amount = _payable(db, invoice, gateway.settings)
+        amount = require_payable(db, invoice, gateway.settings)
+        if billing.paypal_blocks_payment(db, invoice):
+            raise PaymentConflict("A PayPal payment is already in progress.")
         if invoice.order_id is not None:
             require_license()
         now = auth.utcnow()
@@ -331,7 +342,7 @@ def _open_checkout(
             with write_transaction(db):
                 invoice = owned_invoice(db, invoice_id, owner_id)
                 try:
-                    _payable(db, invoice, gateway.settings)
+                    require_payable(db, invoice, gateway.settings)
                     if auth.utcnow() >= started + stripe.CREATE_WINDOW:
                         raise stripe.StripeUnavailable(
                             "The checkout creation window has ended. Refresh billing and try again."
@@ -391,7 +402,7 @@ def _open_checkout(
             and session.payment_status == "unpaid"
         ):
             try:
-                _payable(db, invoice, gateway.settings)
+                require_payable(db, invoice, gateway.settings)
             except PaymentConflict:
                 pass
             else:

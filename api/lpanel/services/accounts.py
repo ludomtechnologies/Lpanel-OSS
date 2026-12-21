@@ -3,7 +3,7 @@ import fcntl
 import logging
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -386,11 +386,14 @@ def create(
     ip: str | None,
     provision_job_id: int | None = None,
     reserved_account_id: int | None = None,
+    authorize_creation: Callable[[], None] | None = None,
 ) -> Account:
     if username == "postgres" or re.fullmatch(USERNAME_PATTERN, username) is None:
         raise AccountValidationError("Invalid account username.")
     with hosted_config.lock(db, database_path), _account_lock(database_path, username):
         with write_transaction(db):
+            if authorize_creation is not None:
+                authorize_creation()
             fence = db.get(AccountCreateFence, username)
             if fence is not None:
                 if (
@@ -737,9 +740,18 @@ def delete(
             was_pending = account.deletion_pending
             owner = db.get_one(User, account.owner_user_id)
             reseller_id = owner.reseller_id
+            if billing.subscription(db, account_id) is not None:
+                raise AccountConflict(
+                    "Cancel the PayPal subscription before deleting this account."
+                )
             if account.billing_cancel_requested_at is None:
                 account.billing_cancel_requested_at = auth.utcnow()
-            waiting_for_checkout = checkout_attempts.has_active_renewal(db, account_id)
+            waiting_for_checkout = checkout_attempts.has_active_renewal(
+                db, account_id
+            ) or any(
+                billing.paypal_blocks_payment(db, invoice)
+                for invoice in db.scalars(billing.unpaid_renewals(account_id))
+            )
             details: dict[str, object] = {"username": username}
             if waiting_for_checkout:
                 details["waiting_for_checkout"] = True
@@ -753,7 +765,7 @@ def delete(
             )
         if waiting_for_checkout:
             raise AccountConflict(
-                "Wait for the account's Stripe checkout to settle or expire."
+                "Wait for the account's checkout to settle or expire."
             )
 
         bandwidth = None
@@ -901,6 +913,25 @@ def unsuspend(
     )
 
 
+def reconcile_billing_suspension(
+    db: Session,
+    agent: AgentClient,
+    account_id: int,
+    database_path: Path,
+    decide: Callable[[Session, Account], bool | None],
+) -> None:
+    _set_suspended(
+        db,
+        agent,
+        account_id,
+        database_path=database_path,
+        suspended=False,
+        user_id=None,
+        ip=None,
+        billing_decision=decide,
+    )
+
+
 def _set_suspended(
     db: Session,
     agent: AgentClient,
@@ -910,20 +941,38 @@ def _set_suspended(
     suspended: bool,
     user_id: int | None,
     ip: str | None,
+    billing_decision: Callable[[Session, Account], bool | None] | None = None,
 ) -> Account:
     with (
         hosted_config.lock(db, database_path),
         lock_existing(
-            db, database_path, account_id, webdav="revoke" if suspended else None
+            db,
+            database_path,
+            account_id,
+            webdav="revoke" if suspended or billing_decision is not None else None,
         ),
     ):
-        op = "account.suspend" if suspended else "account.unsuspend"
         with write_transaction(db):
             account = get(db, account_id)
             require_available(account)
+            if billing_decision is not None:
+                desired = billing_decision(db, account)
+                if desired is None:
+                    return account
+                suspended = desired
+                account.billing_suspension = "suspending" if suspended else "resuming"
+            op = "account.suspend" if suspended else "account.unsuspend"
             username = account.username
+            details: dict[str, object] = (
+                {"reason": "nonpayment"} if billing_decision is not None else {}
+            )
             audit(
-                db, f"{op}_requested", f"account:{account_id}", user_id=user_id, ip=ip
+                db,
+                f"{op}_requested",
+                f"account:{account_id}",
+                user_id=user_id,
+                ip=ip,
+                details=details,
             )
 
         asyncio.run(agent.call(op, {"user": username}))
@@ -931,7 +980,13 @@ def _set_suspended(
         with write_transaction(db):
             account = get(db, account_id)
             account.status = "suspended" if suspended else "active"
-            audit(db, op, f"account:{account_id}", user_id=user_id, ip=ip)
+            # A confirmed manual change takes ownership from billing.
+            account.billing_suspension = (
+                "suspended" if suspended and billing_decision is not None else None
+            )
+            audit(
+                db, op, f"account:{account_id}", user_id=user_id, ip=ip, details=details
+            )
         if suspended:
             webdav_auth.invalidate(account_id)
         return account

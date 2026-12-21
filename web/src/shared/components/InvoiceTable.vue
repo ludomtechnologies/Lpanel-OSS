@@ -8,6 +8,12 @@ import StatusPill from './StatusPill.vue'
 type Invoice = components['schemas']['AdminInvoiceView'] | components['schemas']['ClientInvoiceView']
 
 const { invoices, role } = defineProps<{ invoices: Invoice[]; role: 'admin' | 'client' }>()
+const entryLabels: Record<string, string> = { payment: 'Payment', credit_note: 'Credit note', refund: 'Refund' }
+const methods: Record<string, string> = { paypal: 'PayPal', bank_transfer: 'Bank transfer', manual: 'Manual' }
+const subscriptions: Record<string, string> = {
+  open: 'PayPal setup pending', awaiting_approval: 'PayPal setup pending', activating: 'PayPal activation pending',
+  active: 'Automatic PayPal renewals', suspended: 'PayPal subscription suspended',
+}
 const tones = { paid: 'success', unpaid: 'warning', void: 'info' } as const
 
 function document(invoice: Invoice, format: 'html' | 'pdf') {
@@ -41,6 +47,19 @@ function document(invoice: Invoice, format: 'html' | 'pdf') {
           <StatusPill :tone="tones[invoice.status]">{{ { paid: 'Paid', unpaid: 'Unpaid', void: 'Void' }[invoice.status] }}</StatusPill>
           <p v-if="invoice.paid_needs_refund">Refund required</p>
           <p v-else-if="invoice.closing">Payment closed</p>
+          <p v-if="invoice.paypal_capture_pending">PayPal payment pending</p>
+          <p v-if="invoice.subscription_status">{{ subscriptions[invoice.subscription_status] }}</p>
+          <details v-if="invoice.entries?.length">
+            <summary>Payment history</summary>
+            <ul>
+              <li v-for="entry in invoice.entries" :key="`${entry.kind}-${entry.method}-${entry.reference}`">
+                {{ entryLabels[entry.kind] }} · {{ methods[entry.method] }} · {{ formatBillingAmount(entry.amount_cents, entry.currency) }}
+                <span v-if="entry.needs_review"> · Requires review</span>
+                <div>{{ entry.reference }}</div>
+                <div v-if="entry.note">{{ entry.note }}</div>
+              </li>
+            </ul>
+          </details>
         </td>
         <td role="cell" data-label="Actions">
           <div class="actions">

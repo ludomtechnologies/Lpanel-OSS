@@ -1,6 +1,6 @@
 # Hosting billing
 
-Billing starts disabled. An administrator can enable it in **Customers → Billing** after configuring Stripe. New paid signup and replacement orders then receive invoices when the client confirms the order. The panel uses the reviewed plan price, currency and period, and snapshots the configured tax rate. Existing orders and free plans keep their normal approval process. Plan upgrades use the existing approval process, and the next unissued renewal uses the new plan terms.
+Billing starts disabled. An administrator can enable it in **Customers → Billing** after configuring Stripe, PayPal or bank transfer instructions. New paid signup and replacement orders then receive invoices when the client confirms the order. The panel uses the reviewed plan price, currency and period, and snapshots the configured tax rate. Existing orders and free plans keep their normal approval process. Plan upgrades use the existing approval process, and the next unissued renewal uses the new plan terms unless a PayPal subscription covers that renewal.
 
 ## Connect Stripe
 
@@ -12,7 +12,7 @@ Billing starts disabled. An administrator can enable it in **Customers → Billi
 
 [Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create) · [Customer Portal](https://docs.stripe.com/customer-management) · [Webhook endpoints](https://docs.stripe.com/events/manage-webhook-endpoints)
 
-The client opens Checkout from **Billing → Pay now**. Stripe can save a payment method with the client's consent. The **Manage payment methods** button opens the customer's Stripe Portal. Renewal invoices require a client-initiated payment. Stripe handles payment details on its hosted pages.
+The client opens Checkout from **Billing → Pay now**. Stripe can save a payment method with the client's consent. The **Manage payment methods** button opens the customer's Stripe Portal. Stripe renewal invoices require a client-initiated payment. Stripe handles payment details on its hosted pages.
 
 ## Switch between test and live mode
 
@@ -25,8 +25,29 @@ If the previous API key is unavailable, **Abandon Checkout** in Admin Billing re
 - With admin approval enabled, a verified payment makes the order eligible for manual approval. With automatic approval enabled, the client can publish the order's TXT record in DNS. A successful check is valid for 24 hours. If the domain leaves no room for the TXT record prefix, the client sees a manual review notice before payment. Once Stripe confirms payment and the domain is verified, the panel queues the regular provisioning job. Requiring admin approval pauses automatic queueing for paid orders that are still pending.
 - The panel uses sequential invoice numbers. When the PDF fonts cannot render invoice text, the panel provides an HTML copy that preserves all characters. It shows test amounts separately from live revenue.
 - Existing direct hosting accounts enter renewal billing on their next monthly or yearly anniversary after billing is first enabled. Paid new orders start a renewal schedule when provisioning succeeds. A renewal can be issued up to 30 days before it is due. Dates use UTC and retain the original day when a shorter month intervenes.
-- Turning off invoice issuance pauses new invoices. Issued invoices remain payable in their original Stripe mode. Scheduled accounts resume from their existing renewal date when issuance is reenabled.
+- Turning off invoice issuance pauses new invoices. Issued invoices remain payable in their original billing mode. Confirmed PayPal subscriptions continue invoicing their scheduled renewals until cancelled. Scheduled accounts resume from their existing renewal date when issuance is reenabled.
 - Rejecting an order, deleting an account or correcting an invoice with an unresolved Checkout closes it to new payment attempts. Retry the admin action after Stripe confirms the outcome. An administrator can expire an open session in Stripe and retry after the panel reconciles its status.
-- After cancellation succeeds, paid invoices remain available and remaining unpaid invoices are voided. Payments that arrive after closing appear as **Refund required** in Admin Billing and cannot trigger provisioning. Handle refunds in the Stripe Dashboard. The panel's revenue figures are gross confirmed payments, grouped by currency and environment.
+- After cancellation succeeds, paid invoices remain available and remaining unpaid invoices are voided. Stripe payments that arrive after closing appear as **Refund required** in Admin Billing. Unapplied PayPal payments appear in **Payment history** and in the review count. Neither triggers provisioning. Issue refunds through the original payment method. Recorded refunds of applied payments reduce revenue in their original currency and environment.
 - Plan prices use hundredths of a currency unit. Use whole units when pricing zero-decimal currencies, ISK and UGX. The panel checks the taxed total before issuing an invoice, and Stripe applies limits specific to your settlement account. A renewal with incompatible plan terms keeps its due date. Admin Billing lists affected plans and the next renewal run retries after the price is fixed. [Stripe currency rules](https://docs.stripe.com/currencies)
 - **Correct invoice** voids an unpaid invoice and issues a replacement with a new number. The replacement uses the original tax rate and service dates. Both documents remain available, and the audit log links them. Update the plan separately to correct future invoices.
+
+
+## Connect PayPal
+
+1. Create a PayPal REST app for your merchant account. Use a sandbox app when `LPANEL_STRIPE_TEST_MODE=1` and a live app when it is `0`. This setting selects the billing environment for both providers.
+2. Add `LPANEL_PAYPAL_CLIENT_ID`, `LPANEL_PAYPAL_CLIENT_SECRET` and `LPANEL_PAYPAL_WEBHOOK_ID` to the existing panel secrets file. Register the webhook with that same app at `https://<client-panel-domain>/api/billing/paypal/webhook`.
+3. Subscribe to `CHECKOUT.ORDER.APPROVED`, `PAYMENT.CAPTURE.COMPLETED`, `PAYMENT.CAPTURE.DECLINED`, `PAYMENT.CAPTURE.DENIED`, `PAYMENT.CAPTURE.REFUNDED`, `PAYMENT.SALE.COMPLETED`, `PAYMENT.SALE.REFUNDED`, and the `BILLING.SUBSCRIPTION.ACTIVATED`, `BILLING.SUBSCRIPTION.CANCELLED`, `BILLING.SUBSCRIPTION.EXPIRED` and `BILLING.SUBSCRIPTION.SUSPENDED` events. Restart the API service after saving the configuration.
+4. To offer automatic renewal, create a hosting service product in the same PayPal environment and set `LPANEL_PAYPAL_PRODUCT_ID` to its Catalog Products API ID. Leave it empty to offer one-time PayPal payments only.
+
+[PayPal Orders](https://developer.paypal.com/api/orders/v2) · [PayPal Subscriptions](https://developer.paypal.com/api/subscriptions/v1) · [PayPal webhooks](https://developer.paypal.com/api/rest/webhooks)
+
+Clients can pay an invoice on PayPal or opt into automatic renewal from an upcoming renewal invoice. After approving the subscription on PayPal, select **Confirm automatic PayPal renewals** in Billing. Pending setup leaves other payment methods available. The activated subscription keeps the confirmed amount, tax, currency and interval until cancelled. Covered renewals use those terms even if the hosting plan changes. Clients and administrators can cancel from Billing. Cancel before deleting the hosting account, correcting a covered invoice, or taking a different payment for a covered renewal. Cancel active subscriptions and settle pending charges and refunds with the existing PayPal configuration before switching to another PayPal app or environment.
+
+One-time checkout uses PayPal's capture confirmation. Subscriptions use completed sale notifications to settle invoices, including when PayPal sends the notification after the client closes the browser. Unmatched payments and unexpected amounts are recorded for review. Completed PayPal refunds against known payments appear in invoice history automatically.
+
+## Bank transfers, credits and overdue renewals
+
+- Set `LPANEL_BILLING_BANK_INSTRUCTIONS` to show remittance instructions to clients with unpaid invoices. After receipt, use **Record bank transfer** and enter the bank reference. The action settles the full invoice total. Client sessions and resellers cannot record payments.
+- Use **Record credit note** to record an accounting credit against a paid invoice. Use **Correct invoice** to change the amount owed on an unpaid invoice. Use **Record refund** to record completed bank or Stripe refunds. Issue PayPal refunds in PayPal so the webhook can match the original payment. Recording a credit or refund does not send funds or change an existing account's access.
+- Billing reminders and automatic suspension are separate opt-in settings under **Customers → Billing**. Reminders go out up to seven days before the due date, on the due date, and starting three days after it or when a shorter grace period ends. Automation applies to live renewal invoices for direct hosting clients. Reseller plans and the reseller's clients are excluded from the panel's billing automation, and resellers have no access to the panel's invoices.
+- Suspension starts only after the configured grace period has elapsed, both from activation of the suspension setting and from the invoice due date. Paying the overdue balance restores a billing-suspended account through the regular account unsuspension path. A manual suspension remains in place when a payment arrives.

@@ -191,13 +191,7 @@ def _record_payment(
     *,
     needs_refund: bool,
 ) -> None:
-    invoice.paid_at = invoice.paid_at or now
-    invoice.paid_needs_refund = invoice.paid_needs_refund or needs_refund
-    invoice.auto_approve = (
-        invoice.order_id is not None
-        and not invoice.paid_needs_refund
-        and not billing.policy(db).require_approval
-    )
+    billing.record_payment(db, invoice, now, needs_refund=needs_refund)
     _audit(
         db,
         attempt,

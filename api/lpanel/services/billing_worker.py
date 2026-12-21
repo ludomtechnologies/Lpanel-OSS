@@ -12,7 +12,15 @@ from lpanel.config import Settings
 from lpanel.db import write_transaction
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.models import BillingInvoice, CheckoutAttempt, Order, User
-from lpanel.services import auth, billing, checkout_attempts, orders, stripe
+from lpanel.services import (
+    auth,
+    billing,
+    billing_dunning,
+    billing_paypal,
+    checkout_attempts,
+    orders,
+    stripe,
+)
 from lpanel.services.audit import audit
 
 logger = logging.getLogger(__name__)
@@ -135,7 +143,24 @@ async def run(
     licensing: LicenseService,
     stop: asyncio.Event,
 ) -> None:
-    after_id = after_account_id = 0
+    async with asyncio.TaskGroup() as workers:
+        workers.create_task(
+            _run_dunning_worker(engine, settings, agent, database_path, stop)
+        )
+        await _run_invoice_worker(
+            engine, settings, agent, database_path, licensing, stop
+        )
+
+
+async def _run_invoice_worker(
+    engine: Engine,
+    settings: Settings,
+    agent: AgentClient,
+    database_path: Path,
+    licensing: LicenseService,
+    stop: asyncio.Event,
+) -> None:
+    after_id = after_account_id = after_paypal = 0
     while not stop.is_set():
         try:
             after_account_id = await asyncio.to_thread(
@@ -147,11 +172,38 @@ async def run(
                 licensing,
                 after_account_id,
             )
+            after_paypal = await asyncio.to_thread(
+                billing_paypal.recover, engine, settings, after_paypal
+            )
             after_id = await asyncio.to_thread(
                 _recover_checkout, engine, settings, after_id
             )
         except SQLAlchemyError:
             logger.warning("Could not process billing work")
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=15)
+
+
+async def _run_dunning_worker(
+    engine: Engine,
+    settings: Settings,
+    agent: AgentClient,
+    database_path: Path,
+    stop: asyncio.Event,
+) -> None:
+    after_id = 0
+    while not stop.is_set():
+        try:
+            after_id = await asyncio.to_thread(
+                _run_dunning,
+                engine,
+                settings,
+                agent,
+                database_path,
+                after_id,
+            )
+        except SQLAlchemyError:
+            logger.warning("Could not process overdue renewals")
         with suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=15)
 
@@ -164,11 +216,24 @@ def _run_cycle(
     licensing: LicenseService,
     after_account_id: int,
 ) -> int:
-    if not stripe.configured(settings):
-        return 0
     with Session(engine) as db:
         after_account_id = billing.generate_renewals(
             db, settings, auth.utcnow(), after_account_id
         )
     process_paid_orders(engine, settings, agent, database_path, licensing)
     return after_account_id
+
+
+def _run_dunning(
+    engine: Engine,
+    settings: Settings,
+    agent: AgentClient,
+    database_path: Path,
+    after_id: int,
+) -> int:
+    today = auth.utcnow().date()
+    with Session(engine) as db:
+        billing_dunning.queue_reminders(db, settings, today)
+        return billing_dunning.reconcile(
+            db, agent, settings, database_path, today, after_id
+        )
