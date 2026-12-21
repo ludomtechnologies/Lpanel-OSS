@@ -173,6 +173,7 @@ impl<'a> SiteTemplates<'a> {
                 },
                 quota: account_quota::vhost_quota(self.fs, self.user)?,
                 wordpress_gate: None,
+                site_copy_gate: None,
             },
         )
     }

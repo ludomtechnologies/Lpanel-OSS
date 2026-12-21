@@ -611,7 +611,7 @@ fn index_desired<'a>(
                     traffic_id: None,
                 },
             )?;
-            normal = saved;
+            normal.set_extension("off");
         }
         desired.add(
             normal,
