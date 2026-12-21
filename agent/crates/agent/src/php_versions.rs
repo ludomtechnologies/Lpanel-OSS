@@ -37,6 +37,7 @@ const BASE_PACKAGES: &[&str] = &[
     "fpm", "cli", "mysql", "curl", "gd", "mbstring", "xml", "zip", "intl", "bcmath",
 ];
 
+pub(crate) mod app_store_package;
 mod diagnostics;
 pub(crate) mod dns_package;
 pub(crate) mod ftp_package;

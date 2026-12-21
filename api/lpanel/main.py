@@ -30,6 +30,7 @@ from lpanel.routers.client.git_repositories import transport_router as git_trans
 from lpanel.routers.dependencies import LicenseRestrictionResponse
 from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
+    app_store,
     appinstall,
     backups,
     client_budgets,
@@ -125,6 +126,7 @@ def create_app(
         ftp.CONFIGURE: partial(ftp.run_job, agent),
         webmail.CONFIGURE: partial(webmail.run_job, agent, engine, settings),
         dns_setup.KIND: partial(dns_setup.run_job, engine, agent),
+        app_store.KIND: partial(app_store.run_job, agent),
         runtime_jobs.INSTALL: partial(runtime_jobs.install, engine, agent),
         runtime_jobs.BUILD: partial(runtime_jobs.build, engine, agent, database_path),
         appinstall.INSTALL: partial(
@@ -155,8 +157,10 @@ def create_app(
                     wordpress.UPDATE: 4,
                     wordpress.MANAGE: 2,
                     appinstall.INSTALL: 1,
+                    phpmyadmin.CHECK: 1,
                     php_versions.MANAGE: 1,
                     dns_setup.KIND: 1,
+                    app_store.KIND: 1,
                     runtime_jobs.INSTALL: 1,
                     runtime_jobs.BUILD: 4,
                     ftp.CONFIGURE: 1,
@@ -173,6 +177,7 @@ def create_app(
                     system.SERVICE_CONTROL: 1,
                 },
                 recovery_handlers={
+                    app_store.KIND: partial(app_store.run_job, recovery_agent),
                     dns_setup.KIND: partial(dns_setup.run_job, engine, agent),
                     runtime_jobs.BUILD: partial(
                         runtime_jobs.build, engine, agent, database_path, recover=True

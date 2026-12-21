@@ -1,6 +1,7 @@
 mod account;
 mod account_quota;
 pub mod acme;
+mod app_store;
 mod appinstall;
 mod backup;
 pub mod command;
@@ -43,6 +44,7 @@ mod php_versions;
 mod phpmyadmin;
 mod pki;
 mod postgresql;
+mod project_quota;
 mod rebuild;
 mod resource_usage;
 mod site;
@@ -120,6 +122,8 @@ pub async fn serve_with_recovery(
     let uploads = tokio::spawn(guard::watch_uploads(ops.clone()));
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let traffic = tokio::spawn(traffic::run(ops.clone()));
+    let store = ops.clone();
+    let store = tokio::spawn(async move { app_store::maintain(&store).await });
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -136,6 +140,7 @@ pub async fn serve_with_recovery(
     php.abort();
     metrics.abort();
     traffic.abort();
+    store.abort();
     uploads.abort();
     result
 }
@@ -263,6 +268,17 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "mail.relay" => Duration::from_secs(40),
         "postgresql.enable" | "dns.enable" => php_versions::PACKAGE_TIMEOUT,
+        "app_store.manage"
+            if !matches!(
+                request
+                    .params
+                    .get("action")
+                    .and_then(serde_json::Value::as_str),
+                Some("status" | "logs" | "setup")
+            ) =>
+        {
+            Duration::from_secs(720)
+        }
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
@@ -629,6 +645,10 @@ pub async fn restore_firewall(fs: &FsRoot) -> io::Result<()> {
 }
 
 pub use ftp::ports::{check_tenant_bind, reserve_ftp_ports};
+
+pub async fn run_app_store(args: impl Iterator<Item = String>) -> io::Result<()> {
+    app_store::run(args).await
+}
 
 pub async fn run_appinstall_cron(fs: FsRoot) -> io::Result<()> {
     appinstall::tick(fs)

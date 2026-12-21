@@ -3823,6 +3823,19 @@ async fn recover_inner(
             }
             continue;
         }
+        if path == Path::new(crate::php_versions::app_store_package::JOURNAL) {
+            if let Err(error) = crate::php_versions::app_store_package::recover(
+                fs,
+                runner,
+                Instant::now() + Duration::from_secs(150),
+            )
+            .await
+            {
+                record_service_error(report, "App store package transaction", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         if path == Path::new(crate::php_versions::ftp_package::JOURNAL) {
             if let Err(error) = crate::php_versions::ftp_package::recover(
                 fs,

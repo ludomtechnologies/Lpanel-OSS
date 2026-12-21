@@ -109,6 +109,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/app-store": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Status */
+        get: operations["status_api_admin_app_store_get"];
+        put?: never;
+        /** Change */
+        post: operations["change_api_admin_app_store_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/app-store/{app}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Logs */
+        get: operations["logs_api_admin_app_store__app__logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/app-store/{app}/setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Setup */
+        post: operations["setup_api_admin_app_store__app__setup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/apps": {
         parameters: {
             query?: never;
@@ -4883,6 +4935,109 @@ export interface components {
             enabled: boolean;
             /** Wordpress Sets */
             wordpress_sets?: components["schemas"]["WordPressSet"][];
+        };
+        /** AppStoreAccepted */
+        AppStoreAccepted: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** AppStoreAction */
+        AppStoreAction: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "start" | "stop" | "update" | "backup" | "remove" | "publish";
+            /**
+             * App
+             * @enum {string}
+             */
+            app: "n8n" | "ghost" | "uptime-kuma";
+        };
+        /** AppStoreDeployment */
+        AppStoreDeployment: {
+            /** Active */
+            active: boolean;
+            /** Domain */
+            domain: string;
+            /** Expires At */
+            expires_at: number;
+            /** Image */
+            image: string;
+            /** Running */
+            running: boolean;
+            /** Setup Required */
+            setup_required: boolean;
+            /** Volume Mib */
+            volume_mib: number;
+        };
+        /** AppStoreEnable */
+        AppStoreEnable: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "enable";
+        };
+        /** AppStoreEntry */
+        AppStoreEntry: {
+            /**
+             * App
+             * @enum {string}
+             */
+            app: "n8n" | "ghost" | "uptime-kuma";
+            /** Backup */
+            backup: boolean;
+            /** Image */
+            image: string;
+            installed: components["schemas"]["AppStoreDeployment"] | null;
+            /** Logs Available */
+            logs_available: boolean;
+            /** Name */
+            name: string;
+            /** Version */
+            version: string;
+        };
+        /** AppStoreInstall */
+        AppStoreInstall: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "install";
+            /**
+             * App
+             * @enum {string}
+             */
+            app: "n8n" | "ghost" | "uptime-kuma";
+            /** Domain */
+            domain: string;
+            /**
+             * Volume Mib
+             * @default 1024
+             */
+            volume_mib?: number;
+        };
+        /** AppStoreLogs */
+        AppStoreLogs: {
+            /** Text */
+            text: string;
+        };
+        /** AppStoreSetup */
+        AppStoreSetup: {
+            /** Password */
+            password: string;
+            /** Username */
+            username: string;
+        };
+        /** AppStoreStatus */
+        AppStoreStatus: {
+            /** Enabled */
+            enabled: boolean;
+            /** Entries */
+            entries: components["schemas"]["AppStoreEntry"][];
+            /** Pending Job Id */
+            pending_job_id?: string | null;
         };
         /** AppTarget */
         AppTarget: {
@@ -9898,6 +10053,121 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DiskQuotaSummary"];
+                };
+            };
+        };
+    };
+    status_api_admin_app_store_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppStoreStatus"];
+                };
+            };
+        };
+    };
+    change_api_admin_app_store_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppStoreEnable"] | components["schemas"]["AppStoreInstall"] | components["schemas"]["AppStoreAction"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppStoreAccepted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    logs_api_admin_app_store__app__logs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                app: "n8n" | "ghost" | "uptime-kuma";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppStoreLogs"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    setup_api_admin_app_store__app__setup_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                app: "n8n" | "ghost" | "uptime-kuma";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppStoreSetup"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

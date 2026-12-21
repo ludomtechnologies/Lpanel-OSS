@@ -97,6 +97,9 @@ pub(crate) struct Operations {
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
     pub(crate) backup_storage: Arc<Mutex<()>>,
+    pub(crate) app_store_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    pub(crate) app_store_test_quota: bool,
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) firewall: Arc<Mutex<firewall::Firewall>>,
     firewall_boot_issue: Option<ServiceRecoveryError>,
@@ -129,6 +132,9 @@ type Op = for<'a> fn(
 ) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + 'a>>;
 
 pub(crate) const OPERATIONS: &[(&str, Op)] = &[
+    ("app_store.manage", |ops, params, deadline| {
+        Box::pin(crate::app_store::dispatch(ops, params, deadline))
+    }),
     ("waf.status", |ops, params, deadline| {
         Box::pin(crate::modsecurity::status(ops, params, deadline))
     }),
@@ -822,6 +828,9 @@ impl Operations {
             cron_status: Arc::default(),
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
+            app_store_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            app_store_test_quota: false,
             backup_storage: Arc::default(),
             license_refresh: Arc::default(),
             firewall: Arc::default(),

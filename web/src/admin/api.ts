@@ -161,6 +161,18 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async saveRedisSettings(enabled: boolean, signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/runtime/redis', { body: { enabled }, signal }))
     },
+    async appStore(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/app-store', { cache: 'no-store', signal }))
+    },
+    async changeAppStore(body: AdminSchema['AppStoreEnable'] | AdminSchema['AppStoreInstall'] | AdminSchema['AppStoreAction'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/app-store', { body, signal }))
+    },
+    async appStoreLogs(app: AdminSchema['AppStoreEntry']['app'], signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/app-store/{app}/logs', { params: { path: { app } }, cache: 'no-store', signal }))
+    },
+    async appStoreSetup(app: AdminSchema['AppStoreEntry']['app'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/app-store/{app}/setup', { params: { path: { app } }, cache: 'no-store', signal }))
+    },
     async appSettings(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/apps', { signal }))
     },

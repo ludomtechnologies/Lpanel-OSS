@@ -90,7 +90,7 @@ impl IssuanceReservations {
         Ok(prepared)
     }
 
-    fn acquire_slot(&self) -> Result<SemaphorePermit<'_>, ResponseError> {
+    pub(crate) fn acquire_slot(&self) -> Result<SemaphorePermit<'_>, ResponseError> {
         self.slots
             .try_acquire()
             .map_err(|_| conflict("certificate issuance is busy; retry later"))
@@ -106,7 +106,7 @@ impl IssuanceReservations {
         Self::check_names(&reservations, names)
     }
 
-    fn reserve(&self, names: &[String]) -> Result<Arc<()>, ResponseError> {
+    pub(crate) fn reserve(&self, names: &[String]) -> Result<Arc<()>, ResponseError> {
         let mut reservations = self.lock()?;
         Self::check_names(&reservations, names.iter().map(String::as_str))?;
         reservations.retain(|_, reservation| reservation.strong_count() > 0);

@@ -356,12 +356,12 @@ async def process_queue(
                     return None
             elif kind not in runnable:
                 return None
-        return await run_db_operation(
-            claim_next_job,
-            engine,
-            include_kind=kind,
-            exclude_kinds=dedicated_kinds if kind is None else (),
-        )
+            return await run_db_operation(
+                claim_next_job,
+                engine,
+                include_kind=kind,
+                exclude_kinds=dedicated_kinds if kind is None else (),
+            )
 
     async with asyncio.TaskGroup() as workers:
         workers.create_task(

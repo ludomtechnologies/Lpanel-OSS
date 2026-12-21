@@ -105,6 +105,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     match env::args_os().nth(1).as_deref() {
+        Some(action) if action == "app-store-run" => {
+            lpanel_agent::run_app_store(env::args().skip(2)).await?;
+            return Ok(());
+        }
         Some(action) if action == "ssh-component-release" => {
             lpanel_agent::ssh::activate_release_component().await?;
             return Ok(());

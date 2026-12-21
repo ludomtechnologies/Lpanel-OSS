@@ -214,7 +214,9 @@ async def relay(
     finally:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # Shield cleanup so the caller's cancellation reaches the connection
+        # with its original reason.
+        await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
 
 
 def valid_input(frame: bytes) -> bool:
