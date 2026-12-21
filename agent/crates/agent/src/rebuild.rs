@@ -564,7 +564,7 @@ fn index_desired<'a>(
                     )?,
                     _ => None,
                 };
-                let webp = existing.clone().next().is_some()
+                let webp = existing.count() != 0
                     && crate::site::images::webp_enabled(fs, &site.user, domain)?;
                 Ok((path, traffic_id, rules, stage_rules, page_cache, webp))
             })
