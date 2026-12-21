@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,6 +21,7 @@ from lpanel.models import (
     BillingEntry,
     BillingInvoice,
     BillingSchedule,
+    CheckoutAttempt,
     Order,
     OutboxEmail,
     PayPalCheckout,
@@ -65,7 +67,13 @@ def _configure(app) -> None:
 
 def _event(kind: str, resource: dict, id_: str) -> bytes:
     return json.dumps(
-        {"id": id_, "event_type": kind, "resource": resource}, indent=2
+        {
+            "id": id_,
+            "event_type": kind,
+            "resource": resource,
+            "create_time": datetime.now(UTC).isoformat(),
+        },
+        indent=2,
     ).encode()
 
 
@@ -283,9 +291,6 @@ def test_paypal_subscription_sale_settles_renewal_without_double_payment(
     assert _view(client)["can_subscribe_paypal"]
     verification = {"verification_status": "SUCCESS"}
     path_subscription = f"/v1/billing/subscriptions/{SUBSCRIPTION}"
-    cancelled = _event(
-        "BILLING.SUBSCRIPTION.CANCELLED", {"id": SUBSCRIPTION}, "WH-CANCELLED"
-    )
     activated = False
 
     def remote(_self, method, path, payload=None, *, key=None):
@@ -326,6 +331,9 @@ def test_paypal_subscription_sale_settles_renewal_without_double_payment(
             )
             assert intent.details == {"provider_id": SUBSCRIPTION}
         if callback_first:
+            cancelled = _event(
+                "BILLING.SUBSCRIPTION.CANCELLED", {"id": SUBSCRIPTION}, "WH-CANCELLED"
+            )
             assert (
                 client.post(WEBHOOK, content=cancelled, headers=SIGNATURE).status_code
                 == 204
@@ -594,7 +602,7 @@ def test_live_dunning_reconciles_access_after_payment_and_preserves_manual_holds
     agent_call = AsyncMock(
         side_effect=[
             AgentTimeoutError("lost reply"),
-            {},
+            {"suspended": True},
             *([AgentTimeoutError("lost manual reply")] if try_manual_unsuspend else []),
             {},
         ]
@@ -636,7 +644,7 @@ def test_live_dunning_reconciles_access_after_payment_and_preserves_manual_holds
     reconcile(due + timedelta(days=5))
     assert [call.args[0] for call in agent_call.await_args_list] == [
         "account.suspend",
-        "account.suspend",
+        "account.status",
         *(["account.unsuspend"] if try_manual_unsuspend else []),
         "account.unsuspend",
     ]
@@ -787,6 +795,7 @@ def test_manual_suspend_keeps_billing_recovery_until_agent_confirms(
         side_effect=[
             AgentTimeoutError("lost billing suspension reply"),
             {} if manual_succeeded else AgentTimeoutError("manual request failed"),
+            {"suspended": True},
             {},
         ]
     )
@@ -827,7 +836,7 @@ def test_manual_suspend_keeps_billing_recovery_until_agent_confirms(
     assert [call.args[0] for call in agent_call.await_args_list] == [
         "account.suspend",
         "account.suspend",
-        *([] if manual_succeeded else ["account.unsuspend"]),
+        *([] if manual_succeeded else ["account.status", "account.unsuspend"]),
     ]
 
 
@@ -880,3 +889,501 @@ def test_paypal_and_bank_routes_are_scoped_by_role_owner_host_and_csrf(
         ).status_code
         == 403
     )
+
+
+def test_correction_pending_excludes_renewal_from_dunning(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, account_id, invoice_id = _create_renewal(panel)
+    app, _, admin = panel
+    settings = app.state.settings
+    settings.billing_bank_instructions = "Use the invoice number."
+    _enable_live_dunning(panel)
+    policy_path = "/api/admin/billing/settings"
+    rules = admin.get("/api/admin/billing").json()["settings"]
+    rules.pop("suspension_enabled_on")
+    rules.pop("enabled_since")
+    assert admin.put(policy_path, json=rules | {"reminders_enabled": True}).is_success
+    with Session(app.state.db) as db, db.begin():
+        invoice = db.get_one(BillingInvoice, invoice_id)
+        invoice.test_mode = False
+        db.add(
+            CheckoutAttempt(
+                token="open-stripe-checkout",
+                invoice_id=invoice_id,
+                test_mode=False,
+                started_at=auth.utcnow(),
+            )
+        )
+        assert billing_dunning.notice_pending(db, invoice_id, invoice.customer_email)
+
+    result = admin.post(
+        f"/api/admin/billing/invoices/{invoice_id}/correct",
+        json={
+            "currency": "USD",
+            "subtotal_cents": 1400,
+            "previous_currency": "USD",
+            "previous_subtotal_cents": 1000,
+        },
+    )
+    assert result.status_code == 409 and "correction is pending" in result.text
+    agent_call = AsyncMock(side_effect=AssertionError("unexpected agent call"))
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    overdue = auth.utcnow().date() + timedelta(days=6)
+    with Session(app.state.db) as db:
+        billing_dunning.queue_reminders(db, settings, overdue)
+        billing_dunning.reconcile(
+            db, app.state.agent, settings, db_path(settings.db_url), overdue, 0
+        )
+        with db.begin():
+            invoice = db.get_one(BillingInvoice, invoice_id)
+            assert invoice.cancel_requested_at is not None and invoice.voided_at is None
+            assert not billing_dunning.notice_pending(
+                db, invoice_id, invoice.customer_email
+            )
+            assert db.get_one(Account, account_id).status == "active"
+            assert (
+                db.scalar(
+                    select(OutboxEmail.id).where(
+                        OutboxEmail.template == "billing_reminder"
+                    )
+                )
+                is None
+            )
+    agent_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize("suspend_committed", [True, False])
+def test_lost_billing_transition_replies_converge_after_policy_disabled(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch, suspend_committed: bool
+) -> None:
+    _, account_id, invoice_id = _create_renewal(panel)
+    app, _, admin = panel
+    settings = app.state.settings
+    settings.billing_bank_instructions = "Use the invoice number."
+    _enable_live_dunning(panel)
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(BillingInvoice, invoice_id).test_mode = False
+
+    actual = False
+
+    async def remote(op, params):
+        nonlocal actual
+        assert params == {"user": "renewal"}
+        if op == "account.status":
+            return {"suspended": actual}
+        assert op in ("account.suspend", "account.unsuspend")
+        actual = op == "account.suspend" and suspend_committed
+        raise AgentTimeoutError("lost agent reply")
+
+    agent_call = AsyncMock(side_effect=remote)
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    overdue = auth.utcnow().date() + timedelta(days=6)
+
+    def reconcile(expected_status: str, expected_pending: str | None) -> None:
+        with Session(app.state.db) as db:
+            billing_dunning.reconcile(
+                db, app.state.agent, settings, db_path(settings.db_url), overdue, 0
+            )
+            account = db.get_one(Account, account_id)
+            assert (account.status, account.billing_suspension) == (
+                expected_status,
+                expected_pending,
+            )
+
+    reconcile("active", "suspending")
+    rules = admin.get("/api/admin/billing").json()["settings"]
+    rules.pop("suspension_enabled_on")
+    rules.pop("enabled_since")
+    assert admin.put(
+        "/api/admin/billing/settings", json=rules | {"suspend_overdue": False}
+    ).is_success
+    if suspend_committed:
+        reconcile("suspended", "suspended")
+    else:
+        reconcile("active", None)
+
+    response = admin.post(
+        f"/api/admin/billing/invoices/{invoice_id}/bank-payment",
+        json={"reference": "cleared-debt", "amount_cents": "1100", "currency": "USD"},
+    )
+    assert response.status_code == 204, response.text
+    if suspend_committed:
+        reconcile("suspended", "resuming")
+    reconcile("active", None)
+    assert not actual
+    assert [call.args[0] for call in agent_call.await_args_list] == [
+        "account.suspend",
+        "account.status",
+        *(["account.unsuspend", "account.status"] if suspend_committed else []),
+    ]
+
+
+@pytest.mark.parametrize(
+    "capture_status", [None, "COMPLETED", "PENDING", "UNKNOWN", "MISMATCH", "STALE"]
+)
+def test_admin_paypal_recovery_verifies_missing_order_and_capture(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch, capture_status: str | None
+) -> None:
+    client, _, invoice_id = _create_renewal(panel)
+    app, _, admin = panel
+    _configure(app)
+    app.state.settings.billing_bank_instructions = "Use the invoice number."
+    with Session(app.state.db) as db, db.begin():
+        db.add(
+            PayPalCheckout(
+                token="lost-capture",
+                invoice_id=invoice_id,
+                test_mode=True,
+                state="capturing",
+                provider_id=ORDER,
+                capture_id=CAPTURE if capture_status == "PENDING" else None,
+                started_at=auth.utcnow() - timedelta(days=5),
+            )
+        )
+
+    calls = []
+
+    def remote(_self, method, path, *args, **kwargs):
+        calls.append(path.split("?")[0])
+        assert method == "GET"
+        if path == f"/v2/checkout/orders/{ORDER}":
+            raise paypal.Refused({"RESOURCE_NOT_FOUND"}, 404)
+        if path.startswith("/v1/reporting/transactions?"):
+            if capture_status == "STALE":
+                return {
+                    "page": 1,
+                    "total_pages": 0,
+                    "total_items": 0,
+                    "end_date": "2020-01-01T00:00:00Z",
+                }
+            return {
+                "transaction_details": []
+                if capture_status is None
+                else [
+                    {
+                        "transaction_info": {
+                            "custom_field": "lost-capture",
+                            "transaction_id": CAPTURE,
+                        }
+                    }
+                ],
+                "page": 1,
+                "total_pages": 1,
+                "total_items": int(capture_status is not None),
+            }
+        assert path == f"/v2/payments/captures/{CAPTURE}"
+        if capture_status == "UNKNOWN":
+            raise paypal.Unavailable("lookup unavailable")
+        return {
+            "id": CAPTURE,
+            "status": "COMPLETED" if capture_status == "MISMATCH" else capture_status,
+            "amount": MONEY | {"value": "10.00"}
+            if capture_status == "MISMATCH"
+            else MONEY,
+        }
+
+    monkeypatch.setattr(paypal.PayPal, "request", remote)
+    endpoint = f"/api/admin/billing/invoices/{invoice_id}/recover-paypal-capture"
+    assert client.post(endpoint).status_code in (403, 404)
+    wrong_host = TestClient(app, base_url=PANEL, headers=ADMIN_HEADERS)
+    assert wrong_host.post(endpoint).status_code in (403, 404)
+    assert admin.post(endpoint, headers={CSRF_HEADER: "wrong"}).status_code == 403
+    assert calls == []
+    response = admin.post(endpoint)
+    expected = {"PENDING": 409, "UNKNOWN": 503, "MISMATCH": 409, "STALE": 409}.get(
+        capture_status or "", 204
+    )
+    assert response.status_code == expected, response.text
+    expected_calls = [
+        f"/v2/checkout/orders/{ORDER}",
+        *([] if capture_status == "PENDING" else ["/v1/reporting/transactions"]),
+    ]
+    if capture_status is None:
+        expected_calls.append(f"/v2/checkout/orders/{ORDER}")
+    elif capture_status != "STALE":
+        expected_calls.append(f"/v2/payments/captures/{CAPTURE}")
+    assert calls == expected_calls
+    with Session(app.state.db) as db:
+        attempt = db.get_one(PayPalCheckout, "lost-capture")
+        invoice = db.get_one(BillingInvoice, invoice_id)
+        assert (attempt.state == "closed") == (expected == 204)
+        assert (invoice.paid_at is not None) == (capture_status == "COMPLETED")
+        audit = db.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "billing.paypal_capture_recovered"
+            )
+        )
+        if expected == 204 or capture_status == "MISMATCH":
+            assert audit is not None and audit.user_id is not None
+            assert (
+                audit.details["outcome"]
+                == {
+                    None: "released",
+                    "COMPLETED": "capture_recorded",
+                    "MISMATCH": "capture_requires_review",
+                }[capture_status]
+            )
+        else:
+            assert audit is None
+    assert _view(client)["can_pay_bank"] == (capture_status is None)
+
+
+@pytest.mark.parametrize(
+    "history", ["paid", "empty", "unreachable", "pending", "malformed"]
+)
+def test_dunning_checks_paypal_subscription_history_before_suspension(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch, history: str
+) -> None:
+    client, account_id, invoice_id = _upcoming_renewal(panel)
+    app, _, _ = panel
+    settings = app.state.settings
+    _enable_live_dunning(panel)
+    now = auth.utcnow()
+    due = now.date() - timedelta(days=6)
+    with Session(app.state.db) as db, db.begin():
+        invoice = db.get_one(BillingInvoice, invoice_id)
+        invoice.test_mode = False
+        invoice.due_on = invoice.renewal_due_on = invoice.period_start = due
+        invoice.period_end = due + timedelta(days=30)
+        db.add(
+            PayPalCheckout(
+                token="renewal-subscription",
+                invoice_id=invoice_id,
+                subscription_account_id=account_id,
+                test_mode=False,
+                state="active",
+                provider_id=SUBSCRIPTION,
+                started_at=now - timedelta(days=10),
+            )
+        )
+
+    calls = []
+    paid_time = datetime.combine(due, datetime.min.time(), UTC)
+
+    def remote(_self, method, path, *args, **kwargs):
+        if path.endswith("verify-webhook-signature"):
+            return {"verification_status": "SUCCESS"}
+        calls.append(path)
+        assert method == "GET"
+        assert (
+            urlsplit(path).path
+            == f"/v1/billing/subscriptions/{SUBSCRIPTION}/transactions"
+        )
+        query = parse_qs(urlsplit(path).query)
+        assert datetime.fromisoformat(query["start_time"][0]) <= paid_time
+        assert datetime.fromisoformat(query["end_time"][0]) > paid_time
+        if history == "unreachable":
+            raise paypal.Unavailable("provider unavailable")
+        if history == "malformed":
+            return {"total_items": 1}
+        transactions = (
+            []
+            if history == "empty"
+            else [
+                {
+                    "id": "MISSED-SALE",
+                    "time": paid_time.isoformat(),
+                    "status": "COMPLETED" if history == "paid" else "PENDING",
+                    "amount_with_breakdown": {"gross_amount": MONEY},
+                }
+            ]
+        )
+        return {
+            "transactions": transactions,
+            "total_items": len(transactions),
+            "total_pages": 1,
+        }
+
+    monkeypatch.setattr(paypal.PayPal, "request", remote)
+
+    async def agent_remote(op, params):
+        assert history == "empty" and calls
+        assert op == "account.suspend" and params == {"user": "renewal"}
+        return {"suspended": True}
+
+    agent_call = AsyncMock(side_effect=agent_remote)
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    with Session(app.state.db) as db:
+        billing_dunning.reconcile(
+            db,
+            app.state.agent,
+            settings,
+            db_path(settings.db_url),
+            now.date() + timedelta(days=6),
+            0,
+        )
+        account = db.get_one(Account, account_id)
+        assert account.status == ("suspended" if history == "empty" else "active")
+        assert (db.get_one(BillingInvoice, invoice_id).paid_at is not None) == (
+            history == "paid"
+        )
+    assert len(calls) == 1
+    assert agent_call.await_count == (1 if history == "empty" else 0)
+    if history == "paid":
+        sale = _event(
+            "PAYMENT.SALE.COMPLETED",
+            {
+                "id": "MISSED-SALE",
+                "state": "completed",
+                "billing_agreement_id": SUBSCRIPTION,
+                "create_time": paid_time.isoformat(),
+                "amount": {"currency": "USD", "total": "11.00"},
+            },
+            "WH-RECOVERED-SALE",
+        )
+        assert client.post(WEBHOOK, content=sale, headers=SIGNATURE).status_code == 204
+        with Session(app.state.db) as db:
+            payment = db.scalars(select(BillingEntry)).one()
+            assert payment.reference == "MISSED-SALE" and not payment.needs_review
+
+
+def test_unapplied_paypal_refund_preserves_bank_payment_refund_allowance(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, invoice_id = _create_renewal(panel)
+    app, _, admin = panel
+    _configure(app)
+    monkeypatch.setattr(
+        paypal.PayPal,
+        "request",
+        lambda *args, **kwargs: {"verification_status": "SUCCESS"},
+    )
+    prefix = f"/api/admin/billing/invoices/{invoice_id}"
+    response = admin.post(
+        f"{prefix}/bank-payment",
+        json={"reference": CAPTURE, "amount_cents": "1100", "currency": "USD"},
+    )
+    assert response.status_code == 204, response.text
+    with Session(app.state.db) as db, db.begin():
+        db.add(
+            PayPalCheckout(
+                token="closed-order",
+                invoice_id=invoice_id,
+                test_mode=True,
+                state="closed",
+                provider_id=ORDER,
+                started_at=auth.utcnow(),
+            )
+        )
+    for kind, resource in [
+        (
+            "PAYMENT.CAPTURE.COMPLETED",
+            {
+                "id": CAPTURE,
+                "status": "COMPLETED",
+                "amount": MONEY,
+                "supplementary_data": {"related_ids": {"order_id": ORDER}},
+            },
+        ),
+        (
+            "PAYMENT.CAPTURE.REFUNDED",
+            {
+                "id": "UNAPPLIED-REFUND",
+                "status": "COMPLETED",
+                "amount": MONEY,
+                "capture_id": CAPTURE,
+            },
+        ),
+    ]:
+        assert (
+            client.post(
+                WEBHOOK,
+                content=_event(kind, resource, kind.replace(".", "-")),
+                headers=SIGNATURE,
+            ).status_code
+            == 204
+        )
+
+    with Session(app.state.db) as db, db.begin():
+        review = db.scalar(
+            select(BillingEntry).where(BillingEntry.reference == "UNAPPLIED-REFUND")
+        )
+        assert (
+            review is not None
+            and review.needs_review
+            and review.related_reference == CAPTURE
+        )
+        # An existing manual refund predates per-payment references.
+        db.add(
+            BillingEntry(
+                invoice_id=invoice_id,
+                kind="refund",
+                method="manual",
+                reference="legacy-refund",
+                test_mode=True,
+                currency="USD",
+                amount_cents=100,
+                created_at=auth.utcnow(),
+            )
+        )
+    refund = {
+        "kind": "refund",
+        "reference": "bank-refund",
+        "amount_cents": "1000",
+        "currency": "USD",
+        "note": "Bank refund",
+    }
+    for _ in range(2):
+        result = admin.post(f"{prefix}/adjustments", json=refund)
+        assert result.status_code == 204, result.text
+    assert (
+        admin.post(
+            f"{prefix}/adjustments",
+            json=refund | {"reference": "extra-refund", "amount_cents": "1"},
+        ).status_code
+        == 409
+    )
+    with Session(app.state.db) as db:
+        item = db.scalars(
+            select(BillingEntry).where(BillingEntry.reference == "bank-refund")
+        ).one()
+        assert item.related_reference == CAPTURE
+
+
+def test_paypal_subscription_status_uses_provider_time(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, account_id, invoice_id = _upcoming_renewal(panel)
+    app, _, _ = panel
+    monkeypatch.setattr(
+        paypal.PayPal,
+        "request",
+        lambda *args, **kwargs: {"verification_status": "SUCCESS"},
+    )
+    with Session(app.state.db) as db, db.begin():
+        db.add(
+            PayPalCheckout(
+                token="subscription-order",
+                invoice_id=invoice_id,
+                subscription_account_id=account_id,
+                test_mode=True,
+                state="active",
+                provider_id=SUBSCRIPTION,
+                started_at=auth.utcnow(),
+            )
+        )
+
+    def send(state: str, sequence: int, *, resource_time: str | None = None) -> None:
+        payload = {
+            "id": f"WH-STATUS-{sequence}",
+            "event_type": f"BILLING.SUBSCRIPTION.{state}",
+            "create_time": f"2027-01-05T00:{sequence:02d}:00Z",
+            "resource": {"id": SUBSCRIPTION},
+        }
+        if resource_time is not None:
+            payload["resource"]["status_update_time"] = resource_time
+        result = client.post(WEBHOOK, content=json.dumps(payload), headers=SIGNATURE)
+        assert result.status_code == 204, result.text
+
+    send("SUSPENDED", 3, resource_time="2027-01-05T00:04:00+00:00")
+    send("ACTIVATED", 2)
+    send("CANCELLED", 5, resource_time="2027-01-04T19:01:00-05:00")
+    assert _view(client)["subscription_status"] == "suspended"
+    send("ACTIVATED", 6)
+    send("SUSPENDED", 4)
+    assert _view(client)["subscription_status"] == "active"
+    with Session(app.state.db) as db:
+        assert db.get_one(
+            PayPalCheckout, "subscription-order"
+        ).subscription_status_at == datetime(2027, 1, 5, 0, 6)

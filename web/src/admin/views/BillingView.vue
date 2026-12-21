@@ -107,6 +107,17 @@ function abandonCheckout(invoice: components['schemas']['AdminInvoiceView']) {
     }
   }, 'Could not abandon Checkout.')
 }
+function recoverPayPalCapture(invoice: Invoice) {
+  void run(async signal => {
+    checkResponse(await api.POST('/api/admin/billing/invoices/{invoice_id}/recover-paypal-capture', {
+      params: { path: { invoice_id: invoice.id } }, signal,
+    }))
+    if (!signal.aborted) {
+      toast.show('PayPal capture checked.')
+      await Promise.all([refresh(), refreshSummary()])
+    }
+  }, 'Could not reconcile the PayPal capture.')
+}
 function editEntry(invoice: Invoice, kind: EntryKind) {
   correction.value = null
   entry.value = { invoice, kind }
@@ -249,6 +260,7 @@ function cancelSubscription(invoice: Invoice) {
       <InvoiceTable :invoices="invoices?.items ?? []" role="admin">
         <template #actions="{ invoice }">
           <button v-if="'abandonable' in invoice && invoice.abandonable" type="button" :disabled="busy" @click="abandonCheckout(invoice)">Abandon Checkout</button>
+          <button v-if="'abandonable' in invoice && invoice.paypal_capture_pending && summary?.paypal_ready && invoice.test_mode === summary.test_mode" type="button" :disabled="busy" @click="recoverPayPalCapture(invoice)">Check PayPal capture</button>
           <template v-if="'can_mark_paid' in invoice">
             <button v-if="invoice.can_mark_paid" type="button" :disabled="busy" @click="editEntry(invoice, 'payment')">Record bank transfer</button>
             <button v-if="invoice.status === 'paid'" type="button" :disabled="busy" @click="editEntry(invoice, 'credit_note')">Record credit note</button>

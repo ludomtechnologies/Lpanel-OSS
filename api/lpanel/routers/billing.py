@@ -284,6 +284,16 @@ def abandon_checkout(
         )
 
 
+@admin_router.post("/invoices/{invoice_id}/recover-paypal-capture", status_code=204)
+def recover_paypal_capture(
+    invoice_id: InvoiceId, request: Request, db: Db, current: Authenticated
+) -> None:
+    with _payment_errors():
+        billing_paypal.recover_capture(
+            db, get_settings(request), invoice_id, current[1].id, client_ip(request)
+        )
+
+
 @client_router.get("")
 def client_billing(
     request: Request,

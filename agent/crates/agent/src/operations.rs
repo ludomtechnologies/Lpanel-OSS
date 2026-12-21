@@ -84,6 +84,8 @@ enum ServiceOutcome {
     TimedOut,
 }
 
+type AccountLocks = StdMutex<HashMap<String, Weak<Mutex<()>>>>;
+
 #[derive(Clone)]
 pub(crate) struct Operations {
     pub(crate) mysql_provider: database::Provider,
@@ -113,7 +115,8 @@ pub(crate) struct Operations {
     service_operations: Arc<Mutex<HashMap<String, ServiceOperation>>>,
     pub(crate) disk_usage: Arc<crate::files::usage::Cache>,
     pub(crate) guard_alert_slot: Arc<tokio::sync::Semaphore>,
-    account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
+    account_database_locks: Arc<AccountLocks>,
+    account_suspension_locks: Arc<AccountLocks>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
     #[cfg(test)]
@@ -458,6 +461,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
         Box::pin(crate::account_quota::finalize_bandwidth(
             ops, params, deadline,
         ))
+    }),
+    ("account.status", |ops, params, deadline| {
+        Box::pin(account::status(ops, params, deadline))
     }),
     ("account.suspend", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Suspend, params, deadline))
@@ -828,6 +834,7 @@ impl Operations {
             disk_usage: Arc::default(),
             guard_alert_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             account_database_locks: Arc::default(),
+            account_suspension_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,
             #[cfg(test)]
@@ -848,6 +855,17 @@ impl Operations {
             .map_err(|_| timed_out())
     }
 
+    pub(crate) async fn lock_account_suspension(
+        &self,
+        user: &str,
+        deadline: Instant,
+    ) -> Result<OwnedMutexGuard<()>, ResponseError> {
+        let lock = Self::account_lock(&self.account_suspension_locks, user, "suspension")?;
+        timeout_at(deadline, lock.lock_owned())
+            .await
+            .map_err(|_| timed_out())
+    }
+
     pub(crate) fn try_lock_account_database(
         &self,
         user: &str,
@@ -856,10 +874,17 @@ impl Operations {
     }
 
     fn account_database_lock(&self, user: &str) -> Result<Arc<Mutex<()>>, ResponseError> {
-        let mut locks = self
-            .account_database_locks
-            .lock()
-            .map_err(|_| ResponseError::new(ErrorCode::Internal, "database locks unavailable"))?;
+        Self::account_lock(&self.account_database_locks, user, "database")
+    }
+
+    fn account_lock(
+        locks: &AccountLocks,
+        user: &str,
+        kind: &str,
+    ) -> Result<Arc<Mutex<()>>, ResponseError> {
+        let mut locks = locks.lock().map_err(|_| {
+            ResponseError::new(ErrorCode::Internal, format!("{kind} locks unavailable"))
+        })?;
         if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
             return Ok(lock);
         }

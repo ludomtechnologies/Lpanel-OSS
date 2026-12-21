@@ -383,6 +383,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/billing/invoices/{invoice_id}/recover-paypal-capture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Recover Paypal Capture */
+        post: operations["recover_paypal_capture_api_admin_billing_invoices__invoice_id__recover_paypal_capture_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/billing/settings": {
         parameters: {
             query?: never;
@@ -10410,6 +10427,35 @@ export interface operations {
         };
     };
     paypal_cancel_subscription_api_admin_billing_invoices__invoice_id__paypal_cancel_subscription_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recover_paypal_capture_api_admin_billing_invoices__invoice_id__recover_paypal_capture_post: {
         parameters: {
             query?: never;
             header?: never;

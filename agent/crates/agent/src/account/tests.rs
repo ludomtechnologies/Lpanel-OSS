@@ -582,6 +582,36 @@ async fn create_retry_repairs_partial_passwd() {
 }
 
 #[tokio::test]
+async fn account_status_waits_for_suspension_blocked_on_a_database_operation() {
+    let fixture = Fixture::new([0; 30]);
+    fixture.create().await;
+    let database = fixture
+        .ops
+        .lock_account_database("alice", Instant::now() + CONFIG_TIMEOUT)
+        .await
+        .unwrap();
+    let user = json!({"user": "alice"});
+    let suspend = fixture.call("account.suspend", user.clone());
+    tokio::pin!(suspend);
+    tokio::select! {
+        biased;
+        result = &mut suspend => panic!("suspension finished while the database lock was held: {result}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let status = fixture.call("account.status", user);
+    tokio::pin!(status);
+    tokio::select! {
+        biased;
+        result = &mut status => panic!("status returned during the suspension: {result}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    drop(database);
+    let (suspended, read) = tokio::join!(suspend, status);
+    assert_eq!(suspended["result"]["suspended"], true, "{suspended}");
+    assert_eq!(read["result"]["suspended"], true, "{read}");
+}
+
+#[tokio::test]
 async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     let fixture = Fixture::new([0; 30]);
     fixture.create().await;
@@ -597,7 +627,15 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     let user = json!({"user": "alice"});
 
     assert_eq!(
+        fixture.call("account.status", user.clone()).await["result"]["suspended"],
+        false
+    );
+    assert_eq!(
         fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
+        true
+    );
+    assert_eq!(
+        fixture.call("account.status", user.clone()).await["result"]["suspended"],
         true
     );
     assert_eq!(

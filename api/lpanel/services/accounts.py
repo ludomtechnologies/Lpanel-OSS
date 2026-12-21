@@ -932,6 +932,35 @@ def reconcile_billing_suspension(
     )
 
 
+def _recover_billing_suspension(
+    db: Session, agent: AgentClient, account_id: int
+) -> None:
+    with db.begin():
+        account = get(db, account_id)
+        pending = account.billing_suspension
+        if pending not in ("suspending", "resuming"):
+            return
+        username = account.username
+
+    result = asyncio.run(agent.call("account.status", {"user": username}))
+    suspended = result.get("suspended") if isinstance(result, dict) else None
+    if not isinstance(suspended, bool):
+        raise AgentProtocolError("Invalid account suspension state.")
+
+    with write_transaction(db):
+        account = get(db, account_id)
+        account.status = "suspended" if suspended else "active"
+        account.billing_suspension = "suspended" if suspended else None
+        audit(
+            db,
+            "billing.account_suspension_reconciled",
+            f"account:{account_id}",
+            details={"pending": pending, "suspended": suspended},
+        )
+    if suspended:
+        webdav_auth.invalidate(account_id)
+
+
 def _set_suspended(
     db: Session,
     agent: AgentClient,
@@ -952,6 +981,8 @@ def _set_suspended(
             webdav="revoke" if suspended or billing_decision is not None else None,
         ),
     ):
+        if billing_decision is not None:
+            _recover_billing_suspension(db, agent, account_id)
         with write_transaction(db):
             account = get(db, account_id)
             require_available(account)

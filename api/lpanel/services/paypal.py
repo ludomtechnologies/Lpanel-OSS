@@ -57,9 +57,10 @@ class Unavailable(Exception):
 
 
 class Refused(Unavailable):
-    def __init__(self, issues: set[str]) -> None:
+    def __init__(self, issues: set[str], status: int | None = None) -> None:
         super().__init__("PayPal declined the request.")
         self.issues = issues
+        self.status = status
 
 
 class InvalidEvent(Exception):
@@ -71,6 +72,7 @@ class Event(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
     event_type: str = Field(max_length=100)
     resource: dict[str, Any]
+    create_time: str | None = None
 
 
 def configured(settings: Settings) -> bool:
@@ -86,6 +88,17 @@ def provider_id(value: object) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,128}", value):
         raise InvalidEvent
     return value
+
+
+def timestamp(value: object) -> datetime:
+    if isinstance(value, str):
+        try:
+            when = datetime.fromisoformat(value)
+            if when.tzinfo is not None:
+                return when.astimezone(UTC).replace(tzinfo=None)
+        except (ValueError, OverflowError):
+            pass
+    raise InvalidEvent
 
 
 def amount(value: int, currency: str) -> dict[str, str]:
@@ -203,7 +216,7 @@ class PayPal:
             name = payload.get("name")
             if isinstance(name, str):
                 issues.add(name)
-            raise Refused(issues)
+            raise Refused(issues, status)
         if not 200 <= status < 300:
             raise Unavailable("PayPal is temporarily unavailable.")
         return payload

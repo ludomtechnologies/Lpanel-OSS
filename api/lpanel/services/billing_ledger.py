@@ -187,25 +187,55 @@ def adjust(db: Session, invoice_id: int, data: Adjustment, actor: int, ip: str) 
                 BillingEntry.currency == invoice.currency,
             )
         ).all()
-        if data.kind == "refund" and any(
-            item.method == "paypal" and item.kind == "payment" and not item.needs_review
-            for item in paid_entries
-        ):
-            raise billing_payments.PaymentConflict(
-                "Record PayPal refunds in PayPal so the webhook can reconcile them."
+        limit = invoice.total_cents
+        related_reference = None
+        if data.kind == "refund":
+            # The invoice has one applied payment. Legacy Stripe payments and
+            # manual refunds may have no ledger payment reference.
+            payment = next(
+                (
+                    item
+                    for item in paid_entries
+                    if item.kind == "payment" and not item.needs_review
+                ),
+                None,
             )
-        prior = sum(
-            item.amount_cents for item in paid_entries if item.kind == data.kind
+            if payment is not None:
+                if payment.method == "paypal":
+                    raise billing_payments.PaymentConflict(
+                        "Record PayPal refunds in PayPal so the webhook can reconcile them."
+                    )
+                related_reference = payment.reference
+                limit = payment.amount_cents
+            prior = sum(
+                item.amount_cents
+                for item in paid_entries
+                if item.kind == "refund"
+                and item.method == "manual"
+                and item.related_reference in (None, related_reference)
+            )
+        else:
+            prior = sum(
+                item.amount_cents for item in paid_entries if item.kind == "credit_note"
+            )
+        if prior + int(data.amount_cents) > limit:
+            raise billing_payments.PaymentConflict(
+                "This refund would exceed the payment total."
+                if data.kind == "refund"
+                else "This adjustment would exceed the invoice total."
+            )
+        add(
+            db,
+            invoice,
+            data.kind,
+            "manual",
+            data,
+            actor=actor,
+            ip=ip,
+            note=data.note,
+            related_reference=related_reference,
         )
-        if prior + int(data.amount_cents) > invoice.total_cents:
-            raise billing_payments.PaymentConflict(
-                "This adjustment would exceed the invoice total."
-            )
-        add(db, invoice, data.kind, "manual", data, actor=actor, ip=ip, note=data.note)
-        if (
-            data.kind == "refund"
-            and prior + int(data.amount_cents) == invoice.total_cents
-        ):
+        if data.kind == "refund" and prior + int(data.amount_cents) == limit:
             invoice.auto_approve = False
 
 

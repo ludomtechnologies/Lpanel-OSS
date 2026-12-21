@@ -621,6 +621,9 @@ class PayPalCheckout(Base):
     provider_id: Mapped[str | None]
     approval_url: Mapped[str | None]
     plan_id: Mapped[str | None]
+    order_client_id: Mapped[str | None]
+    capture_id: Mapped[str | None]
+    subscription_status_at: Mapped[datetime | None]
 
 
 class PayPalEvent(Base):

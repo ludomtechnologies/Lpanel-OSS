@@ -2,9 +2,11 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
 from secrets import token_hex
 from typing import Any
+from urllib.parse import urlencode
 
 from sqlalchemy import Engine, or_, select
 from sqlalchemy.orm import Session
@@ -31,6 +33,8 @@ from lpanel.services.audit import audit
 
 Conflict = billing_payments.PaymentConflict
 CREATE_WINDOW = timedelta(hours=5)
+ORDER_CAPTURE_WINDOW = timedelta(hours=72)
+REPORTING_DELAY = timedelta(hours=3)
 
 
 @contextmanager
@@ -226,6 +230,8 @@ def start(
             attempt = _reserved(db, token)
             attempt.provider_id = remote_id
             attempt.approval_url = url
+            if not recurring:
+                attempt.order_client_id = settings.paypal_client_id
             ended = (
                 not billing.payment_source_available(db, invoice)
                 or invoice.paid_at is not None
@@ -250,6 +256,8 @@ def _close(
 ) -> None:
     if attempt.state != "closed":
         attempt.state = "closed"
+        if attempt.subscription_account_id is not None:
+            attempt.subscription_status_at = auth.utcnow()
         audit(
             db,
             "billing.paypal_checkout_closed",
@@ -332,12 +340,12 @@ def _received(
     ip: str | None,
     *,
     applicable: bool,
-) -> None:
-    if (
-        billing_ledger.find(db, "paypal", "payment", reference, invoice.test_mode)
-        is not None
-    ):
-        return
+) -> bool:
+    existing = billing_ledger.find(
+        db, "paypal", "payment", reference, invoice.test_mode
+    )
+    if existing is not None:
+        return existing.invoice_id == invoice.id and not existing.needs_review
     apply = (
         applicable
         and billing.status(invoice) == "unpaid"
@@ -360,22 +368,33 @@ def _received(
         ip=ip,
         review=not apply,
     )
+    return apply
 
 
 def _apply_capture(
-    db: Session, attempt: PayPalCheckout, capture: dict[str, Any], ip: str | None
+    db: Session,
+    attempt: PayPalCheckout,
+    capture: dict[str, Any],
+    ip: str | None,
+    *,
+    keep_unapplied: bool = False,
 ) -> None:
+    reference = paypal.provider_id(capture.get("id"))
+    if attempt.capture_id not in (None, reference):
+        raise paypal.InvalidEvent
+    attempt.capture_id = reference
     if capture.get("status") == "COMPLETED":
         invoice = db.get_one(BillingInvoice, attempt.invoice_id)
-        _received(
+        applied = _received(
             db,
             invoice,
-            paypal.provider_id(capture.get("id")),
+            reference,
             paypal.parse_amount(capture.get("amount")),
             ip,
             applicable=attempt.state == "capturing",
         )
-        _close(db, attempt, None, ip)
+        if applied or not keep_unapplied:
+            _close(db, attempt, None, ip)
     elif capture.get("status") in ("DECLINED", "FAILED"):
         _close(db, attempt, None, ip)
 
@@ -429,6 +448,10 @@ def _activate_subscription(
         attempt = _reserved(db, token)
         if attempt.state == "activating":
             attempt.state = "active"
+            if status == "ACTIVE" and remote.get("status_update_time") is not None:
+                attempt.subscription_status_at = paypal.timestamp(
+                    remote["status_update_time"]
+                )
             audit(
                 db,
                 "billing.paypal_subscription_activated",
@@ -459,6 +482,8 @@ def capture(
                 return
             if attempt.test_mode != gateway.sandbox:
                 raise Conflict("This checkout belongs to a different billing mode.")
+            if attempt.order_client_id not in (None, settings.paypal_client_id):
+                raise Conflict("Use the PayPal app that created this order.")
             recurring = attempt.subscription_account_id is not None
             if recurring:
                 if not (
@@ -530,40 +555,243 @@ def capture(
             return
         if order.get("status") != "COMPLETED":
             return
-        units = order.get("purchase_units")
-        if (
-            not isinstance(units, list)
-            or len(units) != 1
-            or not isinstance(units[0], dict)
-            or units[0].get("custom_id") not in (None, token)
-        ):
-            raise paypal.InvalidEvent
-        payments = units[0].get("payments")
-        captures = payments.get("captures") if isinstance(payments, dict) else None
-        if (
-            not isinstance(captures, list)
-            or len(captures) != 1
-            or not isinstance(captures[0], dict)
-        ):
-            raise paypal.InvalidEvent
+        capture_details = _order_capture(order, token)
         with write_transaction(db):
-            _apply_capture(db, _reserved(db, token), captures[0], ip)
+            _apply_capture(db, _reserved(db, token), capture_details, ip)
+
+
+def _order_capture(order: dict[str, Any], token: str) -> dict[str, Any]:
+    units = order.get("purchase_units")
+    if (
+        not isinstance(units, list)
+        or len(units) != 1
+        or not isinstance(units[0], dict)
+        or units[0].get("custom_id") not in (None, token)
+    ):
+        raise paypal.InvalidEvent
+    payments = units[0].get("payments")
+    captures = payments.get("captures") if isinstance(payments, dict) else None
+    if (
+        not isinstance(captures, list)
+        or len(captures) != 1
+        or not isinstance(captures[0], dict)
+    ):
+        raise paypal.InvalidEvent
+    return captures[0]
+
+
+def _get_order(gateway: paypal.PayPal, order_id: str) -> dict[str, Any] | None:
+    try:
+        order = gateway.request("GET", f"/v2/checkout/orders/{order_id}")
+    except paypal.Refused as exc:
+        if exc.status == 404 and "RESOURCE_NOT_FOUND" in exc.issues:
+            return None
+        raise
+    if order.get("id") != order_id:
+        raise paypal.InvalidEvent
+    return order
+
+
+def _reported_captures(
+    gateway: paypal.PayPal, order_id: str, token: str, started_at: datetime
+) -> set[str]:
+    # An absent order has no capture ID to look up. Search the merchant's
+    # transaction report for its order ID or the purchase unit's custom ID.
+    # Allow for provider clock skew and a create request at the retry cutoff.
+    margin = timedelta(minutes=5)
+    started = started_at.replace(microsecond=0)
+    start = started - margin
+    capture_deadline = started + CREATE_WINDOW + ORDER_CAPTURE_WINDOW + margin
+    now = auth.utcnow()
+    end = min(now, capture_deadline)
+
+    references = set()
+    reported_count = None
+    total_pages = None
+    count = 0
+    page = 1
+    complete = now >= capture_deadline + REPORTING_DELAY
+    while total_pages is None or page <= total_pages:
+        query = urlencode(
+            {
+                "start_date": _utc_iso(start),
+                "end_date": _utc_iso(end),
+                "balance_affecting_records_only": "N",
+                "page_size": 100,
+                "page": page,
+            }
+        )
+        result = gateway.request("GET", f"/v1/reporting/transactions?{query}")
+        pages = result.get("total_pages")
+        items = result.get("total_items")
+        rows = result.get("transaction_details", [] if items == 0 else None)
+        if (
+            not isinstance(rows, list)
+            or type(pages) is not int
+            or not 0 <= pages <= 100
+            or type(items) is not int
+            or not 0 <= items <= 10000
+            or (
+                total_pages is not None
+                and (pages, items) != (total_pages, reported_count)
+            )
+            or result.get("page") != page
+        ):
+            raise paypal.InvalidEvent
+        if (
+            "start_date" in result
+            and paypal.timestamp(result["start_date"]) > start
+            or "end_date" in result
+            and paypal.timestamp(result["end_date"]) < capture_deadline
+            or "last_refreshed_datetime" in result
+            and paypal.timestamp(result["last_refreshed_datetime"]) < capture_deadline
+        ):
+            complete = False
+        total_pages, reported_count = pages, items
+        for row in rows:
+            info = row.get("transaction_info") if isinstance(row, dict) else None
+            if not isinstance(info, dict):
+                raise paypal.InvalidEvent
+            if (
+                info.get("paypal_reference_id") == order_id
+                or info.get("custom_field") == token
+            ):
+                references.add(paypal.provider_id(info.get("transaction_id")))
+        count += len(rows)
+        page += 1
+    if count != reported_count:
+        raise paypal.InvalidEvent
+    if not references and not complete:
+        raise Conflict(
+            "PayPal's transaction report may still be incomplete. Try again later."
+        )
+    return references
+
+
+def recover_capture(
+    db: Session, settings: Settings, invoice_id: int, actor: int, ip: str
+) -> None:
+    with dispatch(settings, invoice_id), paypal.PayPal(settings) as gateway:
+        with write_transaction(db):
+            billing_payments.owned_invoice(db, invoice_id, None)
+            attempt = _attempt(db, invoice_id)
+            if attempt is None:
+                return
+            if attempt.state != "capturing" or attempt.test_mode != gateway.sandbox:
+                raise Conflict("No PayPal capture is pending in this billing mode.")
+            if attempt.order_client_id not in (None, settings.paypal_client_id):
+                raise Conflict("Use the PayPal app that created this order.")
+            order_id = paypal.provider_id(attempt.provider_id)
+            token, started_at, capture_id = (
+                attempt.token,
+                attempt.started_at,
+                attempt.capture_id,
+            )
+            audit(
+                db,
+                "billing.paypal_capture_recovery_requested",
+                f"invoice:{invoice_id}",
+                user_id=actor,
+                ip=ip,
+                details={"provider_id": order_id},
+            )
+
+        order = _get_order(gateway, order_id)
+        if capture_id is not None:
+            references = {paypal.provider_id(capture_id)}
+        elif order is not None:
+            if order.get("status") != "COMPLETED":
+                raise Conflict(
+                    "PayPal still has the order. Its capture cannot be released."
+                )
+            references = {paypal.provider_id(_order_capture(order, token).get("id"))}
+        else:
+            references = _reported_captures(gateway, order_id, token, started_at)
+            if not references and _get_order(gateway, order_id) is not None:
+                raise Conflict(
+                    "PayPal still has the order. Its capture cannot be released."
+                )
+
+        captured = None
+        if references:
+            if len(references) != 1:
+                raise Conflict(
+                    "PayPal reported multiple related transactions. The capture is still reserved."
+                )
+            reference = next(iter(references))
+            with write_transaction(db):
+                attempt = _reserved(db, token)
+                if attempt.state != "capturing":
+                    return
+                if attempt.capture_id not in (None, reference):
+                    raise paypal.InvalidEvent
+                attempt.capture_id = reference
+            captured = gateway.request("GET", f"/v2/payments/captures/{reference}")
+            if captured.get("id") != reference:
+                raise paypal.InvalidEvent
+            if captured.get("status") != "COMPLETED":
+                raise Conflict(
+                    "PayPal reported a capture. The payment is still reserved."
+                )
+
+        with write_transaction(db):
+            attempt = _reserved(db, token)
+            if attempt.state != "capturing":
+                return
+            outcome = "released"
+            if captured is None:
+                _close(db, attempt, actor, ip)
+            else:
+                _apply_capture(db, attempt, captured, ip, keep_unapplied=True)
+                outcome = (
+                    "capture_recorded"
+                    if attempt.state == "closed"
+                    else "capture_requires_review"
+                )
+            audit(
+                db,
+                "billing.paypal_capture_recovered",
+                f"invoice:{invoice_id}",
+                user_id=actor,
+                ip=ip,
+                details={
+                    "provider_id": order_id,
+                    "outcome": outcome,
+                },
+            )
+        if outcome == "capture_requires_review":
+            raise Conflict(
+                "PayPal confirmed a capture that needs review. The payment is still reserved."
+            )
 
 
 def _subscription_sale(
     db: Session, attempt: PayPalCheckout, resource: dict[str, Any], ip: str
 ) -> None:
-    anchor = db.get_one(BillingInvoice, attempt.invoice_id)
-    timestamp = resource.get("create_time")
-    if resource.get("state") != "completed" or not isinstance(timestamp, str):
+    if resource.get("state") != "completed":
         raise paypal.InvalidEvent
-    try:
-        when = datetime.fromisoformat(timestamp)
-        if when.tzinfo is None:
-            raise ValueError
-        paid_on = when.astimezone(UTC).date()
-    except ValueError:
-        raise paypal.InvalidEvent from None
+    _apply_subscription_sale(
+        db,
+        attempt,
+        paypal.timestamp(resource.get("create_time")),
+        paypal.provider_id(resource.get("id")),
+        paypal.parse_amount(resource.get("amount"), sale=True),
+        ip,
+    )
+
+
+def _apply_subscription_sale(
+    db: Session,
+    attempt: PayPalCheckout,
+    when: datetime,
+    reference: str,
+    money: tuple[int, str],
+    ip: str,
+) -> None:
+    if billing_ledger.find(db, "paypal", "payment", reference, attempt.test_mode):
+        return
+    anchor = db.get_one(BillingInvoice, attempt.invoice_id)
+    paid_on = when.date()
     invoice = db.scalar(
         select(BillingInvoice)
         .where(
@@ -590,11 +818,158 @@ def _subscription_sale(
     _received(
         db,
         invoice if invoice is not None else anchor,
-        paypal.provider_id(resource.get("id")),
-        paypal.parse_amount(resource.get("amount"), sale=True),
+        reference,
+        money,
         ip,
         applicable=invoice is not None,
     )
+
+
+@dataclass(frozen=True)
+class SubscriptionHistory:
+    token: str
+    provider_id: str | None
+    start: datetime
+    end: datetime
+
+    def covers(self, other: "SubscriptionHistory") -> bool:
+        return (
+            self.token == other.token
+            and self.provider_id == other.provider_id
+            and self.start <= other.start
+            and self.end >= other.end
+        )
+
+
+def outstanding_subscription_history(
+    db: Session, account_id: int, invoices: list[BillingInvoice], now: datetime
+) -> set[SubscriptionHistory]:
+    if not invoices:
+        return set()
+    histories = set()
+    for attempt, anchor in db.execute(
+        select(PayPalCheckout, BillingInvoice)
+        .join(BillingInvoice, BillingInvoice.id == PayPalCheckout.invoice_id)
+        .where(
+            PayPalCheckout.subscription_account_id == account_id,
+            PayPalCheckout.test_mode.is_(False),
+            PayPalCheckout.state != "awaiting_approval",
+        )
+    ):
+        # A cancelled subscription can still have a missed sale from before
+        # cancellation. Ignore reservations that never had a remote subscription.
+        if attempt.state == "closed" and attempt.provider_id is None:
+            continue
+        upper = now
+        if attempt.state == "closed" and attempt.subscription_status_at is not None:
+            upper = min(upper, attempt.subscription_status_at)
+        ranges = []
+        for invoice in invoices:
+            if (
+                invoice.owner_id != anchor.owner_id
+                or invoice.renewal_due_on is None
+                or invoice.renewal_due_on < anchor.due_on
+            ):
+                continue
+            start = max(
+                attempt.started_at.replace(microsecond=0),
+                datetime.combine(invoice.renewal_due_on - timedelta(days=3), time.min),
+            )
+            end = (
+                min(upper, datetime.combine(invoice.period_end, time.min))
+                if invoice.period_end is not None
+                else upper
+            )
+            if start < end:
+                ranges.append((start, end))
+        if ranges:
+            histories.add(
+                SubscriptionHistory(
+                    attempt.token,
+                    attempt.provider_id,
+                    min(start for start, _ in ranges),
+                    max(end for _, end in ranges),
+                )
+            )
+    return histories
+
+
+def reconcile_subscription_history(
+    db: Session, settings: Settings, histories: set[SubscriptionHistory]
+) -> None:
+    if not histories:
+        return
+    with paypal.PayPal(settings) as gateway:
+        for history in histories:
+            remote_id = paypal.provider_id(history.provider_id)
+            start = history.start
+            while start < history.end:
+                end = min(start + timedelta(days=30), history.end)
+                query = urlencode(
+                    {"start_time": _utc_iso(start), "end_time": _utc_iso(end)}
+                )
+                result = gateway.request(
+                    "GET", f"/v1/billing/subscriptions/{remote_id}/transactions?{query}"
+                )
+                transactions = result.get("transactions")
+                links = result.get("links", [])
+                if (
+                    not isinstance(transactions, list)
+                    or result.get("total_pages", 1) not in (0, 1)
+                    or result.get("total_items", len(transactions)) != len(transactions)
+                    or not isinstance(links, list)
+                    or any(
+                        isinstance(link, dict) and link.get("rel") == "next"
+                        for link in links
+                    )
+                ):
+                    raise paypal.InvalidEvent
+                with write_transaction(db):
+                    attempt = _reserved(db, history.token)
+                    uncertain = False
+                    for item in transactions:
+                        if not isinstance(item, dict):
+                            raise paypal.InvalidEvent
+                        reference = paypal.provider_id(item.get("id"))
+                        when = paypal.timestamp(item.get("time"))
+                        state = item.get("status")
+                        if not start <= when <= end:
+                            raise paypal.InvalidEvent
+                        if state in ("DECLINED", "FAILED"):
+                            continue
+                        if state != "COMPLETED":
+                            uncertain |= (
+                                billing_ledger.find(
+                                    db,
+                                    "paypal",
+                                    "payment",
+                                    reference,
+                                    attempt.test_mode,
+                                )
+                                is None
+                            )
+                            continue
+                        amounts = item.get("amount_with_breakdown")
+                        if not isinstance(amounts, dict):
+                            raise paypal.InvalidEvent
+                        _apply_subscription_sale(
+                            db,
+                            attempt,
+                            when,
+                            reference,
+                            paypal.parse_amount(amounts.get("gross_amount")),
+                            "paypal-reconciliation",
+                        )
+                        db.flush()
+                if uncertain:
+                    raise paypal.Unavailable(
+                        "PayPal has an unresolved subscription transaction."
+                    )
+                start = end
+
+
+def _utc_iso(when: datetime) -> str:
+    return when.replace(tzinfo=UTC).isoformat()
 
 
 def _remote_checkout(
@@ -691,13 +1066,27 @@ def process_event(
             attempt = _remote_checkout(
                 db, resource.get("id"), settings.stripe_test_mode
             )
-            if attempt is not None and attempt.subscription_account_id is not None:
-                if kind.endswith(("CANCELLED", "EXPIRED")):
-                    _close(db, attempt, None, ip)
-                elif attempt.state != "closed":
-                    attempt.state = (
-                        "active" if kind.endswith("ACTIVATED") else "suspended"
-                    )
+            if (
+                attempt is not None
+                and attempt.subscription_account_id is not None
+                and attempt.state != "closed"
+            ):
+                when = paypal.timestamp(
+                    resource.get("status_update_time")
+                    or resource.get("update_time")
+                    or event.create_time
+                )
+                if (
+                    attempt.subscription_status_at is None
+                    or when > attempt.subscription_status_at
+                ):
+                    if kind.endswith(("CANCELLED", "EXPIRED")):
+                        _close(db, attempt, None, ip)
+                    else:
+                        attempt.state = (
+                            "active" if kind.endswith("ACTIVATED") else "suspended"
+                        )
+                    attempt.subscription_status_at = when
         elif kind in ("PAYMENT.CAPTURE.REFUNDED", "PAYMENT.SALE.REFUNDED"):
             _refund(db, settings, event, ip)
         if attempt is not None:
