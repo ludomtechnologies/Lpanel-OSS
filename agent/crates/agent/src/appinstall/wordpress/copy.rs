@@ -120,7 +120,13 @@ impl Root {
         let home = install.workspace.path("home").map_err(fs_error)?;
         let argv = manager::site_argv(fs, &self.app, manager::bound_argv(argv, self.identity()?))?;
         install
-            .run_scoped(wp_command(&workdir, &home, self.site.owner, argv))
+            .run_scoped(wp_command(
+                &self.site.user,
+                &workdir,
+                &home,
+                self.site.owner,
+                argv,
+            ))
             .await
     }
 
@@ -523,6 +529,7 @@ impl Prepared<'_> {
         let payload = workspace.path("payload").map_err(fs_error)?;
         let worker = std::env::current_exe().map_err(fs_error)?;
         let mut command = wp_command(
+            &install.site.user,
             &payload,
             &home,
             install.site.owner,
@@ -770,11 +777,12 @@ impl Prepared<'_> {
         };
 
         let database = install.db_name.to_owned();
+        let user = site.user.clone();
         let version = install.resolved_version.clone().ok_or_else(|| {
             update_conflict("The copied WordPress version could not be verified.")
         })?;
         let verify_site = async move {
-            fpm_gate::drain(&ops, &php, deadline)
+            fpm_gate::drain(&ops, &user, &php, deadline)
                 .await
                 .map_err(copy_verification)?;
             health::verify_copy(
@@ -909,7 +917,7 @@ impl Prepared<'_> {
             "--".into(),
             source.backup.name.clone().into(),
         ]);
-        let mut export = wp_command(home, home, owner, argv);
+        let mut export = wp_command(&install.site.user, home, home, owner, argv);
         export.output = Some((dump.try_clone().map_err(fs_error)?, DUMP_LIMIT));
         install.run_scoped(export).await?;
         Ok(dump)
@@ -944,7 +952,7 @@ impl Prepared<'_> {
             "--".into(),
             install.db_name.into(),
         ]);
-        let mut import = wp_command(home, home, owner, argv);
+        let mut import = wp_command(&install.site.user, home, home, owner, argv);
         import.input_file = Some(dump);
         install.run_scoped(import).await?;
         Ok(())

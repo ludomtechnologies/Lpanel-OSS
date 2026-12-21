@@ -1313,6 +1313,7 @@ pub struct ConfigTxn {
     site_tools_update: bool,
     rebuild: bool,
     queue_workers: Vec<queue::Worker>,
+    offline_php_retirement: bool,
 }
 
 pub(crate) struct ConfigGuard {
@@ -1391,6 +1392,7 @@ impl ConfigTxn {
             site_tools_update: false,
             rebuild: false,
             queue_workers: Vec::new(),
+            offline_php_retirement: false,
         }
     }
 
@@ -1409,7 +1411,7 @@ impl ConfigTxn {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.queue_workers.is_empty()
     }
 
     pub(crate) fn append_quota_files(&mut self, other: Self) -> io::Result<()> {
@@ -1655,6 +1657,10 @@ impl ConfigTxn {
         self.apply_php_pool(command, pool, None)
     }
 
+    pub(crate) fn allow_offline_php_retirement(&mut self) {
+        self.offline_php_retirement = true;
+    }
+
     pub(crate) fn check_existing_php_pool(&mut self, user: &str) {
         self.existing_php_pool = Some(user.to_owned());
     }
@@ -1699,6 +1705,13 @@ impl ConfigTxn {
     }
 
     fn check_commands(&self) -> Result<(), ConfigError> {
+        if self.offline_php_retirement
+            && self.reloads.is_empty()
+            && !self.queue_workers.is_empty()
+            && !self.tests.is_empty()
+        {
+            return Ok(());
+        }
         if self.rebuild && self.tests.is_empty() && self.reloads.is_empty() {
             return Ok(());
         }
@@ -1959,6 +1972,7 @@ impl ConfigTxn {
             site_tools_update,
             rebuild,
             mut queue_workers,
+            offline_php_retirement: _,
         } = self;
         for (user, version) in uninstalled_php_pools {
             match php_socket_listening(&fs, &user, deadline).await? {
@@ -1977,7 +1991,7 @@ impl ConfigTxn {
         let staged_app = staged_app.map(Arc::new);
         let app_record = staged_app.as_ref().map(|app| app.record.clone());
         let gated_app = wordpress_cutover.is_some();
-        queue::snapshot(runner, &mut queue_workers, deadline).await?;
+        queue::snapshot(&fs, runner, &mut queue_workers, deadline).await?;
         let (mut journal, files) = spawn_blocking(move || {
             let mut journal = plan_journal(
                 &prepare_fs,
@@ -4720,7 +4734,7 @@ async fn verify_nginx_generation(
     Err(ConfigError::NginxGenerationUnconfirmed)
 }
 
-async fn verify_php_socket(
+pub(crate) async fn verify_php_socket(
     fs: &FsRoot,
     user: &str,
     listening: bool,

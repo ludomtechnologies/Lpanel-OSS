@@ -105,6 +105,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     match env::args_os().nth(1).as_deref() {
+        Some(action)
+            if matches!(
+                action.to_str(),
+                Some("refresh-account-php" | "retire-account-limits" | "resume-account-limits")
+            ) =>
+        {
+            let action = action
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid account limit command"))?;
+            lpanel_agent::account_limits_command(action).await?;
+            return Ok(());
+        }
         Some(action) if action == "ssh-component-release" => {
             lpanel_agent::ssh::activate_release_component().await?;
             return Ok(());
@@ -119,6 +131,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(action) if action == "ssh-authorize" => {
             lpanel_agent::ssh::authorize(env::args_os().skip(2)).await?;
+            return Ok(());
+        }
+        Some(action) if action == "ssh-open-session" => {
+            if let Err(error) = lpanel_agent::ssh::open_ssh_session().await {
+                println!("{error}");
+                return Err(error.into());
+            }
             return Ok(());
         }
         Some(action) if action == "terminal-serve" => {

@@ -557,6 +557,7 @@ async fn run_job(
     let home = site.app_home(fs).map_err(fs_error)?;
     let argv = app.cron[job.index].argv.iter().map(Into::into).collect();
     let command = ScopedCommand {
+        slice: crate::account_slice::name(&site.user),
         workdir: &workdir,
         home: &home,
         owner: site.owner,

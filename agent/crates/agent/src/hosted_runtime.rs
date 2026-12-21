@@ -304,7 +304,7 @@ async fn manage(
                     start_command: spec.start_command,
                 },
             };
-            app.stage(&mut txn, false, site.web_gid)?;
+            app.stage(fs, &mut txn, false, site.web_gid)?;
             if app.published {
                 app.stage_proxy(fs, &mut txn, true)?;
             }
@@ -337,7 +337,7 @@ async fn manage(
                 app.published = true;
                 app.stage_proxy(fs, &mut txn, true)?;
             }
-            app.stage(&mut txn, remove, site.web_gid)?;
+            app.stage(fs, &mut txn, remove, site.web_gid)?;
             if remove {
                 build::stage_stop(&mut txn, &app)?;
                 if app.published {
@@ -571,6 +571,12 @@ pub(crate) fn valid_unit(unit: &str) -> bool {
                 || (suffix == "service"
                     && id.strip_suffix("-network").is_some_and(protocol::valid_id))
         })
+    } else if let Some((user, id)) = unit
+        .strip_prefix("lpanel-acct-")
+        .and_then(|name| name.strip_suffix(".slice"))
+        .and_then(|name| name.rsplit_once('-'))
+    {
+        lpanel_proto::validate::account_name(user).is_ok() && protocol::valid_id(id)
     } else {
         unit.strip_prefix("lpanel-cache-")
             .and_then(|stem| stem.strip_suffix(".service"))
@@ -653,6 +659,21 @@ impl App {
         format!("lpanel-hosted-{}.{suffix}", self.id)
     }
 
+    fn slice(&self) -> String {
+        format!("lpanel-acct-{}-{}.slice", self.user, self.id)
+    }
+
+    fn compatible_slice(&self, fs: &FsRoot) -> Result<String, ResponseError> {
+        if self.spec.port.is_none() {
+            return Ok(crate::account_slice::name(&self.user));
+        }
+        if site::account_php::enabled(fs, &self.user)? {
+            Ok(self.slice())
+        } else {
+            Ok(self.unit("slice"))
+        }
+    }
+
     fn socket(&self) -> String {
         format!("{LIVE_DIR}/{}", socket_name(&self.id))
     }
@@ -667,21 +688,30 @@ impl App {
             "listening_mode": self.spec.port.map_or(ListeningMode::Socket, |_| ListeningMode::Port)})
     }
 
-    fn stage(&self, txn: &mut ConfigTxn, remove: bool, web_gid: u32) -> Result<(), ResponseError> {
+    fn stage(
+        &self,
+        fs: &FsRoot,
+        txn: &mut ConfigTxn,
+        remove: bool,
+        web_gid: u32,
+    ) -> Result<(), ResponseError> {
         let path = app_path(&self.user, &self.id);
         if remove {
             txn.stage_removal(path).map_err(internal)?;
         } else {
             stage_json(txn, path, self)?;
         }
-        self.stage_units(txn, !remove && self.enabled, web_gid)
+        let slice = self.compatible_slice(fs)?;
+        self.stage_units(fs, txn, !remove && self.enabled, web_gid, &slice)
     }
 
     fn stage_units(
         &self,
+        fs: &FsRoot,
         txn: &mut ConfigTxn,
         start: bool,
         web_gid: u32,
+        slice: &str,
     ) -> Result<(), ResponseError> {
         txn.stage_managed_unit(
             self.unit("socket"),
@@ -689,16 +719,31 @@ impl App {
         )
         .map_err(internal)?;
         if self.spec.port.is_some() {
+            for old in [self.unit("slice"), self.slice()] {
+                if old != slice
+                    && crate::account_slice::installed(fs, &old)
+                        .map_err(internal)?
+                        .is_some()
+                {
+                    txn.stage_managed_unit(old, None).map_err(internal)?;
+                }
+            }
             txn.stage_managed_unit(
-                self.unit("slice"),
+                slice.to_owned(),
                 start.then(|| format!("[Slice]\n{}", resource_limits(self.spec.limits))),
             )
             .map_err(internal)?;
-            txn.stage_managed_unit(self.network_service(), start.then(|| self.network_unit()))
-                .map_err(internal)?;
+            txn.stage_managed_unit(
+                self.network_service(),
+                start.then(|| self.network_unit(slice)),
+            )
+            .map_err(internal)?;
         }
-        txn.stage_managed_unit(self.unit("service"), start.then(|| self.service_unit()))
-            .map_err(internal)
+        txn.stage_managed_unit(
+            self.unit("service"),
+            start.then(|| self.service_unit(slice)),
+        )
+        .map_err(internal)
     }
 
     fn socket_unit(&self, web_gid: u32) -> String {
@@ -708,19 +753,16 @@ impl App {
         )
     }
 
-    fn service_unit(&self) -> String {
+    fn service_unit(&self, slice: &str) -> String {
         let socket_unit = self.unit("socket");
         let user = &self.user;
         let spec = limits(self.spec.limits);
         let isolation = self.spec.port.map(port::restrictions).unwrap_or_default();
-        let (dependencies, slice) = if self.spec.port.is_some() {
+        let dependencies = if self.spec.port.is_some() {
             let network = self.network_service();
-            (
-                format!("BindsTo={network}\nAfter={network}\nJoinsNamespaceOf={network}\n"),
-                self.unit("slice"),
-            )
+            format!("BindsTo={network}\nAfter={network}\nJoinsNamespaceOf={network}\n")
         } else {
-            (String::new(), "system.slice".to_owned())
+            String::new()
         };
         let path = app_path(user, &self.id);
         format!(
@@ -736,9 +778,8 @@ impl App {
         format!("lpanel-hosted-{}-network.service", self.id)
     }
 
-    fn network_unit(&self) -> String {
+    fn network_unit(&self, slice: &str) -> String {
         let service = self.unit("service");
-        let slice = self.unit("slice");
         let user = &self.user;
         format!(
             "[Unit]\nPartOf={service}\nWants=network-online.target\nAfter=network-online.target\n\
@@ -871,8 +912,9 @@ impl Cache {
 
     fn service_unit(&self) -> String {
         let config = self.config_path();
+        let slice = crate::account_slice::name(&self.user);
         format!(
-            "[Service]\nType=notify\nSlice=system.slice\nUser={}\nRuntimeDirectory={}\nRuntimeDirectoryMode=0700\n\
+            "[Service]\nType=notify\nSlice={slice}\nUser={}\nRuntimeDirectory={}\nRuntimeDirectoryMode=0700\n\
             ProtectHome=yes\nRestrictAddressFamilies=AF_UNIX\nLoadCredential=redis.conf:{}\n\
             ExecStart={REDIS} %d/redis.conf\n{}",
             self.user,
@@ -1107,6 +1149,31 @@ pub async fn launch(check: bool) -> io::Result<()> {
     }
 }
 
+pub(crate) fn stage_account_slice_migration(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    user: &str,
+    limited: bool,
+) -> Result<(), ResponseError> {
+    for app in apps(fs, Some(user))? {
+        let (source, destination) = if limited {
+            (app.unit("slice"), app.slice())
+        } else {
+            (app.slice(), app.unit("slice"))
+        };
+        if app.enabled
+            && app.spec.port.is_some()
+            && crate::account_slice::installed(fs, &source)
+                .map_err(internal)?
+                .is_some()
+        {
+            let (site, _) = site::active_app_site(fs, user, &app.domain)?;
+            app.stage_units(fs, txn, true, site.web_gid, &destination)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn stage_account_suspension(
     fs: &FsRoot,
     txn: &mut ConfigTxn,
@@ -1117,7 +1184,7 @@ pub(crate) fn stage_account_suspension(
         build::stage_stop(txn, &app)?;
         changed = true;
         if app.enabled {
-            app.stage_units(txn, false, 0)?;
+            app.stage_units(fs, txn, false, 0, &app.compatible_slice(fs)?)?;
         }
     }
     if let Some(cache) = cache(fs, user)? {
@@ -1138,7 +1205,7 @@ pub(crate) fn stage_site_removal(
         .iter()
         .filter(|app| app.domain == domain)
     {
-        remove_app(txn, app, nginx)?;
+        remove_app(fs, txn, app, nginx)?;
     }
     Ok(())
 }
@@ -1150,7 +1217,7 @@ pub(crate) fn stage_account_removal(
     nginx: &mut Vec<PathBuf>,
 ) -> Result<(), ResponseError> {
     for app in apps(fs, Some(user))? {
-        remove_app(txn, &app, nginx)?;
+        remove_app(fs, txn, &app, nginx)?;
     }
     if let Some(cache) = cache(fs, user)? {
         cache.stage(txn, false)?;
@@ -1168,7 +1235,7 @@ pub(crate) fn stage_pruned(
     if !pruned.is_empty() {
         for app in apps(fs, None)? {
             if pruned.contains(vhost_path(&app.domain).as_path()) {
-                remove_app(txn, &app, nginx)?;
+                remove_app(fs, txn, &app, nginx)?;
             }
         }
     }
@@ -1176,6 +1243,7 @@ pub(crate) fn stage_pruned(
 }
 
 fn remove_app(
+    fs: &FsRoot,
     txn: &mut ConfigTxn,
     app: &App,
     nginx: &mut Vec<PathBuf>,
@@ -1187,7 +1255,7 @@ fn remove_app(
         txn.require_active_nginx();
     }
     build::stage_stop(txn, app)?;
-    app.stage(txn, true, 0)
+    app.stage(fs, txn, true, 0)
 }
 
 pub(crate) async fn restore(ops: &Operations, account: Option<&str>) {
@@ -1289,19 +1357,26 @@ async fn restore_record(
                     .map_err(config_error)?
                     == ServiceState::Active;
             }
-            if service == ServiceState::Active && socket == ServiceState::Active && network_current
+            let slice = app.compatible_slice(fs)?;
+            let current = crate::account_slice::installed(fs, unit).map_err(internal)?;
+            if service == ServiceState::Active
+                && socket == ServiceState::Active
+                && network_current
+                && current.as_deref() == Some(&app.service_unit(&slice))
             {
                 return Ok(());
             }
-            app.stage_units(&mut txn, true, site.web_gid)?;
+            app.stage_units(fs, &mut txn, true, site.web_gid, &slice)?;
         } else {
             let Some(cache) = cache(fs, user)? else {
                 return Ok(());
             };
+            let current = crate::account_slice::installed(fs, unit).map_err(internal)?;
             if queue::state(runner, unit, deadline)
                 .await
                 .map_err(config_error)?
                 == ServiceState::Active
+                && current.as_deref() == Some(&cache.service_unit())
             {
                 return Ok(());
             }

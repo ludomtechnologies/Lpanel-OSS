@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy import delete
@@ -37,6 +37,13 @@ class QuotaView(QuotaReading):
     inode_limit: int | None
     bandwidth_gb: int
     checked_at: datetime = Field(strict=False)
+
+
+QuotaResource = Literal["disk", "bandwidth", "dedicated_ip", "limits"]
+
+
+class AdminQuotaView(QuotaView):
+    resource_errors: dict[QuotaResource, str] = Field(default_factory=dict)
 
 
 def dedicated_address(settings: Settings, value: str | None) -> str | None:
@@ -93,6 +100,7 @@ def params(account: Account, plan: Plan) -> dict[str, JsonValue]:
             plan.bandwidth_gb * resellers.GIGABYTE, resellers.MAX_BANDWIDTH_BYTES
         ),
         "dedicated_ip": account.dedicated_ip,
+        **({"resource_limits": plan.resource_limits} if plan.resource_limits else {}),
     }
 
 
@@ -154,6 +162,7 @@ def save_reading(
     plan: Plan,
     reading: QuotaReading,
     admin_email: str,
+    errors: dict[QuotaResource, str],
 ) -> None:
     # Keep the last definitive crossing state when a filesystem reading is unavailable.
     previous = account.hosting_quota
@@ -163,15 +172,29 @@ def save_reading(
         if isinstance(stored_alerts, list)
         else set()
     )
+    values = reading.model_dump()
+    old = QuotaView.model_validate(previous) if previous else None
+    if "bandwidth" in errors and old is not None:
+        values.update(
+            bandwidth_bytes=old.bandwidth_bytes,
+            bandwidth_month=old.bandwidth_month,
+            bandwidth_blocked=old.bandwidth_blocked,
+        )
+    if "dedicated_ip" in errors and old is not None:
+        values["dedicated_ip"] = old.dedicated_ip
     view = QuotaView(
-        **reading.model_dump(),
+        **values,
         disk_mb=plan.disk_mb,
         inode_limit=plan.inode_limit,
         bandwidth_gb=plan.bandwidth_gb,
         checked_at=datetime.now(UTC),
     )
     owner = db.get(User, account.owner_user_id)
-    if owner is not None and owner.reseller_id is not None:
+    if (
+        "bandwidth" not in errors
+        and owner is not None
+        and owner.reseller_id is not None
+    ):
         resellers.record_bandwidth(
             db,
             account.id,
@@ -180,6 +203,9 @@ def save_reading(
             view.bandwidth_bytes,
         )
     alerts = quota_alerts(view)
+    if "bandwidth" in errors:
+        alerts.discard("bandwidth")
+        alerts.update(old_alerts & {"bandwidth"})
     if view.file_bytes is None and "disk" in old_alerts:
         alerts.add("disk")
     if view.inode_limit is not None and view.inodes is None and "inodes" in old_alerts:
@@ -220,6 +246,7 @@ def save_reading(
     account.hosting_quota = {
         **view.model_dump(mode="json"),
         "alerts": sorted(alerts),
+        "resource_errors": errors,
         "verified_file_bytes": (
             view.file_bytes
             if view.file_bytes is not None
@@ -242,5 +269,6 @@ def save_reading(
         applied.inode_limit = desired.inode_limit
     if not reading.bandwidth_pending:
         applied.bandwidth_gb = desired.bandwidth_gb
-    applied.dedicated_ips = desired.dedicated_ips
+    if "dedicated_ip" not in errors:
+        applied.dedicated_ips = desired.dedicated_ips
     account.hosting_quota_reservation = applied.model_dump()

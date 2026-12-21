@@ -17,13 +17,14 @@ use super::{
 };
 use crate::fs_root::FsRoot;
 
-pub(crate) fn verify_rebuild_accounts(
+pub(crate) fn verify_rebuild_accounts<'a>(
     fs: &FsRoot,
-    accounts: &[RebuildAccount],
+    accounts: &'a [RebuildAccount],
     deadline: Instant,
-) -> Result<(), ResponseError> {
+) -> Result<HashMap<&'a str, u32>, ResponseError> {
+    let mut uids = HashMap::with_capacity(accounts.len());
     if accounts.is_empty() {
-        return Ok(());
+        return Ok(uids);
     }
 
     let mut users = HashSet::with_capacity(accounts.len());
@@ -66,8 +67,9 @@ pub(crate) fn verify_rebuild_accounts(
         if suspended != account.suspended {
             return Err(conflict("hosting account suspension state does not match"));
         }
+        uids.insert(user, owner.uid);
     }
-    Ok(())
+    Ok(uids)
 }
 
 fn index_local_db<'a>(

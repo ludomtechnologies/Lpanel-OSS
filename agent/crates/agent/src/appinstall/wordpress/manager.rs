@@ -153,7 +153,8 @@ pub(crate) async fn inspect(
         let app = &app;
         async move {
             let argv = site_argv(fs, app, bound_argv(argv, root))?;
-            let mut command = wp_command(workdir, Path::new("/nonexistent"), site.owner, argv);
+            let mut command =
+                wp_command(user, workdir, Path::new("/nonexistent"), site.owner, argv);
             command.seconds = 12;
             command
                 .run(ops, deadline, unit, &mut false)
@@ -361,7 +362,7 @@ impl Update<'_> {
                 .scope_command()
                 .chain(["-l".into(), path.into_os_string()])
                 .collect();
-            let command = wp_command(&self.workdir, &self.home, owner, argv);
+            let command = wp_command(user, &self.workdir, &self.home, owner, argv);
             command
                 .run(self.ops, self.deadline, self.unit, &mut self.unsettled)
                 .await?;

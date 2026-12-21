@@ -376,9 +376,6 @@ impl CommandRunner for Runner {
                     let owner = fs::metadata(workdir)?;
                     assert!(argv.contains(&format!("--uid={}", owner.uid()).as_str()));
                     assert!(argv.contains(&format!("--gid={}", owner.gid()).as_str()));
-                    assert!(
-                        argv.contains(&format!("--slice=lpanel-{}.slice", owner.uid()).as_str())
-                    );
                     assert!(argv.contains(&"--property=NoNewPrivileges=yes"));
                     assert!(argv.contains(&"--property=MemoryMax=192M"));
                     assert!(argv.contains(&"--property=CPUQuota=40%"));
@@ -396,6 +393,16 @@ impl CommandRunner for Runner {
                         .map(PathBuf::from)
                         .unwrap();
                     assert!(gate.is_file());
+                    let account = gate
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap();
+                    assert!(
+                        argv.contains(&format!("--slice=lpanel-acct-{account}.slice").as_str())
+                    );
                     assert!(Path::new(workdir).join(".env").is_file());
                     let mut jobs = self.artisan_jobs(unit).unwrap().lock().unwrap();
                     jobs.launches += 1;
@@ -4178,13 +4185,12 @@ async fn legacy_queue_without_plan_limits_stays_disabled() {
 #[tokio::test]
 async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
     let fixture = Fixture::new(Failure::None);
-    let (owner, _) = crate::account::ready_account(&fixture.ops.fs, "alice").unwrap();
-    let slice = format!("Slice=lpanel-{}.slice", owner.uid);
+    let slice = "Slice=lpanel-acct-alice.slice";
     fixture.install_laravel(true).await.unwrap();
     let unit = queue::unit("alice", "example.com");
     let contents = fs::read_to_string(fixture.at("etc/systemd/system").join(unit)).unwrap();
     for directive in [
-        &slice,
+        slice,
         "MemoryMax=192M",
         "CPUQuota=40%",
         "IOAccounting=yes",
@@ -4206,14 +4212,14 @@ async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
 async fn startup_migrates_a_legacy_queue_unit_without_restarting_current_units() {
     let fixture = Fixture::new(Failure::None);
     let (owner, _) = crate::account::ready_account(&fixture.ops.fs, "alice").unwrap();
-    let slice = format!("Slice=lpanel-{}.slice", owner.uid);
+    let slice = "Slice=lpanel-acct-alice.slice";
     fixture.install_laravel(true).await.unwrap();
     let unit = queue::unit("alice", "example.com");
     let path = fixture.at("etc/systemd/system").join(&unit);
     let current = fs::read_to_string(&path).unwrap();
     assert!(current.lines().any(|line| line == slice));
     let legacy = current
-        .replace(&slice, "Slice=lpanel-alice.slice")
+        .replace(slice, &format!("Slice=lpanel-{}.slice", owner.uid))
         .replace("IOAccounting=yes\n", "");
     fs::write(&path, legacy).unwrap();
     fixture.runner.calls.lock().unwrap().clear();
@@ -4289,9 +4295,12 @@ async fn sub_minute_schedule_has_a_full_minute_and_does_not_hold_the_tick() {
             .iter()
             .find(|command| command.args.iter().any(|arg| arg == "schedule:run"))
             .unwrap();
-        let (owner, _) = crate::account::ready_account(fs, "alice").unwrap();
-        let slice = format!("--slice=lpanel-{}.slice", owner.uid);
-        assert!(command.args.iter().any(|arg| arg == slice.as_str()));
+        assert!(
+            command
+                .args
+                .iter()
+                .any(|arg| arg == "--slice=lpanel-acct-alice.slice")
+        );
         let runtime = command
             .args
             .iter()

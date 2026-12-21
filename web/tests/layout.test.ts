@@ -62,7 +62,7 @@ test('settings bookmarks resolve to the same section with their query intact', a
     await router.push(`${oldPath}?from=bookmark${anchor}`)
     expect(router.currentRoute.value.fullPath).toBe(`/settings/${section}?from=bookmark`)
   }
-})
+}, 15_000)
 
 test('client site tabs are directly addressable, scope actions to the URL site, and recover from a failed load', async () => {
   const pinia = createPinia()

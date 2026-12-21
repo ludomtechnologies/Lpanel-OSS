@@ -24,6 +24,66 @@ use tokio::{
 // boot even before the agent. Only the root master needs pathname access.
 pub(crate) const PROBE_DIR: &str = "/var/lib/lpanel-agent/php-probes";
 
+pub(crate) async fn verify_dedicated_php(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    unit: &str,
+    user: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let timeout = Duration::from_secs(5);
+    let deadline = deadline.min(Instant::now() + timeout);
+    let service = JournalService {
+        program: b"/usr/bin/systemctl".to_vec(),
+        unit: unit.to_owned(),
+        was_active: None,
+        timeout,
+    };
+    let pid = service
+        .php_master(runner, deadline)
+        .await?
+        .ok_or_else(|| ConfigError::ServiceInactive(unit.to_owned()))?;
+    let name = super::php_socket_name(user);
+    verify_worker_ping(
+        &Path::new("/run/php").join(&name),
+        &fs.system_path("/run/php").join(name),
+        pid,
+        deadline,
+    )
+    .await?;
+    if service.php_master(runner, deadline).await? != Some(pid) {
+        return Err(ConfigError::PhpReloadUnconfirmed(unit.to_owned()));
+    }
+    Ok(())
+}
+
+async fn verify_worker_ping(
+    socket: &Path,
+    target: &Path,
+    pid: i32,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    loop {
+        let ready = timeout_at(deadline, async {
+            let mut stream = UnixStream::connect(target).await?;
+            if stream.peer_cred()?.pid() != Some(pid) {
+                return Ok(false);
+            }
+            fastcgi_probe(&mut stream, PHP_PROBE_REQUEST, is_ping_response).await
+        })
+        .await;
+        if matches!(ready, Ok(Ok(true))) {
+            return Ok(());
+        }
+        if !wait_for_service(deadline).await {
+            return Err(ConfigError::PhpSocketState {
+                path: socket.to_owned(),
+                expected: "serving FastCGI pings from the expected PHP-FPM master",
+            });
+        }
+    }
+}
+
 pub(super) fn php_service_version(unit: &str) -> Option<&str> {
     let unit = unit.strip_suffix(".service").unwrap_or(unit);
     let version = unit.strip_prefix("php")?.strip_suffix("-fpm")?;
@@ -115,12 +175,12 @@ pub(super) async fn require_php_boot_enablement(
 pub(crate) async fn drain_php(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
-    version: &str,
+    unit: &str,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     let service = JournalService {
         program: b"/usr/bin/systemctl".to_vec(),
-        unit: format!("php{version}-fpm.service"),
+        unit: unit.to_owned(),
         was_active: Some(true),
         timeout: Duration::from_secs(10),
     };
@@ -246,25 +306,7 @@ impl JournalService {
             .ok_or(ConfigError::MissingCommand("PHP-FPM probe version"))?;
         let socket = Path::new(PROBE_DIR).join(format!("{version}.sock"));
         let target = fs.system_path(PROBE_DIR).join(format!("{version}.sock"));
-        loop {
-            let ready = timeout_at(deadline, async {
-                let mut stream = UnixStream::connect(&target).await?;
-                if stream.peer_cred()?.pid() != Some(pid) {
-                    return Ok(false);
-                }
-                ping_php_probe(&mut stream).await
-            })
-            .await;
-            if matches!(ready, Ok(Ok(true))) {
-                return Ok(());
-            }
-            if !wait_for_service(deadline).await {
-                return Err(ConfigError::PhpSocketState {
-                    path: socket,
-                    expected: "serving FastCGI pings from the expected PHP-FPM master",
-                });
-            }
-        }
+        verify_worker_ping(&socket, &target, pid, deadline).await
     }
 
     pub(super) async fn php_master(
@@ -667,10 +709,6 @@ pub(crate) const PHP_PROBE_REQUEST: &[u8] =
     \x01\x04\x00\x01\x00\x46\x00\x00\x0e\x03REQUEST_METHODGET\x0b\x0cSCRIPT_NAME/lpanel-ping\x0f\x09SCRIPT_FILENAME/dev/null\
     \x01\x04\x00\x01\x00\x00\x00\x00\x01\x05\x00\x01\x00\x00\x00\x00";
 
-async fn ping_php_probe(stream: &mut UnixStream) -> io::Result<bool> {
-    fastcgi_probe(stream, PHP_PROBE_REQUEST, is_ping_response).await
-}
-
 pub(crate) async fn fastcgi_probe(
     stream: &mut UnixStream,
     request: &[u8],
@@ -713,12 +751,15 @@ fn is_ping_response(stdout: &[u8]) -> bool {
     stdout
         .split_once("\r\n\r\n")
         .is_some_and(|(headers, body)| {
-            headers.lines().any(|line| {
-                let media_type = line
-                    .split_once(';')
-                    .map_or(line, |(media_type, _)| media_type);
-                media_type.eq_ignore_ascii_case("Content-Type: text/plain")
-            }) && body == "lpanel-ready"
+            let mut statuses = headers.lines().filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("Status").then_some(value)
+            });
+            body == "lpanel-ready"
+                && statuses
+                    .next()
+                    .is_none_or(|status| status.split_ascii_whitespace().next() == Some("200"))
+                && statuses.next().is_none()
         })
 }
 
@@ -784,6 +825,21 @@ mod tests {
 
     use super::*;
     use crate::command::{Command, test_support::HostedRunner};
+
+    #[test]
+    fn ping_health_requires_an_http_success_and_the_expected_body() {
+        assert!(is_ping_response(
+            b"Content-Type: text/plain\r\n\r\nlpanel-ready"
+        ));
+        assert!(is_ping_response(b"status: 200 OK\r\n\r\nlpanel-ready"));
+        assert!(!is_ping_response(
+            b"Status: 503 Unavailable\r\n\r\nlpanel-ready"
+        ));
+        assert!(!is_ping_response(
+            b"Status: 200 OK\r\nStatus: 500 Error\r\n\r\nlpanel-ready"
+        ));
+        assert!(!is_ping_response(b"Status: 200 OK\r\n\r\nwrong body"));
+    }
 
     #[tokio::test]
     async fn verifies_many_pools_with_one_inventory_and_descriptor_scan_per_pass() {

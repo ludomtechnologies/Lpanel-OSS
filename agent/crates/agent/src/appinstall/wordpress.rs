@@ -849,6 +849,7 @@ impl Update<'_> {
             // Replace the PHP opcode cache before probing the new front page.
             fpm_gate::drain(
                 self.ops,
+                &self.site.user,
                 php_version.as_deref().ok_or_else(missing_publication)?,
                 self.deadline,
             )
@@ -865,7 +866,7 @@ impl Update<'_> {
         } else {
             if active_extension {
                 if let Some(php) = &active_php {
-                    fpm_gate::drain(self.ops, php, self.deadline).await?;
+                    fpm_gate::drain(self.ops, &self.site.user, php, self.deadline).await?;
                 }
                 health::check(self.ops, self.app, "", None, self.deadline).await?;
             }
@@ -954,7 +955,13 @@ impl Update<'_> {
         } else {
             super::laravel::Php::for_site(&self.ops.fs, &self.app.user)?.recipe_command(argv)
         };
-        let command = wp_command(&self.workdir, &self.home, self.site.owner, argv);
+        let command = wp_command(
+            &self.site.user,
+            &self.workdir,
+            &self.home,
+            self.site.owner,
+            argv,
+        );
         run_scope(
             command,
             self.ops,
@@ -1058,12 +1065,14 @@ fn missing_publication() -> ResponseError {
 }
 
 fn wp_command<'a>(
+    user: &str,
     workdir: &'a Path,
     home: &'a Path,
     owner: Owner,
     argv: Vec<OsString>,
 ) -> ScopedCommand<'a> {
     ScopedCommand {
+        slice: crate::account_slice::name(user),
         workdir,
         home,
         owner,
@@ -1231,6 +1240,7 @@ async fn recover_update(
                 let mut unsettled = false;
                 backup
                     .restore(
+                        user,
                         home,
                         site.owner,
                         ops.mysql_provider,
@@ -1239,7 +1249,7 @@ async fn recover_update(
                     .run(ops, deadline, &unit, &mut unsettled)
                     .await?;
                 let output = backup
-                    .verify(home, site.owner, ops.mysql_provider)?
+                    .verify(user, home, site.owner, ops.mysql_provider)?
                     .run(ops, deadline, &unit, &mut unsettled)
                     .await?;
                 backup.verify_restore(&output.stdout)?;
@@ -1253,7 +1263,7 @@ async fn recover_update(
                     }
                     if !suspended {
                         let php = crate::site::active_app_php_version(fs, user)?;
-                        fpm_gate::drain(ops, &php, deadline).await?;
+                        fpm_gate::drain(ops, user, &php, deadline).await?;
                         health::check(ops, &app, version, core.health_token.as_deref(), deadline)
                             .await?;
                     }
@@ -1291,7 +1301,7 @@ async fn recover_update(
             if let Some(php) = &publication.active_php
                 && !suspended
             {
-                fpm_gate::drain(ops, php, deadline).await?;
+                fpm_gate::drain(ops, user, php, deadline).await?;
                 health::check(ops, &app, "", None, deadline).await?;
             }
         }

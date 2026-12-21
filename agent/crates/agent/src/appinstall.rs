@@ -866,6 +866,7 @@ impl Install<'_> {
         let workdir = self.workspace.path("payload").map_err(fs_error)?;
         let home = self.workspace.path("home").map_err(fs_error)?;
         let command = ScopedCommand {
+            slice: crate::account_slice::name(&self.site.user),
             workdir: &workdir,
             home: &home,
             owner: self.site.owner,
@@ -1223,6 +1224,7 @@ fn fetch_command(
     ]);
     // curl inherits the root-owned output descriptor.
     ScopedCommand {
+        slice: "system.slice".to_owned(),
         workdir: Path::new("/"),
         home: Path::new("/nonexistent"),
         owner,
@@ -1237,6 +1239,7 @@ fn fetch_command(
 }
 
 pub(crate) struct ScopedCommand<'a> {
+    pub(crate) slice: String,
     pub(crate) workdir: &'a Path,
     pub(crate) home: &'a Path,
     pub(crate) owner: Owner,
@@ -1289,7 +1292,7 @@ impl ScopedCommand<'_> {
             .map_or(268_435_456, |(_, limit)| *limit);
         let args = [
             "--scope".to_owned(),
-            "--slice=system.slice".to_owned(),
+            format!("--slice={}", self.slice),
             "--quiet".to_owned(),
             "--collect".to_owned(),
             "--no-ask-password".to_owned(),

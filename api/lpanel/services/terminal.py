@@ -151,10 +151,17 @@ async def wait_for_shell(
     try:
         async with asyncio.timeout(5):
             await writer.drain()
-            if await reader.readexactly(1) == b"\x00":
-                return
-    except (OSError, asyncio.IncompleteReadError):
-        pass
+            status = await reader.readexactly(1)
+    except (OSError, asyncio.IncompleteReadError, TimeoutError) as error:
+        raise TerminalUnavailable(4503, "Jailed terminal is unavailable.") from error
+    if status == b"\x00":
+        return
+    if status == b"\x03":
+        raise TerminalUnavailable(
+            4503, "The hosting account has reached its task limit."
+        )
+    if status == b"\x04":
+        raise TerminalUnavailable(4429, "SSH and terminal session capacity is full.")
     raise TerminalUnavailable(4503, "Jailed terminal is unavailable.")
 
 

@@ -20,7 +20,7 @@ use crate::{
     fs_root::FsRoot,
     operations::Operations,
     phpmyadmin,
-    site::{agent_owner, first_active_php, php_binary_exists, php_command, php_test},
+    site::{self, agent_owner, first_active_php, php_binary_exists, php_command, php_test},
     system_info::PHP_ROOT,
     templates::pool_directory,
 };
@@ -1000,6 +1000,17 @@ impl Snapshot {
 }
 
 fn ensure_unused(fs: &FsRoot, version: &str) -> Result<(), ResponseError> {
+    let directory = site::account_php::directory(version);
+    if fs
+        .protected_names(&directory)
+        .map_err(fs_error)?
+        .iter()
+        .any(|name| site::account_php::pool_identity(&directory.join(name)).is_some())
+    {
+        return Err(conflict(
+            "PHP-FPM still has an active or saved account pool.",
+        ));
+    }
     let pool_dir = pool_directory(version);
     let names = fs.protected_names(&pool_dir).map_err(fs_error)?;
     let phpmyadmin_pool = phpmyadmin::pool_config_path(version);

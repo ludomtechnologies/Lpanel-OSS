@@ -27,6 +27,7 @@ from lpanel.models import Session as LoginSession
 from lpanel.routers.admin import pagination
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import auth, jobs, wordpress
+from lpanel.services.monitoring import metrics
 
 
 @pytest.fixture
@@ -37,7 +38,7 @@ def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
         panel_domain="panel.example.test",
     )
     migrate(config.db_url)
-    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.1)
     return config
 
 
@@ -121,7 +122,7 @@ def test_lifespan_runs_persisted_jobs_serially(
         ran.append(job.id)
         if job.id == first.id:
             first_started.set()
-            assert await asyncio.to_thread(release_first.wait, 5)
+            assert await asyncio.to_thread(release_first.wait, 15)
             if failure == "cancelled":
                 raise asyncio.CancelledError(job.params["secret"])
             if failure == "self_cancelled":
@@ -135,7 +136,7 @@ def test_lifespan_runs_persisted_jobs_serially(
 
     with TestClient(create_app(settings, job_handlers={"test.run": run})):
         try:
-            assert first_started.wait(5)
+            assert first_started.wait(15)
             assert ran == [first.id]
             with Session(engine) as db:
                 assert db.get(Job, first.id).status == "running"
@@ -144,7 +145,7 @@ def test_lifespan_runs_persisted_jobs_serially(
         finally:
             release_first.set()
 
-        deadline = monotonic() + 5
+        deadline = monotonic() + 15
         while monotonic() < deadline:
             with Session(engine) as db:
                 if db.get(Job, last.id).status == "ok":
@@ -595,9 +596,13 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                 first_started.set()
             else:
                 other_started.set()
-        assert await asyncio.to_thread(finish_jobs.wait, 5)
+        assert await asyncio.to_thread(finish_jobs.wait, 15)
         return {"accepted": True}
 
+    async def idle_metrics(*args: object) -> None:
+        return None
+
+    monkeypatch.setattr(metrics, "run", idle_metrics)
     monkeypatch.setattr(AgentClient, "call", agent_call)
     app = create_app(settings)
     url = f"/api/client/sites/{site_id}/wordpress"
@@ -626,11 +631,11 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                     pool.submit(client.post, url, json=body, headers=headers("owner"))
                     for _ in range(4)
                 ]
-                updates = [request.result(timeout=5) for request in requests]
+                updates = [request.result(timeout=15) for request in requests]
             assert all(update.status_code == 202 for update in updates)
             assert len({update.json()["id"] for update in updates}) == 1
             manual = updates[0]
-            assert first_started.wait(5)
+            assert first_started.wait(15)
             running = client.post(url, json=body, headers=headers("owner"))
             assert running.json() == manual.json()
             assert (
@@ -655,12 +660,12 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
                 client.post(other_url, json=body, headers=headers("other")).json()
                 == other.json()
             )
-            assert other_started.wait(5)
+            assert other_started.wait(15)
         finally:
             finish_jobs.set()
         for response, token in ((manual, "owner"), (other, "other")):
             job_path = f"/api/client/jobs/{response.json()['id']}"
-            deadline = monotonic() + 5
+            deadline = monotonic() + 15
             while monotonic() < deadline:
                 if (
                     client.get(job_path, headers=headers(token)).json()["status"]

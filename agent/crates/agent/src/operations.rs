@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     future::Future,
     io,
+    path::Path,
     pin::Pin,
     process::Output,
     sync::{Arc, Mutex as StdMutex, Weak},
@@ -1004,8 +1005,24 @@ impl Operations {
                 result => return result,
             }
         }
-        self.read_unit_status(&service_unit(service, self.mysql_provider), deadline)
-            .await
+        let unit = service_unit(service, self.mysql_provider);
+        let mut status = self.read_unit_status(&unit, deadline).await?;
+        if let Some(version) = unit
+            .strip_prefix("php")
+            .and_then(|unit| unit.strip_suffix("-fpm.service"))
+        {
+            for dedicated in site::account_php::version_units(&self.fs, version)? {
+                let other = match self.read_unit_status(&dedicated, deadline).await {
+                    Ok(status) => status,
+                    Err(error) if matches!(error.code, ErrorCode::NotFound) => "failed".to_owned(),
+                    Err(error) => return Err(error),
+                };
+                if status != other {
+                    status = "failed".to_owned();
+                }
+            }
+        }
+        Ok(status)
     }
 
     async fn read_unit_status(
@@ -1124,7 +1141,6 @@ impl Operations {
         if stop_clamav && clamav_socket_installed(self.runner.as_ref(), prepare_by).await? {
             args.push(CLAMAV_SOCKET);
         }
-        args.push(&unit);
 
         // Serialize submission against configuration writes, then let other
         // transactions proceed while systemd settles the job.
@@ -1148,36 +1164,71 @@ impl Operations {
                 _ => command_error("check configuration state", error),
             })?;
 
+        let version = unit
+            .strip_prefix("php")
+            .and_then(|unit| unit.strip_suffix("-fpm.service"))
+            .map(str::to_owned);
+        let mut units = vec![unit];
+        if let Some(version) = &version {
+            units.extend(site::account_php::version_units(&self.fs, version)?);
+            if matches!(action, ServiceAction::Stop) {
+                let marker = site::account_php::stop_marker(version);
+                self.fs
+                    .durable_private_directory(Path::new("/var/lib/lpanel-agent"))
+                    .and_then(|_| {
+                        self.fs
+                            .write_atomic(&marker, b"stopped\n", 0o600, site::agent_owner())
+                    })
+                    .map_err(|error| command_error("record PHP-FPM stop", error))?;
+            }
+        }
+        args.extend(units.iter().map(String::as_str));
         let submitted = self.run(SYSTEMCTL, args, prepare_by).await?;
-        drop(inspection_lock);
-        drop(config_lock);
         if !submitted.status.success() {
             return Err(command_failed(
                 &format!("systemctl {}", action.verb()),
                 &submitted,
             ));
         }
-        // The worker bounds verification with its outer deadline, so a
-        // pending systemd job reports a timeout if it never settles.
-        match service_reached_state(self.runner.as_ref(), &unit, action, stop_clamav, deadline)
-            .await
+        if let Some(version) = &version
+            && matches!(action, ServiceAction::Start | ServiceAction::Restart)
         {
-            Some(true) => Ok(()),
-            Some(false) => {
-                let message = if stop_clamav {
-                    "ClamAV and its activation socket did not both stop".to_owned()
-                } else {
-                    format!(
-                        "{unit} did not reach the requested state after {}",
-                        action.verb()
-                    )
-                };
-                Err(ResponseError::new(ErrorCode::CommandFailed, message))
+            self.fs
+                .remove_file(&site::account_php::stop_marker(version))
+                .or_else(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
+                .map_err(|error| command_error("clear PHP-FPM stop state", error))?;
+        }
+        drop(inspection_lock);
+        drop(config_lock);
+        let mut failures = Vec::new();
+        for unit in &units {
+            match service_reached_state(self.runner.as_ref(), unit, action, stop_clamav, deadline)
+                .await
+            {
+                Some(true) => (),
+                Some(false) if stop_clamav => {
+                    failures.push("ClamAV and its activation socket did not both stop".to_owned())
+                }
+                Some(false) => failures.push(format!(
+                    "{unit} did not reach the requested state after {}",
+                    action.verb()
+                )),
+                None => failures.push(format!("could not verify the state of {unit}")),
             }
-            None => Err(ResponseError::new(
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(ResponseError::new(
                 ErrorCode::CommandFailed,
-                format!("could not verify the state of {unit}"),
-            )),
+                failures.join(", "),
+            ))
         }
     }
 

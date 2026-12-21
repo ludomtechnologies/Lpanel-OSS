@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh dedicated LUDOM PANEL PHP-FPM masters after package updates
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/lpanel/lpanel.conf
+ExecStart=/opt/lpanel/current/bin/lpanel-agent refresh-account-php
+RuntimeMaxSec=10min

@@ -227,6 +227,29 @@ pub(crate) fn render_vhost_with_saved_rules(
     suspended: bool,
     rules: VhostRules<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
+    render_vhost_with_saved_state(
+        fs,
+        user,
+        domain,
+        attachments,
+        suspended,
+        VhostRules {
+            waf_enabled: modsecurity::enabled(fs)?,
+            ..rules
+        },
+        account_quota::vhost_quota(fs, user)?,
+    )
+}
+
+pub(crate) fn render_vhost_with_saved_state(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    attachments: SiteAttachments<'_>,
+    suspended: bool,
+    rules: VhostRules<'_>,
+    quota: Option<VhostQuota>,
+) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
     render_hosted_vhost(
         user,
@@ -236,11 +259,8 @@ pub(crate) fn render_vhost_with_saved_rules(
         VhostOptions {
             root: &root,
             has_tls: hosted_tls(fs, domain)?,
-            rules: VhostRules {
-                waf_enabled: modsecurity::enabled(fs)?,
-                ..rules
-            },
-            quota: account_quota::vhost_quota(fs, user)?,
+            rules,
+            quota,
             wordpress_gate: None,
         },
     )

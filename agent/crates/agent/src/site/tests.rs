@@ -3764,7 +3764,7 @@ async fn quota_batch_reloads_once_and_repeated_plan_edits_only_change_markers() 
 }
 
 #[tokio::test]
-async fn failed_quota_validation_or_reload_preserves_bandwidth_markers() {
+async fn failed_ip_validation_or_reload_does_not_skip_bandwidth_reconciliation() {
     for fail_reload in [false, true] {
         let outputs = if fail_reload {
             vec![
@@ -3795,26 +3795,22 @@ async fn failed_quota_validation_or_reload_preserves_bandwidth_markers() {
                 .to_str()
                 .unwrap(),
         );
-        // Exercise both creation and removal in the same failed transaction.
+        // Exercise both bandwidth marker creation and removal during an IP failure.
         fs::write(&marker, []).unwrap();
         let mut request = quota_request();
         request["bandwidth_bytes"] = json!(1100);
-        let error = crate::account_quota::dispatch(
+        let reading = crate::account_quota::dispatch(
             &fixture.ops,
             request.as_object().unwrap(),
             Instant::now() + CONFIG_TIMEOUT,
         )
         .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                error.code,
-                ErrorCode::ConfigTestFailed | ErrorCode::CommandFailed
-            ),
-            "{error:?}"
-        );
-        assert!(marker.exists());
-        assert!(!rate.exists());
+        .unwrap();
+        assert!(reading["resource_errors"]["dedicated_ip"].is_string());
+        assert!(reading["resource_errors"].get("bandwidth").is_none());
+        assert_eq!(reading["bandwidth_bytes"], 1024);
+        assert!(!marker.exists());
+        assert!(rate.exists());
         assert!(!fixture.path(QUOTA_POLICY).exists());
         assert_eq!(
             std::fs::read_to_string(fixture.path(VHOST)).unwrap(),
@@ -3889,6 +3885,165 @@ async fn first_quota_sync_with_no_live_changes_needs_no_nginx_command() {
 }
 
 #[tokio::test]
+async fn failed_resource_reconciliation_preserves_committed_quota_results() {
+    for (limits, expected_error) in [
+        (json!({"io_read_mib_s": 5}), "unsupported"),
+        (json!({"tasks_max": 1}), "invalid account resource limits"),
+    ] {
+        let fixture = Fixture::new([]);
+        let pool = crate::templates::render_php_pool("alice", "8.3").unwrap();
+        fs::write(
+            fixture.path("/etc/php/8.3/fpm/pool.d/lp-alice.conf"),
+            pool.contents,
+        )
+        .unwrap();
+        let mut request = quota_request();
+        request["resource_limits"] = limits;
+        let reading = crate::account_quota::dispatch_with_usage(
+            &fixture.ops,
+            request.as_object().unwrap(),
+            Instant::now() + CONFIG_TIMEOUT,
+            fake_quota_usage,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reading["filesystem_enforced"], true);
+        assert_eq!(reading["bandwidth_bytes"], 0);
+        assert!(
+            reading["resource_errors"]["limits"]
+                .as_str()
+                .unwrap()
+                .contains(expected_error)
+        );
+        assert!(fixture.path(QUOTA_POLICY).is_file());
+        assert!(
+            !fixture
+                .path("/etc/systemd/system/lpanel-acct-alice.slice")
+                .exists()
+        );
+        assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unlimited_quota_refresh_keeps_pools_usable_by_the_rollback_target() {
+    let fixture = Fixture::new([]);
+    let previous = "/opt/lpanel/releases/1.2.3";
+    let scripts = fixture.path(&format!("{previous}/scripts"));
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("lpanel-activate"), "#!/bin/bash\n").unwrap();
+    symlink(previous, fixture.path("/opt/lpanel/previous")).unwrap();
+    let controllers = fixture.path("/sys/fs/cgroup/cgroup.controllers");
+    std::fs::create_dir_all(controllers.parent().unwrap()).unwrap();
+    std::fs::write(controllers, "cpu memory io pids").unwrap();
+    let legacy = crate::templates::render_php_pool("alice", "8.3").unwrap();
+    let legacy_path = fixture.path("/etc/php/8.3/fpm/pool.d/lp-alice.conf");
+    std::fs::write(&legacy_path, &legacy.contents).unwrap();
+
+    let reading = crate::account_quota::dispatch_with_usage(
+        &fixture.ops,
+        quota_request().as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+        fake_quota_usage,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reading["filesystem_enforced"], true);
+    assert_eq!(reading["resource_errors"], json!({}));
+    assert_eq!(
+        std::fs::read_to_string(legacy_path).unwrap(),
+        legacy.contents
+    );
+    assert!(
+        !fixture
+            .path("/etc/systemd/system/lpanel-acct-alice.slice")
+            .exists()
+    );
+    assert!(
+        !fixture
+            .path("/etc/php/8.3/fpm/lpanel-pool-alice.conf")
+            .exists()
+    );
+    assert!(fixture.runner.calls().is_empty());
+
+    std::fs::write(
+        scripts.join("lpanel-activate"),
+        "#!/bin/bash\n# lpanel-account-slices-v1\n",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retiring_limits_moves_a_stopped_pool_back_to_its_shared_master() {
+    let inactive = Output {
+        status: ExitStatus::from_raw(0),
+        stdout: b"Job=\nActiveState=inactive\nLoadState=loaded\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    let fixture = Fixture::with_outputs([
+        inactive.clone(), // slice snapshot
+        output(0),        // stop the dedicated instance
+        inactive.clone(), // verify it stopped
+        output(0),        // validate the new shared config
+        output(0),        // daemon-reload
+        inactive,         // dedicated instance remains stopped
+    ]);
+    let fs = &fixture.ops.fs;
+    std::fs::create_dir_all(fixture.path("/etc/systemd/system")).unwrap();
+    let user = "alice";
+    let version = "8.3";
+    let dedicated = account_php::pool_path(user, version);
+    let shared = crate::templates::render_php_pool(user, version).unwrap();
+    let prepend = "php_admin_value[auto_prepend_file] = /guard.php";
+    fs.write_atomic(
+        &dedicated,
+        format!(
+            "{}{prepend}\n",
+            account_php::config(&shared.contents).unwrap()
+        )
+        .as_bytes(),
+        0o644,
+        agent_owner(),
+    )
+    .unwrap();
+    let unit = crate::config_txn::queue::unit_path(&account_php::unit(user, version));
+    fs.ensure_public_directory(unit.parent().unwrap()).unwrap();
+    fs.write_atomic(&unit, b"# managed-by: lpanel\n", 0o644, agent_owner())
+        .unwrap();
+    let slice = crate::config_txn::queue::unit_path(&crate::account_slice::name(user));
+    fs.write_atomic(
+        &slice,
+        b"# managed-by: lpanel\n[Slice]\nMemoryMax=128M\n",
+        0o644,
+        agent_owner(),
+    )
+    .unwrap();
+    fs.write_atomic(
+        account_php::stop_marker(version),
+        b"stopped\n",
+        0o600,
+        agent_owner(),
+    )
+    .unwrap();
+
+    account_php::retire_all(&fixture.ops).await.unwrap();
+
+    let restored = std::fs::read_to_string(fixture.path(shared.path.to_str().unwrap())).unwrap();
+    assert!(restored.lines().any(|line| line == prepend));
+    assert!(!restored.contains("ping.path"));
+    for path in [dedicated, unit, slice] {
+        assert!(!fs.path_exists(&path).unwrap(), "{}", path.display());
+    }
+    assert!(fixture.runner.calls().iter().all(|command| {
+        !command
+            .args
+            .iter()
+            .any(|arg| arg == "start" || arg == "restart")
+    }));
+}
+
+#[tokio::test]
 async fn quota_sync_validates_saved_vhosts_without_reloading_nginx() {
     let fixture = Fixture::new([0]);
     let saved = fixture.path(VHOST).with_extension("off");
@@ -3925,14 +4080,16 @@ async fn a_second_invalid_saved_vhost_rolls_back_a_mixed_quota_batch() {
     fs::write(&active, &suspended).unwrap();
     fs::write(&saved, LEGACY_VHOST).unwrap();
     fs::write(&other, &other_contents).unwrap();
-    let error = crate::account_quota::dispatch(
+    let reading = crate::account_quota::dispatch(
         &fixture.ops,
         quota_request().as_object().unwrap(),
         Instant::now() + CONFIG_TIMEOUT,
     )
     .await
-    .unwrap_err();
-    assert!(matches!(error.code, ErrorCode::ConfigTestFailed));
+    .unwrap();
+    assert!(reading["resource_errors"]["dedicated_ip"].is_string());
+    assert_eq!(reading["bandwidth_bytes"], 0);
+    assert!(reading["resource_errors"].get("bandwidth").is_none());
     assert_eq!(fs::read_to_string(active).unwrap(), suspended);
     assert_eq!(fs::read_to_string(saved).unwrap(), LEGACY_VHOST);
     assert_eq!(fs::read_to_string(other).unwrap(), other_contents);

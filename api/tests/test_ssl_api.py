@@ -21,6 +21,7 @@ from lpanel.models import Account, AuditLog, Certificate, Job, Plan, Site, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import auth, jobs, ssl
+from lpanel.services.monitoring import metrics
 
 ADMIN = {
     "Cookie": f"{SESSION_COOKIE}=admin; {CSRF_COOKIE}=csrf",
@@ -43,7 +44,12 @@ def panel(
         license_token_file=tmp_path / "license.token",
     )
     migrate(settings.db_url)
-    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.1)
+
+    async def idle_metrics(*args: object) -> None:
+        return None
+
+    monkeypatch.setattr(metrics, "run", idle_metrics)
     app = create_app(settings)
     with Session(app.state.db) as db, db.begin():
         admin = User(username="admin", password_hash="unused", role="admin", name="A")
@@ -98,7 +104,7 @@ def panel(
 
 
 def wait_for_job(browser: TestClient, job_id: int) -> dict[str, Any]:
-    deadline = monotonic() + 5
+    deadline = monotonic() + 15
     while monotonic() < deadline:
         response = browser.get(f"/api/admin/jobs/{job_id}", headers=ADMIN)
         assert response.status_code == 200

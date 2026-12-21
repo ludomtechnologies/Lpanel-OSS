@@ -13,9 +13,11 @@
 # lpanel-dns-db-restore-v1
 # lpanel-dns-cluster-v1
 # lpanel-jailed-ssh-component-v1
+# lpanel-account-slices-v1
 #
 #   lpanel-activate [--first-install] [--node-install-dir DIR] [--force] /opt/lpanel/releases/X.Y.Z
 #   lpanel-activate --rollback [--restore-db]
+#   lpanel-activate --remove-account-limits | --resume-account-limits
 #
 # Called by install.sh and lpanel-update. Each release ships its own copy, so the
 # activation logic is itself updated with every release.
@@ -33,6 +35,7 @@ SYSTEMD_DIR=/etc/systemd/system
 SYSTEMD_RUNTIME_DIR=/run/systemd/system
 PHP_DIR=/etc/php
 PHP_FPM_BIN_DIR=/usr/sbin
+APT_CONF_DIR=/etc/apt/apt.conf.d
 DNS_DIRECTORY=/etc/powerdns/lpanel
 WAF_DIRECTORY=/etc/nginx/lpanel
 WAF_AUDIT_DIRECTORY=/run/lpanel-waf/sites
@@ -334,6 +337,7 @@ if [[ "${1:-}" == --check-release-layout ]]; then
   exit 0
 fi
 
+account_limits_action=""
 FIRST=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire; node_install_dir=""
 # The updater provides a fresh result path in its private work directory.
 activation_result="${LPANEL_ACTIVATION_RESULT:-}"
@@ -345,6 +349,11 @@ while [[ $# -gt 0 ]]; do
     --force)         FORCE=1; shift ;;
     --rollback)      ROLLBACK=1; shift ;;
     --restore-db)    RESTORE_DB=1; shift ;;
+    --remove-account-limits|--resume-account-limits)
+      [[ $# -eq 1 && -z "$TARGET" && $FIRST -eq 0 && $ROLLBACK -eq 0 && $RESTORE_DB -eq 0 && ${FORCE:-0} -eq 0 ]] ||
+        die "run $1 as a standalone action"
+      account_limits_action="${1#--}"
+      shift ;;
     --update-lock-held) UPDATE_LOCK=inherited; shift ;;
     --node-install-dir)
       [[ $# -ge 2 && -n "$2" ]] || die "missing staged node configuration directory"
@@ -384,6 +393,17 @@ load_env
 ROLE="${LPANEL_ROLE:-panel}"
 [[ "$ROLE" == panel || "$ROLE" == node ]] || die "unknown LPANEL_ROLE: $ROLE"
 [[ -z "$node_install_dir" || "$ROLE" == node ]] || die "staged configuration requires the node role"
+if [[ -n "$account_limits_action" ]]; then
+  [[ "$ROLE" == panel ]] || die "account limits are available on the panel role"
+  selected="$(readlink -e "$PREFIX/current")" || die "no active release"
+  [[ "${selected%/*}" == "$PREFIX/releases" ]] &&
+    grep -Fxq '# lpanel-account-slices-v1' "$selected/scripts/lpanel-activate" ||
+    die "the active release does not support account resource limits"
+  case "$account_limits_action" in
+    remove-account-limits) exec "$selected/bin/lpanel-agent" retire-account-limits ;;
+    resume-account-limits) exec "$selected/bin/lpanel-agent" resume-account-limits ;;
+  esac
+fi
 DB_URL="${LPANEL_DB_URL:-}"
 DB_FILE="${DB_URL#sqlite:///}"
 if [[ "$ROLE" == panel ]]; then
@@ -600,6 +620,42 @@ check_queue_worker_compatibility() {
     fi
   done
 }
+
+check_account_slice_compatibility() {
+  local target="$1" path
+  if grep -Fxq '# lpanel-account-slices-v1' "$target/scripts/lpanel-activate"; then return 0; fi
+  for path in "$SYSTEMD_DIR"/lpanel-acct-*.slice; do
+    [[ -f "$path" && ! -L "$path" ]] || continue
+    if grep -Fxq '# managed-by: lpanel' "$path" &&
+       grep -Eq '^(CPUQuota|MemoryMax|MemoryHigh|IOWeight|IO(Read|Write)BandwidthMax|TasksMax)=.*[0-9](%|M)?$' "$path"; then
+      log "remove active resource limits with lpanel-activate --remove-account-limits before switching to this release"
+      return 1
+    fi
+  done
+}
+
+install_php_package_hook() (
+  local source="$1/packaging/apt-php-fpm.conf" target="$APT_CONF_DIR/99-lpanel-php-fpm" work dir
+  if [[ ! -e "$target" && ! -L "$target" && ! -f "$source" ]]; then return 0; fi
+  for dir in "${APT_CONF_DIR%/*}" "$APT_CONF_DIR"; do
+    [[ -d "$dir" && ! -L "$dir" && "$(stat -c %u -- "$dir")" == "$EUID" ]] &&
+      (( (8#$(stat -c %a -- "$dir") & 022) == 0 )) || return 1
+  done
+  if [[ -e "$target" || -L "$target" ]]; then
+    [[ -f "$target" && ! -L "$target" && "$(stat -c %u:%a -- "$target")" == "$EUID:644" ]] &&
+      grep -Fxq '// Managed by Lpanel' "$target" || return 1
+  fi
+  if [[ ! -f "$source" ]]; then
+    rm -f -- "$target" && sync -- "$APT_CONF_DIR"
+    return
+  fi
+  cmp -s -- "$source" "$target" && return 0
+  work="$(mktemp "$APT_CONF_DIR/.lpanel-php-fpm.XXXXXX")" || return 1
+  trap 'rm -f -- "$work"' EXIT
+  install -m 0644 -- "$source" "$work" && sync -- "$work" &&
+    mv -T -- "$work" "$target" && sync -- "$APT_CONF_DIR" &&
+    cmp -s -- "$source" "$target"
+)
 
 as_service_user() { runuser -u "$SERVICE_USER" -- "$@" 8<&- 9<&-; }
 
@@ -1603,6 +1659,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
     check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
     check_hosted_runtime_compatibility "$new" || die "target release is incompatible with hosted runtimes"
+    check_account_slice_compatibility "$new" || die "target release is incompatible with account resource slices"
     supports_update_license "$new" || die "target release cannot verify the license at the release switch"
     license_version="$old_ver"
     license_release="$old"
@@ -1807,6 +1864,9 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
     restore_compatibility_dropin || die "could not restore the compatibility unit drop-in"
     restore_unit_files || die "could not restore the systemd unit files and enablement"
+    if [[ "$ROLE" == panel ]]; then
+      install_php_package_hook "$old" || die "could not restore the PHP-FPM package hook"
+    fi
     if [[ $marker_attempted -eq 1 ]]; then
       local saved_marker_name
       for saved_marker_name in "${backup_markers[@]}"; do
@@ -1993,6 +2053,18 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
   fi
   if ! install_units "$new" "$unit_changed"; then rollback_now; return 1; fi
+  if [[ "$ROLE" == panel ]]; then
+    if ! install_php_package_hook "$new"; then rollback_now; return 1; fi
+    if [[ ! -f "$new/packaging/apt-php-fpm.conf" ]]; then
+      if ! retire_units lpanel-php-fpm-refresh.service; then rollback_now; return 1; fi
+      if [[ -f "$SYSTEMD_DIR/lpanel-php-fpm@.service" ]] &&
+         ! { rm -- "$SYSTEMD_DIR/lpanel-php-fpm@.service" &&
+             sync -- "$SYSTEMD_DIR" && systemctl daemon-reload; }; then
+        rollback_now
+        return 1
+      fi
+    fi
+  fi
   if [[ $api_held -eq 1 ]] && ! api_guard_loaded; then
     log "could not verify the API guard with the target unit loaded"
     rollback_now

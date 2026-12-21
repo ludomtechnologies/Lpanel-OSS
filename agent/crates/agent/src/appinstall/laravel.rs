@@ -306,6 +306,7 @@ async fn update_install(
             .map_err(fs_error)?;
         let boot_launcher = workspace.path(BOOT_LAUNCHER).map_err(fs_error)?;
         let command = |workdir, argv, seconds| ScopedCommand {
+            slice: crate::account_slice::name(&site.user),
             workdir,
             home: &home,
             owner: site.owner,
@@ -555,6 +556,7 @@ async fn maintenance(
         .run_scoped(
             ops,
             ScopedCommand {
+                slice: crate::account_slice::name(&pending.site.user),
                 workdir,
                 home: Path::new("/nonexistent"),
                 owner: pending.site.owner,

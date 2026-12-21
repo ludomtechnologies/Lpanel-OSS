@@ -17,13 +17,12 @@ use tokio::{
 };
 
 use crate::{
-    account, appinstall, cron,
+    account, account_slice, appinstall, cron,
     fs_root::FsRoot,
     hosted_runtime,
     operations::{Operations, timed_out},
 };
 
-const CGROUP: &str = "/sys/fs/cgroup";
 const MAX_STAT_BYTES: u64 = 64 * 1024;
 const MAX_REPORTS: usize = 4;
 
@@ -64,6 +63,7 @@ struct Usage {
     memory_bytes: Option<u64>,
     read_bytes: Option<u64>,
     write_bytes: Option<u64>,
+    tasks: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -95,7 +95,7 @@ pub(crate) async fn report(
 
 fn collect(fs: &FsRoot, user: &str) -> Result<Report, ResponseError> {
     let (owner, _) = account::ready_account(fs, user)?;
-    let root = Path::new(CGROUP);
+    let root = Path::new(account_slice::CGROUP_ROOT);
     if let Err(error) = fs.open_trusted_file(&root.join("cgroup.controllers"), 0o022) {
         if error.kind() == std::io::ErrorKind::NotFound {
             return Ok(Report {
@@ -117,14 +117,19 @@ fn collect(fs: &FsRoot, user: &str) -> Result<Report, ResponseError> {
     let mut groups: Vec<_> = sample(fs, &uid_slice, "Account sessions".to_owned())
         .into_iter()
         .collect();
+    groups.extend(sample(
+        fs,
+        &account_slice::cgroup(user),
+        "Hosting account".to_owned(),
+    ));
     // UIDs are reserved across account deletion. A legacy username slice may
     // still contain counters from a previous owner of that name.
-    let account_slice = root
+    let laravel_slice = root
         .join("lpanel.slice")
         .join(appinstall::laravel_slice(owner.uid));
     groups.extend(sample(
         fs,
-        &account_slice,
+        &laravel_slice,
         "Laravel workers and schedules".to_owned(),
     ));
     let system = root.join("system.slice");
@@ -132,7 +137,10 @@ fn collect(fs: &FsRoot, user: &str) -> Result<Report, ResponseError> {
         .into_iter()
         .chain(cron::usage_units(fs, user)?)
     {
-        groups.extend(sample(fs, &system.join(unit), label));
+        let migrated = account_slice::cgroup(user).join(&unit);
+        groups.extend(
+            sample(fs, &migrated, label.clone()).or_else(|| sample(fs, &system.join(unit), label)),
+        );
     }
     if account::ready_account(fs, user)?.0 != owner {
         return Err(ResponseError::new(
@@ -160,13 +168,17 @@ fn sample(fs: &FsRoot, path: &Path, label: String) -> Option<Usage> {
     let memory_bytes =
         read_stat(&directory, "memory.current").and_then(|stat| stat.trim().parse().ok());
     let io = read_stat(&directory, "io.stat").and_then(|stat| io_totals(&stat));
-    (cpu_usec.is_some() || memory_bytes.is_some() || io.is_some()).then_some(Usage {
-        label,
-        cpu_usec,
-        memory_bytes,
-        read_bytes: io.map(|(read, _)| read),
-        write_bytes: io.map(|(_, write)| write),
-    })
+    let tasks = read_stat(&directory, "pids.current").and_then(|stat| stat.trim().parse().ok());
+    (cpu_usec.is_some() || memory_bytes.is_some() || io.is_some() || tasks.is_some()).then_some(
+        Usage {
+            label,
+            cpu_usec,
+            memory_bytes,
+            read_bytes: io.map(|(read, _)| read),
+            write_bytes: io.map(|(_, write)| write),
+            tasks,
+        },
+    )
 }
 
 fn read_stat(directory: &File, name: &str) -> Option<String> {
@@ -306,6 +318,10 @@ mod tests {
             "/sys/fs/cgroup/lpanel.slice/lpanel-23001.slice/memory.current",
             "8192\n",
         );
+        let slice = account_slice::cgroup("alice").join("cpu.stat");
+        fixture(&fs, slice.to_str().unwrap(), "usage_usec 120\n");
+        let tasks = account_slice::cgroup("alice").join("pids.current");
+        fixture(&fs, tasks.to_str().unwrap(), "6\n");
         fixture(
             &fs,
             "/sys/fs/cgroup/lpanel.slice/lpanel-23002.slice/memory.current",
@@ -344,12 +360,26 @@ mod tests {
             "usage_usec 999\n",
         );
 
+        let migrated =
+            account_slice::cgroup("alice").join(format!("lpanel-hosted-{id}.service/io.stat"));
+        fixture(
+            &fs,
+            migrated.to_str().unwrap(),
+            "8:0 rbytes=7 wbytes=0 rios=1\n259:0 wbytes=40 rbytes=10 dbytes=0\n",
+        );
+        fixture(
+            &fs,
+            &format!("/sys/fs/cgroup/system.slice/lpanel-hosted-{id}.service/io.stat"),
+            "8:0 rbytes=999 wbytes=999\n",
+        );
+
         assert_eq!(
             usage(alice).await.unwrap(),
             json!({"supported": true, "groups": [
-                {"label":"Account sessions", "cpu_usec":90,"memory_bytes":4096,"read_bytes":null,"write_bytes":null},
-                {"label":"Laravel workers and schedules", "cpu_usec":null,"memory_bytes":8192,"read_bytes":null,"write_bytes":null},
-                {"label":"alice.example.test/app", "cpu_usec":null,"memory_bytes":null,"read_bytes":17,"write_bytes":40},
+                {"label":"Account sessions", "cpu_usec":90,"memory_bytes":4096,"read_bytes":null,"write_bytes":null,"tasks":null},
+                {"label":"Hosting account", "cpu_usec":120,"memory_bytes":null,"read_bytes":null,"write_bytes":null,"tasks":6},
+                {"label":"Laravel workers and schedules", "cpu_usec":null,"memory_bytes":8192,"read_bytes":null,"write_bytes":null,"tasks":null},
+                {"label":"alice.example.test/app", "cpu_usec":null,"memory_bytes":null,"read_bytes":17,"write_bytes":40,"tasks":null},
             ]})
         );
     }

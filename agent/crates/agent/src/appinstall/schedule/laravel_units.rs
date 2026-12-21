@@ -12,7 +12,7 @@ use crate::{
     appinstall::{
         env_arg, fs_error, invalid_recipe,
         laravel::{Php, SCHEDULE_ARGV},
-        laravel_slice, state,
+        state,
     },
     command::{Command, CommandRunner},
     config_txn::stop_transient_unit,
@@ -336,7 +336,7 @@ impl Job<'_> {
             format!("--unit={}", guard.unit).into(),
             format!("--uid={}", owner.uid).into(),
             format!("--gid={}", owner.gid).into(),
-            format!("--slice={}", laravel_slice(owner.uid)).into(),
+            format!("--slice={}", crate::account_slice::name(&self.site.user)).into(),
             env_arg("--working-directory=", self.workdir),
             env_arg("--property=ConditionPathExists=", &gate),
             env_arg("--setenv=HOME=", &home),

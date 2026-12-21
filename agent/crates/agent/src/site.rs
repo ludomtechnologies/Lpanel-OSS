@@ -232,12 +232,20 @@ fn stage_pool_suspension(
             "the account PHP-FPM pool has no installed validator",
         ));
     }
-    let live = pool_path(user, &pool.version);
+    let live = if pool.dedicated {
+        account_php::pool_path(user, &pool.version)
+    } else {
+        pool_path(user, &pool.version)
+    };
     let saved = live.with_extension("off");
     stage_copy(fs, txn, &pool.path, if suspended { &saved } else { &live })?;
     let moving = pool.disabled() != suspended;
     if moving {
         txn.stage_removal(&pool.path).map_err(fs_error)?;
+    }
+    if pool.dedicated {
+        account_php::stage_unit(fs, txn, user, &pool.version, !suspended)?;
+        return Ok(true);
     }
     if !installed {
         txn.check_uninstalled_php_pool(user, pool.version);
@@ -614,9 +622,13 @@ fn prepare_create(
         txn.check_existing_php_pool(user);
     } else {
         let pool = templates.render_pool()?;
-        txn.stage(&pool.path, pool.contents, 0o644, agent)
-            .map_err(fs_error)?;
-        add_php_apply(&mut txn, &pool.path, php, pool_changes)?;
+        if account_php::enabled(fs, user)? {
+            account_php::stage_pool(fs, &mut txn, user, php, &pool.contents, false)?;
+        } else {
+            txn.stage(&pool.path, pool.contents, 0o644, agent)
+                .map_err(fs_error)?;
+            add_php_apply(&mut txn, &pool.path, php, pool_changes)?;
+        }
     }
     add_nginx_apply(&mut txn, &vhost.path, "reload")?;
     Ok((Some(txn), json!({"docroot": root})))
@@ -662,7 +674,9 @@ fn prepare_delete(
         .map_err(fs_error)?;
     if let Some(pool) = pool.filter(|_| !shared_pool) {
         txn.stage_removal(&pool.path).map_err(fs_error)?;
-        if !pool.disabled() {
+        if pool.dedicated {
+            account_php::stage_unit(fs, &mut txn, user, &pool.version, false)?;
+        } else if !pool.disabled() {
             // Package removal can leave the pool file behind without a validator.
             if php_binary_exists(fs, &pool.version)? {
                 add_php_apply(&mut txn, &pool.path, &pool.version, pool_changes)?;
@@ -711,6 +725,25 @@ fn prepare_php_switch(
     let mut txn = ConfigTxn::new(fs.clone());
     if graceful_php {
         txn.require_active_services();
+    }
+    if old.dedicated {
+        if !suspended {
+            crate::appinstall::stage_account_workers(
+                fs,
+                &mut txn,
+                user,
+                false,
+                Some(php.to_owned()),
+                |domain| {
+                    managed_vhost(&vhosts, user, domain)
+                        .is_ok_and(|(normal, _)| normal.path == vhost_path(domain))
+                },
+            )?;
+        }
+        account_php::stage_pool(fs, &mut txn, user, php, &new.contents, suspended)?;
+        txn.stage_removal(&old.path).map_err(fs_error)?;
+        account_php::stage_unit(fs, &mut txn, user, &old.version, false)?;
+        return Ok(Some(txn));
     }
     if suspended {
         txn.stage(
@@ -1260,9 +1293,10 @@ pub(crate) fn server_names(contents: &str) -> Vec<String> {
         .collect()
 }
 
-struct Pool {
+pub(crate) struct Pool {
     path: PathBuf,
     version: String,
+    pub(crate) dedicated: bool,
 }
 
 impl Pool {
@@ -1273,7 +1307,15 @@ impl Pool {
     }
 }
 
-fn account_pool(fs: &FsRoot, user: &str) -> Result<Option<Pool>, ResponseError> {
+pub(crate) fn account_pool(fs: &FsRoot, user: &str) -> Result<Option<Pool>, ResponseError> {
+    find_account_pool(fs, user, true)
+}
+
+fn find_account_pool(
+    fs: &FsRoot,
+    user: &str,
+    include_shared: bool,
+) -> Result<Option<Pool>, ResponseError> {
     let mut pool = None;
     let versions = match fs.protected_names(Path::new(PHP_ROOT)) {
         Ok(versions) => versions,
@@ -1288,7 +1330,16 @@ fn account_pool(fs: &FsRoot, user: &str) -> Result<Option<Pool>, ResponseError> 
             continue;
         }
         let live = pool_path(user, &version);
-        for path in [live.with_extension("off"), live] {
+        let dedicated = account_php::pool_path(user, &version);
+        for (path, dedicated) in [
+            (live.with_extension("off"), false),
+            (live, false),
+            (dedicated.with_extension("off"), true),
+            (dedicated, true),
+        ] {
+            if !dedicated && !include_shared {
+                continue;
+            }
             let file = match fs.open_trusted_file(&path, 0o022) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -1300,6 +1351,7 @@ fn account_pool(fs: &FsRoot, user: &str) -> Result<Option<Pool>, ResponseError> 
             pool = Some(Pool {
                 path,
                 version: version.clone(),
+                dedicated,
             });
         }
     }
@@ -1456,6 +1508,15 @@ pub(crate) fn active_app_php_version(fs: &FsRoot, user: &str) -> Result<String, 
     app_php_version(fs, user, false)
 }
 
+pub(crate) fn dedicated_php_pool(
+    fs: &FsRoot,
+    user: &str,
+) -> Result<Option<PathBuf>, ResponseError> {
+    Ok(account_pool(fs, user)?
+        .filter(|pool| pool.dedicated)
+        .map(|pool| pool.path))
+}
+
 pub(crate) fn app_php_version(
     fs: &FsRoot,
     user: &str,
@@ -1469,3 +1530,4 @@ pub(crate) fn app_php_version(
     }
     Ok(pool.version)
 }
+pub(crate) mod account_php;

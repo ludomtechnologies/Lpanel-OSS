@@ -206,14 +206,20 @@ pub(crate) fn vhost_quota(fs: &FsRoot, user: &str) -> Result<Option<VhostQuota>,
     let Some(uid) = account::quota_uid(fs, user)? else {
         return Ok(None);
     };
-    Ok(Some(
-        read_json::<VhostQuota>(fs, &policy_path(user))?
-            .filter(|policy| policy.uid == uid)
-            .unwrap_or(VhostQuota {
-                uid,
-                dedicated_ip: None,
-            }),
-    ))
+    vhost_quota_for_uid(fs, user, uid).map(Some)
+}
+
+pub(crate) fn vhost_quota_for_uid(
+    fs: &FsRoot,
+    user: &str,
+    uid: u32,
+) -> Result<VhostQuota, ResponseError> {
+    Ok(read_json::<VhostQuota>(fs, &policy_path(user))?
+        .filter(|policy| policy.uid == uid)
+        .unwrap_or(VhostQuota {
+            uid,
+            dedicated_ip: None,
+        }))
 }
 
 pub(crate) async fn dispatch(
@@ -328,12 +334,6 @@ pub(crate) async fn dispatch_batch_with_usage(
     serde_json::to_value(results).map_err(|error| fs_error(error.into()))
 }
 
-struct QuotaChange {
-    owner: Owner,
-    reading: traffic::Reading,
-    blocked: bool,
-}
-
 async fn sync(
     ops: &Operations,
     inputs: Vec<AccountQuota>,
@@ -347,56 +347,123 @@ async fn sync(
             .await
             .map_err(config_error)?;
         site::check_dispatch_deadline(cutoff)?;
-        let mut txn = ConfigTxn::new(ops.fs.clone());
-        let mut live = Vec::new();
-        let mut prepared = Vec::new();
         let mut results = BTreeMap::new();
+        let mut prepared = Vec::new();
+        let mut ip_txn = ConfigTxn::new(ops.fs.clone());
+        let mut live = Vec::new();
         for input in inputs {
+            let owner = match account::ready_account(&ops.fs, &input.user) {
+                Ok((owner, _)) => owner,
+                Err(error) => {
+                    results.insert(input.user, Err(error));
+                    continue;
+                }
+            };
             let fs = ops.fs.clone();
-            let (input, pending) = tokio::task::spawn_blocking(move || {
-                let pending = prepare_change(&fs, &input, deadline);
-                (input, pending)
+            let (input, ip) = tokio::task::spawn_blocking(move || {
+                let ip = prepare_ip(&fs, &input, owner, deadline);
+                (input, ip)
             })
             .await
             .map_err(|_| ResponseError::new(ErrorCode::Internal, "quota preparation failed"))?;
-            match pending {
-                Ok((files, paths, change)) => {
-                    txn.append_quota_files(files).map_err(fs_error)?;
-                    live.extend(paths);
-                    prepared.push((input, change));
-                }
-                Err(error) => {
-                    results.insert(input.user, Err(error));
-                }
+            let ip = ip.and_then(|(files, paths)| {
+                let changed = !files.is_empty();
+                ip_txn.append_quota_files(files).map_err(fs_error)?;
+                live.extend(paths);
+                Ok(changed)
+            });
+            prepared.push((input, owner, ip));
+        }
+        let ip_result = async {
+            if !live.is_empty() {
+                ip_txn.require_active_nginx();
+                site::test_nginx(&mut ip_txn);
+                ip_txn
+                    .reload_for(site::nginx_command("reload"), live)
+                    .map_err(fs_error)?;
             }
+            if !ip_txn.is_empty() {
+                ip_txn
+                    .apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
+                    .await
+                    .map_err(config_error)?;
+            }
+            Ok::<(), ResponseError>(())
         }
-        if !live.is_empty() {
-            txn.require_active_nginx();
-            site::test_nginx(&mut txn);
-            txn.reload_for(site::nginx_command("reload"), live)
-                .map_err(fs_error)?;
-        }
-        if !txn.is_empty() {
-            txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
-                .await
-                .map_err(config_error)?;
-        }
-
-        for (input, change) in prepared {
+        .await;
+        let mut limit_requests = Vec::new();
+        for (input, owner, ip) in prepared {
             let fs = ops.fs.clone();
-            let (user, usage) = tokio::task::spawn_blocking(move || {
-                let usage = read_usage(&fs, &input, change.owner, deadline).map(|mut usage| {
-                    usage["bandwidth_bytes"] = json!(change.reading.bytes);
-                    usage["bandwidth_month"] = json!(change.reading.month);
-                    usage["bandwidth_blocked"] = json!(change.blocked);
-                    usage["bandwidth_pending"] = json!(change.reading.pending);
-                    usage
-                });
-                (input.user, usage)
+            let (input, disk, bandwidth) = tokio::task::spawn_blocking(move || {
+                let disk = read_usage(&fs, &input, owner, deadline);
+                let bandwidth = prepare_bandwidth(&fs, &input, owner, deadline);
+                (input, disk, bandwidth)
             })
             .await
             .map_err(|_| ResponseError::new(ErrorCode::Internal, "account quota worker failed"))?;
-            results.insert(user, usage);
+            let mut errors = Map::new();
+            let mut reading = match disk {
+                Ok(reading) => reading,
+                Err(error) => {
+                    errors.insert("disk".to_owned(), json!(error.message));
+                    json!({"file_bytes": null, "inodes": null, "filesystem_enforced": false})
+                }
+            };
+            if let Some(error) = reading
+                .as_object_mut()
+                .and_then(|reading| reading.remove("disk_error"))
+            {
+                errors.insert("disk".to_owned(), error);
+            }
+            reading["dedicated_ip"] = Value::Null;
+            match ip.and_then(|changed| if changed { ip_result.clone() } else { Ok(()) }) {
+                Ok(()) => reading["dedicated_ip"] = json!(input.dedicated_ip),
+                Err(error) => {
+                    errors.insert("dedicated_ip".to_owned(), json!(error.message));
+                }
+            }
+            let bandwidth = async {
+                let (txn, usage, blocked) = bandwidth?;
+                if !txn.is_empty() {
+                    txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
+                        .await
+                        .map_err(config_error)?;
+                }
+                Ok::<_, ResponseError>((usage, blocked))
+            }
+            .await;
+            match bandwidth {
+                Ok((usage, blocked)) => {
+                    reading["bandwidth_bytes"] = json!(usage.bytes);
+                    reading["bandwidth_month"] = json!(usage.month);
+                    reading["bandwidth_blocked"] = json!(blocked);
+                    reading["bandwidth_pending"] = json!(usage.pending);
+                }
+                Err(error) => {
+                    errors.insert("bandwidth".to_owned(), json!(error.message));
+                    reading["bandwidth_bytes"] = json!(0);
+                    reading["bandwidth_month"] = json!("1970-01");
+                    reading["bandwidth_blocked"] = json!(false);
+                    reading["bandwidth_pending"] = json!(true);
+                }
+            }
+            reading["resource_errors"] = Value::Object(errors);
+            limit_requests.push((input.user.clone(), input.resource_limits));
+            results.insert(input.user, Ok(reading));
+        }
+        for (user, limits) in limit_requests {
+            if let Err(error) = site::account_php::reconcile(
+                &ops,
+                &guard,
+                &user,
+                site::account_php::Reconcile::Plan(limits),
+                deadline,
+            )
+            .await
+                && let Some(Ok(reading)) = results.get_mut(&user)
+            {
+                reading["resource_errors"]["limits"] = json!(error.message);
+            }
         }
         Ok(results)
     })
@@ -404,12 +471,18 @@ async fn sync(
     .map_err(|_| ResponseError::new(ErrorCode::Internal, "account quota request failed"))?
 }
 
-fn prepare_change(
+fn prepare_ip(
     fs: &FsRoot,
     input: &AccountQuota,
+    owner: Owner,
     deadline: Instant,
-) -> Result<(ConfigTxn, Vec<PathBuf>, QuotaChange), ResponseError> {
-    let (owner, _) = account::ready_account(fs, &input.user)?;
+) -> Result<(ConfigTxn, Vec<PathBuf>), ResponseError> {
+    if input.defer_dedicated_ip {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "Dedicated IP assignment is awaiting its reservation",
+        ));
+    }
     let policy = VhostQuota {
         uid: owner.uid,
         dedicated_ip: input.dedicated_ip,
@@ -442,8 +515,16 @@ fn prepare_change(
             live.push(path);
         }
     }
-    // Scan before publishing either marker. The ledger can advance independently:
-    // retrying after a failed config transaction reads the same accounted bytes.
+    Ok((txn, live))
+}
+
+fn prepare_bandwidth(
+    fs: &FsRoot,
+    input: &AccountQuota,
+    owner: Owner,
+    deadline: Instant,
+) -> Result<(ConfigTxn, traffic::Reading, bool), ResponseError> {
+    let mut txn = ConfigTxn::new(fs.clone());
     let reading = traffic::collect(fs, owner.uid, deadline)?;
     let blocked = stage_marker(
         fs,
@@ -459,15 +540,7 @@ fn prepare_change(
         u128::from(reading.bytes) * 10 > u128::from(input.bandwidth_bytes) * 9,
         reading.pending,
     )?;
-    Ok((
-        txn,
-        live,
-        QuotaChange {
-            owner,
-            reading,
-            blocked,
-        },
-    ))
+    Ok((txn, reading, blocked))
 }
 
 fn contains_address(pool: &str, address: IpAddr) -> bool {
@@ -535,23 +608,33 @@ fn read_usage(
         .map_err(fs_error)?;
     let home =
         home.ok_or_else(|| ResponseError::new(ErrorCode::Conflict, "account home is unavailable"))?;
-    let enforced = quota::set_selected_limits(
+    let (enforced, disk_error) = match quota::set_selected_limits(
         &home,
         owner.uid,
         input.disk_mb.map(|disk| u64::from(disk) * 1024),
         Some(u64::from(input.inode_limit.unwrap_or(0))),
-    )
-    .unwrap_or_else(|error| {
-        tracing::warn!(uid = owner.uid, %error, "could not apply hosting filesystem quotas");
-        false
-    });
+    ) {
+        Ok(true) => (true, None),
+        Ok(false) if input.disk_mb.is_none() && input.inode_limit.is_none() => (false, None),
+        Ok(false) => (
+            false,
+            Some("Filesystem quotas are unsupported on the account home".to_owned()),
+        ),
+        Err(error) => (
+            false,
+            Some(format!("Could not apply filesystem quotas: {error}")),
+        ),
+    };
     let usage = quota::read(&home, owner.uid).ok();
-    Ok(json!({
+    let mut reading = json!({
         "file_bytes": usage.filter(|value| value.dqb_valid & nix::libc::QIF_SPACE != 0).map(|value| value.dqb_curspace),
         "inodes": usage.filter(|value| value.dqb_valid & nix::libc::QIF_INODES != 0).map(|value| value.dqb_curinodes),
         "filesystem_enforced": enforced && input.disk_mb.is_some(),
-        "dedicated_ip": input.dedicated_ip,
-    }))
+    });
+    if let Some(error) = disk_error {
+        reading["disk_error"] = json!(error);
+    }
+    Ok(reading)
 }
 
 fn read_json<T: DeserializeOwned>(fs: &FsRoot, path: &Path) -> Result<Option<T>, ResponseError> {

@@ -13,12 +13,14 @@ import { useAdminApi } from '../api'
 import { useConfirmation } from '../../shared/confirmation'
 import { formatDate, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
+import ResourceUsageTable from '../../shared/components/ResourceUsageTable.vue'
 
 type DirectoryRow = {
   id: string | number
   cells: (string | number | null)[]
   dedicatedIp?: string | null
   dedicatedIpPending?: boolean
+  resourceErrors?: string[]
 }
 
 const props = defineProps<{ section: 'clients' | 'accounts' | 'jobs' }>()
@@ -31,18 +33,28 @@ const { busy: deletingUser, run: runDelete } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const phpEdit = ref<{ id: string; username: string }>()
 const ipEdit = ref<{ id: number; username: string; address: string }>()
+const usageAccount = ref<{ id: number | string; username: string }>()
+const usage = useResource((signal) => usageAccount.value
+  ? api.resourceUsage(usageAccount.value.id, signal) : Promise.resolve(null), 'Could not load resource usage.')
+watch(usageAccount, usage.refresh)
 const pages = ref<(string | undefined)[]>([undefined])
 const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
   clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined', 'Actions'] },
-  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP', 'CLI PHP'] },
+  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP', 'CLI PHP', 'Resource usage'] },
   jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
 }
 const directory = computed(() => directories[props.section])
 const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'Reseller ID', 'Job'])
 const counts = new Intl.NumberFormat()
 const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
+const quotaResourceLabels: Record<string, string> = {
+  disk: 'Disk quota',
+  bandwidth: 'Bandwidth quota',
+  dedicated_ip: 'Dedicated IP',
+  limits: 'Account resource limits',
+}
 const databaseStatus = {
   unknown: 'Awaiting complete check',
   within_quota: 'Within quota',
@@ -77,6 +89,8 @@ const { data, pending, error, refresh } = useResource<{ next: string | null; row
         rows: accounts.map((item) => ({
           id: item.id,
           dedicatedIp: item.dedicated_ip ?? null,
+          resourceErrors: Object.entries(item.hosting_quota?.resource_errors ?? {}).map(([resource, message]) =>
+            `${quotaResourceLabels[resource] ?? resource} — ${message}`),
           dedicatedIpPending: (item.dedicated_ip ?? null) !== (item.hosting_quota?.dedicated_ip ?? null),
           cells: [
             item.username, item.owner_user_id, item.plan_id, item.status,
@@ -88,9 +102,11 @@ const { data, pending, error, refresh } = useResource<{ next: string | null; row
             item.hosting_quota
               ? `${item.hosting_quota.inodes == null ? 'Unavailable' : counts.format(item.hosting_quota.inodes)} / ${item.hosting_quota.inode_limit == null ? 'Unlimited' : counts.format(item.hosting_quota.inode_limit)}`
               : 'Awaiting check',
-            item.hosting_quota
-              ? `${mib.format(item.hosting_quota.bandwidth_bytes / 10 ** 9)} / ${item.hosting_quota.bandwidth_gb} GB · ${item.hosting_quota.bandwidth_month}${item.hosting_quota.bandwidth_blocked ? ' · Paused' : ''}`
-              : 'Awaiting check',
+            item.hosting_quota?.resource_errors?.bandwidth
+              ? 'Unavailable'
+              : item.hosting_quota
+                ? `${mib.format(item.hosting_quota.bandwidth_bytes / 10 ** 9)} / ${item.hosting_quota.bandwidth_gb} GB · ${item.hosting_quota.bandwidth_month}${item.hosting_quota.bandwidth_blocked ? ' · Paused' : ''}`
+                : 'Awaiting check',
             item.dedicated_ip ?? null,
           ],
         })),
@@ -115,6 +131,7 @@ watch(() => props.section, () => {
   closeConfirmation()
   ipEdit.value = undefined
   phpEdit.value = undefined
+  usageAccount.value = undefined
   pages.value = [undefined]
   void refresh()
 })
@@ -192,6 +209,13 @@ function goTo(next: string | null) {
               <button type="button" :disabled="row.cells[3] === 'deleting'"
                 @click="phpEdit = { id: String(row.id), username: String(row.cells[0]) }">CLI PHP</button>
             </td>
+            <td v-if="section === 'accounts'" role="cell" data-label="Resource usage">
+              <button type="button" :disabled="row.cells[3] === 'deleting'"
+                @click="usageAccount = { id: row.id, username: String(row.cells[0]) }">View usage</button>
+              <ul v-if="row.resourceErrors?.length">
+                <li v-for="message in row.resourceErrors" :key="message">{{ message }}</li>
+              </ul>
+            </td>
             <td v-if="section === 'clients'" role="cell" data-label="Actions">
               <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(Number(row.id), String(row.cells[0]))">Delete</button>
             </td>
@@ -209,6 +233,12 @@ function goTo(next: string | null) {
       <p><strong>{{ phpEdit.username }}</strong></p>
       <PhpCliPicker :key="phpEdit.id" :load="signal => api.cliPhp(phpEdit!.id, signal)"
         :save="(version, signal) => api.setCliPhp(phpEdit!.id, version, signal)" />
+    </AppDialog>
+    <AppDialog v-if="usageAccount" :label="`Resource usage for ${usageAccount.username}`" close-button @close="usageAccount = undefined">
+      <button type="button" :disabled="usage.pending.value" @click="usage.refresh">Refresh</button>
+      <ResourceState :pending="usage.pending.value" :error="usage.error.value" @retry="usage.refresh">
+        <ResourceUsageTable v-if="usage.data.value" :usage="usage.data.value" />
+      </ResourceState>
     </AppDialog>
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" @close="closeConfirmation" @confirm="confirmAction" />
   </section>
