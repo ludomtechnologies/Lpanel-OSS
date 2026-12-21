@@ -377,7 +377,8 @@ async fn run(
                         &app,
                         argv,
                     )?;
-                    let mut command = wp_command(&workdir, Path::new("/nonexistent"), site.owner, argv);
+                    let mut command =
+                        wp_command(user, &workdir, Path::new("/nonexistent"), site.owner, argv);
                     command.seconds = 15;
                     command.input = candidate.map(|bytes| zeroize::Zeroizing::new(bytes.as_bytes().to_vec()));
                     Ok::<_, ResponseError>(command)
