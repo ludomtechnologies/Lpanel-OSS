@@ -1331,6 +1331,53 @@ async fn port_app_preserves_the_legacy_slice_for_release_rollback() {
 }
 
 #[tokio::test]
+async fn startup_replaces_an_active_legacy_smtp_relay_once() {
+    let fixture = Fixture::new();
+    install_network_fixture(&fixture.ops.fs);
+    let mut input = app_input();
+    input["app"]["listening_mode"] = json!("port");
+    let view = fixture.call("alice", input).await.unwrap();
+    let id = view["id"].as_str().unwrap();
+    let app = read_record::<App>(&fixture.ops.fs, &app_path("alice", id))
+        .unwrap()
+        .unwrap();
+    let network = app.network_service();
+    let unit = fixture.path(queue::unit_path(&network));
+    let current = app.network_unit();
+    let legacy = current.replace(
+        "Description=Hosted app network and account SMTP relay\n",
+        "",
+    );
+    assert_ne!(legacy, current);
+    fs::write(&unit, legacy).unwrap();
+    fixture.runner.calls.lock().unwrap().clear();
+
+    restore(&fixture.ops, None).await;
+    assert_eq!(fs::read_to_string(unit).unwrap(), current);
+    assert!(
+        fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| { command.args == ["start", "--", &network] })
+    );
+    fixture.runner.calls.lock().unwrap().clear();
+
+    restore(&fixture.ops, None).await;
+    assert!(
+        !fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| { command.args == ["start", "--", &network] })
+    );
+}
+
+#[tokio::test]
 async fn port_app_start_rolls_back_when_network_helper_fails() {
     let fixture = Fixture::new();
     install_network_fixture(&fixture.ops.fs);

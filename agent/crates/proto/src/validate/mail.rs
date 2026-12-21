@@ -223,6 +223,64 @@ pub struct MailTracking {
     pub ownership_generation: NonZeroU64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DkimAction {
+    Prepare,
+    Activate,
+    Status,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailDkim {
+    pub user: String,
+    pub domain: String,
+    pub site_id: NonZeroU64,
+    pub revision: NonZeroU64,
+    pub ownership_generation: NonZeroU64,
+    pub selector: String,
+    pub action: DkimAction,
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
+pub fn valid_dkim_selector(selector: &str) -> bool {
+    selector.strip_prefix("lp").is_some_and(|suffix| {
+        suffix.len() == 20
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+pub fn mail_dkim_params(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<MailDkim, ResponseError> {
+    let mut input: MailDkim = decode(params)?;
+    username_at(&input.user, passwd)?;
+    input.domain = domain_with_env(&input.domain, read_env)?;
+    if !valid_dkim_selector(&input.selector)
+        || input.selector.len() + "._domainkey.".len() + input.domain.len() > 253
+    {
+        return Err(invalid("invalid DKIM record name"));
+    }
+    match (&input.action, &input.public_key) {
+        (DkimAction::Prepare | DkimAction::Status, None) => {}
+        (DkimAction::Activate, Some(key))
+            if (320..=684).contains(&key.len())
+                && key
+                    .trim_end_matches('=')
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+                && !key.ends_with("===") => {}
+        _ => return Err(invalid("activation requires the published DKIM public key")),
+    }
+    Ok(input)
+}
+
 pub fn mail_tracking_params(
     params: &Map<String, Value>,
     passwd: &Path,
@@ -254,6 +312,9 @@ pub enum MailQueue {
         id: String,
         token: String,
     },
+    SubmissionPending {
+        id: String,
+    },
     Change {
         id: String,
         token: String,
@@ -271,6 +332,11 @@ pub fn mail_queue_params(params: &Map<String, Value>) -> Result<MailQueue, Respo
         MailQueue::List { after } => {
             if after.as_deref().is_some_and(|id| !valid_postfix_id(id)) {
                 return Err(invalid("invalid Postfix queue cursor"));
+            }
+        }
+        MailQueue::SubmissionPending { id } => {
+            if !valid_postfix_id(id) {
+                return Err(invalid("invalid Postfix queue ID"));
             }
         }
         MailQueue::Headers { id, token } | MailQueue::Change { id, token, .. } => {

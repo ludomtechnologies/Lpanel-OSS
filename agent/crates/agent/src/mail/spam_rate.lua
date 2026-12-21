@@ -48,7 +48,9 @@ rspamd_config:register_symbol({
     if #recipients == 1 and recipients[1].addr == probe_address then
       local ip = task:get_ip()
       local marker = task:get_header('X-Lpanel-Policy-Probe')
-      if ip and tostring(ip) == '127.0.0.1' and marker and #marker == 65 then
+      local addr = ip and tostring(ip) or ''
+      if (addr == '127.0.0.1' or addr:match('^127%.255%.%d+%.%d+$'))
+        and marker and #marker == 65 then
         local key, nonce = marker:match('^([a-f0-9]+):([a-f0-9]+)$')
         if key == probe_key and #nonce == 32 then
           probe = nonce

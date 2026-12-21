@@ -4,13 +4,15 @@ use crate::mail::{
     DOVEADM, DOVECOT, LIST_SERVICE, PASSWD, POSTFIX, POSTFIX_MAPS, POSTFIX_MASTER, ROUTE_BASES,
     SERVICE_TIMEOUT, SIEVE_CURRENT, SIEVE_DIR, SPAM_ACCOUNTS, STATE, SYSTEMCTL, SieveScripts,
     TRACKING_STATE, USERDB, active_routes, admission_generation, admission_master,
-    admission_service, is_route_generation, prepared_postfix_config, read_probe_file,
-    reload_spam_accounts, valid_routes, verify_mail_map, verify_routes, verify_split_access,
-    verify_users,
+    admission_service, dkim, is_route_generation, prepared_postfix_config, read_probe_file,
+    reload_spam_accounts, submission, valid_routes, verify_mail_map, verify_routes,
+    verify_split_access, verify_users,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub(super) const JOURNAL: &str = "/var/lib/lpanel-agent/transactions/mail.json";
+pub(super) const CREDENTIAL_JOURNAL: &str =
+    "/var/lib/lpanel-agent/transactions/mail-credentials.json";
 const STARTUP_HOOK: &str = "/etc/lpanel/mail-recover-on-start.py";
 const STARTUP_COMMAND: &str = "/usr/bin/python3 -I /etc/lpanel/mail-recover-on-start.py";
 const ROUTE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -24,6 +26,7 @@ const REWRITE_GREETING: &[u8] = b"protocol\0trivial_rewrite_protocol\0\0";
 enum MailPhase {
     Staging,
     Publishing,
+    AwaitingSubmissionVerification,
     Committed,
     Restored,
 }
@@ -32,6 +35,12 @@ enum MailPhase {
 #[serde(deny_unknown_fields)]
 struct MailJournal {
     boot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listeners: Option<submission::Listeners>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    credentials_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    listeners_only: bool,
     phase: MailPhase,
     backups: Vec<Backup>,
     revoke: Vec<String>,
@@ -41,6 +50,10 @@ struct MailJournal {
     routes_changed: bool,
     previous_routes: Option<Vec<String>>,
     next_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_sender_map: Option<String>,
     #[serde(default)]
     prepared_transport: Option<String>,
     users_removed: bool,
@@ -49,6 +62,12 @@ struct MailJournal {
     sieve_removals: Vec<PathBuf>,
     #[serde(default)]
     next_sieve: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dkim_removal: Option<dkim::Removal>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 fn is_sieve(path: &Path) -> bool {
@@ -56,13 +75,26 @@ fn is_sieve(path: &Path) -> bool {
 }
 
 impl MailJournal {
-    fn load(fs: &FsRoot) -> Result<Self, ConfigError> {
-        let path = Path::new(JOURNAL);
+    fn path(&self) -> &'static Path {
+        Path::new(if self.credentials_only {
+            CREDENTIAL_JOURNAL
+        } else {
+            JOURNAL
+        })
+    }
+
+    fn load(fs: &FsRoot, path: &Path) -> Result<Self, ConfigError> {
         let bytes = fs
             .read_journal(path)
             .map_err(|source| journal_error(path, source))?;
         let journal: Self =
             serde_json::from_slice(&bytes).map_err(|error| journal_error(path, error.into()))?;
+        if journal.path() != path || !rebuild_php::valid_boot_id(&journal.boot_id) {
+            return Err(journal_error(
+                path,
+                io::Error::other("invalid mail transaction type"),
+            ));
+        }
         let mut targets = HashSet::new();
         for backup in &journal.backups {
             let target = backup.path();
@@ -80,6 +112,7 @@ impl MailJournal {
                             | POSTFIX
                             | POSTFIX_MASTER
                             | SPAM_ACCOUNTS
+                            | submission::ACTIVE
                     )
                 ) || sieve_link
                     || journal
@@ -87,17 +120,80 @@ impl MailJournal {
                         .iter()
                         .any(|path| target == Path::new(path))
                     || journal
+                        .sender_map
+                        .as_deref()
+                        .is_some_and(|path| target == Path::new(path))
+                    || journal
                         .prepared_transport
                         .as_deref()
                         .is_some_and(|path| target == Path::new(path))
-                    || is_sieve(target))
+                    || is_sieve(target)
+                    || journal
+                        .dkim_removal
+                        .as_ref()
+                        .is_some_and(|removal| removal.contains(target)))
             {
                 return Err(journal_error(path, io::Error::other("invalid mail backup")));
             }
             fs.validate_backup(backup)
                 .map_err(|source| journal_error(path, source))?;
         }
-        if journal.next_sieve.is_some() != targets.contains(Path::new(SIEVE_CURRENT))
+        if let Some(removal) = &journal.dkim_removal
+            && (journal.credentials_only
+                || journal.listeners_only
+                || !removal.valid()
+                || removal.changes_config() && !targets.contains(Path::new(dkim::CONFIG))
+                || removal
+                    .keys
+                    .iter()
+                    .any(|path| !targets.contains(path.as_path())))
+        {
+            return Err(journal_error(
+                path,
+                io::Error::other("invalid mail DKIM removal"),
+            ));
+        }
+        if journal.credentials_only {
+            if targets
+                != HashSet::from([
+                    Path::new(STATE),
+                    Path::new(PASSWD),
+                    Path::new(submission::ACTIVE),
+                ])
+                || journal.routes_changed
+                || journal.next_sieve.is_some()
+            {
+                return Err(journal_error(
+                    path,
+                    io::Error::other("invalid credential journal"),
+                ));
+            }
+        } else if journal.listeners_only {
+            if !journal.sender_map.as_deref().is_some_and(|map| {
+                submission::generation(map).is_some()
+                    && targets
+                        == HashSet::from([
+                            Path::new(POSTFIX),
+                            Path::new(POSTFIX_MASTER),
+                            Path::new(map),
+                        ])
+            }) || journal.listeners.is_none()
+                || journal.next_sieve.is_some()
+            {
+                return Err(journal_error(
+                    path,
+                    io::Error::other("invalid submission listener journal"),
+                ));
+            }
+        } else if journal.next_sieve.is_some() != targets.contains(Path::new(SIEVE_CURRENT))
+            || journal.sender_map.as_deref().is_some_and(|map| {
+                submission::generation(map).is_none()
+                    || journal.listeners.is_some() && !targets.contains(Path::new(map))
+            })
+            || journal
+                .previous_sender_map
+                .as_deref()
+                .is_some_and(|map| submission::generation(map).is_none())
             || journal
                 .next_sieve
                 .as_deref()
@@ -115,7 +211,7 @@ impl MailJournal {
                 !is_route_generation(crate::mail::TRANSPORTS, route)
                     || journal.next_routes.contains(route)
                     || !targets.contains(Path::new(route))
-                    || !extended_postfix(&journal)
+                    || !extended_routes(&journal)
             })
             || !targets.contains(Path::new(POSTFIX))
             || !rebuild_php::valid_boot_id(&journal.boot_id)
@@ -142,7 +238,7 @@ impl MailJournal {
     }
 
     fn store(&self, fs: &FsRoot) -> Result<(), ConfigError> {
-        let path = Path::new(JOURNAL);
+        let path = self.path();
         let bytes = serde_json::to_vec(self).map_err(|error| journal_error(path, error.into()))?;
         fs.store_journal(path, &bytes)
             .map_err(|source| journal_error(path, source))
@@ -152,9 +248,7 @@ impl MailJournal {
         self.backups
             .iter()
             .find(|file| file.path() == Path::new(target))
-            .ok_or_else(|| {
-                journal_error(Path::new(JOURNAL), io::Error::other("missing mail backup"))
-            })
+            .ok_or_else(|| journal_error(self.path(), io::Error::other("missing mail backup")))
     }
 }
 
@@ -206,16 +300,30 @@ async fn finish_committed(
     journal: &MailJournal,
     cleanup_finished: bool,
 ) -> Result<(), ConfigError> {
+    if journal.listeners_only {
+        fs.sync_journals()
+            .map_err(|source| journal_error(journal.path(), source))?;
+        return if cleanup_finished {
+            cleanup(fs, journal)
+        } else {
+            Ok(())
+        };
+    }
     // Confirm the commit is durable before permitting delivery or releasing
     // candidate credentials.
     fs.sync_journals()
-        .map_err(|source| journal_error(Path::new(JOURNAL), source))?;
+        .map_err(|source| journal_error(journal.path(), source))?;
     let files = publish_committed_files(fs, journal);
     let delivery = enable_committed_delivery(fs, runner, journal).await;
     if let Err(error) = files {
         return Err(with_rollback(error, delivery.err().into_iter().collect()));
     }
     delivery?;
+    if journal.credentials_only
+        && let Some(runner) = runner
+    {
+        reload_dovecot(runner, Instant::now() + crate::REQUEST_TIMEOUT).await?;
+    }
     if journal.prepared_transport.is_some() {
         publish_if_staged(fs, journal.backup(POSTFIX)?)?;
         if let Some(runner) = runner {
@@ -240,12 +348,9 @@ fn publish_committed_files(fs: &FsRoot, journal: &MailJournal) -> Result<(), Con
         .iter()
         .filter(|backup| is_sieve(backup.path()))
         .chain([journal.backup(STATE)?, journal.backup(PASSWD)?])
-        .chain(
-            journal
-                .backups
-                .iter()
-                .filter(|file| file.path() == Path::new(TRACKING_STATE)),
-        )
+        .chain(journal.backups.iter().filter(|file| {
+            file.path() == Path::new(TRACKING_STATE) || file.path() == Path::new(submission::ACTIVE)
+        }))
     {
         if journal
             .sieve_removals
@@ -295,8 +400,9 @@ fn retire_routes(fs: &FsRoot, journal: &MailJournal) -> io::Result<()> {
         .iter()
         .flatten()
         .chain(&journal.prepared_transport)
+        .chain(&journal.previous_sender_map)
     {
-        if !journal.next_routes.contains(path) {
+        if !journal.next_routes.contains(path) && journal.sender_map.as_ref() != Some(path) {
             fs.open_trusted_file(Path::new(path), 0o022)?
                 .set_times(std::fs::FileTimes::new().set_modified(now))?;
         }
@@ -308,12 +414,15 @@ fn retire_routes(fs: &FsRoot, journal: &MailJournal) -> io::Result<()> {
         let Some(path_str) = path.to_str() else {
             continue;
         };
-        if journal.next_routes.iter().any(|route| route == path_str) {
+        if journal.next_routes.iter().any(|route| route == path_str)
+            || journal.sender_map.as_deref() == Some(path_str)
+        {
             continue;
         }
-        if ROUTE_BASES
-            .iter()
-            .any(|base| is_route_generation(base, path_str))
+        if submission::generation(path_str).is_some()
+            || ROUTE_BASES
+                .iter()
+                .any(|base| is_route_generation(base, path_str))
         {
             let file = fs.open_trusted_file(&path, 0o022)?;
             if now
@@ -430,14 +539,18 @@ fn cleanup(fs: &FsRoot, journal: &MailJournal) -> Result<(), ConfigError> {
         fs.discard_backup(backup)
             .map_err(|source| file_error("discard mail backup", backup.path(), source))?;
     }
-    remove_journal(fs, Path::new(JOURNAL))
+    remove_journal(fs, journal.path())
 }
 
 // Both mail units run this command before starting. On reboot no process can
 // have authenticated or loaded the in-flight files. During the same boot keep
 // the journal for the agent to verify the other daemon and retire its maps.
 pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
-    if !journal_exists(fs)? {
+    let pending = || -> Result<bool, ConfigError> {
+        Ok(journal_exists(fs, Path::new(CREDENTIAL_JOURNAL))?
+            || journal_exists(fs, Path::new(JOURNAL))?)
+    };
+    if !pending()? {
         return Ok(());
     }
     let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
@@ -449,13 +562,27 @@ pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
             result => break result?,
         }
     };
-    if !journal_exists(fs)? {
+    let credentials = Path::new(CREDENTIAL_JOURNAL);
+    if journal_exists(fs, credentials)? {
+        Box::pin(recover(
+            fs,
+            None,
+            MailJournal::load(fs, credentials)?,
+            false,
+        ))
+        .await?;
+    }
+    let path = Path::new(JOURNAL);
+    if !journal_exists(fs, path)? {
         return Ok(());
     }
-    let journal = MailJournal::load(fs)?;
+    let journal = MailJournal::load(fs, path)?;
+    if journal.listeners_only {
+        return recover(fs, None, journal, false).await;
+    }
     if journal.boot_id == rebuild_php::boot_id(fs)? {
         match journal.phase {
-            MailPhase::Publishing if extended_postfix(&journal) => {
+            MailPhase::Publishing if extended_routes(&journal) => {
                 if journal.users_removed {
                     let users = journal.backup(USERDB)?;
                     if journal.users_added && is_staged(fs, users.path(), "union")? {
@@ -465,13 +592,24 @@ pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
                     }
                 }
                 return restore_files(fs, &journal, |path| {
-                    matches!(
-                        path.to_str(),
-                        Some(POSTFIX | POSTFIX_MASTER | PASSWD | DOVECOT | SIEVE_CURRENT)
-                    )
+                    journal
+                        .dkim_removal
+                        .as_ref()
+                        .is_some_and(|removal| removal.contains(path))
+                        || matches!(
+                            path.to_str(),
+                            Some(
+                                POSTFIX
+                                    | POSTFIX_MASTER
+                                    | PASSWD
+                                    | DOVECOT
+                                    | SIEVE_CURRENT
+                                    | submission::ACTIVE
+                            )
+                        )
                 });
             }
-            MailPhase::Committed if extended_postfix(&journal) => {
+            MailPhase::Committed if extended_routes(&journal) => {
                 return finish_committed(fs, None, &journal, false).await;
             }
             MailPhase::Publishing => {
@@ -486,21 +624,37 @@ pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
     recover(fs, None, journal, false).await
 }
 
-fn journal_exists(fs: &FsRoot) -> Result<bool, ConfigError> {
-    match fs.path_exists(Path::new(JOURNAL)) {
+fn journal_exists(fs: &FsRoot, path: &Path) -> Result<bool, ConfigError> {
+    match fs.path_exists(path) {
         Ok(exists) => Ok(exists),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(journal_error(Path::new(JOURNAL), error)),
+        Err(error) => Err(journal_error(path, error)),
     }
+}
+
+pub(super) fn allows_credential_recovery(fs: &FsRoot) -> Result<bool, ConfigError> {
+    let path = Path::new(JOURNAL);
+    Ok(!journal_exists(fs, path)? || MailJournal::load(fs, path)?.listeners_only)
 }
 
 pub(super) async fn recover_locked(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
+    path: &Path,
 ) -> Result<(), ConfigError> {
-    let journal = MailJournal::load(fs)?;
+    let journal = MailJournal::load(fs, path)?;
     let same_boot = journal.boot_id == rebuild_php::boot_id(fs)?;
-    recover(fs, same_boot.then_some(runner), journal, false).await
+    let verify_submission = matches!(
+        journal.phase,
+        MailPhase::Publishing | MailPhase::AwaitingSubmissionVerification
+    ) && submission_changed(&journal);
+    recover(
+        fs,
+        (same_boot || verify_submission).then_some(runner),
+        journal,
+        false,
+    )
+    .await
 }
 
 async fn recover(
@@ -512,7 +666,40 @@ async fn recover(
     match journal.phase {
         MailPhase::Committed => return finish_committed(fs, runner, &journal, true).await,
         MailPhase::Staging | MailPhase::Restored => return cleanup(fs, &journal),
+        MailPhase::AwaitingSubmissionVerification => {
+            if let Some(runner) = runner {
+                verify_restored_submission(
+                    fs,
+                    runner,
+                    &journal,
+                    Instant::now() + crate::REQUEST_TIMEOUT,
+                )
+                .await?;
+                journal.phase = MailPhase::Restored;
+                journal.store(fs)?;
+                return cleanup(fs, &journal);
+            }
+            return Ok(());
+        }
         MailPhase::Publishing => (),
+    }
+    if journal.listeners_only {
+        restore_files(fs, &journal, |_| true)?;
+        if let Some(runner) = runner {
+            let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+            reload_postfix(runner, deadline).await?;
+            verify_restored_submission(fs, runner, &journal, deadline).await?;
+            return cleanup(fs, &journal);
+        }
+        journal.phase = MailPhase::AwaitingSubmissionVerification;
+        return journal.store(fs);
+    }
+    if journal.credentials_only {
+        restore_files(fs, &journal, |_| true)?;
+        if let Some(runner) = runner {
+            reload_dovecot(runner, Instant::now() + crate::REQUEST_TIMEOUT).await?;
+        }
+        return cleanup(fs, &journal);
     }
     let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
     let routes = async {
@@ -568,11 +755,27 @@ async fn recover(
     // Keep the journal armed for an unverified Postfix rollback. Restore
     // LMTP and the prior filters and credentials even on that error path.
     let files = restore_files(fs, &journal, |path| {
-        matches!(path.to_str(), Some(PASSWD | DOVECOT | SIEVE_CURRENT))
+        matches!(
+            path.to_str(),
+            Some(PASSWD | DOVECOT | SIEVE_CURRENT | dkim::CONFIG)
+        ) || journal
+            .dkim_removal
+            .as_ref()
+            .is_some_and(|removal| removal.contains(path))
             || routes.is_ok() && !matches!(path.to_str(), Some(POSTFIX | POSTFIX_MASTER))
     });
     let mut failures = Vec::new();
     if let Some(runner) = runner {
+        if files.is_ok()
+            && let Some(removal) = &journal.dkim_removal
+        {
+            failures.extend(
+                removal
+                    .reload_and_verify(fs, runner, true, deadline)
+                    .await
+                    .err(),
+            );
+        }
         if files.is_ok() && routes.is_ok() && journal.accounts_changed {
             failures.extend(reload_spam_accounts(fs, runner, deadline).await.err());
         }
@@ -771,8 +974,10 @@ async fn reload_and_verify_postfix(
 ) -> Result<(), ConfigError> {
     reload_postfix(runner, deadline).await?;
     verify_routes(fs, runner, deadline).await?;
+    let main = read_probe_file(fs, POSTFIX)?;
+    let submission_configured = submission::active_map(&main)?.is_some();
     if extended {
-        verify_postfix_services(fs, runner, routes, deadline).await?;
+        verify_postfix_services(fs, runner, routes, submission_configured, deadline).await?;
     }
     Ok(())
 }
@@ -784,6 +989,31 @@ fn list_transport_enabled(fs: &FsRoot) -> Result<bool, ConfigError> {
 }
 
 fn extended_postfix(journal: &MailJournal) -> bool {
+    extended_routes(journal) || submission_changed(journal)
+}
+
+fn submission_changed(journal: &MailJournal) -> bool {
+    journal.listeners.is_some()
+}
+
+async fn verify_restored_submission(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    journal: &MailJournal,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    if let Some(expected) = &journal.listeners
+        && &submission::listeners(runner, deadline).await? != expected
+    {
+        return Err(ConfigError::PostfixRoutesUnconfirmed);
+    }
+    if journal.previous_sender_map.is_some() {
+        submission::verify_published(fs, runner, None, deadline).await?;
+    }
+    Ok(())
+}
+
+fn extended_routes(journal: &MailJournal) -> bool {
     journal.routes_changed
         && (journal.next_routes.len() > 3
             || journal
@@ -815,14 +1045,10 @@ async fn validate_postfix_candidate(
         PathBuf::from(POSTFIX_MASTER)
     };
     let master = read_probe_file(fs, master)?;
+    let main = read_probe_file(fs, staged(Path::new(POSTFIX), main_kind))?;
+    let sender_map = submission::active_map(&main)?;
     let enabled = master.lines().any(|line| line == LIST_SERVICE);
-    for (name, config) in [
-        ("master.cf", master),
-        (
-            "main.cf",
-            read_probe_file(fs, staged(Path::new(POSTFIX), main_kind))?,
-        ),
-    ] {
+    for (name, config) in [("master.cf", master.as_str()), ("main.cf", main.as_str())] {
         let path = preview_dir.join(name);
         fs.write_atomic(
             &path,
@@ -889,6 +1115,8 @@ async fn validate_postfix_candidate(
         {
             return Err(ConfigError::PostfixRoutesUnconfirmed);
         }
+    }
+    if generation.is_some() || sender_map.is_some() {
         let overrides = run_before_deadline(
             runner,
             &postconf.clone().args(["-P"]),
@@ -896,21 +1124,28 @@ async fn validate_postfix_candidate(
             deadline,
         )
         .await?;
-        if String::from_utf8_lossy(&overrides.stdout)
-            .lines()
-            .any(|line| {
-                let (name, value) = line.split_once('=').unwrap_or_default();
-                let name = name.trim_end();
-                name.ends_with("/smtpd_milters")
-                    || name.ends_with("/non_smtpd_milters")
-                    || name.ends_with("/smtpd_relay_restrictions")
-                    || name.ends_with("/milter_rcpt_macros")
-                    || name.ends_with("/milter_end_of_data_macros")
-                    || name.ends_with("/smtpd_milter_maps") && !value.trim().is_empty()
-                    || name.ends_with("/smtpd_proxy_filter") && !value.trim().is_empty()
-                    || name.ends_with("/receive_override_options") && disables_admission(value)
-            })
-        {
+        let overrides = std::str::from_utf8(&overrides.stdout)
+            .map_err(|_| ConfigError::PostfixRoutesUnconfirmed)?;
+        if sender_map.is_some() {
+            submission::verify_overrides(overrides, &master)?;
+        }
+        if overrides.lines().any(|line| {
+            let (name, value) = line.split_once('=').unwrap_or_default();
+            let name = name.trim_end();
+            let managed = sender_map.is_some() && submission::service_override(name);
+            !managed
+                && (name.ends_with("/smtpd_sasl_auth_enable") && value.trim() != "no"
+                    || generation.is_some()
+                        && (name.ends_with("/smtpd_milters")
+                            || name.ends_with("/non_smtpd_milters")
+                            || name.ends_with("/smtpd_relay_restrictions")
+                            || name.ends_with("/milter_rcpt_macros")
+                            || name.ends_with("/milter_end_of_data_macros")
+                            || name.ends_with("/smtpd_milter_maps") && !value.trim().is_empty()
+                            || name.ends_with("/smtpd_proxy_filter") && !value.trim().is_empty()
+                            || name.ends_with("/receive_override_options")
+                                && disables_admission(value)))
+        }) {
             return Err(ConfigError::PostfixRoutesUnconfirmed);
         }
     }
@@ -921,6 +1156,10 @@ async fn validate_postfix_candidate(
         deadline,
     )
     .await?;
+    let services =
+        std::str::from_utf8(&output.stdout).map_err(|_| ConfigError::PostfixRoutesUnconfirmed)?;
+    submission::verify_services(services, sender_map.is_some())?;
+
     verify_master(
         &output.stdout,
         enabled,
@@ -985,6 +1224,7 @@ async fn verify_postfix_services(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     routes: &[String],
+    submission_configured: bool,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     let enabled = list_transport_enabled(fs)?;
@@ -1007,6 +1247,28 @@ async fn verify_postfix_services(
         false
     };
     verify_master(&output.stdout, enabled, generation, deferred)?;
+    let submission_enabled = submission_configured
+        && read_probe_file(fs, POSTFIX_MASTER)?
+            .lines()
+            .any(|line| line == submission::BEGIN);
+    let services =
+        std::str::from_utf8(&output.stdout).map_err(|_| ConfigError::PostfixRoutesUnconfirmed)?;
+    submission::verify_services(services, submission_enabled)?;
+    if submission_configured
+        && !submission_enabled
+        && services.lines().any(submission::managed_listener)
+    {
+        return Err(ConfigError::PostfixRoutesUnconfirmed);
+    }
+    if !submission_enabled {
+        verify_postfix_socket(
+            fs.system_path(submission::POLICY_SOCKET),
+            None,
+            None,
+            deadline,
+        )
+        .await?;
+    }
     let expected = enabled.then_some(DELIVERY_GREETING);
     verify_postfix_socket(
         fs.system_path(POSTFIX_LIST_SOCKET),
@@ -1326,10 +1588,234 @@ fn prepare_deferred_transport(
 }
 
 impl ConfigTxn {
+    pub(crate) async fn apply_submission_listeners(
+        self,
+        runner: &dyn CommandRunner,
+        deadline: Instant,
+    ) -> Result<(), ConfigError> {
+        let fs = &self.fs;
+        let listeners = submission::listeners(runner, deadline).await?;
+        if let Some(port) = listeners.foreign() {
+            return Err(ConfigError::SubmissionPortOccupied(port.to_owned()));
+        }
+        let previous = read_probe_file(fs, POSTFIX)?;
+        let previous_sender_map = submission::active_map(&previous)?;
+        if previous_sender_map.is_some() {
+            submission::verify_published(fs, runner, None, deadline).await?;
+        }
+        let candidate = read_mail_candidate(fs, &self.files, POSTFIX)?;
+        let sender_map =
+            submission::active_map(&candidate)?.ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+        let routes = active_routes(&candidate)
+            .flatten()
+            .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+        let backups = self
+            .files
+            .iter()
+            .map(|file| {
+                fs.plan_backup(&file.path)
+                    .map_err(|source| file_error("plan submission backup", &file.path, source))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut journal = MailJournal {
+            boot_id: rebuild_php::boot_id(fs)?,
+            phase: MailPhase::Staging,
+            credentials_only: false,
+            listeners_only: true,
+            listeners: Some(listeners),
+            backups,
+            revoke: Vec::new(),
+            dovecot_changed: false,
+            accounts_changed: false,
+            routes_changed: true,
+            previous_routes: None,
+            next_routes: routes,
+            sender_map: Some(sender_map.clone()),
+            previous_sender_map,
+            prepared_transport: None,
+            users_removed: false,
+            users_added: false,
+            sieve_removals: Vec::new(),
+            next_sieve: None,
+            dkim_removal: None,
+        };
+        journal.store(fs)?;
+        let result = async {
+            for (file, backup) in self.files.iter().zip(&journal.backups) {
+                check_deadline(deadline)?;
+                fs.copy_backup(backup).map_err(|source| {
+                    file_error("back up submission configuration", &file.path, source)
+                })?;
+                let content = file
+                    .content
+                    .as_ref()
+                    .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+                write_candidate(fs, file, "next", &content.saved_bytes(fs, &file.path)?)?;
+            }
+            verify_mail_map(
+                fs,
+                runner,
+                &staged(Path::new(&sender_map), "next"),
+                false,
+                deadline,
+            )
+            .await?;
+            validate_postfix_candidate(fs, runner, &journal.next_routes, "next", deadline).await?;
+            if Some(submission::listeners(runner, deadline).await?) != journal.listeners {
+                return Err(ConfigError::PostfixRoutesUnconfirmed);
+            }
+            journal.phase = MailPhase::Publishing;
+            journal.store(fs)?;
+            for path in [sender_map.as_str(), POSTFIX_MASTER, POSTFIX] {
+                check_deadline(deadline)?;
+                publish(fs, journal.backup(path)?, "next")?;
+            }
+            reload_and_verify_postfix(fs, runner, &journal.next_routes, true, deadline).await?;
+            verify_mail_map(fs, runner, Path::new(&sender_map), true, deadline).await?;
+            let live = submission::listeners(runner, deadline).await?;
+            if let Some(port) = live.foreign() {
+                return Err(ConfigError::SubmissionPortOccupied(port.to_owned()));
+            }
+            submission::verify_published(fs, runner, None, deadline).await?;
+            journal.phase = MailPhase::Committed;
+            if let Err(error) = journal.store(fs) {
+                journal.phase = MailPhase::Publishing;
+                if let Err(rearm) = journal.store(fs) {
+                    journal.phase = MailPhase::Committed;
+                    return Err(with_rollback(error, vec![rearm]));
+                }
+                return Err(error);
+            }
+            finish_committed(fs, Some(runner), &journal, true).await
+        }
+        .await;
+        if let Err(cause) = result {
+            if journal.phase == MailPhase::Committed {
+                return Err(cause);
+            }
+            let recovery = recover(fs, Some(runner), journal, false).await;
+            return Err(with_rollback(cause, recovery.err().into_iter().collect()));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_mail_credentials(
+        self,
+        runner: &dyn CommandRunner,
+        revoke: Vec<String>,
+        gated_identities: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<(), ConfigError> {
+        let fs = &self.fs;
+        fs.open_trusted_file(Path::new(STARTUP_HOOK), 0o022)
+            .map_err(|_| ConfigError::MailStartupGuardMissing(STARTUP_HOOK.into()))?;
+        verify_guard(runner, "dovecot.service", deadline).await?;
+        let hook = Path::new(STARTUP_HOOK);
+        if crate::mail::legacy_recovery_hook(&read_config(fs, hook)?) {
+            check_deadline(deadline)?;
+            fs.write_atomic(
+                hook,
+                include_bytes!("../../../../../packaging/mail-recover-on-start.py"),
+                0o644,
+                Owner {
+                    uid: geteuid().as_raw(),
+                    gid: getegid().as_raw(),
+                },
+            )
+            .map_err(|source| {
+                file_error("update the installed mail recovery hook", hook, source)
+            })?;
+        }
+        let backups = self
+            .files
+            .iter()
+            .map(|file| {
+                fs.plan_backup(&file.path)
+                    .map_err(|source| file_error("plan credential backup", &file.path, source))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut journal = MailJournal {
+            boot_id: rebuild_php::boot_id(fs)?,
+            phase: MailPhase::Staging,
+            credentials_only: true,
+            listeners_only: false,
+            listeners: None,
+            backups,
+            revoke,
+            dovecot_changed: true,
+            accounts_changed: false,
+            routes_changed: false,
+            previous_routes: None,
+            next_routes: Vec::new(),
+            sender_map: None,
+            previous_sender_map: None,
+            prepared_transport: None,
+            users_removed: false,
+            users_added: false,
+            sieve_removals: Vec::new(),
+            next_sieve: None,
+            dkim_removal: None,
+        };
+        journal.store(fs)?;
+        let result = async {
+            for (file, backup) in self.files.iter().zip(&journal.backups) {
+                check_deadline(deadline)?;
+                fs.copy_backup(backup)
+                    .map_err(|source| file_error("back up mail credentials", &file.path, source))?;
+                let content = file
+                    .content
+                    .as_ref()
+                    .ok_or(ConfigError::DovecotCredentialsUnconfirmed)?;
+                write_candidate(fs, file, "next", &content.saved_bytes(fs, &file.path)?)?;
+                if file.path == Path::new(submission::ACTIVE) {
+                    write_candidate(fs, file, "gate", &gated_identities)?;
+                }
+                if file.path == Path::new(PASSWD) {
+                    let previous = read_config(fs, &file.path)?;
+                    let gate = zeroize::Zeroizing::new(encode_records(
+                        records(&previous)?.into_iter().filter(|(address, _)| {
+                            !journal.revoke.iter().any(|revoked| revoked == address)
+                        }),
+                    ));
+                    write_candidate(fs, file, "gate", gate.as_bytes())?;
+                }
+            }
+            validate_dovecot(runner, Path::new(DOVECOT), deadline).await?;
+            journal.phase = MailPhase::Publishing;
+            journal.store(fs)?;
+            // Do not publish the new identity while Dovecot could still
+            // authenticate the old password. Temporarily remove only this login.
+            publish(fs, journal.backup(submission::ACTIVE)?, "gate")?;
+            publish(fs, journal.backup(PASSWD)?, "gate")?;
+            reload_dovecot(runner, deadline).await?;
+            verify_auth_gate(runner, &journal.revoke, deadline).await?;
+            kick(runner, &journal.revoke, deadline).await?;
+            journal.phase = MailPhase::Committed;
+            if let Err(error) = journal.store(fs) {
+                journal.phase = MailPhase::Publishing;
+                if let Err(rearm) = journal.store(fs) {
+                    journal.phase = MailPhase::Committed;
+                    return Err(with_rollback(error, vec![rearm]));
+                }
+                return Err(error);
+            }
+            finish_committed(fs, Some(runner), &journal, true).await
+        }
+        .await;
+        if let Err(cause) = result {
+            if journal.phase == MailPhase::Committed {
+                return Err(cause);
+            }
+            let recovery = recover(fs, Some(runner), journal, false).await;
+            return Err(with_rollback(cause, recovery.err().into_iter().collect()));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn apply_mail_locked(
         mut self,
         _guard: &ConfigGuard,
-        sieve: SieveScripts,
+        (sieve, dkim_removal): (SieveScripts, Option<dkim::Removal>),
         runner: &dyn CommandRunner,
         postfix_unit: &str,
         deadline: Instant,
@@ -1341,9 +1827,21 @@ impl ConfigTxn {
         for service in ["dovecot.service", postfix_unit] {
             verify_guard(runner, service, deadline).await?;
         }
-        let previous_routes = active_routes(&read_probe_file(fs, POSTFIX)?)
-            .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
-        let next_routes = active_routes(&read_mail_candidate(fs, &self.files, POSTFIX)?)
+        if dkim_removal.as_ref().is_some_and(|removal| removal.scanner) {
+            crate::mail::spam::verify_startup_dependency(
+                runner,
+                crate::mail::spam::RSPAMD,
+                deadline,
+            )
+            .await?;
+        }
+        let previous_config = read_probe_file(fs, POSTFIX)?;
+        let previous_sender_map = submission::active_map(&previous_config)?;
+        let previous_routes =
+            active_routes(&previous_config).ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+        let candidate = read_mail_candidate(fs, &self.files, POSTFIX)?;
+        let sender_map = submission::active_map(&candidate)?;
+        let next_routes = active_routes(&candidate)
             .flatten()
             .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
         let prepared_transport =
@@ -1455,12 +1953,18 @@ impl ConfigTxn {
         );
         let routes_changed = changed.contains(Path::new(POSTFIX))
             || changed.contains(Path::new(POSTFIX_MASTER))
+            || sender_map
+                .as_ref()
+                .is_some_and(|map| changed.contains(Path::new(map)))
             || next_routes
                 .iter()
                 .any(|name| changed.contains(Path::new(name)));
         let mut journal = MailJournal {
             boot_id: rebuild_php::boot_id(fs)?,
             phase: MailPhase::Staging,
+            listeners: None,
+            credentials_only: false,
+            listeners_only: false,
             backups,
             revoke,
             dovecot_changed: [DOVECOT, USERDB, PASSWD]
@@ -1470,6 +1974,8 @@ impl ConfigTxn {
             routes_changed,
             previous_routes,
             next_routes,
+            sender_map,
+            previous_sender_map,
             prepared_transport,
             users_removed,
             users_added,
@@ -1479,6 +1985,7 @@ impl ConfigTxn {
                 .map(|file| file.path.clone())
                 .collect(),
             next_sieve: Some(generation.clone()),
+            dkim_removal,
         };
         journal.store(fs)?;
         let result = async {
@@ -1500,6 +2007,16 @@ impl ConfigTxn {
             write_candidate(fs, file(USERDB)?, "union", union.as_bytes())?;
             let sources = stage_sieve(fs, &generation, &sieve, deadline)?;
             validate_candidates(fs, runner, &journal.next_routes, &generation, deadline).await?;
+            let rspamd_changes = files
+                .iter()
+                .filter(|file| {
+                    matches!(file.path.to_str(), Some(dkim::CONFIG | SPAM_ACCOUNTS))
+                        && changed.contains(file.path.as_path())
+                })
+                .collect::<Vec<_>>();
+            if !rspamd_changes.is_empty() {
+                super::smtp_policy::validate_mail_rspamd(runner, rspamd_changes, deadline).await?;
+            }
             if extended_postfix(&journal) {
                 validate_postfix_candidate(fs, runner, &journal.next_routes, "next", deadline)
                     .await?;
@@ -1575,6 +2092,21 @@ impl ConfigTxn {
             check_deadline(deadline)?;
             journal.phase = MailPhase::Publishing;
             journal.store(fs)?;
+            if let Some(removal) = &journal.dkim_removal
+                && removal.changes_config()
+            {
+                let backup = journal.backup(dkim::CONFIG)?;
+                if removal.remove_config {
+                    fs.remove_backed_up(backup).map_err(|source| {
+                        file_error("remove DKIM signing configuration", backup.path(), source)
+                    })?;
+                } else {
+                    publish(fs, backup, "next")?;
+                }
+                removal
+                    .reload_and_verify(fs, runner, false, deadline)
+                    .await?;
+            }
             // Stop and drain existing LMTP workers before moving the link.
             // Use a listener-free configuration for any Dovecot reload
             // needed while verifying the mailbox and credential changes.
@@ -1600,6 +2132,15 @@ impl ConfigTxn {
             if prepare_users || changed.contains(Path::new(PASSWD)) && !users_removed {
                 verify_users(fs, runner, deadline).await?;
             }
+            if !journal.revoke.is_empty() {
+                // Gate the old passwords before loading the new submission
+                // generation. A session authenticated against the old passdb
+                // must not be able to wait for the new generation to commit.
+                publish(fs, journal.backup(PASSWD)?, "gate")?;
+                reload_dovecot(runner, deadline).await?;
+                verify_auth_gate(runner, &journal.revoke, deadline).await?;
+                kick(runner, &journal.revoke, deadline).await?;
+            }
             if journal.accounts_changed {
                 publish(fs, journal.backup(SPAM_ACCOUNTS)?, "next")?;
                 reload_spam_accounts(fs, runner, deadline).await?;
@@ -1616,6 +2157,7 @@ impl ConfigTxn {
                     .next_routes
                     .iter()
                     .chain(&journal.prepared_transport)
+                    .chain(&journal.sender_map)
                     .map(String::as_str)
                     .chain([POSTFIX_MASTER])
                 {
@@ -1638,18 +2180,23 @@ impl ConfigTxn {
                 )
                 .await?;
             }
-            if !journal.revoke.is_empty() {
-                publish(fs, journal.backup(PASSWD)?, "gate")?;
-            }
             if users_removed && changed.contains(Path::new(USERDB)) {
                 publish(fs, journal.backup(USERDB)?, "next")?;
-            }
-            if !journal.revoke.is_empty() || users_removed && changed.contains(Path::new(USERDB)) {
                 reload_dovecot(runner, deadline).await?;
                 verify_users(fs, runner, deadline).await?;
             }
-            verify_auth_gate(runner, &journal.revoke, deadline).await?;
-            kick(runner, &journal.revoke, deadline).await?;
+            if let Some(removal) = &journal.dkim_removal {
+                for key in &removal.keys {
+                    check_deadline(deadline)?;
+                    let backup = journal
+                        .backups
+                        .iter()
+                        .find(|backup| backup.path() == key)
+                        .ok_or(ConfigError::MissingCommand("retired DKIM key backup"))?;
+                    fs.remove_backed_up(backup)
+                        .map_err(|source| file_error("remove retired DKIM key", key, source))?;
+                }
+            }
             check_deadline(deadline)?;
             journal.phase = MailPhase::Committed;
             if let Err(error) = journal.store(fs) {
@@ -1671,7 +2218,7 @@ impl ConfigTxn {
                 async {
                     // If both decision writes failed, the on-disk journal still
                     // decides whether the candidate can deliver.
-                    let persisted = MailJournal::load(fs)?;
+                    let persisted = MailJournal::load(fs, journal.path())?;
                     if persisted.phase != MailPhase::Committed {
                         return recover(fs, Some(runner), persisted, revocation_failed).await;
                     }

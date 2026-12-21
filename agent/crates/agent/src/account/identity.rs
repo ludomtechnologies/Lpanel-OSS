@@ -21,6 +21,9 @@ pub(super) fn allocate(fs: &FsRoot, deadline: Instant) -> Result<Owner, Response
     fs.private_directory(directory).map_err(fs_error)?;
     let mut uids = HashSet::new();
     let mut gids = HashSet::new();
+    if super::account_portal_installed(fs) {
+        uids.insert(super::ACCOUNT_PORTAL_WORKER_UID);
+    }
     // Older records may predate ID reservations, including interrupted deletions.
     for name in fs.protected_names(Path::new(STATE_DIR)).map_err(fs_error)? {
         let path = Path::new(STATE_DIR).join(name);

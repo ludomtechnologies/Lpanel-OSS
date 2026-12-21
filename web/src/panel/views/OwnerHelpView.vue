@@ -20,7 +20,7 @@ defineProps<{ topic: 'domain' | 'email' }>()
       <h3>Add the address to your mail app</h3>
       <p>Choose manual setup with IMAP. Use the full email address as your username, the password you chose in the wizard, and SSL/TLS on port 993 for incoming mail.</p>
       <h3>Set up sending</h3>
-      <p>Use the outgoing server (SMTP) settings from your email provider. Ask them for its hostname, port, login, and encryption option.</p>
+      <p>Find your outgoing server under <RouterLink :to="{ name: 'mail' }">Email</RouterLink>. Choose STARTTLS on port 587 or SSL/TLS on port 465, then sign in with your full email address and mailbox password.</p>
       <RouterLink class="button-link primary" :to="{ name: 'mail' }">Return to email</RouterLink>
     </section>
   </section>

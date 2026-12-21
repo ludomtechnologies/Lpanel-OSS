@@ -347,6 +347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
     let _state_lock = fs.lock_agent_state()?;
+    lpanel_agent::restore_smtp_network(&fs).await?;
     let backup_fs = fs.clone();
     if let Err(error) =
         tokio::task::spawn_blocking(move || lpanel_agent::cleanup_backup_staging(&backup_fs))

@@ -105,9 +105,11 @@ assert(values['LPANEL:account:_probe:' .. generation .. ':' .. nonce][2] == 0)
 assert(scan('127.0.0.1', marker, address, 'third@example.net') == exhausted)
 local requests_before = requests
 assert(scan(remote, marker, address) == reserved)
+assert(scan('127.1.3.232', marker, address) == reserved)
 assert(scan('127.0.0.1', string.rep('f', 32) .. ':' .. nonce, address) == reserved)
 assert(scan('127.0.0.1', 'invalid-marker', address) == reserved)
 assert(requests == requests_before)
+assert(scan('127.255.20.30', marker, address) == reply('limited'))
 generation = string.rep('d', 32)
 accounts._lpanel_generation = generation
 assert(scan('127.0.0.1', marker, address) == reply('charged'))

@@ -19,7 +19,7 @@ use nix::{
 };
 use tokio::{
     io::{Interest, unix::AsyncFd},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::Semaphore,
     time::timeout,
 };
@@ -39,7 +39,8 @@ const GUEST_V6: &str = "fd00::100";
 const GATEWAY_V6: &str = "fd00::2";
 const TRANSPORT_DIR: &str = "/run/lpanel-egress";
 const TRANSPORT: &str = "/run/lpanel-egress/transport.sock";
-const LOCAL_TCP: [u16; 3] = [25, 587, 3306];
+const LOCAL_TCP: [u16; 2] = [587, 3306];
+pub(crate) const SMTP_RELAY_PREFIX: &str = "fd6c:7061:6e65::/48";
 const DNS_PORT: u16 = 53;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -201,6 +202,7 @@ async fn relay_tcp(
     listener: TcpListener,
     host: SocketAddr,
     slots: Arc<Semaphore>,
+    smtp_source: Ipv6Addr,
 ) -> io::Result<()> {
     loop {
         let (mut guest, _) = listener.accept().await?;
@@ -209,11 +211,53 @@ async fn relay_tcp(
         };
         tokio::spawn(async move {
             let _slot = slot;
-            if let Ok(Ok(mut upstream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(host)).await {
+            if let Ok(Ok(mut upstream)) =
+                timeout(CONNECT_TIMEOUT, connect_local(host, smtp_source)).await
+            {
                 let _ = tokio::io::copy_bidirectional(&mut guest, &mut upstream).await;
             }
         });
     }
+}
+
+pub(crate) fn submission_source(uid: u32) -> Ipv6Addr {
+    let [first, second, third, fourth] = uid.to_be_bytes();
+    Ipv6Addr::new(
+        0xfd6c,
+        0x7061,
+        0x6e65,
+        u16::from_be_bytes([first, second]),
+        u16::from_be_bytes([third, fourth]),
+        0,
+        0,
+        1,
+    )
+}
+
+async fn connect_local(host: SocketAddr, smtp_source: Ipv6Addr) -> io::Result<TcpStream> {
+    if host.port() != 587 {
+        return TcpStream::connect(host).await;
+    }
+    let socket = TcpSocket::new_v6()?;
+    let enabled: libc::c_int = 1;
+    // The host installs a local route for the reserved relay prefix. Freebind
+    // permits a distinct local source for every UID without assigning addresses.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_FREEBIND,
+            std::ptr::from_ref(&enabled).cast(),
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    socket.bind(SocketAddr::from((smtp_source, 0)))?;
+    socket
+        .connect(SocketAddr::from((Ipv6Addr::LOCALHOST, host.port())))
+        .await
 }
 
 async fn relay_dns(listener: UdpSocket, host: SocketAddr, slots: Arc<Semaphore>) -> io::Result<()> {
@@ -372,6 +416,19 @@ pub async fn serve(user: &str) -> io::Result<()> {
     // listeners open, but create all upstream sockets in the host namespace.
     setns(&host_ns, CloneFlags::CLONE_NEWNET)?;
     drop(host_ns);
+    let smtp_source = submission_source(user.uid.as_raw());
+    let relay = format!(
+        "add element inet lpanel_smtp_local relay_uids {{ {smtp_source} . {} }}\n",
+        user.uid
+    );
+    checked(
+        &RealRunner,
+        Command::new(NFT, Duration::from_secs(2))
+            .args(["-f", "-"])
+            .clear_environment()
+            .input(zeroize::Zeroizing::new(relay.into_bytes())),
+    )
+    .await?;
     // systemd mounts this directory only in the helper's mount namespace.
     nix::unistd::chown(TRANSPORT_DIR, Some(user.uid), Some(user.gid))?;
     setgroups(&[])?;
@@ -420,9 +477,15 @@ pub async fn serve(user: &str) -> io::Result<()> {
     let tap = unsafe { AsyncFd::register(OwnedFd::from(tap)) }?;
     let mut relays = JoinSet::new();
     let tcp_slots = Arc::new(Semaphore::new(128));
+    let smtp_slots = Arc::new(Semaphore::new(8));
     let dns_slots = Arc::new(Semaphore::new(32));
     for (listener, host) in tcp {
-        relays.spawn(relay_tcp(listener, host, tcp_slots.clone()));
+        let slots = if host.port() == 587 {
+            &smtp_slots
+        } else {
+            &tcp_slots
+        };
+        relays.spawn(relay_tcp(listener, host, slots.clone(), smtp_source));
     }
     for (listener, host) in udp {
         relays.spawn(relay_dns(listener, host, dns_slots.clone()));
@@ -464,6 +527,23 @@ mod tests {
                 "127.0.0.54".parse().unwrap()
             ])
         );
-        assert_eq!(LOCAL_TCP, [25, 587, 3306]);
+        assert_eq!(LOCAL_TCP, [587, 3306]);
+    }
+
+    #[test]
+    fn smtp_relay_prefix_preserves_all_bits_of_the_account_uid() {
+        let sources: BTreeSet<_> = [0, 1000, 1001, 0xfe0000, 0x8000_0000, u32::MAX - 1]
+            .map(submission_source)
+            .into_iter()
+            .collect();
+        assert_eq!(sources.len(), 6);
+        for address in sources {
+            assert_eq!(&address.segments()[..3], &[0xfd6c, 0x7061, 0x6e65]);
+            assert_eq!(address.segments()[5], 0);
+        }
+        assert_eq!(
+            submission_source(u32::MAX - 1).segments()[3..5],
+            [0xffff, 0xfffe]
+        );
     }
 }

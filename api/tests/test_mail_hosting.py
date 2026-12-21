@@ -47,6 +47,35 @@ def authorize(client_app: FastAPI, site_id: int = 2, revision: int = 0) -> None:
     assert response.status_code == 200, response.text
 
 
+def test_client_submission_settings_follow_live_agent_readiness(
+    client_app: FastAPI,
+    fake_agent: FakeAgent,
+) -> None:
+    client_app.state.settings.mail_host = "mail.example.test"
+
+    async def check() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=client_app),
+                base_url=ORIGIN,
+                headers=headers("bob"),
+            ) as client,
+        ):
+            fake_agent.queue_result({"host": None})
+            assert (await client.get(MAIL)).json()["submission"] is None
+            fake_agent.queue_result({"host": "mail.example.test"})
+            assert (await client.get(MAIL)).json()["submission"] == {
+                "starttls_port": 587,
+                "implicit_tls_port": 465,
+            }
+            fake_agent.queue_error("command_failed", "SMTP service unavailable")
+            assert (await client.get(MAIL)).json()["submission"] is None
+        assert [call["op"] for call in fake_agent.calls] == ["mail.submission"] * 3
+
+    asyncio.run(check())
+
+
 def configuration(revision: int = 0) -> dict[str, object]:
     return {
         "revision": revision,
@@ -66,8 +95,12 @@ def configuration(revision: int = 0) -> dict[str, object]:
 def test_mail_routes_require_site_ownership_csrf_and_admin_host(
     client_app: FastAPI,
 ) -> None:
+    client_app.state.settings.mail_host = "mail.example.test"
     alice = TestClient(client_app, base_url=ORIGIN, headers=headers("alice"))
     bob = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    overview = bob.get(MAIL).json()
+    assert overview["host"] == client_app.state.settings.mail_host
+    assert overview["submission"] is None
     assert alice.get(MAIL).json()["domains"] == []
     assert bob.get(MAIL).json()["domains"][0]["domain"] == "bob.example.test"
     assert bob.get(MAIL).json()["domains"][0]["authorized"] is False
@@ -808,7 +841,7 @@ def test_mailbox_spam_settings_are_scoped_and_validate_senders(
     ]
     refused = bob.put(f"{MAIL}/2", json=data)
     assert refused.status_code == 422
-    assert "Sender allow lists require SMTP AUTH" in refused.text
+    assert "Sender allow lists are unavailable for incoming mail." in refused.text
     data["mailboxes"][0]["spam"]["allow"] = []
     assert alice.put(f"{MAIL}/2", json=data).status_code == 404
     assert alice.get(MAIL).json()["domains"] == []

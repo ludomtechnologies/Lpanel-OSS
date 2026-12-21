@@ -540,6 +540,93 @@ pub(crate) fn boot_restore_issue(fs: &FsRoot) -> Option<ServiceRecoveryError> {
     })
 }
 
+pub(crate) async fn restore_smtp_network(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+) -> io::Result<()> {
+    let mut passwd = String::new();
+    fs.open_trusted_file(Path::new("/etc/passwd"), 0o022)?
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut passwd)?;
+    let mut trusted = BTreeSet::from([0]);
+    let mut local_uids = BTreeSet::new();
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next();
+        if let Some(uid) = fields.nth(1).and_then(|uid| uid.parse::<u32>().ok()) {
+            if matches!(name, Some("lpanel" | "postfix" | "lpanel-account")) {
+                trusted.insert(uid);
+            }
+            local_uids.insert(uid);
+        }
+    }
+    let portal_uid = crate::account::ACCOUNT_PORTAL_WORKER_UID;
+    if crate::account::account_portal_installed(fs) {
+        if !local_uids.contains(&portal_uid)
+            && !crate::account::account_portal_worker_has_subuid_conflict(fs).unwrap_or(true)
+        {
+            trusted.insert(portal_uid);
+        } else if !trusted.contains(&portal_uid) {
+            tracing::warn!(
+                uid = portal_uid,
+                "account portal SMTP UID overlaps a host login or subordinate UID grant"
+            );
+        }
+    }
+    let relays = local_uids
+        .into_iter()
+        .map(|uid| {
+            format!(
+                "{} . {uid}",
+                crate::hosted_runtime::network::submission_source(uid)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix = crate::hosted_runtime::network::SMTP_RELAY_PREFIX;
+    let trusted = trusted
+        .into_iter()
+        .map(|uid| uid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rules = format!(
+        "add table inet lpanel_smtp_local\n         delete table inet lpanel_smtp_local\n         table inet lpanel_smtp_local {{\n           set relay_uids {{ typeof ip6 saddr . meta skuid; elements = {{ {relays} }}; }}\n           chain output {{\n             type filter hook output priority filter; policy accept;\n             oifname \"lo\" tcp dport 25 meta skuid != {{ {trusted} }} reject with tcp reset\n             ip saddr 127.255.0.0/16 tcp dport {{ 465, 587 }} meta skuid != 0 reject with tcp reset\n             ip6 saddr {prefix} tcp dport {{ 465, 587 }} ip6 saddr . meta skuid != @relay_uids reject with tcp reset\n           }}\n         }}\n"
+    );
+    for args in [&["-c", "-f", "-"][..], &["-f", "-"][..]] {
+        let output = runner
+            .run(
+                &nft()
+                    .args(args.iter().copied())
+                    .input(zeroize::Zeroizing::new(rules.as_bytes().to_vec())),
+            )
+            .await?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                "could not install local SMTP socket restrictions",
+            ));
+        }
+    }
+    let route = Command::new("/usr/sbin/ip", Duration::from_secs(3))
+        .args([
+            "-6",
+            "route",
+            "replace",
+            "local",
+            crate::hosted_runtime::network::SMTP_RELAY_PREFIX,
+            "dev",
+            "lo",
+        ])
+        .clear_environment();
+    if !runner
+        .run(&route)
+        .await
+        .is_ok_and(|output| output.status.success())
+    {
+        tracing::warn!("could not install the IPv6 route for per-account SMTP relay connections");
+    }
+    Ok(())
+}
+
 pub(crate) async fn restore_at_boot(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
@@ -981,6 +1068,24 @@ fn require_no_preview(state: &State) -> Result<(), ResponseError> {
 
 fn monitoring(state: &State) -> bool {
     state.config.policy.enabled && state.config.policy.brute_force && state.pending.is_none()
+}
+
+pub(crate) fn submission_ports_allowed(fs: &FsRoot) -> Result<bool, ResponseError> {
+    let (_, saved) = Journal::load(fs)?;
+    let allowed = |policy: &FirewallPolicy| {
+        !policy.enabled
+            || !policy.default_drop
+            || [465, 587]
+                .iter()
+                .all(|port| policy.tcp_ports.contains(port))
+    };
+    Ok(saved.is_none_or(|state| {
+        allowed(&state.config.policy)
+            && state
+                .pending
+                .as_ref()
+                .is_none_or(|pending| allowed(&pending.config.policy))
+    }))
 }
 
 pub(crate) async fn watch(ops: &Operations) {

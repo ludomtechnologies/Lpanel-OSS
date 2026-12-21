@@ -6,6 +6,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from lpanel.agent import AgentError
+from lpanel.config import Settings
 from lpanel.models import User
 from lpanel.routers.admin.accounts import AccountId
 from lpanel.routers.admin.sites import SiteId
@@ -23,8 +25,11 @@ from lpanel.routers.dependencies import (
 from lpanel.services import (
     auth,
     client_budgets,
+    dns_settings,
     mail,
     mail_delivery,
+    mail_dns,
+    mail_dns_check,
     mail_lists,
     mail_spam,
     webmail,
@@ -41,18 +46,41 @@ class MailOverview(BaseModel):
     domains: list[mail.MailView]
 
 
+class SubmissionSettings(BaseModel):
+    starttls_port: Literal[587]
+    implicit_tls_port: Literal[465]
+
+
 class ClientMailOverview(MailOverview):
     webmail_url: str | None
+    submission: SubmissionSettings | None
 
 
 @client_router.get("")
-def client_domains(request: Request, user: Client, db: Db) -> ClientMailOverview:
+async def client_domains(
+    request: Request, user: Client, db: Db, agent: Agent
+) -> ClientMailOverview:
     settings = get_settings(request)
+    ready = False
+    if settings.mail_hosting and settings.mail_host:
+        try:
+            async with asyncio.timeout(2):
+                result = await agent.call("mail.submission", {}, response_timeout=2)
+            ready = (
+                isinstance(result, dict) and result.get("host") == settings.mail_host
+            )
+        except (AgentError, TimeoutError):
+            pass
     return ClientMailOverview(
         enabled=settings.mail_hosting,
         host=settings.mail_host,
         domains=mail.list_domains(db, user.id),
         webmail_url=webmail.client_url(db, settings),
+        submission=(
+            SubmissionSettings(starttls_port=587, implicit_tls_port=465)
+            if ready
+            else None
+        ),
     )
 
 
@@ -94,7 +122,12 @@ def change_queue(
     db: Db,
     agent: Agent,
 ) -> None:
-    mail_delivery.change_queue(db, agent, queue_id, data, user.id, client_ip(request))
+    try:
+        mail_delivery.change_queue(
+            db, agent, queue_id, data, user.id, client_ip(request)
+        )
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
 
 
 @admin_router.put("/spam-policy", status_code=202)
@@ -245,7 +278,7 @@ def mail_action_errors() -> Iterator[None]:
         raise HTTPException(409, str(exc)) from None
     except mail.InvalidMail as exc:
         raise HTTPException(422, str(exc)) from None
-    except mail_lists.SubmissionFailed as exc:
+    except (mail_lists.SubmissionFailed, dns_settings.DnsSettingsUnavailable) as exc:
         raise HTTPException(503, str(exc)) from None
     except client_budgets.RateLimited as exc:
         raise rate_limit(exc) from None
@@ -359,6 +392,56 @@ def moderate_post(
 
 def rate_limit(exc: client_budgets.RateLimited) -> HTTPException:
     return HTTPException(429, str(exc), headers={"Retry-After": str(exc.retry_after)})
+
+
+@client_router.get("/{site_id}/dns")
+def mail_dns_records(
+    site_id: SiteId, request: Request, user: Client, db: Db
+) -> mail_dns.View:
+    settings = _mail_dns_settings(request)
+    with mail_action_errors():
+        return mail_dns.view(db, settings, site_id, user.id)
+
+
+@client_router.post("/{site_id}/dns/rotate", status_code=202)
+def rotate_mail_dkim(
+    site_id: SiteId, request: Request, user: Client, db: Db
+) -> mail_dns.View:
+    settings = _mail_dns_settings(request)
+    with mail_action_errors():
+        return mail_dns.rotate(
+            db,
+            settings,
+            site_id,
+            user.id,
+            client_ip(request),
+            require_license=get_license(request).require_active,
+        )
+
+
+@client_router.post("/{site_id}/dns/check")
+def check_mail_dns(
+    site_id: SiteId, request: Request, user: Client, db: Db
+) -> list[mail_dns_check.Check]:
+    settings = _mail_dns_settings(request)
+    with mail_action_errors():
+        return asyncio.run(
+            mail_dns.check(
+                db,
+                settings,
+                site_id,
+                user.id,
+                mail_dns_check.PublicResolver(),
+                ip=client_ip(request),
+            )
+        )
+
+
+def _mail_dns_settings(request: Request) -> Settings:
+    settings = get_settings(request)
+    if not settings.mail_hosting or not settings.mail_host:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    return settings
 
 
 def quota(

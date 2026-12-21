@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from pwd import getpwnam
 import shutil
 import socket
 import subprocess
@@ -25,6 +26,9 @@ POLICY_OVERRIDES = {
     "receive_override_options",
     "cleanup_service_name",
 }
+RSPAMD_CONFIGTEST = (
+    "/usr/sbin/runuser", "-u", "_rspamd", "--", "/usr/bin/rspamadm", "configtest", "-s",
+)
 
 
 def run(*argv, output=False):
@@ -43,14 +47,14 @@ def copy_file(source, destination):
     return destination
 
 
-def copy_config(root, live, changes):
+def copy_config(root, live, changes, kind="smtp-next"):
     candidate = root / live.name
     shutil.copytree(
         live,
         candidate,
         symlinks=True,
         copy_function=copy_file,
-        ignore=shutil.ignore_patterns(".lpanel-mail-smtp-next-*"),
+        ignore=shutil.ignore_patterns(f".lpanel-mail-{kind}-*"),
     )
     for operation, file in changes:
         if not file.is_relative_to(live):
@@ -58,8 +62,12 @@ def copy_config(root, live, changes):
         target = candidate / file.relative_to(live)
         target.unlink(missing_ok=True)
         if operation == "write":
-            staged = file.with_name(f".lpanel-mail-smtp-next-{file.name}")
+            staged = file.with_name(f".lpanel-mail-{kind}-{file.name}")
             copy_file(staged, target)
+            if file.is_relative_to("/etc/rspamd/lpanel-dkim"):
+                # The live candidate stays root-only until the journal applies it.
+                os.chown(target, 0, getpwnam("_rspamd").pw_gid)
+                target.chmod(0o640)
         elif operation != "remove":
             raise ValueError("unknown SMTP validation operation")
     bind(candidate, live)
@@ -92,11 +100,20 @@ def validate(mode, *arguments):
         root = Path(directory)
         root.chmod(0o711)
         postfix = Path("/etc/postfix")
-        copy_config(root, postfix, changes)
         scanner = Path("/etc/rspamd")
-        if mode == "scanner":
-            copy_config(root, scanner, changes)
+        if mode != "dkim":
+            copy_config(root, postfix, changes)
+        validate_rspamd = mode in ("scanner", "dkim", "postfix-rspamd")
+        if validate_rspamd:
+            # Rspamd sees the candidate through the private bind mount.
+            # The source remains inaccessible if validation is interrupted.
+            private = root / "private"
+            private.mkdir(mode=0o700)
+            copy_config(private, scanner, changes, "next" if mode == "dkim" else "smtp-next")
         try:
+            if mode == "dkim":
+                run(*RSPAMD_CONFIGTEST)
+                return
             services = smtp_service_names(run("/usr/sbin/postconf", "-M", output=True))
             for line in run("/usr/sbin/postconf", "-P", output=True).splitlines():
                 key = line.split("=", 1)[0].strip()
@@ -132,12 +149,13 @@ def validate(mode, *arguments):
                 "non_bdb_migration_level = no",
             )
             run("/usr/sbin/postfix", "check")
-            if mode == "scanner":
-                run("/usr/sbin/runuser", "-u", "_rspamd", "--", "/usr/bin/rspamadm", "configtest", "-s")
+            if validate_rspamd:
+                run(*RSPAMD_CONFIGTEST)
         finally:
-            if mode == "scanner":
+            if validate_rspamd:
                 run("/usr/bin/umount", scanner)
-            run("/usr/bin/umount", postfix)
+            if mode != "dkim":
+                run("/usr/bin/umount", postfix)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@ for release in "$old" "$new"; do
       -e "s|^WAF_DIRECTORY=.*|WAF_DIRECTORY=$test_root/etc/nginx/lpanel|" \
       -e "s|^SYSTEMD_RUNTIME_DIR=.*|SYSTEMD_RUNTIME_DIR=$test_root/run/systemd/system|" \
       -e "s|^TERMINAL_SOCKET=.*|TERMINAL_SOCKET=$test_root/run/terminal.sock|" \
+      -e "s|/etc/postfix/lpanel-submission-active|$test_root/etc/postfix/lpanel-submission-active|g" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
       -e "s|/usr/bin/unzip|$test_root/bin/unzip|g" \
@@ -2144,6 +2145,15 @@ activate "$new"
 [[ "$(readlink "$prefix/current")" == "$new" ]]
 rm "$state/mail.json" "$new/packaging/mail-filters-v1" "$new/packaging/mail-lists-split-v1" \
   "$old/packaging/mail-publication-v1" "$new/packaging/mail-publication-v1"
+
+# A release without the submission policy must not inherit its Postfix service.
+cp "$ROOT/packaging/mail-submission-v1" "$new/packaging/"
+submission_active="$test_root/etc/postfix/lpanel-submission-active"
+printf '%s\n' '["fixture",{}]' >"$submission_active"
+if activate "$old" >"$test_root/submission-output" 2>&1; then exit 1; fi
+grep -Fq 'SMTP submission' "$test_root/submission-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+rm "$submission_active" "$new/packaging/mail-submission-v1"
 
 # A healthy Unix socket is insufficient when nginx returns 502.
 printf '1.2.3\n' >"$test_root/api-writes-on-start"

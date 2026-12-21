@@ -212,6 +212,15 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async mail(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/mail', { signal }))
     },
+    async mailDns(site_id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail/{site_id}/dns', { params: { path: { site_id } }, signal }))
+    },
+    async rotateMailDkim(site_id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/mail/{site_id}/dns/rotate', { params: { path: { site_id } }, signal }))
+    },
+    async checkMailDns(site_id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/mail/{site_id}/dns/check', { params: { path: { site_id } }, signal }))
+    },
     async saveMail(site_id: number, body: ClientSchema['MailEdit'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/client/mail/{site_id}', { params: { path: { site_id } }, body, signal }))
     },

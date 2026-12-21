@@ -185,9 +185,7 @@ class MailboxEdit(MailboxSettings):
         cls, value: MailboxSpam | None
     ) -> MailboxSpam | None:
         if value is not None and value.allow:
-            raise ValueError(
-                "Sender allow lists require SMTP AUTH. Hosted mail does not configure it."
-            )
+            raise ValueError("Sender allow lists are unavailable for incoming mail.")
         return value
 
     @field_validator("password")
@@ -1168,6 +1166,9 @@ async def _publish(
                     )
                 )
         if not config.has_entries():
+            from lpanel.services import mail_dns
+
+            mail_dns.mail_cleared(db, tracking_generation(db, site_id))
             queued = db.scalar(
                 select(AuditLog)
                 .where(

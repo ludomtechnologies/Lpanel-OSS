@@ -2,6 +2,8 @@
 use super::*;
 use crate::mail::{
     POSTFIX, SERVICE_TIMEOUT, SMTP_POLICY_JOURNAL, SPAM_POLICY, SPAM_RESET_RECEIPT, SYSTEMCTL,
+    dkim::{CONFIG as DKIM_CONFIG, is_key_path, verify_signing},
+    root_owner,
     spam::{
         REDIS_SERVICE, RSPAMD, smtp_policy_file, verify_live_policy, verify_startup_dependency,
     },
@@ -47,6 +49,8 @@ struct Journal {
     rspamd: Option<UnitState>,
     redis: Option<UnitState>,
     reset: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_dkim_keys: Vec<PathBuf>,
 }
 
 fn file_error(action: &'static str, path: &Path, source: io::Error) -> ConfigError {
@@ -67,16 +71,34 @@ impl Journal {
                 let path = backup.path();
                 if !paths.insert(path)
                     || backup.symlink().is_some()
-                    || !path.to_str().is_some_and(smtp_policy_file)
+                    || !(path.to_str().is_some_and(smtp_policy_file) || is_key_path(path))
                 {
                     return Err(io::Error::other("invalid SMTP policy backup"));
                 }
                 fs.validate_backup(backup)?;
             }
+            let has_policy = paths.contains(Path::new(SPAM_POLICY));
+            let has_reset = paths.contains(Path::new(SPAM_RESET_RECEIPT));
+            let dkim_only = (paths.contains(Path::new(DKIM_CONFIG))
+                || !journal.retired_dkim_keys.is_empty())
+                && !journal.reset
+                && !has_policy
+                && !has_reset;
+            let key_count = paths.iter().filter(|path| is_key_path(path)).count();
             if !rebuild_php::valid_boot_id(&journal.boot_id)
-                || [POSTFIX, SPAM_POLICY, SPAM_RESET_RECEIPT]
+                || !paths.contains(Path::new(POSTFIX))
+                || !(dkim_only || has_policy && has_reset)
+                || journal
+                    .retired_dkim_keys
                     .iter()
-                    .any(|path| !paths.contains(Path::new(path)))
+                    .any(|path| !dkim_only || !is_key_path(path) || !paths.contains(path.as_path()))
+                || key_count
+                    > usize::from(paths.contains(Path::new(DKIM_CONFIG)) && dkim_only)
+                        + journal
+                            .retired_dkim_keys
+                            .iter()
+                            .collect::<HashSet<_>>()
+                            .len()
                 || journal.rspamd.is_some() != journal.redis.is_some()
             {
                 return Err(io::Error::other("invalid SMTP policy journal"));
@@ -119,16 +141,18 @@ fn cleanup(fs: &FsRoot, journal: &Journal) -> Result<(), ConfigError> {
 fn finish_commit(fs: &FsRoot, journal: &Journal) -> Result<(), ConfigError> {
     fs.sync_journals()
         .map_err(|source| journal_error(journal_path(), source))?;
-    for backup in journal
-        .backups
-        .iter()
-        .filter(|backup| state_file(backup.path()))
-    {
-        let write = (backup.path() == Path::new(SPAM_RESET_RECEIPT)) == journal.reset;
+    for backup in journal.backups.iter().filter(|backup| {
+        state_file(backup.path())
+            || journal
+                .retired_dkim_keys
+                .iter()
+                .any(|path| path == backup.path())
+    }) {
+        let write = state_file(backup.path())
+            && (backup.path() == Path::new(SPAM_RESET_RECEIPT)) == journal.reset;
         if !write {
-            fs.remove_backed_up(backup).map_err(|source| {
-                file_error("remove old SMTP policy receipt", backup.path(), source)
-            })?;
+            fs.remove_backed_up(backup)
+                .map_err(|source| file_error("remove retired SMTP file", backup.path(), source))?;
         } else if is_staged(fs, backup.path(), CANDIDATE)? {
             publish(fs, backup, CANDIDATE)?;
         } else {
@@ -289,22 +313,62 @@ async fn validate(
     files: &[StagedFile],
     deadline: Instant,
 ) -> Result<(), ConfigError> {
+    let rspamd_changed = files
+        .iter()
+        .any(|file| file.path.starts_with("/etc/rspamd") && !is_key_path(&file.path));
     let changes = files
         .iter()
         .filter(|file| {
             file.path.starts_with("/etc/postfix") || file.path.starts_with("/etc/rspamd")
         })
-        .flat_map(|file| {
-            [
-                if file.content.is_some() {
-                    "write"
-                } else {
-                    "remove"
-                }
-                .into(),
-                file.path.clone().into_os_string(),
-            ]
-        });
+        .flat_map(validation_change);
+    validate_staged(
+        runner,
+        if scanner {
+            "scanner"
+        } else if rspamd_changed {
+            "postfix-rspamd"
+        } else {
+            "postfix"
+        },
+        changes,
+        deadline,
+    )
+    .await
+}
+
+fn validation_change(file: &StagedFile) -> [OsString; 2] {
+    [
+        if file.content.is_some() {
+            "write"
+        } else {
+            "remove"
+        }
+        .into(),
+        file.path.clone().into_os_string(),
+    ]
+}
+
+pub(super) async fn validate_mail_rspamd(
+    runner: &dyn CommandRunner,
+    files: Vec<&StagedFile>,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    validate_staged(
+        runner,
+        "dkim",
+        files.into_iter().flat_map(validation_change),
+        deadline,
+    )
+    .await
+}
+
+async fn validate_staged(
+    runner: &dyn CommandRunner,
+    mode: &str,
+    changes: impl IntoIterator<Item = OsString>,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
     let command = Command::new("/usr/bin/unshare", SERVICE_TIMEOUT)
         .args([
             "--mount",
@@ -315,7 +379,7 @@ async fn validate(
             "-I",
             "-",
         ])
-        .args([if scanner { "scanner" } else { "postfix" }])
+        .args([mode])
         .args(changes)
         .clear_environment()
         .input(zeroize::Zeroizing::new(
@@ -338,13 +402,14 @@ impl ConfigTxn {
         runner: &dyn CommandRunner,
         deadline: Instant,
         health: &RecoveryHealth,
-        options: crate::mail::spam::ApplyOptions,
+        options: crate::mail::spam::ApplyOptions<'_>,
     ) -> Result<(), ConfigError> {
         let crate::mail::spam::ApplyOptions {
             scanner,
             redis,
             managed,
             reset,
+            signing,
         } = options;
         let fs = &self.fs;
         let mut backups = Vec::new();
@@ -370,6 +435,12 @@ impl ConfigTxn {
                 None
             },
             reset,
+            retired_dkim_keys: self
+                .files
+                .iter()
+                .filter(|file| file.content.is_none() && is_key_path(&file.path))
+                .map(|file| file.path.clone())
+                .collect(),
         };
         check_deadline(deadline)?;
         journal.store(fs)?;
@@ -380,7 +451,16 @@ impl ConfigTxn {
                     file_error("back up SMTP configuration", backup.path(), source)
                 })?;
                 if let Some(content) = &file.content {
-                    write_candidate(fs, file, CANDIDATE, &content.saved_bytes(fs, &file.path)?)?;
+                    let bytes = content.saved_bytes(fs, &file.path)?;
+                    if is_key_path(&file.path) {
+                        let candidate = staged(&file.path, CANDIDATE);
+                        fs.write_atomic(&candidate, bytes.as_ref(), 0o600, root_owner())
+                            .map_err(|source| {
+                                file_error("stage private DKIM key", &candidate, source)
+                            })?;
+                    } else {
+                        write_candidate(fs, file, CANDIDATE, &bytes)?;
+                    }
                 }
             }
             validate(runner, scanner, &self.files, deadline).await?;
@@ -388,11 +468,26 @@ impl ConfigTxn {
             journal.phase = Phase::Applying;
             journal.store(fs)?;
             for (backup, file) in journal.backups.iter().zip(&self.files) {
-                if state_file(backup.path()) {
+                if state_file(backup.path())
+                    || journal
+                        .retired_dkim_keys
+                        .iter()
+                        .any(|path| path == backup.path())
+                {
                     continue;
                 }
                 check_deadline(deadline)?;
-                if file.content.is_some() {
+                if let Some(content) = &file.content {
+                    if is_key_path(&file.path) {
+                        fs.write_backed_up(
+                            backup,
+                            &content.saved_bytes(fs, &file.path)?,
+                            content.mode,
+                            content.owner,
+                        )
+                        .map_err(|source| file_error("publish DKIM key", backup.path(), source))?;
+                        continue;
+                    }
                     publish(fs, backup, CANDIDATE)?;
                 } else {
                     fs.remove_backed_up(backup).map_err(|source| {
@@ -425,7 +520,10 @@ impl ConfigTxn {
                 }
             }
             reload_postfix(runner, deadline).await?;
-            verify_live_policy(fs, runner, scanner, deadline).await?;
+            verify_live_policy(fs, runner, scanner, true, deadline).await?;
+            if let Some((domain, selector)) = signing {
+                verify_signing(fs, runner, domain, selector, deadline).await?;
+            }
             if managed && !scanner {
                 reconcile_unit(runner, RSPAMD, false, deadline).await?;
             }
@@ -545,6 +643,7 @@ async fn recover(
         fs,
         runner,
         crate::mail::spam::scanner_enabled(fs)?,
+        true,
         deadline,
     )
     .await?;

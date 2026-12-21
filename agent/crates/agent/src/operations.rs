@@ -105,6 +105,7 @@ pub(crate) struct Operations {
     pub(crate) app_store_test_quota: bool,
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) firewall: Arc<Mutex<firewall::Firewall>>,
+    pub(crate) submission_ready: Arc<tokio::sync::RwLock<Option<Instant>>>,
     firewall_boot_issue: Option<ServiceRecoveryError>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
     pub(crate) package_logs: Arc<crate::package_log::PackageLogs>,
@@ -685,6 +686,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("mail.reconcile", |ops, params, deadline| {
         Box::pin(mail::apply(ops, params, deadline, true))
     }),
+    ("mail.dkim", |ops, params, deadline| {
+        Box::pin(mail::dkim::dispatch(ops, params, deadline))
+    }),
     ("mail.configure_spam", |ops, params, deadline| {
         Box::pin(mail::configure_spam(ops, params, deadline))
     }),
@@ -699,6 +703,18 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("mail.relay", |ops, params, deadline| {
         Box::pin(mail::relay::dispatch(ops, params, deadline))
+    }),
+    ("mail.submission", |ops, params, _| {
+        Box::pin(async move {
+            validate::system_info_params(params)?;
+            let host = ops
+                .submission_ready
+                .read()
+                .await
+                .filter(|last| last.elapsed() < Duration::from_secs(30))
+                .and_then(|_| mail::submission_health(&ops.fs).ok().flatten());
+            Ok(json!({"host": host}))
+        })
     }),
     ("mail.queue", |ops, params, deadline| {
         Box::pin(mail::queue::dispatch(ops, params, deadline))
@@ -909,6 +925,7 @@ impl Operations {
             .map(|issuer| Arc::new(issuer) as Arc<dyn AcmeIssuer>)
             .map_err(Arc::new);
         Self {
+            submission_ready: Arc::default(),
             firewall_boot_issue: firewall::boot_restore_issue(&fs),
             mysql_provider: database::Provider::configured(),
             fs,
@@ -1010,7 +1027,7 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         validate::system_info_params(params)?;
         let fs = self.fs.clone();
-        let (mut info, admission, waf_issues, hosted_logs) = timeout_at(
+        let (mut info, admission, submission, waf_issues, hosted_logs) = timeout_at(
             deadline,
             spawn_blocking(move || {
                 let mut info = system_info::collect(&fs);
@@ -1020,6 +1037,7 @@ impl Operations {
                 (
                     info,
                     mail::admission_configuration(&fs),
+                    mail::submission_health(&fs),
                     crate::modsecurity::health(&fs),
                     fs.hosted_log_directory(),
                 )
@@ -1055,6 +1073,36 @@ impl Operations {
             errors.push(ServiceRecoveryError {
                 service: "Mail admission".into(),
                 message: message.into(),
+            });
+        }
+        let submission_issue = match submission {
+            Ok(Some(_)) => {
+                mail::submission::verify_published(&self.fs, self.runner.as_ref(), None, deadline)
+                    .await
+                    .err()
+                    .map(|_| {
+                        "The TLS submission listeners or local SMTP policy are unavailable.".into()
+                    })
+            }
+            Ok(None) => None,
+            Err(error) => {
+                if !mail::submission_configured(&self.fs).unwrap_or(false)
+                    && let Ok(listeners) =
+                        mail::submission::listeners(self.runner.as_ref(), deadline).await
+                    && let Some(port) = listeners.foreign()
+                {
+                    Some(format!(
+                        "SMTP submission could not be published because {port} belongs to another process."
+                    ))
+                } else {
+                    Some(error.message)
+                }
+            }
+        };
+        if let Some(message) = submission_issue {
+            errors.push(ServiceRecoveryError {
+                service: "SMTP submission".into(),
+                message,
             });
         }
         let status = if errors.is_empty() { "ok" } else { "degraded" };

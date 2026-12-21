@@ -26,11 +26,21 @@ use crate::{
 };
 
 pub(crate) mod cpanel;
+pub(crate) mod dkim;
 pub(crate) mod queue;
 pub(crate) mod relay;
 mod render;
 pub(crate) mod spam;
 mod storage;
+pub(crate) mod submission;
+
+// The R4.4 hook recognizes the routing and SMTP policy journals only.
+pub(crate) fn legacy_recovery_hook(contents: &[u8]) -> bool {
+    let hash = ring::digest::digest(&ring::digest::SHA256, contents);
+    data_encoding::HEXLOWER.encode(hash.as_ref())
+        == "c23955df518a5f3895db060db793af4bfba94f83f6dbd7e192153478721f9cfa"
+}
+
 pub(crate) mod tracking;
 pub(crate) use spam::{
     SMTP_POLICY_JOURNAL, SPAM_ACCOUNTS, SPAM_INSTALL_JOURNAL, SPAM_POLICY, SPAM_RESET_RECEIPT,
@@ -156,6 +166,48 @@ pub(crate) fn admission_configuration(fs: &FsRoot) -> io::Result<Option<String>>
     }
 }
 
+pub(crate) fn submission_health(fs: &FsRoot) -> Result<Option<String>, ResponseError> {
+    if !hosting_enabled() {
+        return Ok(None);
+    }
+    let has_mailboxes = read_state(fs)?
+        .values()
+        .any(|entry| !entry.settings.mailboxes.is_empty());
+    if !has_mailboxes && !submission::active_exists(fs).map_err(file_error)? {
+        return Ok(None);
+    }
+    let config = read_file(fs, POSTFIX, MAX_STATE_BYTES).map_err(file_error)?;
+    if submission::active_map(&config)
+        .map_err(config_error)?
+        .is_none()
+    {
+        return if has_mailboxes {
+            Err(conflict("SMTP submission has not been published."))
+        } else {
+            Ok(None)
+        };
+    }
+    let master = read_file(fs, POSTFIX_MASTER, MAX_STATE_BYTES).map_err(file_error)?;
+    if !master.lines().any(|line| line == submission::BEGIN) {
+        return Err(conflict(
+            "SMTP submission listeners have not been published.",
+        ));
+    }
+    if !crate::firewall::submission_ports_allowed(fs)? {
+        return Err(conflict(
+            "Allow TCP ports 465 and 587 in the panel firewall for SMTP submission.",
+        ));
+    }
+    submission::host(&config).map(Some).map_err(config_error)
+}
+
+pub(crate) fn submission_configured(fs: &FsRoot) -> Result<bool, ResponseError> {
+    let config = read_file(fs, POSTFIX, MAX_STATE_BYTES).map_err(file_error)?;
+    Ok(submission::active_map(&config)
+        .map_err(config_error)?
+        .is_some())
+}
+
 pub(crate) async fn apply(
     ops: &Operations,
     params: &Map<String, Value>,
@@ -249,7 +301,7 @@ async fn publish(
 
 async fn publish_with_import(
     ops: &Operations,
-    mut input: MailDomain,
+    input: MailDomain,
     host: Option<&str>,
     deadline: Instant,
     replay_only: bool,
@@ -257,14 +309,99 @@ async fn publish_with_import(
     import: Option<cpanel::Import>,
 ) -> Result<Value, ResponseError> {
     let fs = &ops.fs;
-    let guard = Box::pin(ConfigGuard::acquire(
+    let guard = match Box::pin(ConfigGuard::acquire(
         fs,
         ops.runner.as_ref(),
         deadline,
         &ops.recovery,
     ))
     .await
-    .map_err(config_error)?;
+    {
+        Ok(guard) => guard,
+        Err(error) if import.is_none() && !replay_only && ConfigGuard::is_smtp_recovery(&error) => {
+            return Box::pin(publish_credentials_during_smtp_recovery(
+                ops, &input, deadline, error,
+            ))
+            .await;
+        }
+        Err(error) => return Err(config_error(error)),
+    };
+    Box::pin(publish_locked(
+        ops,
+        &guard,
+        input,
+        host,
+        deadline,
+        replay_only,
+        (prepare_storage, import),
+    ))
+    .await
+}
+
+async fn publish_credentials_during_smtp_recovery(
+    ops: &Operations,
+    input: &MailDomain,
+    deadline: Instant,
+    blocked: ConfigError,
+) -> Result<Value, ResponseError> {
+    let _guard = ConfigGuard::acquire_mail_credentials(&ops.fs, ops.runner.as_ref(), deadline)
+        .await
+        .map_err(config_error)?;
+    let mut domains = read_state(&ops.fs)?;
+    let Some(current) = domains.get(&input.domain) else {
+        return Err(config_error(blocked));
+    };
+    let generation = tracking::published_generation(&ops.fs, &input.domain)?;
+    if generation.is_some() && generation != input.ownership_generation
+        || current.settings.site_id != input.site_id
+        || current.settings.user != input.user
+        || current.credentials_pending
+        || current.settings.revision >= input.revision
+        || input.mailboxes.iter().any(|mailbox| {
+            current
+                .settings
+                .mailboxes
+                .iter()
+                .any(|old| (old.id == mailbox.id) != (old.local == mailbox.local))
+        })
+    {
+        return Err(config_error(blocked));
+    }
+    site::require_site_owner(&ops.fs, &input.user, &input.domain, deadline)?;
+    Box::pin(revoke_credentials(ops, &mut domains, input, deadline)).await?;
+    let current = domains
+        .get_mut(&input.domain)
+        .ok_or_else(|| conflict("mail configuration was removed"))?;
+    // A password-only edit has no routing changes left to publish.
+    if !input.is_empty()
+        && current.revoked.is_empty()
+        && generation == input.ownership_generation
+        && input.mail_quota_mb == current.settings.mail_quota_mb
+        && content_digest(input)?.as_ref() == content_digest(&current.settings)?.as_ref()
+    {
+        current.settings.revision = input.revision;
+        write_state(&ops.fs, &domains)?;
+        return Ok(json!({"revision": input.revision}));
+    }
+    Err(conflict(
+        "Mailbox credentials were revoked. Mail routing still requires SMTP configuration recovery.",
+    ))
+}
+
+async fn publish_locked(
+    ops: &Operations,
+    guard: &ConfigGuard,
+    mut input: MailDomain,
+    host: Option<&str>,
+    deadline: Instant,
+    replay_only: bool,
+    (prepare_storage, import): (
+        impl FnOnce(&FsRoot, &mut Domains, Option<&str>) -> Result<(), ResponseError>,
+        Option<cpanel::Import>,
+    ),
+) -> Result<Value, ResponseError> {
+    let fs = &ops.fs;
+    let enable_submission = hosting_enabled() || !input.is_empty();
     input
         .mailboxes
         .sort_by(|left, right| left.local.cmp(&right.local));
@@ -321,6 +458,16 @@ async fn publish_with_import(
                 return Err(conflict("mail configuration revision was reused"));
             }
             if !current.credentials_pending {
+                if input.is_empty() {
+                    Box::pin(dkim::release(
+                        ops,
+                        guard,
+                        &domain,
+                        previous_generation,
+                        deadline,
+                    ))
+                    .await?;
+                }
                 finish_cleanup(ops, &mut domains, deadline).await?;
                 return Ok(json!({"revision": revision}));
             }
@@ -334,6 +481,16 @@ async fn publish_with_import(
         && !current.credentials_pending
     {
         current.settings.revision = revision;
+        if input.is_empty() {
+            Box::pin(dkim::release(
+                ops,
+                guard,
+                &domain,
+                previous_generation,
+                deadline,
+            ))
+            .await?;
+        }
         finish_cleanup(ops, &mut domains, deadline).await?;
         write_state(fs, &domains)?;
         return Ok(json!({"revision": revision}));
@@ -394,14 +551,56 @@ async fn publish_with_import(
     {
         return Err(conflict("mailbox identity does not match its address"));
     }
+    if !replay_only {
+        revoke_credentials(ops, &mut domains, &input, deadline).await?;
+    }
+    if import.is_none()
+        && let Some(current) = domains.get_mut(&domain)
+        && same_owner
+        && previous_generation == ownership_generation
+        && input.mail_quota_mb == current.settings.mail_quota_mb
+        && content_digest(&input)?.as_ref() == content_digest(&current.settings)?.as_ref()
+        && !current.credentials_pending
+    {
+        current.settings.revision = revision;
+        if input.is_empty() {
+            Box::pin(dkim::release(
+                ops,
+                guard,
+                &domain,
+                previous_generation,
+                deadline,
+            ))
+            .await?;
+        }
+        write_state(fs, &domains)?;
+        return Ok(json!({"revision": revision}));
+    }
+    let revoked = domains.get(&domain).map_or_else(Vec::new, |current| {
+        current
+            .revoked
+            .iter()
+            .filter(|address| {
+                let local = address.split_once('@').map(|(local, _)| local);
+                input.mailboxes.iter().any(|mailbox| {
+                    Some(mailbox.local.as_str()) == local
+                        && current.settings.mailboxes.iter().any(|old| {
+                            old.id == mailbox.id && old.password_hash == mailbox.password_hash
+                        })
+                })
+            })
+            .cloned()
+            .collect()
+    });
     update_account_limit(&mut domains, &input);
     let edited_account = input.user.clone();
     let has_mailboxes = !input.mailboxes.is_empty();
+    let remove_signing = input.is_empty() || !same_owner && domains.contains_key(&domain);
     domains.insert(
         domain.clone(),
         PublishedDomain {
             settings: input,
-            revoked: Vec::new(),
+            revoked,
             retired,
             credentials_pending: false,
             project,
@@ -446,13 +645,23 @@ async fn publish_with_import(
     .await?;
     let postfix = postfix_unit(ops, deadline).await?;
     let tracking = tracking::prepare(fs, &domain, ownership_generation, has_mailboxes)?;
-    let (txn, sieve) = prepare(fs, &domains, version, host, tracking)?;
+    let (mut txn, sieve) = prepare(fs, &domains, version, host, tracking)?;
+    let signing = if remove_signing {
+        dkim::stage_removal(
+            fs,
+            &mut txn,
+            &domain,
+            previous_generation.or(ownership_generation),
+        )?
+    } else {
+        None
+    };
     if let Some(stage) = staging {
         stage.publish(deadline).await?;
     }
     Box::pin(txn.apply_mail_locked(
-        &guard,
-        sieve,
+        guard,
+        (sieve, signing),
         ops.runner.as_ref(),
         postfix,
         deadline,
@@ -472,6 +681,13 @@ async fn publish_with_import(
         )
     })?;
     finish_cleanup(ops, &mut domains, deadline).await?;
+    if enable_submission
+        && has_mailboxes
+        && !submission_configured(fs)?
+        && let Err(error) = Box::pin(publish_submission(ops, host, deadline)).await
+    {
+        tracing::warn!(message = %error.message, "SMTP submission listener publication deferred");
+    }
     Ok(json!({"revision": revision}))
 }
 
@@ -484,6 +700,140 @@ fn update_account_limit(domains: &mut Domains, input: &MailDomain) {
             entry.settings.mail_quota_mb = Some(limit);
         }
     }
+}
+
+pub(crate) async fn restore_submission(ops: &Operations) -> Result<(), ResponseError> {
+    if !hosting_enabled() || submission_configured(&ops.fs)? {
+        return Ok(());
+    }
+    if !read_state(&ops.fs)?
+        .values()
+        .any(|entry| !entry.settings.mailboxes.is_empty())
+    {
+        return Ok(());
+    }
+    let guard = loop {
+        let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+        match Box::pin(ConfigGuard::acquire(
+            &ops.fs,
+            ops.runner.as_ref(),
+            deadline,
+            &ops.recovery,
+        ))
+        .await
+        {
+            Err(ConfigError::ActivationInProgress) => sleep(Duration::from_millis(500)).await,
+            result => break result.map_err(config_error)?,
+        }
+    };
+    if submission_configured(&ops.fs)? {
+        return Ok(());
+    }
+    let host = env::var("LPANEL_MAIL_HOST")
+        .ok()
+        .and_then(|host| validate::normalize_domain(&host).ok())
+        .ok_or_else(|| conflict("the mail server hostname is not configured"))?;
+    if !submission::active_exists(&ops.fs).map_err(file_error)? {
+        seed_submission_identities(ops, Instant::now() + crate::REQUEST_TIMEOUT).await?;
+    }
+    let result = Box::pin(publish_submission(
+        ops,
+        &host,
+        Instant::now() + crate::REQUEST_TIMEOUT,
+    ))
+    .await;
+    drop(guard);
+    result
+}
+
+async fn seed_submission_identities(
+    ops: &Operations,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let fs = &ops.fs;
+    let domains = read_state(fs)?;
+    let passwd = read_file(fs, "/etc/passwd", MAX_STATE_BYTES).map_err(file_error)?;
+    let (_, gid) = local_ids(&passwd, "dovecot")?;
+    let root = root_owner();
+    let mut credentials =
+        zeroize::Zeroizing::new(read_file(fs, PASSWD, MAX_STATE_BYTES).map_err(file_error)?);
+    let password = submission::ProbePassword::load_or_create(fs, root).map_err(config_error)?;
+    credentials.push_str(&password.passdb_row());
+    let state = serde_json::to_vec(&domains)
+        .map_err(|_| internal("could not encode managed mail state"))?;
+    let mut senders = submission::senders(domains.values().map(|entry| &entry.settings));
+    let revoked: BTreeSet<_> = domains
+        .values()
+        .flat_map(|entry| entry.revoked.iter())
+        .collect();
+    senders.retain(|_, sender| !revoked.contains(&sender.login));
+    let mut txn = ConfigTxn::new(fs.clone());
+    txn.stage(STATE, state, 0o600, root).map_err(file_error)?;
+    txn.stage(
+        PASSWD,
+        credentials.as_bytes(),
+        0o640,
+        Owner { uid: root.uid, gid },
+    )
+    .map_err(file_error)?;
+    stage_identities(&mut txn, &passwd, &mut senders)?;
+    let gate = serde_json::to_vec(&senders)
+        .map_err(|_| internal("could not encode SMTP sender permissions"))?;
+    Box::pin(txn.apply_mail_credentials(ops.runner.as_ref(), Vec::new(), gate, deadline))
+        .await
+        .map_err(config_error)
+}
+
+async fn publish_submission(
+    ops: &Operations,
+    host: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let fs = &ops.fs;
+    let (cert, key) = certificates(fs, host)?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(b"lpanel-submission-listeners-v3\0");
+    for value in [host.as_bytes(), cert.as_bytes(), key.as_bytes()] {
+        hash.update(&value.len().to_be_bytes());
+        hash.update(value);
+    }
+    let generation = data_encoding::HEXLOWER.encode(hash.finish().as_ref());
+    let map = format!("{}.{generation}", submission::SENDERS);
+    let main = read_file(fs, POSTFIX, MAX_STATE_BYTES).map_err(file_error)?;
+    let master = read_file(fs, POSTFIX_MASTER, MAX_STATE_BYTES).map_err(file_error)?;
+    let main = render::submission_config(&main, &map, host)
+        .ok_or_else(|| conflict("invalid managed Postfix configuration block"))?;
+    let master = submission::master(&master, &cert, &key)
+        .ok_or_else(|| conflict("Postfix already has a conflicting SMTP submission service"))?;
+    let passwd = read_file(fs, "/etc/passwd", MAX_STATE_BYTES).map_err(file_error)?;
+    let (_, gid) = local_ids(&passwd, "postfix")?;
+    let root = root_owner();
+    let mut txn = ConfigTxn::new(fs.clone());
+    let contents = format!(
+        "{} {}\n@@@@ {generation}\n",
+        submission::PROBE_LOGIN,
+        submission::PROBE_LOGIN
+    );
+    txn.stage(
+        &map,
+        contents.as_bytes(),
+        0o640,
+        Owner { uid: root.uid, gid },
+    )
+    .map_err(file_error)?;
+    txn.stage(POSTFIX, main.as_bytes(), 0o644, root)
+        .map_err(file_error)?;
+    txn.stage(POSTFIX_MASTER, master.as_bytes(), 0o644, root)
+        .map_err(file_error)?;
+    Box::pin(txn.apply_submission_listeners(ops.runner.as_ref(), deadline))
+        .await
+        .map_err(|error| {
+            if matches!(error, ConfigError::SubmissionPortOccupied(_)) {
+                conflict(&error.to_string())
+            } else {
+                config_error(error)
+            }
+        })
 }
 
 fn same_revision(previous: &MailDomain, next: &MailDomain) -> bool {
@@ -585,7 +935,6 @@ async fn finish_cleanup(
             )
             .await?;
         }
-        entry.revoked.clear();
         entry.retired.clear();
     }
     if !changed {
@@ -694,7 +1043,7 @@ fn certificates(fs: &FsRoot, host: &str) -> Result<(String, String), ResponseErr
     ))
 }
 
-fn root_owner() -> Owner {
+pub(crate) fn root_owner() -> Owner {
     Owner {
         uid: geteuid().as_raw(),
         gid: getegid().as_raw(),
@@ -705,6 +1054,117 @@ pub(crate) struct SieveScripts {
     pub(crate) entries: Vec<(String, String)>,
     pub(crate) location: String,
     pub(crate) owner: Owner,
+}
+
+fn stage_identities(
+    txn: &mut ConfigTxn,
+    passwd: &str,
+    senders: &mut BTreeMap<String, submission::Sender<'_>>,
+) -> Result<(), ResponseError> {
+    let (_, gid) = local_ids(passwd, "lpanel")?;
+    senders.insert(submission::PROBE_LOGIN.into(), submission::Sender::probe());
+    let active = serde_json::to_vec(senders)
+        .map_err(|_| internal("could not encode SMTP sender permissions"))?;
+    if active.len() as u64 > MAX_STATE_BYTES {
+        return Err(conflict("server SMTP sender configuration is full"));
+    }
+    txn.stage(
+        submission::ACTIVE,
+        active,
+        0o640,
+        Owner {
+            uid: root_owner().uid,
+            gid,
+        },
+    )
+    .map_err(file_error)
+}
+
+async fn revoke_credentials(
+    ops: &Operations,
+    domains: &mut Domains,
+    input: &MailDomain,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let Some(current) = domains.get_mut(&input.domain) else {
+        return Ok(());
+    };
+    let mut replacements = BTreeMap::new();
+    for old in &mut current.settings.mailboxes {
+        let login = format!("{}@{}", old.local, input.domain);
+        match input.mailboxes.iter().find(|next| next.id == old.id) {
+            Some(next) if next.password_hash != old.password_hash => {
+                old.password_hash.clone_from(&next.password_hash);
+                current.revoked.retain(|entry| entry != &login);
+                replacements.insert(login, Some(format!("{{ARGON2ID}}{}", next.password_hash)));
+            }
+            None if !current.revoked.contains(&login) => {
+                current.revoked.push(login.clone());
+                replacements.insert(login, None);
+            }
+            _ => (),
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(());
+    }
+    let fs = &ops.fs;
+    let passwd = read_file(fs, "/etc/passwd", MAX_STATE_BYTES).map_err(file_error)?;
+    let (_, gid) = local_ids(&passwd, "dovecot")?;
+    let previous =
+        zeroize::Zeroizing::new(read_file(fs, PASSWD, MAX_STATE_BYTES).map_err(file_error)?);
+    use std::fmt::Write;
+    let mut next = zeroize::Zeroizing::new(String::new());
+    for line in previous.lines() {
+        if !line
+            .split_once(':')
+            .is_some_and(|(login, _)| replacements.contains_key(login))
+        {
+            writeln!(next, "{line}").map_err(|_| internal("could not render mail credentials"))?;
+        }
+    }
+    for (login, hash) in &replacements {
+        if let Some(hash) = hash {
+            writeln!(next, "{login}:{hash}")
+                .map_err(|_| internal("could not render mail credentials"))?;
+        }
+    }
+    let state =
+        serde_json::to_vec(domains).map_err(|_| internal("could not encode managed mail state"))?;
+    if state.len() as u64 > MAX_STATE_BYTES {
+        return Err(conflict("server mail configuration is full"));
+    }
+    let mut senders = submission::senders(domains.values().map(|entry| &entry.settings));
+    let revoked: BTreeSet<_> = domains
+        .values()
+        .flat_map(|entry| entry.revoked.iter())
+        .collect();
+    senders.retain(|_, sender| !revoked.contains(&sender.login));
+    let mut txn = ConfigTxn::new(fs.clone());
+    txn.stage(STATE, state, 0o600, root_owner())
+        .map_err(file_error)?;
+    txn.stage(
+        PASSWD,
+        next.as_bytes(),
+        0o640,
+        Owner {
+            uid: root_owner().uid,
+            gid,
+        },
+    )
+    .map_err(file_error)?;
+    stage_identities(&mut txn, &passwd, &mut senders)?;
+    senders.retain(|_, sender| !replacements.contains_key(&sender.login));
+    let gate = serde_json::to_vec(&senders)
+        .map_err(|_| internal("could not encode gated SMTP sender permissions"))?;
+    Box::pin(txn.apply_mail_credentials(
+        ops.runner.as_ref(),
+        replacements.into_keys().collect(),
+        gate,
+        deadline,
+    ))
+    .await
+    .map_err(config_error)
 }
 
 fn prepare(
@@ -791,6 +1251,34 @@ fn prepare(
         gid: postfix_group,
     };
     let mut txn = ConfigTxn::new(fs.clone());
+    let existing_submission = submission::active_map(&existing).map_err(config_error)?;
+    let mut postfix_config = postfix_config;
+    let mut senders = submission::senders(domains.values().map(|entry| &entry.settings));
+    let revoked: BTreeSet<_> = domains
+        .values()
+        .flat_map(|entry| entry.revoked.iter().cloned())
+        .collect();
+    senders.retain(|_, sender| !revoked.contains(&sender.login));
+    if !revoked.is_empty() {
+        maps.passwd = maps
+            .passwd
+            .lines()
+            .filter(|line| {
+                line.split_once(':')
+                    .is_some_and(|(login, _)| !revoked.contains(login))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+    }
+    if !senders.is_empty() || existing_submission.is_some() {
+        let password = submission::ProbePassword::load_or_create(fs, root).map_err(config_error)?;
+        maps.passwd.push_str(&password.passdb_row());
+    }
+    stage_identities(&mut txn, &passwd, &mut senders)?;
+    if let Some(map) = &existing_submission {
+        postfix_config = render::submission_config(&postfix_config, map, host)
+            .ok_or_else(|| conflict("invalid managed Postfix configuration block"))?;
+    }
     txn.stage(DOVECOT, dovecot_config.as_bytes(), 0o644, root)
         .map_err(file_error)?;
     txn.stage(
@@ -1020,9 +1508,8 @@ async fn probe_routes(
     runner: &dyn CommandRunner,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    if let Some(routes) = active_routes(&read_probe_file(fs, POSTFIX)?)
-        .ok_or(ConfigError::PostfixRoutesUnconfirmed)?
-    {
+    let config = read_probe_file(fs, POSTFIX)?;
+    if let Some(routes) = active_routes(&config).ok_or(ConfigError::PostfixRoutesUnconfirmed)? {
         for path in routes.iter().take(POSTFIX_MAPS) {
             verify_mail_map(fs, runner, Path::new(path), true, deadline).await?;
         }

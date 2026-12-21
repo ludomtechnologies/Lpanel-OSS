@@ -43,6 +43,10 @@ class DnsRecord(BaseModel):
     value: str = Field(max_length=1020)
 
 
+DEFAULT_SPF = DnsRecord(name="@", type="TXT", ttl=300, value="v=spf1 mx -all")
+BUILTIN_SPF_SOURCE = "template-spf"
+
+
 class DnsRecords(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -204,7 +208,7 @@ def read_template(db: Session, settings: Settings) -> DnsTemplateView:
                 DnsRecord(
                     name="@", type="MX", ttl=300, value=f"10 {settings.mail_host}"
                 ),
-                DnsRecord(name="@", type="TXT", ttl=300, value="v=spf1 mx -all"),
+                DEFAULT_SPF.model_copy(),
             )
         )
     records.append(
@@ -215,6 +219,25 @@ def read_template(db: Session, settings: Settings) -> DnsTemplateView:
 
 def record_json(records: list[DnsRecord]) -> list[JsonValue]:
     return [record.model_dump(mode="json") for record in records]
+
+
+def sourced_records(zone: DnsZone) -> list[tuple[DnsRecord, str | None]]:
+    records = RECORDS.validate_python(zone.records)
+    sources = zone.record_sources
+    if sources is None or len(sources) != len(records):
+        sources = [None] * len(records)
+    return list(zip(records, sources, strict=True))
+
+
+def _template_sources(template: DnsTemplateView, builtin: bool) -> list[str | None]:
+    return [
+        BUILTIN_SPF_SOURCE if builtin and record == DEFAULT_SPF else "template"
+        for record in template.records
+    ]
+
+
+def record_counts(records: Sequence[DnsRecord]) -> Counter[tuple[str, str]]:
+    return Counter((record.name.lower(), record.type) for record in records)
 
 
 def zone_params(
@@ -469,18 +492,14 @@ def change_zone(
             raise ZoneConflict(
                 "This hosting account or site is unavailable for DNS changes."
             )
-        previous_counts = Counter(
-            (record.name.lower(), record.type)
-            for record in RECORDS.validate_python(zone.records)
-        )
-        new_counts = Counter(
-            (record.name.lower(), record.type) for record in data.records
-        )
-        if new_counts - previous_counts:
+        if record_counts(data.records) - record_counts(
+            RECORDS.validate_python(zone.records)
+        ):
             authorize_add()
         if records != zone.records:
             zone.records = records
             enqueue(zone)
+        zone.record_sources = [None] * len(records)
         audit(
             db,
             "dns.change",
@@ -781,6 +800,7 @@ def stage_parked_zones(
     if not names or not settings.dns_enabled:
         return staged
     template = read_template(db, settings)
+    sources = _template_sources(template, db.get(Setting, TEMPLATE_KEY) is None)
     authority = Authority(db, settings, protected_nameservers(db, settings))
     # Keep the inventory's preference for existing eligible zones and for the
     # parent when neither zone exists yet.
@@ -812,6 +832,7 @@ def stage_parked_zones(
             zone.owner_user_id = account.owner_user_id
             zone.retiring = False
             zone.records = record_json(template.records)
+            zone.record_sources = sources.copy()
             zone.nameservers = template.nameservers
             enqueue(zone)
         else:
@@ -822,6 +843,7 @@ def stage_parked_zones(
                     account_id=account.id,
                     owner_user_id=account.owner_user_id,
                     records=record_json(template.records),
+                    record_sources=sources.copy(),
                     nameservers=template.nameservers,
                 )
             )
@@ -931,6 +953,7 @@ def reconcile_inventory(engine: Engine, settings: Settings) -> None:
                 zone.retiring = False
                 zone.nameservers = desired
                 enqueue(zone)
+        sources = _template_sources(template, db.get(Setting, TEMPLATE_KEY) is None)
         for name in sorted(selected.domains - existing.keys()):
             host = authority.hosts[name]
             db.add(
@@ -940,6 +963,7 @@ def reconcile_inventory(engine: Engine, settings: Settings) -> None:
                     account_id=host.account_id,
                     owner_user_id=host.owner_id,
                     records=record_json(template.records),
+                    record_sources=sources.copy(),
                     nameservers=template.nameservers,
                 )
             )

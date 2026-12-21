@@ -30,7 +30,7 @@ const status = computed(() => {
   if (current?.state === 'failed') return 'failed'
   return current?.state === 'applied' && current.mailboxes.some(({ local }) => local === ready.value?.local) ? 'applied' : 'pending'
 })
-const settings = computed(() => ready.value ? mailAppSettings(ready.value.address, mail.data.value?.host ?? '') : [])
+const settings = computed(() => ready.value && mail.data.value ? mailAppSettings(ready.value.address, mail.data.value) : [])
 const { busy, run } = useAction()
 
 watch([status, mail.pending, mail.error], ([value, pending, error], _, cleanup) => {

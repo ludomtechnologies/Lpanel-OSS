@@ -105,9 +105,10 @@ for failing in (None, "check", "configtest", "master.cf"):
             return "discard:\n"
         return ""
 
-    def copy(root, live, changes):
+    def copy(root, live, changes, kind="smtp-next"):
         calls.append(("stage", live))
         assert root != live
+        assert kind == "smtp-next"
         assert ("write", Path("/etc/postfix/main.cf")) in changes
         assert ("remove", Path("/etc/rspamd/override.d/redis.conf")) in changes
 
@@ -130,3 +131,35 @@ for failing in (None, "check", "configtest", "master.cf"):
             assert not any("configtest" in args for args in calls)
         if failing == "master.cf":
             assert ("/usr/sbin/postfix", "check") not in calls
+
+scanner = Path("/etc/rspamd")
+dkim = scanner / "override.d/dkim_signing.conf"
+calls = []
+
+
+def copy_dkim(root, live, changes, kind):
+    assert live == scanner and kind == "next"
+    assert changes == [("remove", dkim)]
+    calls.append(("stage", live))
+
+
+with (
+    patch.dict(VALIDATE.__globals__, {"run": run, "copy_config": copy_dkim}),
+    patch.object(tempfile, "TemporaryDirectory", lambda prefix, dir: real_temporary_directory(prefix=prefix)),
+):
+    VALIDATE("dkim", "remove", str(dkim))
+assert calls == [
+    ("stage", scanner),
+    ("/usr/sbin/runuser", "-u", "_rspamd", "--", "/usr/bin/rspamadm", "configtest", "-s"),
+    ("/usr/bin/umount", scanner),
+]
+
+calls.clear()
+with (
+    patch.dict(VALIDATE.__globals__, {"run": run, "copy_config": copy}),
+    patch.object(tempfile, "TemporaryDirectory", lambda prefix, dir: real_temporary_directory(prefix=prefix)),
+):
+    failing = None
+    VALIDATE("postfix-rspamd", "write", "/etc/postfix/main.cf", "remove", "/etc/rspamd/override.d/redis.conf")
+assert ("/usr/sbin/postfix", "check") in calls
+assert ("/usr/sbin/runuser", "-u", "_rspamd", "--", "/usr/bin/rspamadm", "configtest", "-s") in calls
