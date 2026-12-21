@@ -42,6 +42,7 @@ mod diagnostics;
 pub(crate) mod dns_package;
 pub(crate) mod ftp_package;
 pub(crate) mod hosted_network_package;
+pub(crate) mod image_package;
 pub(crate) mod packages;
 pub(crate) mod redis_package;
 mod repository;

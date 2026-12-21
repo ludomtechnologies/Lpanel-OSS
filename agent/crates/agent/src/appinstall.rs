@@ -59,6 +59,7 @@ pub(crate) use recipe::relative_path;
 use recipe::{ChecksumFormat, Condition, Cron, Recipe, Step, invalid_recipe, render, render_argv};
 use schedule::current_minute;
 pub(crate) use schedule::lock_account_for_launch;
+pub(crate) use schedule::lock_site_for_image_job;
 pub(crate) use schedule::{lock_schedule_account, lock_schedule_account_for_resume, tick};
 use state::Installed;
 pub(crate) use state::{

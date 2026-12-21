@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -20,6 +20,7 @@ from lpanel.routers import (
     auth,
     client,
     nodes,
+    page_cache,
     public,
     resellers,
     two_factor,
@@ -27,7 +28,7 @@ from lpanel.routers import (
 )
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.client.git_repositories import transport_router as git_transport
-from lpanel.routers.dependencies import LicenseRestrictionResponse
+from lpanel.routers.dependencies import LicenseRestrictionResponse, require_admin
 from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
     app_store,
@@ -41,6 +42,7 @@ from lpanel.services import (
     ftp,
     git_repositories,
     guard,
+    images,
     login_events,
     mail,
     mail_lists,
@@ -59,6 +61,9 @@ from lpanel.services import (
     waf,
     webmail,
     wordpress,
+)
+from lpanel.services import (
+    page_cache as page_cache_service,
 )
 from lpanel.services.api_keys import SourceLimiter
 from lpanel.services.auth import run_credential_cleanup
@@ -120,6 +125,7 @@ def create_app(
             require_active_license=licensing.require_active,
         ),
         guard.SCAN: guard_scan,
+        images.KIND: partial(images.run_job, engine, agent, database_path),
         system.NGINX_RESTART: partial(system.run_service_control, agent, engine),
         system.NGINX_STOP: partial(system.run_service_control, agent, engine),
         system.SERVICE_CONTROL: partial(system.run_service_control, agent, engine),
@@ -169,6 +175,7 @@ def create_app(
                     waf.ENABLE: 1,
                     ssh.ENABLE: 1,
                     guard.SCAN: 1,
+                    images.KIND: 2,
                     mail.APPLY: 1,
                     mail_spam.CONFIGURE: 1,
                     backups.KIND: 1,
@@ -258,6 +265,9 @@ def create_app(
             metrics.run(engine, recovery_agent, settings, stop)
         )
         uptime_worker = asyncio.create_task(uptime.run(engine, recovery_agent, stop))
+        cache_capacity = asyncio.create_task(
+            page_cache_service.maintain_capacity(engine, agent, database_path, stop)
+        )
         backup_schedule = asyncio.create_task(
             backups.run_schedule(engine, agent, licensing, stop)
         )
@@ -304,6 +314,7 @@ def create_app(
                     git_recovery,
                     metrics_worker,
                     uptime_worker,
+                    cache_capacity,
                     backup_schedule,
                 )
                 await asyncio.gather(
@@ -326,6 +337,14 @@ def create_app(
     app.state.wordpress_reads = client_budgets.ReadBudget()
     app.state.backup_downloads = backups.DownloadLimiter()
     app.state.api_key_sources = {"admin": SourceLimiter(), "client": SourceLimiter()}
+    app.include_router(page_cache.local_router)
+    app.include_router(
+        page_cache.admin_router,
+        prefix="/api/admin",
+        tags=["admin"],
+        dependencies=[Depends(require_admin)],
+    )
+    app.include_router(page_cache.client_router, prefix="/api/client", tags=["client"])
     app.include_router(auth.router)
     app.include_router(two_factor.router)
     app.include_router(api_keys.router)

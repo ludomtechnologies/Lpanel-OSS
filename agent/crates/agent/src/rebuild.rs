@@ -27,7 +27,8 @@ use crate::{
     operations::{Operations, timed_out},
     site::{
         agent_owner, append_create_marker, hosted_names_overlap, hosting_tools, nginx_command,
-        php_binary_exists, php_command, php_test, read_create_request, server_names, test_nginx,
+        page_cache, php_binary_exists, php_command, php_test, read_create_request, server_names,
+        test_nginx,
     },
     system_info::PHP_ROOT,
     templates::{
@@ -118,7 +119,23 @@ pub(crate) async fn dispatch_with_env(
         }
         None => deadline,
     };
+    let cache_only = match params.remove("page_cache_only") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => {
+            return Err(ResponseError::new(
+                ErrorCode::Validation,
+                "expected page_cache_only boolean",
+            ));
+        }
+    };
     let (dry_run, input) = validate::rebuild_input_params(&params)?;
+    if dry_run && cache_only {
+        return Err(ResponseError::new(
+            ErrorCode::Validation,
+            "page cache reconciliation requires apply",
+        ));
+    }
     let (state, session_id) = match input {
         RebuildInput::Inline(state) => (Arc::new(state), None),
         RebuildInput::Session(id) => (ops.rebuild_sessions.complete(id, deadline).await?, Some(id)),
@@ -128,6 +145,7 @@ pub(crate) async fn dispatch_with_env(
             ops.clone(),
             state,
             session_id.map(str::to_owned),
+            cache_only,
             deadline,
             read_env,
         )
@@ -165,6 +183,7 @@ async fn apply(
     ops: Operations,
     state: Arc<RebuildState>,
     session_id: Option<String>,
+    cache_only: bool,
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
 ) -> Result<Value, ResponseError> {
@@ -180,9 +199,21 @@ async fn apply(
         let deadline = session
             .as_ref()
             .map_or(deadline, |(_, expires)| deadline.min(*expires));
+        if state
+            .sites
+            .iter()
+            .any(|site| site.page_cache_mb.unwrap_or(0) > 0)
+        {
+            page_cache::require_supported_nginx(&ops, deadline).await?;
+        }
         let fs = ops.fs.clone();
         let reservations = ops.issuance_reservations.clone();
         let planned = spawn_blocking(move || {
+            if cache_only {
+                let txn =
+                    page_cache::prepare_reconciliation(&fs, &state.sites, deadline, read_env)?;
+                return Ok((json!({"applied": true}), txn));
+            }
             let plan = plan(&fs, &state, deadline, read_env)?;
             let changed_sites =
                 plan.create
@@ -202,7 +233,9 @@ async fn apply(
         .map_err(|error| fs_error(error.into()))?;
         let (result, prepared) = report_site_rules_health(&ops, planned).await?;
         if let Some(txn) = prepared {
-            crate::appinstall::wordpress::check_rebuild(&ops.fs)?;
+            if !cache_only {
+                crate::appinstall::wordpress::check_rebuild(&ops.fs)?;
+            }
             txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
                 .await
                 .map_err(|error| match error {
@@ -243,6 +276,7 @@ struct Desired<'a> {
     pool_users: HashSet<&'a str>,
     dedicated_live: BTreeMap<String, String>,
     rules: Vec<Arc<HostedSite>>,
+    caches: Vec<Arc<HostedSite>>,
 }
 
 enum DesiredFile {
@@ -269,6 +303,8 @@ struct HostedSite {
     rules: Option<hosting_tools::Rules>,
     waf: Option<validate::waf::Policy>,
     preserve_logs: bool,
+    page_cache: Option<page_cache::Policy>,
+    webp: bool,
     waf_enabled: bool,
     quota: VhostQuota,
 }
@@ -304,6 +340,8 @@ impl DesiredFile {
                         tools: site.rules.as_ref(),
                         waf: site.waf.as_ref(),
                         waf_enabled: site.waf_enabled,
+                        page_cache: site.page_cache.as_ref(),
+                        webp: Some(site.webp),
                     },
                     Some(site.quota),
                 )?;
@@ -508,11 +546,20 @@ fn index_desired<'a>(
                 } else {
                     (None, false)
                 };
-                Ok((path, traffic_id, rules, stage_rules))
+                let page_cache = match site.page_cache_mb {
+                    Some(size) if size != 0 => page_cache::configured(
+                        page_cache::read(fs, &site.user, domain)?,
+                        size,
+                        site.page_cache_wordpress,
+                    )?,
+                    _ => None,
+                };
+                let webp = has_vhosts && crate::site::images::webp_enabled(fs, &site.user, domain)?;
+                Ok((path, traffic_id, rules, stage_rules, page_cache, webp))
             })
             .collect::<Result<Vec<_>, _>>()
     })?;
-    for (input, (mut normal, traffic_id, rules, stage_rules)) in
+    for (input, (mut normal, traffic_id, rules, stage_rules, page_cache, webp)) in
         vhosts.into_iter().zip(saved.into_iter().flatten())
     {
         check_deadline(deadline)?;
@@ -534,9 +581,14 @@ fn index_desired<'a>(
             preserve_logs,
             waf_enabled,
             quota,
+            page_cache,
+            webp,
         });
         if stage_rules {
             desired.rules.push(hosted.clone());
+        }
+        if hosted.page_cache.is_some() {
+            desired.caches.push(hosted.clone());
         }
         if suspended {
             desired.add(
@@ -615,6 +667,7 @@ struct Plan {
     retained_live_pools: BTreeMap<String, (PathBuf, DesiredFile)>,
     dedicated_live: BTreeMap<String, String>,
     rules: Vec<Arc<HostedSite>>,
+    caches: Vec<Arc<HostedSite>>,
 }
 
 #[derive(Clone, Copy)]
@@ -670,6 +723,7 @@ fn plan(
     }
     plan.create = desired.files;
     plan.rules = desired.rules;
+    plan.caches = desired.caches;
     plan.validate_new_configs(fs, deadline)?;
     if (!desired.names.is_empty() && !plan.unmanaged_saved_vhosts.is_empty())
         || plan
@@ -738,15 +792,21 @@ impl Plan {
     }
 
     fn prepare(self, fs: &FsRoot, deadline: Instant) -> Result<Option<ConfigTxn>, ResponseError> {
+        let mut txn = ConfigTxn::for_rebuild(fs.clone());
+        for site in &self.caches {
+            check_deadline(deadline)?;
+            if let Some(policy) = &site.page_cache {
+                page_cache::stage_storage(fs, &mut txn, &site.user, &site.domain, policy.size_mb)?;
+            }
+        }
         if self.create.is_empty()
             && self.change.is_empty()
             && self.delete.is_empty()
             && self.rules.is_empty()
             && self.dedicated_live.is_empty()
         {
-            return Ok(None);
+            return Ok((!txn.is_empty()).then_some(txn));
         }
-        let mut txn = ConfigTxn::for_rebuild(fs.clone());
         let pruned_vhosts = self
             .delete
             .iter()

@@ -91,6 +91,7 @@ pub(crate) struct Operations {
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
+    pub(crate) page_cache_nginx: Arc<tokio::sync::OnceCell<()>>,
     pub(crate) metrics: monitoring::Latest,
     pub(crate) acme: Result<Arc<dyn AcmeIssuer>, Arc<AcmeError>>,
     pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
@@ -617,6 +618,36 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("site.image_settings", |ops, params, deadline| {
+        Box::pin(site::images::dispatch(
+            ops,
+            params,
+            site::images::Action::Status,
+            deadline,
+        ))
+    }),
+    ("site.optimize_images", |ops, params, deadline| {
+        Box::pin(site::images::dispatch(
+            ops,
+            params,
+            site::images::Action::Optimize,
+            deadline,
+        ))
+    }),
+    ("site.configure_webp", |ops, params, deadline| {
+        Box::pin(site::images::dispatch(
+            ops,
+            params,
+            site::images::Action::Webp,
+            deadline,
+        ))
+    }),
+    ("site.configure_page_cache", |ops, params, deadline| {
+        Box::pin(site::page_cache::dispatch(ops, params, false, deadline))
+    }),
+    ("site.purge_page_cache", |ops, params, deadline| {
+        Box::pin(site::page_cache::dispatch(ops, params, true, deadline))
+    }),
     ("site.delete", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Delete, params, deadline))
     }),
@@ -823,6 +854,7 @@ impl Operations {
             fs,
             runner,
             recovery,
+            page_cache_nginx: Arc::default(),
             metrics: Arc::default(),
             acme,
             issuance_reservations: Arc::default(),

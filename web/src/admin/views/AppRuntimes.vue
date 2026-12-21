@@ -134,6 +134,16 @@ function removeNode(version: string) {
           <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'redis_install' }, 'Installing Redis')">Install Redis</button></div>
         </template>
       </section>
+      <section class="card runtime-card" aria-labelledby="image-tools-title">
+        <div class="runtime-heading">
+          <h2 id="image-tools-title">Image optimization</h2>
+          <StatusPill :tone="data.inventory.image_tools_available ? 'success' : undefined">{{ data.inventory.image_tools_available ? 'Installed' : 'Not installed' }}</StatusPill>
+        </div>
+        <template v-if="!data.inventory.image_tools_available">
+          <p>Install jpegoptim, optipng and cwebp from the distribution so clients can optimize images on their sites.</p>
+          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'image_install' }, 'Installing image optimization tools')">Install image tools</button></div>
+        </template>
+      </section>
       <SettingsSave v-if="dirty" :busy="busy" :disabled="tracking" @discard="discard" @save="saveSettings" />
     </div>
   </ResourceState>

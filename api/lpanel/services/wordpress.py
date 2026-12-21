@@ -11,8 +11,8 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
-from lpanel.models import Account, Job, Site, WordPressUpdateRule
-from lpanel.services import client_budgets
+from lpanel.models import Account, Job, Plan, Site, WordPressUpdateRule
+from lpanel.services import client_budgets, runtime, sites
 from lpanel.services.audit import audit
 from lpanel.services.jobs import JobOutcome, enqueue
 from lpanel.services.quick_apps import owned_site
@@ -40,6 +40,9 @@ class WordPressInventory(BaseModel):
     ready: bool
     native_updates: Literal["on", "off"] | None
     core_auto_updates: CoreAutoUpdateMode = "off"
+    object_cache: Literal[
+        "unavailable", "disabled", "enabled", "occupied", "needs_reconnect"
+    ] = "unavailable"
     plugins: list[WordPressExtensionView]
     themes: list[WordPressExtensionView]
 
@@ -125,6 +128,9 @@ def queue(
         account_id = db.scalar(owner)
         if account_id is None:
             return None
+        change = params.get("change")
+        if isinstance(change, dict) and change.get("action") == "object_cache_enable":
+            _require_redis_allowed(db, account_id)
         client_budgets.reserve(db, account_id, "wordpress_manage")
 
         outstanding = (
@@ -173,8 +179,20 @@ def queue(
         )
 
 
+def _require_redis_allowed(db: Session, account_id: int) -> None:
+    plan = db.scalar(
+        select(Plan)
+        .join(Account, Account.plan_id == Plan.id)
+        .where(Account.id == account_id)
+    )
+    if plan is None or not plan.allow_redis or not runtime.redis_enabled(db):
+        raise sites.SiteConflict(
+            "Redis provisioning is disabled for this hosting account."
+        )
+
+
 def _site_identity(
-    engine: Engine, job: Job, *, active: bool = True
+    engine: Engine, job: Job, *, active: bool = True, require_redis: bool = False
 ) -> dict[str, JsonValue]:
     query = (
         select(Account.username, Site.domain)
@@ -189,6 +207,8 @@ def _site_identity(
         query = query.where(Account.status == "active")
     with Session(engine) as db:
         row = db.execute(query).one_or_none()
+        if row is not None and require_redis and job.account_id is not None:
+            _require_redis_allowed(db, job.account_id)
     if row is None:
         raise ValueError("Managed app job site is no longer available.")
     return {"user": row.username, "domain": row.domain}
@@ -205,10 +225,18 @@ async def run_job(
     target = job.params.get(selector)
     if not isinstance(target, str):
         raise TypeError("Invalid managed app job target.")
-    params: dict[str, JsonValue] = {
-        "site_id": await asyncio.to_thread(_site_identity, engine, job),
-        selector: target,
-    }
+    change = job.params.get("change") if job.kind == MANAGE else None
+    enable_redis = (
+        isinstance(change, dict) and change.get("action") == "object_cache_enable"
+    )
+    try:
+        identity = await asyncio.to_thread(
+            _site_identity, engine, job, require_redis=enable_redis
+        )
+    except sites.SiteConflict as error:
+        return JobOutcome(error=str(error))
+    params: dict[str, JsonValue] = {"site_id": identity, selector: target}
+    object_cache = False
     if job.kind == SET_SCHEDULE:
         schedule = job.params["schedule"]
         if schedule is not None and schedule not in ("daily", "weekly"):
@@ -220,10 +248,18 @@ async def run_job(
             raise ValueError("Invalid managed app update recipe.")
         params["app"] = app
     elif job.kind == MANAGE:
-        change = job.params["change"]
         if not isinstance(change, dict):
             raise ValueError("Invalid WordPress management action.")
-        if change.get("action") in ("prepare", "install") and require_active_license:
+        action = change.get("action")
+        object_cache = action in (
+            "object_cache_enable",
+            "object_cache_disable",
+            "object_cache_flush",
+        )
+        if (
+            action in ("prepare", "install", "object_cache_enable")
+            and require_active_license
+        ):
             await asyncio.to_thread(require_active_license)
         if change.get("action") in ("core_auto_updates", "auto_updates"):
             return await _save_rule(agent, job, params["site_id"], target, change)
@@ -249,6 +285,7 @@ async def run_job(
             error=error.message,
             reconcile=(
                 job.kind == MANAGE
+                and not object_cache
                 and not error.before_dispatch
                 and (
                     error.code in ("connection", "timeout", "internal", "protocol")

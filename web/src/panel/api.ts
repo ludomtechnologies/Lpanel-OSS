@@ -260,6 +260,15 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id } }, body, cache: 'no-store', signal,
       }))
     },
+    async imageSettings(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/images', { params: { path: { id } }, signal }))
+    },
+    async optimizeImages(id: number, body: ClientSchema['OptimizeImages'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/images', { params: { path: { id } }, body, signal }))
+    },
+    async setWebpServing(id: number, enabled: boolean, signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/sites/{id}/images/webp', { params: { path: { id } }, body: { enabled }, signal }))
+    },
     async wordpress(site_id: number, installation_id: string, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites/{site_id}/wordpress/{installation_id}', {
         params: { path: { site_id, installation_id } }, signal,

@@ -32,6 +32,7 @@ const pendingLabels: Record<NonNullable<ClientSchema['SiteView']['pending_action
   delete: 'Deletion pending',
   set_php: 'PHP change pending',
   set_aliases: 'Domain change pending',
+  configure_page_cache: 'Page cache change pending',
 }
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useClientApi()

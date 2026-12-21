@@ -23,7 +23,9 @@ use std::sync::{
 
 #[tokio::test]
 async fn the_standalone_saved_vhost_validator_checks_the_base_config_without_waf() {
-    struct SavedVhostValidator;
+    struct SavedVhostValidator {
+        page_cache: bool,
+    }
 
     impl CommandRunner for SavedVhostValidator {
         fn run<'a>(
@@ -43,6 +45,10 @@ async fn the_standalone_saved_vhost_validator_checks_the_base_config_without_waf
                 );
                 assert!(!candidate.contains("modules-enabled"));
                 assert!(!candidate.contains("waf-enabled"));
+                assert_eq!(
+                    candidate.starts_with("user lpanel-nginx www-data;\n"),
+                    self.page_cache
+                );
                 assert!(candidate.contains("include fastcgi.conf;"));
                 assert!(candidate.contains("server_name example.com;"));
                 Ok(Output {
@@ -61,9 +67,23 @@ async fn the_standalone_saved_vhost_validator_checks_the_base_config_without_waf
     include fastcgi.conf;
 }
 ";
-    check_disabled_vhost(&fixture.fs, &SavedVhostValidator, contents, deadline())
+    for page_cache in [false, true] {
+        let mut candidate = Vec::new();
+        if page_cache {
+            candidate.extend_from_slice(
+                b"fastcgi_cache_path /var/cache/lpanel-page-cache/123/cache keys_zone=test:1m;\n",
+            );
+        }
+        candidate.extend_from_slice(contents);
+        check_disabled_vhost(
+            &fixture.fs,
+            &SavedVhostValidator { page_cache },
+            &candidate,
+            deadline(),
+        )
         .await
         .unwrap();
+    }
 }
 
 #[tokio::test]

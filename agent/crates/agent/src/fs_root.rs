@@ -87,6 +87,8 @@ pub struct FsRoot {
     #[cfg(test)]
     test_mount_usage: Option<MountUsage>,
     #[cfg(test)]
+    pub(crate) page_cache_quotas: Option<Arc<crate::site::page_cache::FakeQuotas>>,
+    #[cfg(test)]
     protected_directory_sync_failure: Arc<std::sync::Mutex<Option<&'static str>>>,
     #[cfg(test)]
     atomic_write_failure: Arc<std::sync::Mutex<Option<AtomicWriteStep>>>,
@@ -229,6 +231,8 @@ impl FsRoot {
             test_backup_filesystem: None,
             #[cfg(test)]
             test_mount_usage: None,
+            #[cfg(test)]
+            page_cache_quotas: None,
             #[cfg(test)]
             protected_directory_sync_failure: Arc::default(),
             #[cfg(test)]

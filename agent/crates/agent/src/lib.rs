@@ -29,6 +29,7 @@ mod guard;
 mod hosted_runtime;
 pub use hosted_runtime::network::serve as launch_hosted_network;
 pub use hosted_runtime::{launch as launch_hosted_app, launch_project as launch_hosted_project};
+pub use site::images::run_worker as run_image_worker;
 mod license;
 mod login_events;
 mod mail;
@@ -160,6 +161,7 @@ pub async fn serve_with_recovery(
     let traffic = tokio::spawn(traffic::run(ops.clone()));
     let store = ops.clone();
     let store = tokio::spawn(async move { app_store::maintain(&store).await });
+    let page_cache = tokio::spawn(site::page_cache::maintain(ops.clone()));
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -179,6 +181,7 @@ pub async fn serve_with_recovery(
     metrics.abort();
     traffic.abort();
     store.abort();
+    page_cache.abort();
     uploads.abort();
     result
 }
@@ -320,13 +323,20 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
+        "site.optimize_images" => Duration::from_secs(105),
         "runtime.manage"
             if matches!(
                 request
                     .params
                     .get("action")
                     .and_then(serde_json::Value::as_str),
-                Some("node_install" | "node_remove" | "redis_install" | "network_install")
+                Some(
+                    "node_install"
+                        | "node_remove"
+                        | "redis_install"
+                        | "network_install"
+                        | "image_install"
+                )
             ) =>
         {
             php_versions::PACKAGE_TIMEOUT
@@ -361,7 +371,13 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
                 .params
                 .get("action")
                 .and_then(serde_json::Value::as_str),
-            Some("node_install" | "node_remove" | "redis_install" | "network_install")
+            Some(
+                "node_install"
+                    | "node_remove"
+                    | "redis_install"
+                    | "network_install"
+                    | "image_install"
+            )
         ),
         _ => false,
     };

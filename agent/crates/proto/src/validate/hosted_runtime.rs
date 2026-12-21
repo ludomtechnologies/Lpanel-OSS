@@ -171,6 +171,7 @@ pub enum RuntimeAction {
     },
     RedisInstall,
     NetworkInstall,
+    ImageInstall,
     Detect {
         name: String,
     },
@@ -242,7 +243,8 @@ pub fn params(
         | RuntimeAction::NodeInstall { .. }
         | RuntimeAction::NodeRemove { .. }
         | RuntimeAction::RedisInstall
-        | RuntimeAction::NetworkInstall => {
+        | RuntimeAction::NetworkInstall
+        | RuntimeAction::ImageInstall => {
             if user.is_some() || domain.is_some() || cutoff.is_some() {
                 return Err(invalid("runtime administration takes no site parameters"));
             }

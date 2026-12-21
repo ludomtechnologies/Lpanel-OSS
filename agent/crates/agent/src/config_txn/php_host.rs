@@ -206,12 +206,8 @@ fn begin(
         &[],
         &[],
         JournalEffects {
-            login_expiry: None,
-            account_deletion: None,
-            phpmyadmin: None,
-            rebuild: false,
-            queue_workers: Vec::new(),
             php_host: Some(snapshot),
+            ..JournalEffects::default()
         },
         deadline,
     )?;

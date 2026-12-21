@@ -89,10 +89,11 @@ class AdminSiteView(BaseModel):
     pointers: list[str]
     php_version: str
     ssl_enabled: bool
-    pending_action: Literal["create", "delete", "set_php", "set_aliases"] | None = (
-        Field(
-            description="Repeat the pending operation with the same values or reconcile it."
-        )
+    pending_action: (
+        Literal["create", "delete", "set_php", "set_aliases", "configure_page_cache"]
+        | None
+    ) = Field(
+        description="Repeat the pending operation with the same values or reconcile it."
     )
     created_at: datetime
     certificate: CertificateView | None = None

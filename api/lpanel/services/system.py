@@ -21,10 +21,11 @@ from lpanel.agent import (
 )
 from lpanel.db import write_transaction
 from lpanel.license import release_version
-from lpanel.models import Account, Job, Site, User
+from lpanel.models import Account, Job, Plan, Site, User
 from lpanel.services import accounts, hosted_config, hosting_tools, jobs, waf
 from lpanel.services.audit import audit
 from lpanel.services.auth import utcnow
+from lpanel.services.sites import page_cache_capacity
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
 MANUAL_UPDATE_STATUS_FILE = Path("/var/lib/lpanel/manual-update-status.json")
@@ -596,8 +597,12 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
                 Site.protected_paths,
                 Site.site_tools,
                 Site.waf,
+                Site.page_cache_enabled,
+                Site.page_cache_wordpress,
+                Plan.disk_mb,
             )
             .join(Account, Site.account_id == Account.id)
+            .join(Plan, Account.plan_id == Plan.id)
             .order_by(Site.id)
         )
         for (
@@ -609,6 +614,9 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
             protected,
             rules,
             waf_policy,
+            cache_enabled,
+            cache_wordpress,
+            disk_mb,
         ) in db.execute(sites).yield_per(1000):
             entry: dict[str, JsonValue] = {
                 "user": user,
@@ -624,6 +632,10 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
                 entry["site_tools"] = rules
             if waf_policy is not None:
                 entry["waf"] = waf_policy
+            if cache_enabled:
+                entry["page_cache_mb"] = page_cache_capacity(disk_mb)
+                if cache_wordpress:
+                    entry["page_cache_wordpress"] = True
             append("sites", entry)
 
     chunks.append(chunk)
@@ -681,7 +693,37 @@ async def _apply_rebuild(
     chunks: list[dict[str, list[JsonValue]]],
     dry_run: bool,
 ) -> RebuildPlan:
+    return await _dispatch_rebuild(db, agent, chunks, dry_run, RebuildPlan)
+
+
+class PageCacheRebuild(BaseModel):
+    applied: Literal[True]
+
+
+async def apply_page_cache_batch(
+    db: Session, agent: AgentClient, entries: list[JsonValue]
+) -> None:
+    chunks = [
+        {"accounts": [], "sites": entries[start : start + 1000]}
+        for start in range(0, len(entries), 1000)
+    ]
+    await _dispatch_rebuild(
+        db, agent, chunks, False, PageCacheRebuild, page_cache_only=True
+    )
+
+
+async def _dispatch_rebuild[Result: BaseModel](
+    db: Session,
+    agent: AgentClient,
+    chunks: list[dict[str, list[JsonValue]]],
+    dry_run: bool,
+    schema: type[Result],
+    *,
+    page_cache_only: bool = False,
+) -> Result:
     params: dict[str, JsonValue] = {"dry_run": dry_run}
+    if page_cache_only:
+        params["page_cache_only"] = True
     if len(chunks) == 1:
         params.update(chunks[0])
     else:
@@ -700,14 +742,14 @@ async def _apply_rebuild(
         params["session_id"] = session.session_id
 
     if dry_run:
-        return await call_agent(agent, "system.rebuild", RebuildPlan, params)
+        return await call_agent(agent, "system.rebuild", schema, params)
 
     with hosted_config.dispatch(db, _REBUILD_APPLY_TIMEOUT) as deadline:
         params["dispatch_deadline_ns"] = deadline
         return await call_agent(
             agent,
             "system.rebuild",
-            RebuildPlan,
+            schema,
             params,
             response_timeout=_REBUILD_REPLY_TIMEOUT,
         )

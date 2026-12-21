@@ -144,6 +144,7 @@ enum Failure {
     WordPressCopyProductionReferences,
     WordPressExtensionActivation,
     WordPressSqlError,
+    WordPressCacheSilentExit,
     WordPressCoreChecksum,
     WordPressCoreHealth,
     WordPressThemeHealth,
@@ -1169,6 +1170,43 @@ impl CommandRunner for Runner {
                             }
                             ["eval", script] if script.contains("LPANEL_COPY_LAYOUT_OK") => {
                                 output.stdout = b"LPANEL_COPY_LAYOUT_OK\n".to_vec();
+                            }
+                            ["eval", script] if script.contains("lpanel_is_live(") => {
+                                let drop_in = cwd.join("wp-content/object-cache.php");
+                                if let Some(candidate) = command.stdin_bytes() {
+                                    assert!(!drop_in.exists());
+                                    assert!(argv.iter().any(|arg| {
+                                        arg.contains("enable_loading_object_cache_dropin")
+                                    }));
+                                    assert!(
+                                        std::str::from_utf8(candidate)
+                                            .unwrap()
+                                            .contains("function lpanel_is_live(")
+                                    );
+                                } else {
+                                    assert!(
+                                        fs::read_to_string(drop_in)?
+                                            .contains("function lpanel_is_live(")
+                                    );
+                                }
+                                assert!(script.contains("wp_using_ext_object_cache()"));
+                                assert!(
+                                    !argv
+                                        .iter()
+                                        .any(|arg| arg.contains("fixture-redis-password"))
+                                );
+                                let inspect = script.contains("auto_update_core_minor");
+                                let unreachable = self.root.join("redis-unreachable").exists();
+                                if unreachable && !inspect {
+                                    output.status = ExitStatus::from_raw(1 << 8);
+                                } else if !unreachable
+                                    && !matches!(self.failure, Failure::WordPressCacheSilentExit)
+                                {
+                                    output.stdout = b"lpanel-cache-live\n".to_vec();
+                                }
+                                if inspect {
+                                    output.stdout.extend_from_slice(b"\"on\"");
+                                }
                             }
                             ["eval", script]
                                 if script
@@ -6231,6 +6269,82 @@ fn write_manual_wordpress(root: &Path, owner_dir: &Path) {
     }
 }
 
+fn stub_wp_cli(fixture: &Fixture) {
+    let tools = fixture.at("opt/lpanel/tools");
+    fs::create_dir_all(tools.join("wp-cli/2.12.0")).unwrap();
+    fs::create_dir_all(tools.join("bin")).unwrap();
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            "/opt/lpanel/tools/wp-cli/2.12.0/wp.phar",
+            b"stub",
+            0o755,
+            site::agent_owner(),
+        )
+        .unwrap();
+    std::os::unix::fs::symlink("2.12.0", tools.join("wp-cli/current")).unwrap();
+    std::os::unix::fs::symlink("../wp-cli/current/wp.phar", tools.join("bin/wp")).unwrap();
+}
+
+#[tokio::test]
+async fn wordpress_cache_enable_requires_live_verification_and_rolls_back_new_drop_ins() {
+    for failure in [Failure::None, Failure::WordPressCacheSilentExit] {
+        let fixture = Fixture::new(failure);
+        let docroot = fixture.at(DOCROOT);
+        write_manual_wordpress(&docroot, &docroot);
+        stub_wp_cli(&fixture);
+        let state = "/var/lib/lpanel-agent/hosted-runtime";
+        fixture
+            .ops
+            .fs
+            .durable_protected_directory(Path::new(state))
+            .unwrap();
+        fixture.ops.fs.write_atomic(
+            format!("{state}/alice-redis.json"),
+            br#"{"user":"alice","password":"fixture-redis-password","limits":{"memory_mb":128,"cpu_percent":100,"tasks_max":64}}"#,
+            0o600,
+            site::agent_owner(),
+        ).unwrap();
+        let apps = detected_wordpress(&fixture).await;
+        let id = apps[0]["installation_id"].as_str().unwrap();
+        let request = wordpress_request(id, json!({"action": "object_cache_enable"}));
+        let target = json!({"site_id": request["site_id"], "installation_id": id});
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let drop_in = docroot.join("wp-content/object-cache.php");
+        let unavailable = fixture.at("redis-unreachable");
+        if matches!(failure, Failure::None) {
+            fs::write(&unavailable, b"").unwrap();
+        }
+        let enable =
+            || wordpress::manager::manage(&fixture.ops, &request, deadline, system_domains);
+        let error = enable().await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::CommandFailed), "{error:?}");
+        assert!(!drop_in.exists());
+        if matches!(failure, Failure::WordPressCacheSilentExit) {
+            continue;
+        }
+
+        fs::remove_file(&unavailable).unwrap();
+        enable().await.unwrap();
+        let published = fs::read(&drop_in).unwrap();
+        let inspect = || {
+            wordpress::manager::inspect(
+                &fixture.ops,
+                target.as_object().unwrap(),
+                deadline,
+                system_domains,
+            )
+        };
+        assert_eq!(inspect().await.unwrap()["object_cache"], "enabled");
+
+        fs::write(&unavailable, b"").unwrap();
+        assert_eq!(inspect().await.unwrap()["object_cache"], "needs_reconnect");
+        assert!(enable().await.is_err());
+        assert_eq!(fs::read(&drop_in).unwrap(), published);
+    }
+}
+
 #[tokio::test]
 async fn wordpress_manager_discovers_account_owned_installs_and_scopes_wp_cli() {
     let fixture = Fixture::new(Failure::None);
@@ -6266,21 +6380,7 @@ async fn wordpress_manager_discovers_account_owned_installs_and_scopes_wp_cli() 
     .unwrap();
     assert_eq!(before["ready"], false);
 
-    let tools = fixture.at("opt/lpanel/tools");
-    fs::create_dir_all(tools.join("wp-cli/2.12.0")).unwrap();
-    fs::create_dir_all(tools.join("bin")).unwrap();
-    fixture
-        .ops
-        .fs
-        .write_atomic(
-            "/opt/lpanel/tools/wp-cli/2.12.0/wp.phar",
-            b"stub",
-            0o755,
-            site::agent_owner(),
-        )
-        .unwrap();
-    std::os::unix::fs::symlink("2.12.0", tools.join("wp-cli/current")).unwrap();
-    std::os::unix::fs::symlink("../wp-cli/current/wp.phar", tools.join("bin/wp")).unwrap();
+    stub_wp_cli(&fixture);
     let details = wordpress::manager::inspect(
         manager,
         discover.as_object().unwrap(),

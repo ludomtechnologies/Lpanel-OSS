@@ -126,8 +126,21 @@ fn enable_access_logging(config: &mut String, domain: &str, id: &str) -> io::Res
         .map_or((config.as_str(), None), |(main, pointers)| {
             (main, Some(pointers))
         });
+    let log_prefix = old_log.trim_end_matches(';');
+    let mut primary_logs = primary.lines().filter_map(|line| {
+        if line == old_log {
+            return Some((line.to_owned(), None));
+        }
+        let format = line
+            .strip_prefix(log_prefix)?
+            .strip_prefix(" lpc_")?
+            .strip_suffix(';')?;
+        (format.len() == 24 && format.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| (line.to_owned(), Some(format.to_owned())))
+    });
+    let (primary_log, cache_key) = primary_logs.next().ok_or_else(invalid)?;
     if !valid_id(id)
-        || primary.matches(&old_log).count() != 1
+        || primary_logs.next().is_some()
         || pointers.is_some_and(|block| block.matches(&old_log).count() != 1)
     {
         return Err(invalid());
@@ -140,16 +153,23 @@ fn enable_access_logging(config: &mut String, domain: &str, id: &str) -> io::Res
             .ok_or_else(invalid)?
             .len();
     let name = format!("lpanel_traffic_{id}");
-    *config = config.replace(
-        &old_log,
-        &format!("    access_log {} {name};", traffic_log_path(domain, id)),
-    );
+    let log = format!("    access_log {} {name};", traffic_log_path(domain, id));
+    *config = config.replace(&primary_log, &log);
+    if primary_log != old_log {
+        *config = config.replace(&old_log, &log);
+    }
     // Keep the generation in each record so even a misplaced log cannot be
     // attributed to a different hosted site.
-    let format = format!(
-        "{MARKER}{id}\nlog_format {name} escape=json '{id} {}';\n",
-        r#"{"ip":"$remote_addr","at":"$time_iso8601","method":"$request_method","uri":"$request_uri","status":"$status","bytes":"$body_bytes_sent","referer":"$http_referer","agent":"$http_user_agent","content_type":"$sent_http_content_type"}"#,
-    );
+    let mut fields = r#"{"ip":"$remote_addr","at":"$time_iso8601","method":"$request_method","uri":"$request_uri","status":"$status","bytes":"$body_bytes_sent","referer":"$http_referer","agent":"$http_user_agent","content_type":"$sent_http_content_type"}"#.to_owned();
+    if let Some(key) = cache_key {
+        fields = fields
+            .replace("$status", &format!("$lpc_{key}_log_status"))
+            .replace(
+                "$sent_http_content_type",
+                &format!("$lpc_{key}_log_content_type"),
+            );
+    }
+    let format = format!("{MARKER}{id}\nlog_format {name} escape=json '{id} {fields}';\n");
     config.insert_str(header_end, &format);
     Ok(())
 }

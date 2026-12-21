@@ -61,7 +61,7 @@ pub(crate) fn read_policy(
                 if !vhost_owned_by(header.as_bytes(), user) {
                     continue;
                 }
-                let line = read_policy_line(&mut reader).map_err(fs_error)?;
+                let line = read_policy_line(&mut reader, 1024).map_err(fs_error)?;
                 if let Some(value) = line.strip_prefix(POLICY_MARKER) {
                     return parse_policy(value).map(Some);
                 }
@@ -74,9 +74,9 @@ pub(crate) fn read_policy(
     Ok(None)
 }
 
-fn read_policy_line(reader: &mut impl BufRead) -> io::Result<String> {
+pub(super) fn read_policy_line(reader: &mut impl BufRead, limit: u64) -> io::Result<String> {
     let mut line = String::new();
-    reader.by_ref().take(1024).read_line(&mut line)?;
+    reader.by_ref().take(limit).read_line(&mut line)?;
     if line.starts_with(crate::traffic::MARKER) {
         // Traffic logging inserts its generation and log format before the WAF policy.
         line.clear();
@@ -85,7 +85,7 @@ fn read_policy_line(reader: &mut impl BufRead) -> io::Result<String> {
             return Err(io::Error::other("invalid hosted traffic log header"));
         }
         line.clear();
-        reader.by_ref().take(1024).read_line(&mut line)?;
+        reader.by_ref().take(limit).read_line(&mut line)?;
     }
     Ok(line)
 }
@@ -115,7 +115,7 @@ pub(crate) fn audit_sites(fs: &FsRoot) -> io::Result<BTreeMap<PathBuf, Option<Ac
         reader.consume(templates::MANAGED_MARKER.len());
         let mut line = String::new();
         reader.by_ref().take(1024).read_line(&mut line)?;
-        let policy = read_policy_line(&mut reader)?;
+        let policy = read_policy_line(&mut reader, 1024)?;
         let Some(policy) = policy.strip_prefix(POLICY_MARKER) else {
             continue;
         };

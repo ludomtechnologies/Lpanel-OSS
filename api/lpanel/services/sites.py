@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -61,6 +62,7 @@ from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard
 
 _PHP_VERSION = re.compile(r"[0-9]+\.[0-9]+")
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+log = logging.getLogger(__name__)
 
 
 class SiteNotFound(Exception):
@@ -91,6 +93,7 @@ class _AgentSite(BaseModel):
     php: str
     request_id: str | None
     expires_at: str | None = None
+    page_cache_mb: int = 0
 
 
 class _SiteInspection(BaseModel):
@@ -1158,6 +1161,92 @@ def _apply_edit(db: Session, site: Site, value: str | list[str]) -> None:
         )
     else:
         site.aliases = value
+
+
+def configure_page_cache(
+    db: Session,
+    agent: AgentClient,
+    database_path: Path,
+    site_id: int,
+    *,
+    enabled: bool,
+    wordpress: bool,
+    user_id: int,
+    owner_user_id: int | None,
+    ip: str,
+) -> None:
+    with lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
+        with write_transaction(db):
+            site = get(db, site_id)
+            account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
+            accounts.require_available(account)
+            if account.status != "active":
+                raise SiteConflict(
+                    "Reactivate the account before changing its page cache."
+                )
+            _require_no_pending(db, account.id, site_id)
+            if owner_user_id is not None:
+                client_budgets.reserve(db, account.id, "page_cache")
+            site.page_cache_enabled = enabled
+            site.page_cache_wordpress = wordpress
+            site.page_cache_pending = True
+            site.page_cache_token_id = (
+                (site.page_cache_token_id or uuid4().hex) if enabled else None
+            )
+            audit(
+                db,
+                "site.configure_page_cache",
+                f"site:{site_id}",
+                user_id=user_id,
+                ip=ip,
+                details={"enabled": enabled, "wordpress": wordpress},
+                dispatch=True,
+            )
+        _apply_desired_page_cache(db, agent, site_id)
+
+
+def _apply_desired_page_cache(db: Session, agent: AgentClient, site_id: int) -> None:
+    with db.begin():
+        site = get(db, site_id)
+        account = accounts.get(db, site.account_id)
+        if account.deletion_pending or site.pending_operation is not None:
+            return
+        size_mb = (
+            page_cache_capacity(db.get_one(Plan, account.plan_id).disk_mb)
+            if site.page_cache_enabled
+            else 0
+        )
+        params: dict[str, JsonValue] = {
+            "user": account.username,
+            "domain": site.domain,
+            "size_mb": size_mb,
+            "wordpress": bool(size_mb) and site.page_cache_wordpress,
+            "dispatch_deadline_ns": monotonic_ns() + int(agent.timeout * 1_000_000_000),
+        }
+
+    error_message = None
+    try:
+        result = asyncio.run(agent.call("site.configure_page_cache", params))
+        if not isinstance(result, dict) or result.get("size_mb") != size_mb:
+            raise AgentProtocolError("Agent did not confirm the page cache change.")
+    except AgentError as error:
+        log.warning(
+            "Page cache reconciliation failed for site %s", site_id, exc_info=True
+        )
+        error_message = (
+            error.message
+            if isinstance(error, AgentConflictError)
+            else "Could not apply page cache settings. The panel will retry."
+        )
+
+    with write_transaction(db):
+        site = get(db, site_id)
+        site.page_cache_pending = error_message is not None
+        site.page_cache_error = error_message
+
+
+def page_cache_capacity(disk_mb: int) -> int:
+    return max(1, min(256, disk_mb // 20))
 
 
 def reconcile(

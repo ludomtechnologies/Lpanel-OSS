@@ -126,6 +126,7 @@ struct Runtime {
 struct Inventory {
     runtimes: Vec<Runtime>,
     redis_available: bool,
+    image_tools_available: bool,
     redis_version: Option<String>,
     port_network_available: bool,
     node_lts: [u16; 3],
@@ -398,7 +399,8 @@ async fn manage(
         | RuntimeAction::NodeInstall { .. }
         | RuntimeAction::NodeRemove { .. }
         | RuntimeAction::NetworkInstall
-        | RuntimeAction::RedisInstall => {
+        | RuntimeAction::RedisInstall
+        | RuntimeAction::ImageInstall => {
             return Err(validation(
                 "runtime administration takes no site parameters",
             ));
@@ -545,6 +547,13 @@ fn cache(fs: &FsRoot, user: &str) -> Result<Option<Cache>, ResponseError> {
         return Err(internal("cache record identity does not match"));
     }
     Ok(cache)
+}
+
+pub(crate) fn wordpress_cache(
+    fs: &FsRoot,
+    user: &str,
+) -> Result<Option<(String, String)>, ResponseError> {
+    Ok(cache(fs, user)?.map(|cache| (cache.socket(), cache.password)))
 }
 
 pub(crate) fn usage_units(fs: &FsRoot, user: &str) -> Result<Vec<(String, String)>, ResponseError> {
@@ -969,6 +978,7 @@ async fn inventory(ops: &Operations, deadline: Instant) -> Result<Inventory, Res
             let result = runtimes.map(|runtimes| Inventory {
                 runtimes,
                 redis_available: redis_available(&ops.fs),
+                image_tools_available: crate::php_versions::image_package::available(&ops.fs),
                 redis_version: redis.ok().flatten(),
                 port_network_available: network::available(&ops.fs),
                 node_lts: protocol::NODE_LTS,

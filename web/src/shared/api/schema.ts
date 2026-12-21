@@ -1693,6 +1693,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/sites/{id}/page-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Status */
+        get: operations["admin_status_api_admin_sites__id__page_cache_get"];
+        /** Admin Configure */
+        put: operations["admin_configure_api_admin_sites__id__page_cache_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/page-cache/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Admin Purge */
+        post: operations["admin_purge_api_admin_sites__id__page_cache_purge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/page-cache/wordpress-helper": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Helper */
+        get: operations["admin_helper_api_admin_sites__id__page_cache_wordpress_helper_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/sites/{id}/php": {
         parameters: {
             query?: never;
@@ -3685,6 +3737,93 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{id}/images": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Image Settings */
+        get: operations["image_settings_api_client_sites__id__images_get"];
+        put?: never;
+        /** Optimize Images */
+        post: operations["optimize_images_api_client_sites__id__images_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/images/webp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set Webp Serving */
+        put: operations["set_webp_serving_api_client_sites__id__images_webp_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/page-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Status */
+        get: operations["client_status_api_client_sites__id__page_cache_get"];
+        /** Client Configure */
+        put: operations["client_configure_api_client_sites__id__page_cache_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/page-cache/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Client Purge */
+        post: operations["client_purge_api_client_sites__id__page_cache_purge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/page-cache/wordpress-helper": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Helper */
+        get: operations["client_helper_api_client_sites__id__page_cache_wordpress_helper_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{id}/php": {
         parameters: {
             query?: never;
@@ -4587,6 +4726,11 @@ export interface components {
         };
         /** AdminInventory */
         AdminInventory: {
+            /**
+             * Image Tools Available
+             * @default false
+             */
+            image_tools_available?: boolean;
             /** Node Lts */
             node_lts?: (22 | 24 | 26)[];
             /**
@@ -4796,7 +4940,7 @@ export interface components {
              * Pending Action
              * @description Repeat the pending operation with the same values or reconcile it.
              */
-            pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
+            pending_action: ("create" | "delete" | "set_php" | "set_aliases" | "configure_page_cache") | null;
             /** Php Version */
             php_version: string;
             /** Pointers */
@@ -6879,6 +7023,18 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** ImageJob */
+        ImageJob: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** ImageSettings */
+        ImageSettings: {
+            /** Available */
+            available: boolean;
+            /** Webp Enabled */
+            webp_enabled: boolean;
+        };
         /** IncidentPage */
         IncidentPage: {
             /** Items */
@@ -6917,6 +7073,14 @@ export interface components {
             staging_for?: string | null;
             /** Version */
             version: string | null;
+        };
+        /** InstallImageTools */
+        InstallImageTools: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "image_install";
         };
         /** InstallNode */
         InstallNode: {
@@ -7575,6 +7739,18 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** OptimizeImages */
+        OptimizeImages: {
+            /** Dry Run */
+            dry_run: boolean;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset?: number;
+            /** Webp */
+            webp: boolean;
+        };
         /** OrderApproval */
         OrderApproval: {
             /** Admin Note */
@@ -7700,6 +7876,40 @@ export interface components {
             next_before_id: string | null;
             /** Next Cursor */
             readonly next_cursor: string | null;
+        };
+        /** PageCachePurge */
+        PageCachePurge: {
+            /** Url */
+            url?: string | null;
+        };
+        /** PageCacheSettings */
+        PageCacheSettings: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Wordpress
+             * @default false
+             */
+            wordpress?: boolean;
+        };
+        /** PageCacheView */
+        PageCacheView: {
+            /** Available */
+            available: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Error */
+            error: string | null;
+            /** Paused For Protection */
+            paused_for_protection: boolean;
+            /** Pending */
+            pending: boolean;
+            /** Plan Size Mb */
+            plan_size_mb: number;
+            /** Size Mb */
+            size_mb: number;
+            /** Wordpress */
+            wordpress: boolean;
         };
         /** PasswordInput */
         PasswordInput: {
@@ -8711,6 +8921,11 @@ export interface components {
         };
         /** RuntimeInventory */
         RuntimeInventory: {
+            /**
+             * Image Tools Available
+             * @default false
+             */
+            image_tools_available?: boolean;
             /** Redis Available */
             redis_available: boolean;
             /** Runtimes */
@@ -9144,7 +9359,7 @@ export interface components {
             /** Id */
             id: number;
             /** Pending Action */
-            pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
+            pending_action: ("create" | "delete" | "set_php" | "set_aliases" | "configure_page_cache") | null;
             /** Php Version */
             php_version: string;
             /** Pointers */
@@ -9708,6 +9923,11 @@ export interface components {
             /** Url */
             url: string | null;
         };
+        /** WebpSettings */
+        WebpSettings: {
+            /** Enabled */
+            enabled: boolean;
+        };
         /** WordPressCopyRequest */
         WordPressCopyRequest: {
             /** Destination Site Id */
@@ -9806,6 +10026,12 @@ export interface components {
             core_auto_updates?: "off" | "minor" | "all";
             /** Native Updates */
             native_updates: ("on" | "off") | null;
+            /**
+             * Object Cache
+             * @default unavailable
+             * @enum {string}
+             */
+            object_cache?: "unavailable" | "disabled" | "enabled" | "occupied" | "needs_reconnect";
             /** Plugins */
             plugins: components["schemas"]["WordPressExtensionView"][];
             /** Ready */
@@ -9816,9 +10042,17 @@ export interface components {
         /** WordPressManagementRequest */
         WordPressManagementRequest: {
             /** Change */
-            change: components["schemas"]["WordPressSimpleAction"] | components["schemas"]["WordPressExtensionAction"] | components["schemas"]["WordPressDeactivatePlugin"] | components["schemas"]["WordPressCoreAutoUpdates"] | components["schemas"]["WordPressExtensionAutoUpdates"];
+            change: components["schemas"]["WordPressSimpleAction"] | components["schemas"]["WordPressObjectCacheAction"] | components["schemas"]["WordPressExtensionAction"] | components["schemas"]["WordPressDeactivatePlugin"] | components["schemas"]["WordPressCoreAutoUpdates"] | components["schemas"]["WordPressExtensionAutoUpdates"];
             /** Installation Id */
             installation_id: string;
+        };
+        /** WordPressObjectCacheAction */
+        WordPressObjectCacheAction: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "object_cache_disable" | "object_cache_enable" | "object_cache_flush";
         };
         /** WordPressSet */
         WordPressSet: {
@@ -13105,7 +13339,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["InstallNode"] | components["schemas"]["RemoveNode"] | components["schemas"]["InstallRedis"] | components["schemas"]["InstallPortNetwork"];
+                "application/json": components["schemas"]["InstallNode"] | components["schemas"]["RemoveNode"] | components["schemas"]["InstallRedis"] | components["schemas"]["InstallPortNetwork"] | components["schemas"]["InstallImageTools"];
             };
         };
         responses: {
@@ -13457,6 +13691,134 @@ export interface operations {
                 content: {
                     "text/plain": string;
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_status_api_admin_sites__id__page_cache_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_configure_api_admin_sites__id__page_cache_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCacheSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_purge_api_admin_sites__id__page_cache_purge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCachePurge"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_helper_api_admin_sites__id__page_cache_wordpress_helper_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -17512,6 +17874,249 @@ export interface operations {
                 content: {
                     "text/plain": string;
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    image_settings_api_client_sites__id__images_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageSettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    optimize_images_api_client_sites__id__images_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OptimizeImages"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    set_webp_serving_api_client_sites__id__images_webp_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebpSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImageJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    client_status_api_client_sites__id__page_cache_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_configure_api_client_sites__id__page_cache_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCacheSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageCacheView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_purge_api_client_sites__id__page_cache_purge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PageCachePurge"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_helper_api_client_sites__id__page_cache_wordpress_helper_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

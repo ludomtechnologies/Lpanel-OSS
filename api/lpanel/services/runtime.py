@@ -41,6 +41,7 @@ class RuntimeVersion(BaseModel):
 class RuntimeInventory(BaseModel):
     runtimes: list[RuntimeVersion]
     redis_available: bool
+    image_tools_available: bool = False
 
 
 class AdminRuntimeVersion(RuntimeVersion):
@@ -50,6 +51,7 @@ class AdminRuntimeVersion(RuntimeVersion):
 class AdminInventory(BaseModel):
     runtimes: list[AdminRuntimeVersion]
     redis_available: bool
+    image_tools_available: bool = False
     redis_version: str | None = None
     port_network_available: bool = False
     node_lts: list[NodeLine] = Field(default_factory=list)

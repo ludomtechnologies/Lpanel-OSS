@@ -3,6 +3,7 @@ mod core_database;
 pub(super) mod fpm_gate;
 mod health;
 pub(crate) mod manager;
+mod object_cache;
 mod packages;
 mod recovery;
 
