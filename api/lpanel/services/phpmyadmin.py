@@ -42,7 +42,7 @@ from lpanel.models import (
 from lpanel.models import Session as LoginSession
 from lpanel.services import accounts, databases
 from lpanel.services.audit import audit
-from lpanel.services.auth import token_hash, utcnow
+from lpanel.services.auth import full_session, token_hash, utcnow
 from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 
 logger = logging.getLogger(__name__)
@@ -455,8 +455,8 @@ def admin_grant_session(db: Session, grant: str) -> LoginSession | None:
     if session_id > 2**63 - 1 or expiry <= now.replace(tzinfo=UTC).timestamp():
         return None
     with db.begin():
-        session = db.scalar(
-            select(LoginSession)
+        current = db.execute(
+            select(LoginSession, User)
             .join(User)
             .where(
                 LoginSession.id == session_id,
@@ -464,8 +464,11 @@ def admin_grant_session(db: Session, grant: str) -> LoginSession | None:
                 User.role == "admin",
                 User.status == "active",
             )
-        )
-    if session is None or not hmac.compare_digest(grant, _admin_grant(session, expiry)):
+        ).one_or_none()
+        if current is None or not full_session(db, current[0], current[1], now):
+            return None
+        session: LoginSession = current[0]
+    if not hmac.compare_digest(grant, _admin_grant(session, expiry)):
         return None
     return session
 
@@ -473,6 +476,7 @@ def admin_grant_session(db: Session, grant: str) -> LoginSession | None:
 def _launch_details(
     db: Session, token: str
 ) -> tuple[int, str | None, LoginSession, User]:
+    now = utcnow()
     row = db.execute(
         select(
             PhpMyAdminToken.database_id, PhpMyAdminToken.launch_ip, LoginSession, User
@@ -481,12 +485,12 @@ def _launch_details(
         .join(User, User.id == LoginSession.user_id)
         .where(
             PhpMyAdminToken.token_hash == token_hash(token),
-            PhpMyAdminToken.expires_at > utcnow(),
-            LoginSession.expires_at > utcnow(),
+            PhpMyAdminToken.expires_at > now,
+            LoginSession.expires_at > now,
             User.status == "active",
         )
     ).one_or_none()
-    if row is None:
+    if row is None or not full_session(db, row[2], row[3], now):
         raise InvalidToken
     database_id, launch_ip, session, user = row
     nonce, _, proof = token.partition(".")
@@ -650,20 +654,20 @@ def exchange(
         )
     with accounts.lock_existing(db, database_path, account_id):
         with db.begin():
-            if (
-                db.scalar(
-                    select(LoginSession.id)
-                    .join(User, User.id == LoginSession.user_id)
-                    .where(
-                        LoginSession.id == session.id,
-                        LoginSession.token_hash == session.token_hash,
-                        LoginSession.expires_at > utcnow(),
-                        User.status == "active",
-                        User.role == user.role,
-                    )
+            now = utcnow()
+            current = db.execute(
+                select(LoginSession, User)
+                .join(User, User.id == LoginSession.user_id)
+                .where(
+                    LoginSession.id == session.id,
+                    LoginSession.token_hash == session.token_hash,
+                    LoginSession.expires_at > now,
+                    User.status == "active",
+                    User.role == user.role,
                 )
-                is None
-            ):
+                .execution_options(populate_existing=True)
+            ).one_or_none()
+            if current is None or not full_session(db, current[0], current[1], now):
                 raise InvalidToken
             database, account = _available_database(db, database_id, user)
         # Keep the account locked through provisioning so the schema cannot

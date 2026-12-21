@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useActivityApi } from '../api/activity'
+import { twoFactorLabel, useActivityApi } from '../api/activity'
 import DataTable from '../components/DataTable.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -66,7 +66,7 @@ function latest() {
               </StatusPill>
               <div v-if="event.first_seen_at">{{ event.attempt_count }} {{ event.attempt_count === 1 ? 'attempt' : 'attempts' }}</div>
             </td>
-            <td>{{ event.two_factor_used == null ? 'Unknown' : event.two_factor_used ? 'Used' : 'Not used' }}</td>
+            <td>{{ twoFactorLabel(event) }}</td>
           </tr>
         </tbody>
       </DataTable>

@@ -17,6 +17,7 @@ from lpanel.routers.dependencies import (
     has_host,
     require_admin,
     require_client,
+    require_no_pending_session,
 )
 from lpanel.services import auth, phpmyadmin
 
@@ -76,6 +77,8 @@ def _authorized(session: LoginSession, *, admin_launch: bool = False) -> Respons
 def authorize(request: Request, db: Db) -> Response:
     if not has_host(request, get_settings(request).panel_domain):
         raise HTTPException(403, "Client panel host required.")
+    browser_token = request.cookies.get(SESSION_COOKIE)
+    require_no_pending_session(db, "client", browser_token)
     kind = request.headers.get("X-Lpanel-Pma-Entry")
     if kind == "lpanel-signon.php":
         token = request.headers.get("X-Lpanel-Pma-Launch", "")
@@ -87,7 +90,7 @@ def authorize(request: Request, db: Db) -> Response:
         if session is None:
             raise HTTPException(401, "phpMyAdmin login expired.")
         return _authorized(session)
-    current = auth.find_session(db, "client", request.cookies.get(SESSION_COOKIE))
+    current = auth.find_session(db, "client", browser_token)
     if current is None:
         raise HTTPException(401, "Authentication required.")
     return _authorized(current[0])

@@ -7,14 +7,20 @@ type Schemas = components['schemas']
 export type PanelUser = Schemas['UserView']
 export type PanelRole = Exclude<PanelUser['role'], 'reseller'>
 export type LoginData = Schemas['LoginRequest']
+export type TwoFactorStep = Schemas['TwoFactorPendingResponse']['next_step']
 export type Job = (Schemas['JobView'] | Schemas['ClientJobView']) & { packageOutput?: Schemas['PackageOutput'] }
 type JobId = paths['/api/admin/jobs/{id}']['get']['parameters']['path']['id']
 export const CSRF_HEADER = 'X-CSRF-Token'
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly twoFactorStep?: TwoFactorStep) {
     super(message)
   }
+}
+
+export function responseTwoFactorStep(response: Response) {
+  const step = response.headers.get('X-Panel-Two-Factor-Step')
+  return response.status === 401 && (step === 'verify' || step === 'enroll') ? step : undefined
 }
 
 export function checkResponse({ response, error }: { response: Response; error?: unknown }) {
@@ -23,7 +29,7 @@ export function checkResponse({ response, error }: { response: Response; error?:
   const detail = error && typeof error === 'object'
     ? ('detail' in error ? error.detail : 'message' in error ? error.message : null)
     : null
-  throw new ApiError(response.status, typeof detail === 'string' ? detail : '')
+  throw new ApiError(response.status, typeof detail === 'string' ? detail : '', responseTwoFactorStep(response))
 }
 
 export function responseData<T>(result: { response: Response; data?: T; error?: unknown }): T {
@@ -69,7 +75,11 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
       return responseData(await api.GET(role === 'admin' ? '/api/admin/me' : '/api/auth/me', { signal }))
     },
     async login(body: LoginData) {
-      return responseData(await api.POST('/api/auth/login', { body })).user
+      const result = responseData(await api.POST('/api/auth/login', { body }))
+      return 'user' in result ? result.user : result.next_step
+    },
+    async twoFactorStatus(signal?: AbortSignal) {
+      return responseData(await api.GET('/api/auth/two-factor', { signal }))
     },
     async logout() {
       checkResponse(await api.POST('/api/auth/logout'))

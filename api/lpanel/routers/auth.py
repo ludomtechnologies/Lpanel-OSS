@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from secrets import token_urlsafe
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -10,6 +10,7 @@ from lpanel.routers.dependencies import (
     SESSION_COOKIE,
     Authenticated,
     Db,
+    check_csrf,
     client_ip,
     get_settings,
     require_auth_host,
@@ -28,21 +29,26 @@ from lpanel.services.auth import (
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 AuthHost = Annotated[Role, Depends(require_auth_host)]
 CsrfCheck = Depends(require_csrf)
+REMEMBERED_DEVICE_COOKIE = "__Host-lpanel-remembered"
 NewPassword = Annotated[
     SecretStr,
     Field(min_length=MIN_NEW_PASSWORD_LENGTH, max_length=MAX_NEW_PASSWORD_LENGTH),
 ]
 
 
-class UserView(BaseModel):
+class UserProfile(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
     username: str | None
     email: str | None
     role: UserRole
     name: str
     email_verified_at: datetime | None
+    two_factor_enabled: bool = False
+
+
+class UserView(UserProfile):
+    id: int
 
 
 class LoginRequest(BaseModel):
@@ -56,6 +62,10 @@ class CsrfResponse(BaseModel):
 
 class LoginResponse(CsrfResponse):
     user: UserView
+
+
+class TwoFactorPendingResponse(CsrfResponse):
+    next_step: Literal["verify", "enroll"]
 
 
 class EmailRequest(BaseModel):
@@ -75,22 +85,37 @@ class VerifyEmailRequest(TokenRequest):
     signup: bool = False
 
 
-def set_auth_cookie(response: Response, key: str, value: str) -> None:
+def set_auth_cookie(
+    response: Response,
+    key: str,
+    value: str,
+    *,
+    max_age: int = int(auth.SESSION_LIFETIME.total_seconds()),
+) -> None:
     response.set_cookie(
         key,
         value,
-        max_age=int(auth.SESSION_LIFETIME.total_seconds()),
+        max_age=max_age,
         secure=True,
         httponly=True,
         samesite="lax",
     )
 
 
-def too_many_attempts() -> HTTPException:
+def set_session(response: Response, result: auth.SignIn) -> None:
+    lifetime = auth.CHALLENGE_LIFETIME if result.pending else auth.SESSION_LIFETIME
+    for key, value in (
+        (SESSION_COOKIE, result.token),
+        (CSRF_COOKIE, result.csrf_token),
+    ):
+        set_auth_cookie(response, key, value, max_age=int(lifetime.total_seconds()))
+
+
+def too_many_attempts(window: timedelta = auth.RATE_WINDOW) -> HTTPException:
     return HTTPException(
         429,
         "Too many attempts. Try again later.",
-        headers={"Retry-After": str(int(auth.RATE_WINDOW.total_seconds()))},
+        headers={"Retry-After": str(int(window.total_seconds()))},
     )
 
 
@@ -105,7 +130,11 @@ def password_hash_busy() -> HTTPException:
 @router.get("/csrf")
 def csrf(request: Request, response: Response, role: AuthHost, db: Db) -> CsrfResponse:
     current = auth.find_session(
-        db, role, request.cookies.get(SESSION_COOKIE), include_reseller=True
+        db,
+        role,
+        request.cookies.get(SESSION_COOKIE),
+        include_reseller=True,
+        allow_pending=True,
     )
     token = (
         current[0].csrf_token
@@ -139,7 +168,7 @@ async def login(
     request: Request,
     response: Response,
     role: Annotated[Role, Depends(login_role)],
-) -> LoginResponse:
+) -> LoginResponse | TwoFactorPendingResponse:
     try:
         result = await auth.login(
             request.app.state.db,
@@ -149,6 +178,7 @@ async def login(
             client_ip(request),
             request.headers.get("user-agent", "")[:1024],
             request.cookies.get(SESSION_COOKIE),
+            request.cookies.get(REMEMBERED_DEVICE_COOKIE),
         )
     except auth.RateLimited:
         raise too_many_attempts() from None
@@ -156,10 +186,14 @@ async def login(
         raise password_hash_busy() from None
     if result is None:
         raise HTTPException(401, "Invalid credentials.")
-    user, session_token, csrf_token = result
-    set_auth_cookie(response, SESSION_COOKIE, session_token)
-    set_auth_cookie(response, CSRF_COOKIE, csrf_token)
-    return LoginResponse(user=UserView.model_validate(user), csrf_token=csrf_token)
+    set_session(response, result)
+    if result.pending:
+        return TwoFactorPendingResponse(
+            next_step=result.pending, csrf_token=result.csrf_token
+        )
+    return LoginResponse(
+        user=UserView.model_validate(result.user), csrf_token=result.csrf_token
+    )
 
 
 @router.get("/me")
@@ -168,7 +202,19 @@ def me(current: Authenticated) -> UserView:
 
 
 @router.post("/logout", status_code=204)
-def logout(request: Request, current: Authenticated, db: Db) -> Response:
+def logout(request: Request, role: AuthHost, db: Db) -> Response:
+    if "authorization" in request.headers:
+        raise HTTPException(403, "A browser session is required.")
+    current = auth.find_session(
+        db,
+        role,
+        request.cookies.get(SESSION_COOKIE),
+        include_reseller=True,
+        allow_pending=True,
+    )
+    if current is None:
+        raise HTTPException(401, "Authentication required.")
+    check_csrf(request, current[0].csrf_token)
     auth.logout(db, current[0], client_ip(request))
     response = Response(status_code=204)
     for key in (SESSION_COOKIE, CSRF_COOKIE):

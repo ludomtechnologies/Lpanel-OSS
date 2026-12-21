@@ -24,6 +24,7 @@ from lpanel.models import (
     LoginJournalCheckpoint,
     MailSettings,
     Site,
+    TwoFactorResult,
 )
 from lpanel.services import login_history
 from lpanel.services.auth import utcnow
@@ -48,6 +49,7 @@ class LoginEventView(BaseModel):
     ip: str | None
     success: bool
     two_factor_used: bool | None
+    two_factor_result: TwoFactorResult | None = None
     first_seen_at: datetime | None
     attempt_count: int
     throttle_scope: Literal["ip", "pair"] | None
@@ -208,6 +210,7 @@ def list_events(
                 ip=row.ip,
                 success=row.success,
                 two_factor_used=row.two_factor_used,
+                two_factor_result=row.two_factor_result,
                 first_seen_at=(
                     row.first_seen_at.replace(tzinfo=UTC) if row.first_seen_at else None
                 ),

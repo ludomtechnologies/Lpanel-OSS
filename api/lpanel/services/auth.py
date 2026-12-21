@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from threading import BoundedSemaphore, Condition
@@ -25,19 +26,25 @@ from lpanel.models import (
     EmailToken,
     LoginEvent,
     OutboxEmail,
+    RememberedDevice,
+    TwoFactorResult,
     User,
 )
 from lpanel.models import Session as LoginSession
-from lpanel.services import login_history
+from lpanel.services import login_history, two_factor_policy
 from lpanel.services.audit import audit
 
 Role = Literal["admin", "client"]
 UserRole = Literal["admin", "client", "reseller"]
 EmailPurpose = Literal["verify", "reset"]
 SESSION_LIFETIME = timedelta(hours=12)
+CHALLENGE_LIFETIME = timedelta(minutes=10)
+REMEMBERED_DEVICE_LIFETIME = timedelta(days=30)
 EMAIL_TOKEN_LIFETIME = timedelta(hours=1)
 RATE_WINDOW = timedelta(minutes=15)
 ATTEMPT_LIMIT = 5
+TWO_FACTOR_SOURCE_WINDOW = timedelta(minutes=1)
+TWO_FACTOR_SOURCE_LIMIT = 3
 THROTTLE_LOG_BUSY_TIMEOUT_MS = 100
 MIN_NEW_PASSWORD_LENGTH = 12
 MAX_NEW_PASSWORD_LENGTH = 128
@@ -69,13 +76,22 @@ DUMMY_HASH = (
 )
 
 
+@dataclass(frozen=True)
+class SignIn:
+    user: User
+    token: str
+    csrf_token: str
+    pending: Literal["verify", "enroll"] | None
+
+
 def _host_roles(role: Role) -> tuple[UserRole, ...]:
     return ("client", "reseller") if role == "client" else ("admin",)
 
 
 class RateLimited(Exception):
-    def __init__(self, scope: str = "") -> None:
+    def __init__(self, scope: str = "", window: timedelta = RATE_WINDOW) -> None:
         self.scope = scope
+        self.window = window
 
 
 class PasswordHashBusy(Exception):
@@ -97,7 +113,9 @@ def _check_buckets(
     now: datetime,
     *,
     window: timedelta = RATE_WINDOW,
+    limit: int | None = None,
 ) -> None:
+    attempt_limit = ATTEMPT_LIMIT if limit is None else limit
     for scope, subject in buckets:
         recent = (
             select(AuthAttempt.id)
@@ -106,11 +124,11 @@ def _check_buckets(
                 AuthAttempt.subject == subject,
                 AuthAttempt.attempted_at > now - window,
             )
-            .offset(ATTEMPT_LIMIT - 1)
+            .offset(attempt_limit - 1)
             .limit(1)
         )
         if db.scalar(recent) is not None:
-            raise RateLimited(scope)
+            raise RateLimited(scope, window)
 
 
 def expired_attempts(now: datetime) -> Select[tuple[int]]:
@@ -138,6 +156,17 @@ def _charge_attempt(
     now: datetime,
 ) -> None:
     _check_buckets(db, buckets, now)
+    _record_charged_attempt(db, action, role, ip, buckets, now)
+
+
+def _record_charged_attempt(
+    db: Session,
+    action: str,
+    role: Role,
+    ip: str,
+    buckets: list[tuple[str, str]],
+    now: datetime,
+) -> None:
     db.execute(delete(AuthAttempt).where(AuthAttempt.id.in_(expired_attempts(now))))
     _record_attempt(db, buckets, now)
     audit(db, f"auth.{action}_attempt", f"auth:{role}", ip=ip)
@@ -165,6 +194,47 @@ def charge_attempt(
     _charge_attempt(
         db, action, role, ip, _attempt_buckets(action, role, ip, identity), now
     )
+
+
+def _two_factor_code_buckets(
+    role: Role, ip: str, user_id: int
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    identity = token_hash(str(user_id))
+    return (
+        (f"{role}:two_factor_code:identity", identity),
+        (f"{role}:two_factor_code:pair:{identity}", ip_bucket(ip)),
+    )
+
+
+def check_two_factor_code(
+    db: Session, role: Role, ip: str, user_id: int, now: datetime
+) -> None:
+    identity, pair = _two_factor_code_buckets(role, ip, user_id)
+    _check_buckets(db, [identity], now)
+    _check_buckets(
+        db, [pair], now, window=TWO_FACTOR_SOURCE_WINDOW, limit=TWO_FACTOR_SOURCE_LIMIT
+    )
+
+
+def record_two_factor_code_failure(
+    db: Session, role: Role, ip: str, user_id: int, now: datetime
+) -> None:
+    # Verification and failure accounting share the write transaction that checked the buckets.
+    _record_charged_attempt(
+        db,
+        "two_factor_code",
+        role,
+        ip,
+        list(_two_factor_code_buckets(role, ip, user_id)),
+        now,
+    )
+
+
+def charge_two_factor_password_attempt(
+    db: Session, role: Role, ip: str, user_id: int, now: datetime
+) -> None:
+    buckets = [(f"{role}:two_factor_password:identity", token_hash(str(user_id)))]
+    _charge_attempt(db, "two_factor_password", role, ip, buckets, now)
 
 
 def charge_admin_attempt(
@@ -212,18 +282,23 @@ def password_hash_slot(*, wait: float = 0, priority: bool = False) -> Iterator[N
 def purge_expired_credentials(engine: Engine) -> None:
     now = utcnow()
     with Session(engine) as db:
-        for model in (LoginSession, EmailToken, AccountInvitation):
+        for model, primary_key in (
+            (LoginSession, LoginSession.id),
+            (EmailToken, EmailToken.id),
+            (AccountInvitation, AccountInvitation.id),
+            (RememberedDevice, RememberedDevice.token_hash),
+        ):
             expired = (
-                select(model.id)
+                select(primary_key)
                 .where(model.expires_at <= now)
-                .order_by(model.expires_at, model.id)
+                .order_by(model.expires_at, primary_key)
                 .limit(CREDENTIAL_CLEANUP_BATCH)
             )
             with db.begin():
                 due = db.scalar(expired.limit(1))
             if due is not None:
                 with write_transaction(db):
-                    db.execute(delete(model).where(model.id.in_(expired)))
+                    db.execute(delete(model).where(primary_key.in_(expired)))
 
 
 async def run_credential_cleanup(engine: Engine, stop: asyncio.Event) -> None:
@@ -242,7 +317,13 @@ def cancel_sessions(
     statement = delete(LoginSession).where(LoginSession.user_id == user_id)
     if keep_session_id is not None:
         statement = statement.where(LoginSession.id != keep_session_id)
+        db.execute(
+            update(LoginSession)
+            .where(LoginSession.id == keep_session_id, LoginSession.user_id == user_id)
+            .values(totp_setup_secret=None, totp_setup_expires_at=None)
+        )
     db.execute(statement)
+    db.execute(delete(RememberedDevice).where(RememberedDevice.user_id == user_id))
 
 
 def replace_password(
@@ -296,6 +377,7 @@ def record_login_result(
     *,
     success: bool,
     user_agent: str = "",
+    two_factor_result: TwoFactorResult | None = None,
 ) -> None:
     now = utcnow()
     login_history.record(
@@ -309,7 +391,9 @@ def record_login_result(
             occurred_at=now,
             ip=None if ip == "unknown" else ip,
             success=success,
-            two_factor_used=False,
+            two_factor_used=two_factor_result
+            in {"verified", "recovery", "remembered", "enrolled"},
+            two_factor_result=two_factor_result,
         ),
         now,
     )
@@ -421,8 +505,9 @@ async def login(
     ip: str,
     user_agent: str,
     previous_token: str | None,
-) -> tuple[User, str, str] | None:
-    def authenticate(*, priority: bool = False) -> tuple[User, str, str] | None:
+    remembered_token: str | None = None,
+) -> SignIn | None:
+    def authenticate(*, priority: bool = False) -> SignIn | None:
         with Session(engine, expire_on_commit=False) as db:
             return _login(
                 db,
@@ -432,12 +517,13 @@ async def login(
                 ip,
                 user_agent,
                 previous_token,
+                remembered_token,
                 priority=priority,
             )
 
     if previous_token:
 
-        def authenticate_priority() -> tuple[bool, tuple[User, str, str] | None]:
+        def authenticate_priority() -> tuple[bool, SignIn | None]:
             with Session(engine) as db:
                 live = (
                     find_session(db, role, previous_token, include_reseller=True)
@@ -481,9 +567,10 @@ def _login(
     ip: str,
     user_agent: str,
     previous_token: str | None,
+    remembered_token: str | None,
     *,
     priority: bool,
-) -> tuple[User, str, str] | None:
+) -> SignIn | None:
     identifier = identifier.strip().casefold()
     field = User.email if "@" in identifier else User.username
     lookup = select(User).where(field == identifier, User.role.in_(_host_roles(role)))
@@ -562,53 +649,128 @@ def _login(
                 user_agent=user_agent,
             )
             return None
-        if priority and previous_token:
+        if previous_token:
             db.execute(
                 delete(LoginSession).where(
-                    LoginSession.token_hash == token_hash(previous_token)
+                    LoginSession.token_hash == token_hash(previous_token),
+                    LoginSession.user_id.in_(
+                        select(User.id).where(User.role.in_(_host_roles(role)))
+                    ),
                 )
             )
-        session_token, csrf_token = token_urlsafe(32), token_urlsafe(32)
-        db.add(
-            LoginSession(
-                user_id=current.id,
-                token_hash=token_hash(session_token),
-                csrf_token=csrf_token,
-                ip=ip,
-                user_agent=user_agent,
-                expires_at=utcnow() + SESSION_LIFETIME,
+        now = utcnow()
+        remembered = (
+            current.two_factor_enabled
+            and remembered_token
+            and db.scalar(
+                select(RememberedDevice.token_hash).where(
+                    RememberedDevice.token_hash == token_hash(remembered_token),
+                    RememberedDevice.user_id == current.id,
+                    RememberedDevice.expires_at > now,
+                )
             )
         )
-        record_auth_action(db, "auth.login", current.id, ip)
-        record_login_result(db, current, ip, success=True, user_agent=user_agent)
-    return current, session_token, csrf_token
+        pending: Literal["verify", "enroll"] | None = None
+        if current.two_factor_enabled and not remembered:
+            pending = "verify"
+        elif two_factor_policy.enrollment_required(db, current, now):
+            pending = "enroll"
+        result = issue_session(db, current, ip, user_agent, pending=pending)
+        if pending is None:
+            record_auth_action(db, "auth.login", current.id, ip)
+            record_login_result(
+                db,
+                current,
+                ip,
+                success=True,
+                user_agent=user_agent,
+                two_factor_result="remembered" if remembered else None,
+            )
+        else:
+            record_auth_action(db, "auth.two_factor_challenge", current.id, ip)
+    return result
+
+
+def issue_session(
+    db: Session,
+    user: User,
+    ip: str,
+    user_agent: str,
+    *,
+    pending: Literal["verify", "enroll"] | None = None,
+) -> SignIn:
+    token, csrf_token = token_urlsafe(32), token_urlsafe(32)
+    db.add(
+        LoginSession(
+            user_id=user.id,
+            token_hash=token_hash(token),
+            csrf_token=csrf_token,
+            ip=ip,
+            user_agent=user_agent,
+            two_factor_pending=pending,
+            expires_at=utcnow() + (CHALLENGE_LIFETIME if pending else SESSION_LIFETIME),
+        )
+    )
+    return SignIn(user, token, csrf_token, pending)
 
 
 def find_session(
-    db: Session, role: Role, token: str | None, *, include_reseller: bool = False
+    db: Session,
+    role: Role,
+    token: str | None,
+    *,
+    include_reseller: bool = False,
+    allow_pending: bool = False,
 ) -> tuple[LoginSession, User] | None:
     if not token:
         return None
     with db.begin():
         return find_session_in_transaction(
-            db, role, token, include_reseller=include_reseller
+            db,
+            role,
+            token,
+            include_reseller=include_reseller,
+            allow_pending=allow_pending,
         )
 
 
 def find_session_in_transaction(
-    db: Session, role: Role, token: str, *, include_reseller: bool = False
+    db: Session,
+    role: Role,
+    token: str,
+    *,
+    include_reseller: bool = False,
+    allow_pending: bool = False,
 ) -> tuple[LoginSession, User] | None:
+    now = utcnow()
     row = db.execute(
         select(LoginSession, User)
         .join(User, LoginSession.user_id == User.id)
         .where(
             LoginSession.token_hash == token_hash(token),
-            LoginSession.expires_at > utcnow(),
+            LoginSession.expires_at > now,
             User.status == "active",
             User.role.in_(_host_roles(role) if include_reseller else (role,)),
         )
+        .execution_options(populate_existing=True)
     ).one_or_none()
-    return (row[0], row[1]) if row else None
+    if row is None or (not allow_pending and not full_session(db, row[0], row[1], now)):
+        return None
+    return row[0], row[1]
+
+
+def session_two_factor_step(
+    db: Session, session: LoginSession, user: User, now: datetime
+) -> Literal["verify", "enroll"] | None:
+    if session.two_factor_pending:
+        return session.two_factor_pending
+    if two_factor_policy.enrollment_required(db, user, now):
+        return "enroll"
+    return None
+
+
+def full_session(db: Session, session: LoginSession, user: User, now: datetime) -> bool:
+    return session_two_factor_step(db, session, user, now) is None
 
 
 def logout(db: Session, session: LoginSession, ip: str) -> None:

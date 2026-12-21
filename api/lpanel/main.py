@@ -22,6 +22,7 @@ from lpanel.routers import (
     nodes,
     public,
     resellers,
+    two_factor,
     webdav,
 )
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
@@ -311,6 +312,7 @@ def create_app(
     app.state.backup_downloads = backups.DownloadLimiter()
     app.state.api_key_sources = {"admin": SourceLimiter(), "client": SourceLimiter()}
     app.include_router(auth.router)
+    app.include_router(two_factor.router)
     app.include_router(api_keys.router)
     app.include_router(admin.router)
     app.include_router(admin.versioned_router)

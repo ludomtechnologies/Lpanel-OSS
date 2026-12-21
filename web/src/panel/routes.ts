@@ -27,6 +27,7 @@ export const clientRoutes = [
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
   { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
   { path: '/api-keys', name: 'api-keys', meta: { label: 'API keys' }, component: () => import('../shared/views/ApiKeysView.vue') },
+  { path: '/two-factor', name: 'two-factor', meta: { label: 'Two-factor sign-in' }, component: () => import('../shared/views/TwoFactorView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]
 

@@ -84,7 +84,7 @@ export function adminChecklist(state: { email?: boolean; plan?: boolean; backup?
     { label: 'Schedule a daily security scan', done: state.scan, to: { name: 'guard' } },
     { label: 'Set up app runtimes', done: state.runtimes, to: { name: 'settings-app-runtimes' } },
     { label: 'Enable automatic updates', done: state.updates, to: { name: 'updates' } },
-    { label: 'Admin two-step sign-in', done: state.twoFactor, unavailable: 'Unavailable in this release' },
+    { label: 'Admin two-step sign-in', done: state.twoFactor, to: { name: 'two-factor' } },
   ]
 }
 

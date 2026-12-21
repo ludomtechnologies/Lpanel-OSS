@@ -1968,6 +1968,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/two-factor/clients/{user_id}/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reset Client */
+        post: operations["reset_client_api_admin_two_factor_clients__user_id__reset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/two-factor/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Policy */
+        get: operations["policy_api_admin_two_factor_policy_get"];
+        /** Update Policy */
+        put: operations["update_policy_api_admin_two_factor_policy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/updates": {
         parameters: {
             query?: never;
@@ -2235,6 +2270,91 @@ export interface paths {
         put?: never;
         /** Signup Details */
         post: operations["signup_details_api_auth_signup_details_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/two-factor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Status */
+        get: operations["status_api_auth_two_factor_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/two-factor/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm Setup */
+        post: operations["confirm_setup_api_auth_two_factor_confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/two-factor/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Disable */
+        post: operations["disable_api_auth_two_factor_disable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/two-factor/setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Setup */
+        post: operations["setup_api_auth_two_factor_setup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/two-factor/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify */
+        post: operations["verify_api_auth_two_factor_verify_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4157,7 +4277,7 @@ export interface components {
         /** AccountCreate */
         AccountCreate: {
             /** Owner User Id */
-            owner_user_id: number;
+            owner_user_id: number | string;
             /** Plan Id */
             plan_id: number;
             /** Username */
@@ -5029,11 +5149,11 @@ export interface components {
             /** Email Verified At */
             email_verified_at: string | null;
             /** Id */
-            id: number;
+            id: string;
             /** Name */
             name: string;
             /** Reseller Id */
-            reseller_id: number | null;
+            reseller_id: string | null;
             /**
              * Role
              * @enum {string}
@@ -5044,6 +5164,11 @@ export interface components {
              * @enum {string}
              */
             status: "active" | "disabled";
+            /**
+             * Two Factor Enabled
+             * @default false
+             */
+            two_factor_enabled?: boolean;
             /** Username */
             username: string | null;
         };
@@ -5066,6 +5191,29 @@ export interface components {
             pending_job_id: string | null;
             /** Recovery Pending */
             recovery_pending: boolean;
+        };
+        /** ConfirmSetupInput */
+        ConfirmSetupInput: {
+            /**
+             * Code
+             * Format: password
+             */
+            code: string;
+            /** Current Code */
+            current_code?: string | null;
+        };
+        /** CredentialInput */
+        CredentialInput: {
+            /**
+             * Code
+             * Format: password
+             */
+            code: string;
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
         };
         /** CronJob */
         CronJob: {
@@ -6539,6 +6687,8 @@ export interface components {
             success: boolean;
             /** Throttle Scope */
             throttle_scope: ("ip" | "pair") | null;
+            /** Two Factor Result */
+            two_factor_result?: ("verified" | "recovery" | "remembered" | "enrolled" | "invalid") | null;
             /** Two Factor Used */
             two_factor_used: boolean | null;
             /** User Agent */
@@ -7074,6 +7224,14 @@ export interface components {
             /** Next Cursor */
             readonly next_cursor: string | null;
         };
+        /** PasswordInput */
+        PasswordInput: {
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+        };
         /** PasswordResetRequest */
         PasswordResetRequest: {
             /**
@@ -7407,6 +7565,18 @@ export interface components {
             /** Ssh Enabled */
             ssh_enabled?: boolean;
         };
+        /** Policy */
+        Policy: {
+            /** Admin Deadline */
+            admin_deadline?: string | null;
+            /** Client Deadline */
+            client_deadline?: string | null;
+            /**
+             * Grace Days
+             * @default 7
+             */
+            grace_days?: number;
+        };
         /** PolicyEdit */
         PolicyEdit: {
             policy: components["schemas"]["SpamPolicy"];
@@ -7686,6 +7856,11 @@ export interface components {
              * @default false
              */
             dry_run?: boolean;
+        };
+        /** RecoveryCodesView */
+        RecoveryCodesView: {
+            /** Recovery Codes */
+            recovery_codes: string[];
         };
         /** RedirectRule */
         RedirectRule: {
@@ -8220,6 +8395,13 @@ export interface components {
             /** Status */
             status: string;
         };
+        /** SetupView */
+        SetupView: {
+            /** Qr */
+            qr: boolean[][];
+            /** Secret */
+            secret: string;
+        };
         /** SftpConfig */
         SftpConfig: {
             /** Fingerprint */
@@ -8628,6 +8810,28 @@ export interface components {
             /** Id */
             id: string;
         };
+        /** TwoFactorPendingResponse */
+        TwoFactorPendingResponse: {
+            /** Csrf Token */
+            csrf_token: string;
+            /**
+             * Next Step
+             * @enum {string}
+             */
+            next_step: "verify" | "enroll";
+        };
+        /** TwoFactorStatus */
+        TwoFactorStatus: {
+            /** Deadline */
+            deadline: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ready" | "verify" | "enroll";
+        };
         /** UpdateApply */
         UpdateApply: {
             /** Attempt Id */
@@ -8641,6 +8845,20 @@ export interface components {
         UpdateCheck: {
             /** Exit Code */
             exit_code: number;
+        };
+        /** UpdatePolicy */
+        UpdatePolicy: {
+            /** Grace Days */
+            grace_days: number;
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+            /** Require Admins */
+            require_admins: boolean;
+            /** Require Clients */
+            require_clients: boolean;
         };
         /** Updates */
         Updates: {
@@ -8767,6 +8985,11 @@ export interface components {
              * @enum {string}
              */
             role: "admin" | "client" | "reseller";
+            /**
+             * Two Factor Enabled
+             * @default false
+             */
+            two_factor_enabled?: boolean;
             /** Username */
             username: string | null;
         };
@@ -8797,6 +9020,19 @@ export interface components {
              * Format: password
              */
             token: string;
+        };
+        /** VerifyInput */
+        VerifyInput: {
+            /**
+             * Code
+             * Format: password
+             */
+            code: string;
+            /**
+             * Remember Device
+             * @default false
+             */
+            remember_device?: boolean;
         };
         /** WafAudit */
         WafAudit: {
@@ -13099,6 +13335,92 @@ export interface operations {
             };
         };
     };
+    reset_client_api_admin_two_factor_clients__user_id__reset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CredentialInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    policy_api_admin_two_factor_policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Policy"];
+                };
+            };
+        };
+    };
+    update_policy_api_admin_two_factor_policy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePolicy"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Policy"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_updates_api_admin_updates_get: {
         parameters: {
             query?: never;
@@ -13164,7 +13486,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                user_id: number | string;
+                user_id: string;
             };
             cookie?: never;
         };
@@ -13404,7 +13726,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LoginResponse"];
+                    "application/json": components["schemas"]["LoginResponse"] | components["schemas"]["TwoFactorPendingResponse"];
                 };
             };
             /** @description Validation Error */
@@ -13540,6 +13862,156 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SignupReview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    status_api_auth_two_factor_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TwoFactorStatus"];
+                };
+            };
+        };
+    };
+    confirm_setup_api_auth_two_factor_confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmSetupInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryCodesView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disable_api_auth_two_factor_disable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CredentialInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    setup_api_auth_two_factor_setup_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PasswordInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SetupView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verify_api_auth_two_factor_verify_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginResponse"];
                 };
             };
             /** @description Validation Error */

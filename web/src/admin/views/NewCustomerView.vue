@@ -30,7 +30,7 @@ const clients = useResource(async (signal) => {
 const { busy, run } = useAction()
 const steps = computed(() => props.websiteOnly ? ['Website address', 'Review and create'] : ['Customer and plan', 'Website address', 'Review and create'])
 const step = ref(0)
-const clientId = ref<number>()
+const clientId = ref<AdminSchema['ClientView']['id']>()
 const planId = ref<AdminSchema['AdminPlanView']['id']>()
 const accountId = ref<number>()
 const username = ref('')
@@ -40,7 +40,7 @@ const secure = ref(true)
 const createdAccount = ref<AdminSchema['AccountView']>()
 const createdSite = ref<AdminSchema['AdminSiteView']>()
 const certificateNote = ref('')
-const customerList = computed(() => clients.data.value?.filter(({ id, status, role, reseller_id, email_verified_at }) => Number.isSafeInteger(id) && status === 'active'
+const customerList = computed(() => clients.data.value?.filter(({ status, role, reseller_id, email_verified_at }) => status === 'active'
   && role === 'client' && (reseller_id == null || email_verified_at)) ?? [])
 const plans = computed(() => records.data.value?.plans.plans.filter(({ id, max_sites }) => max_sites > 0 && Number.isSafeInteger(Number(id))) ?? [])
 const taken = computed(() => records.data.value?.accounts.map(({ username }) => username) ?? [])

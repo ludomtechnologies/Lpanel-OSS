@@ -542,23 +542,27 @@ impl Plan {
 
         // Each render is read-only. The caller holds the configuration locks
         // until all workers finish, and the workers discard their rendered text.
-        let files: Vec<_> = self.create.values().collect();
-        let batch_size = files.len().div_ceil(worker_count);
-        let (first, rest) = files.split_at(batch_size);
+        // Paths sort by directory, which groups expensive vhost renders apart
+        // from PHP pools. Distribute each group across the render workers.
+        let mut batches = vec![Vec::new(); worker_count];
+        for (index, file) in self.create.values().enumerate() {
+            batches[index % worker_count].push(file);
+        }
+        let mut batches = batches.into_iter();
+        let first = batches.next().unwrap_or_default();
         let runtime = tokio::runtime::Handle::try_current().ok();
         let runtime = runtime.as_ref();
         thread::scope(|scope| {
-            let workers = rest
-                .chunks(batch_size)
+            let workers = batches
                 .map(|batch| {
                     thread::Builder::new().spawn_scoped(scope, move || {
                         let _runtime = runtime.map(tokio::runtime::Handle::enter);
-                        render_all(batch.iter().copied(), fs, deadline)
+                        render_all(batch, fs, deadline)
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()
                 .map_err(fs_error)?;
-            let mut result = render_all(first.iter().copied(), fs, deadline);
+            let mut result = render_all(first, fs, deadline);
             for worker in workers {
                 let rendered = worker.join().unwrap_or_else(|_| {
                     Err(fs_error(io::Error::other(
