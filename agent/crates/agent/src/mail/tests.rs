@@ -28,7 +28,7 @@ const DOMAIN: &str = "example.net";
 const HOST: &str = "mail.panel.test";
 const ID: &str = "0123456789abcdef0123456789abcdef";
 
-fn settings() -> MailDomain {
+pub(super) fn settings() -> MailDomain {
     MailDomain {
         user: "alice".into(),
         domain: DOMAIN.into(),
@@ -237,10 +237,10 @@ fn reads_only_the_storage_quota_in_kibibytes() {
     assert_eq!(parse_usage(b"One\tSTORAGE\t1\nTwo\tSTORAGE\t2"), None);
 }
 
-struct MailRunner {
+pub(super) struct MailRunner {
     root: PathBuf,
     calls: Mutex<Vec<Command>>,
-    fail_validation: AtomicBool,
+    pub(super) fail_validation: AtomicBool,
     fail_map_validation: AtomicBool,
     fail_postfix_apply: AtomicBool,
     crash_on_route_check: AtomicBool,
@@ -723,7 +723,7 @@ impl CommandRunner for MailRunner {
     }
 }
 
-fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
+pub(super) fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
     // The Postfix admission socket includes the generation in its name.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path();

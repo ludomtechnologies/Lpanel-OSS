@@ -20,6 +20,7 @@ const namespaceIds = new Set([
 ])
 const technicalPanelNames = [
   /\/etc\/lpanel\/lpanel\.conf\b/g,
+  /\/var\/lib\/lpanel\/cpanel-inbox\b/g,
   /\blpanel-api\b/g,
   /\.lpanel-(?:deploy\.json|ftp\/)/g,
   /\blpanel\.(?:theme|table-density|nginx-restart-job|service-operations|(?:terminal-jobs|sidebar|navigation)\.)/g,

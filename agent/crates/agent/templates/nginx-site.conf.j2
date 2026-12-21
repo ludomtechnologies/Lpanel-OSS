@@ -51,6 +51,16 @@ map $uri $lpanel_redirect_{{ tools.key }} {
     default 0;
 }
 {% endif %}
+{% if tools.denied %}
+map $uri $lpanel_deny_{{ tools.key }} {
+    volatile;
+    "~^/[.]well-known/acme-challenge/" 0;
+{% for pattern in tools.denied %}
+    "{{ pattern }}" 1;
+{% endfor %}
+    default 0;
+}
+{% endif %}
 {% if tools.protection %}
 map $uri $lpanel_auth_{{ tools.key }} {
     volatile;
@@ -318,6 +328,11 @@ server {
 {% include "bandwidth" %}
 {% endif %}
 {% if tools %}
+{% if tools.denied %}
+    if ($lpanel_deny_{{ tools.key }} = 1) {
+        return 403 "Forbidden";
+    }
+{% endif %}
 {% if tools.protection %}
     set $lpanel_directory_auth_site_key $lpanel_auth_site_{{ tools.key }};
     set $lpanel_directory_auth_source $lpanel_auth_source_{{ tools.key }};

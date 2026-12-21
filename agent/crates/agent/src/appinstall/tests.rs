@@ -2151,7 +2151,8 @@ async fn site_copy_publishes_static_files_or_rolls_back_the_destination() {
                         "alice",
                         domain,
                         Some(&Default::default()),
-                        &[]
+                        &[],
+                        [crate::templates::vhost_path(domain).as_path()],
                     )
                     .is_err()
                 );

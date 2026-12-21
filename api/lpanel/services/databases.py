@@ -9,7 +9,7 @@ from time import monotonic_ns
 from typing import Literal
 
 from pydantic import JsonValue
-from sqlalchemy import or_, select
+from sqlalchemy import Exists, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import (
@@ -22,7 +22,7 @@ from lpanel.agent import (
     AgentValidationError,
 )
 from lpanel.db import write_transaction
-from lpanel.models import Account, Database, DatabaseEngine, Plan
+from lpanel.models import Account, Database, DatabaseEngine, Job, Plan
 from lpanel.services import accounts, client_budgets, hosted_config
 from lpanel.services.audit import audit
 
@@ -52,6 +52,37 @@ def get(db: Session, database_id: int) -> Database:
     if database is None:
         raise DatabaseNotFound("Database not found.")
     return database
+
+
+def cpanel_import_reserved() -> Exists:
+    # The reservation and publication checkpoint are both recorded in the job.
+    # This also protects databases created by imports before this check existed.
+    restored = func.json_each(Job.params, "$.restored").table_valued("value")
+    return (
+        select(Job.id)
+        .where(
+            Job.kind == "cpanel.import",
+            Job.status.in_(("queued", "running", "failed")),
+            func.json_extract(Job.params, literal("$.database_ids.") + Database.name)
+            == Database.id,
+            ~select(restored.c.value)
+            .where(restored.c.value == Database.name)
+            .correlate(Database, Job)
+            .exists(),
+        )
+        .correlate(Database)
+        .exists()
+    )
+
+
+def require_published(db: Session, database: Database) -> None:
+    reserved = db.scalar(
+        select(cpanel_import_reserved()).where(Database.id == database.id)
+    )
+    if reserved:
+        raise DatabaseConflict(
+            "The database is reserved by an unfinished cPanel import."
+        )
 
 
 @contextmanager
@@ -167,6 +198,8 @@ def _apply(
     previous: dict[str, JsonValue] | None,
     password: str | None = None,
     max_user_connections: int | None = None,
+    provision_job_id: int | None = None,
+    privileges: list[str] | None = None,
 ) -> None:
     assert database.pending_operation is not None
     params: dict[str, JsonValue] = {
@@ -179,6 +212,8 @@ def _apply(
         params["password"] = password
     if max_user_connections is not None:
         params["max_user_connections"] = max_user_connections
+    if privileges is not None:
+        params["privileges"] = list(privileges)
     if (request_id := _create_request_id(database.pending_operation)) is not None:
         params["request_id"] = request_id
     try:
@@ -190,6 +225,18 @@ def _apply(
             # Preserve an earlier operation whose outcome is still uncertain.
             with write_transaction(db):
                 if action == "create" and previous is None:
+                    if provision_job_id is not None:
+                        job = db.get_one(Job, provision_job_id)
+                        reservations = job.params.get("database_ids")
+                        if isinstance(reservations, dict):
+                            job.params = {
+                                **job.params,
+                                "database_ids": {
+                                    name: id
+                                    for name, id in reservations.items()
+                                    if name != database.name or id != database.id
+                                },
+                            }
                     db.delete(database)
                 else:
                     database.pending_operation = previous
@@ -244,8 +291,13 @@ def create(
     ip: str | None,
     owner_user_id: int | None = None,
     engine: DatabaseEngine = "mariadb",
+    provision_job_id: int | None = None,
+    provision_plan_id: int | None = None,
+    privileges: list[str] | None = None,
 ) -> tuple[Database, str | None]:
     _check_password(password)
+    if privileges is not None and (engine != "mariadb" or not privileges):
+        raise DatabaseValidationError("Invalid MySQL-compatible database privileges.")
     generated = password is None
     with (
         hosted_config.lock(db, database_path),
@@ -264,6 +316,19 @@ def create(
             ).max_db_user_connections
             _check_identifier(name, username)
             _check_identifier(db_user, username)
+            job = (
+                db.get(Job, provision_job_id) if provision_job_id is not None else None
+            )
+            if provision_job_id is not None and (
+                job is None
+                or job.status != "running"
+                or account.plan_id != provision_plan_id
+            ):
+                raise DatabaseConflict("The database provisioning target changed.")
+            reservations = job.params.get("database_ids", {}) if job is not None else {}
+            if not isinstance(reservations, dict):
+                raise DatabaseConflict("Invalid database provisioning state.")
+            reserved_id = reservations.get(name)
 
             matches = db.scalars(
                 select(Database).where(
@@ -280,9 +345,12 @@ def create(
                     or database.account_id != account_id
                     or database.name != name
                     or database.db_user != db_user
-                    or previous is None
-                    or previous.get("action") != "create"
+                    or (job is not None and reserved_id != database.id)
                 ):
+                    raise DatabaseConflict("Database name or login is already in use.")
+                if previous is None and job is not None:
+                    return database, None
+                if previous is None or previous.get("action") != "create":
                     raise DatabaseConflict("Database name or login is already in use.")
                 stored_nonce = previous.get("nonce")
                 if generated != isinstance(stored_nonce, str):
@@ -294,14 +362,22 @@ def create(
                     nonce = stored_nonce
                 request_id = _create_request_id(previous)
             else:
+                if reserved_id is not None:
+                    raise DatabaseConflict("The reserved database was removed.")
                 if (
-                    owner_user_id is not None or engine == "postgresql"
+                    owner_user_id is not None
+                    or engine == "postgresql"
+                    or job is not None
                 ) and not accounts.has_capacity(db, account_id, Database):
                     raise DatabaseConflict(
                         "The account has reached its plan's database limit."
                     )
                 database = Database(
-                    account_id=account_id, name=name, db_user=db_user, engine=engine
+                    account_id=account_id,
+                    name=name,
+                    db_user=db_user,
+                    engine=engine,
+                    password_reset_required=provision_job_id is not None,
                 )
                 db.add(database)
                 previous = None
@@ -325,6 +401,11 @@ def create(
             if owner_user_id is not None:
                 client_budgets.reserve(db, account_id, "databases")
             db.flush()
+            if job is not None and reserved_id is None:
+                job.params = {
+                    **job.params,
+                    "database_ids": {**reservations, name: database.id},
+                }
             _audit(db, database, "create_requested", user_id, ip, dispatch=True)
 
         _apply(
@@ -336,6 +417,8 @@ def create(
             previous=previous,
             password=password,
             max_user_connections=max_user_connections,
+            provision_job_id=provision_job_id,
+            privileges=privileges,
         )
 
         with write_transaction(db):
@@ -356,6 +439,7 @@ def reconcile(
     with _lock_database(db, database_path, database_id) as account_id:
         with write_transaction(db):
             database = get(db, database_id)
+            require_published(db, database)
             pending = database.pending_operation
             if pending is None:
                 return database
@@ -426,6 +510,7 @@ def delete(
             username = account.username
             previous = database.pending_operation
             request_id = _create_request_id(previous) if previous is not None else None
+            require_published(db, database)
             _record_operation(database, "delete", agent, request_id=request_id)
             if owner_user_id is not None:
                 client_budgets.reserve(db, account_id, "databases")
@@ -462,6 +547,7 @@ def set_password(
             accounts.require_available(account)
             username = account.username
             previous = database.pending_operation
+            require_published(db, database)
             _record_operation(database, "set_password", agent)
             max_user_connections = db.get_one(
                 Plan, account.plan_id

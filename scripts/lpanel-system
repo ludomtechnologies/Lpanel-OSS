@@ -257,7 +257,7 @@ panel_csp() {
   printf '%s' "default-src 'none'; script-src 'self'; style-src 'self'${1:-}; img-src 'self' data:; font-src 'self'; connect-src 'self'${2:-}; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; manifest-src 'self'"
 }
 
-proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY_SETTINGS]
+proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY_SETTINGS] [READ_TIMEOUT]
   local upstream="${2:-$API}" forwarded_for='$proxy_add_x_forwarded_for'
   if [[ "$upstream" == unix:* ]]; then
     upstream+=:
@@ -275,7 +275,7 @@ proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;
-        proxy_read_timeout 300s;
+        proxy_read_timeout ${4:-300s};
 ${3:+$3
 }    }
 EOF
@@ -655,6 +655,8 @@ $(security_headers)
     include /etc/nginx/lpanel/admin-allow*.conf;
 $(auth_proxy)
 $(file_upload_proxy)
+$(proxy_block '= /api/admin/cpanel-imports/archives' "$API" $'        proxy_request_buffering off;\n        client_max_body_size 2g;\n        client_body_timeout 15s;' 1210s)
+$(proxy_block '= /api/admin/cpanel-imports/archives/local' "$API" '        client_max_body_size 1k;' 1210s)
 $(proxy_block '= /api/admin/system/rebuild' "$API" '        client_max_body_size 1k;')
 $(proxy_block '= /api/admin/system/rebuild/' "$API" '        client_max_body_size 1k;')
 $(proxy_block /api/)

@@ -18,6 +18,7 @@ const jobTitles = new Map([
   ['ftp.configure', 'Configuring FTPS'],
   ['waf.enable', 'Installing ModSecurity'],
   ['ssh.enable', 'Installing jailed SSH'],
+  ['cpanel.import', 'Importing cPanel backup'],
 ])
 const runtimePhases = new Map([
   ['resolve', 'Finding the latest release in this LTS line'],
@@ -89,6 +90,13 @@ export function terminalLines(entry: TerminalEntry): TerminalLine[] {
         || (!next && status === 'ok')
       lines.push({ at: step.at, text: step.text, tone: failed ? 'failed' : running ? 'running' : done ? 'ok' : 'muted',
         ...(failed || done ? { label: failed ? 'failed' : 'done' } : {}) })
+    }
+  }
+  if (job?.kind === 'cpanel.import' && Array.isArray(job.result?.lines)) {
+    for (const [index, line] of job.result.lines.entries()) {
+      if (line && typeof line.at === 'string' && typeof line.text === 'string') {
+        lines.push({ at: line.at, text: line.text, tone: pending && index === job.result.lines.length - 1 ? 'running' : 'muted' })
+      }
     }
   }
   if (job?.kind === 'runtime.build' && status !== 'queued') {

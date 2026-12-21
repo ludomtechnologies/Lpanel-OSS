@@ -143,12 +143,13 @@ pub(crate) fn has_saved_state(fs: &FsRoot) -> Result<bool, ResponseError> {
     }
 }
 
-pub(crate) fn rebuild_rules(
+pub(crate) fn rebuild_rules<'a>(
     fs: &FsRoot,
     user: &str,
     domain: &str,
     snapshot: Option<&Rules>,
     expected: &[String],
+    existing: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(Option<Rules>, bool), ResponseError> {
     let local =
         state_at(fs, &account_state(user).join(site_key(user, domain)))?.unwrap_or_default();
@@ -156,7 +157,7 @@ pub(crate) fn rebuild_rules(
     let Some(snapshot) = snapshot else {
         // A legacy database only recorded the expected protected directories.
         // Refuse a rebuild until the API has imported the matching agent state.
-        if local.has_rules() || !expected.is_empty() || vhost_has_rules(fs, user, domain)? {
+        if local.has_rules() || !expected.is_empty() || vhost_has_rules_at(fs, user, existing)? {
             return Err(missing());
         }
         return Ok((None, false));
@@ -165,7 +166,7 @@ pub(crate) fn rebuild_rules(
     if expected
         .iter()
         .any(|path| !snapshot.protection.iter().any(|rule| &rule.path == path))
-        || !snapshot.has_rules() && (local.has_rules() || vhost_has_rules(fs, user, domain)?)
+        || !snapshot.has_rules() && (local.has_rules() || vhost_has_rules_at(fs, user, existing)?)
     {
         return Err(missing());
     }
@@ -181,11 +182,21 @@ pub(crate) fn rebuild_rules(
 }
 
 fn vhost_has_rules(fs: &FsRoot, user: &str, domain: &str) -> Result<bool, ResponseError> {
-    for path in [
-        templates::vhost_path(domain),
-        templates::vhost_path(domain).with_extension("off"),
-    ] {
-        match fs.open_trusted_file(&path, 0o022) {
+    let live = templates::vhost_path(domain);
+    vhost_has_rules_at(
+        fs,
+        user,
+        [live.as_path(), live.with_extension("off").as_path()],
+    )
+}
+
+fn vhost_has_rules_at<'a>(
+    fs: &FsRoot,
+    user: &str,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<bool, ResponseError> {
+    for path in paths {
+        match fs.open_trusted_file(path, 0o022) {
             Ok(file) => {
                 use std::io::{BufRead, BufReader};
                 let mut reader = BufReader::new(file);
@@ -200,6 +211,7 @@ fn vhost_has_rules(fs: &FsRoot, user: &str, domain: &str) -> Result<bool, Respon
                 let markers = [
                     b"$lpanel_redirect_".as_slice(),
                     b"$lpanel_auth_",
+                    b"$lpanel_deny_",
                     b"    error_page ",
                 ];
                 loop {
@@ -439,6 +451,8 @@ fn intended_rules(current: &Rules, input: HashedSiteUpdate) -> Result<Rules, Res
         redirects: input.redirects,
         errors: input.errors,
         protection,
+        denied: current.denied.clone(),
+        import_hold: current.import_hold,
         credential_generation,
     })
 }
@@ -467,6 +481,7 @@ fn prepare_transaction(
         return Ok(None);
     }
     if previous.checked_add(1) != Some(new.revision)
+        || new.denied != current.denied
         || (!new.protection.is_empty() && new.credential_generation.is_none())
         || (new.protection != current.protection
             && !new.protection.is_empty()
@@ -726,6 +741,7 @@ pub(crate) struct NginxRules {
     errors: Vec<ErrorPage>,
     error_files: Vec<String>,
     protection: Vec<NginxProtection>,
+    denied: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -742,7 +758,7 @@ struct NginxProtection {
 }
 
 pub(crate) fn nginx_rules(user: &str, domain: &str, rules: &Rules) -> Option<NginxRules> {
-    if rules.redirects.is_empty() && rules.errors.is_empty() && rules.protection.is_empty() {
+    if !rules.has_rules() {
         return None;
     }
     let key = site_key(user, domain);
@@ -780,6 +796,15 @@ pub(crate) fn nginx_rules(user: &str, domain: &str, rules: &Rules) -> Option<Ngi
                 file: credential_path(&key, &rule.path, rules.credential_generation.as_deref()),
             })
             .collect(),
+        denied: if rules.import_hold {
+            vec![path_pattern("/", RedirectMode::Prefix)]
+        } else {
+            rules
+                .denied
+                .iter()
+                .map(|path| path_pattern(path, RedirectMode::Prefix))
+                .collect()
+        },
         key: key[..24].to_owned(),
         errors,
         error_files,

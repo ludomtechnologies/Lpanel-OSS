@@ -32,6 +32,7 @@ use crate::{
     postgresql,
 };
 
+pub(crate) mod cpanel;
 mod files;
 mod homes;
 mod incremental;
@@ -302,6 +303,17 @@ pub fn run_worker(action: &str, args: &[String]) -> io::Result<()> {
     worker::run(action, args)
 }
 
+fn reader() -> io::Result<Owner> {
+    let user = std::env::var("LPANEL_ALLOWED_USER").unwrap_or_else(|_| "lpanel".into());
+    User::from_name(&user)
+        .map_err(io::Error::other)?
+        .map(|user| Owner {
+            uid: user.uid.as_raw(),
+            gid: user.gid.as_raw(),
+        })
+        .ok_or_else(|| io::Error::other("backup reader group does not exist"))
+}
+
 pub(crate) async fn dispatch(
     ops: &Operations,
     action: Action,
@@ -309,16 +321,6 @@ pub(crate) async fn dispatch(
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
     let passwd = ops.fs.system_path("/etc/passwd");
-    let reader = || {
-        let user = std::env::var("LPANEL_ALLOWED_USER").unwrap_or_else(|_| "lpanel".into());
-        User::from_name(&user)
-            .map_err(io::Error::other)?
-            .map(|user| Owner {
-                uid: user.uid.as_raw(),
-                gid: user.gid.as_raw(),
-            })
-            .ok_or_else(|| io::Error::other("backup reader group does not exist"))
-    };
     let result = match action {
         Action::Identity => {
             let user = validate::db_list_params(params, &passwd)?;
@@ -965,56 +967,14 @@ async fn restore(
                 .await
                 .map(|()| json!({}));
         }
-        let _service = timeout_at(deadline, ops.database_service.read())
-            .await
-            .map_err(|_| timed_out())?;
-        let sql_bytes = source.metadata().map_err(storage_error)?.len();
-        let source = blocking(move || {
-            let file = File::open(directory_path(&source)).map_err(storage_error)?;
-            worker::verify_database_dump(BufReader::new(DeadlineReader(file, deadline))).map_err(
-                |error| {
-                    if error.kind() == io::ErrorKind::InvalidData {
-                        ResponseError::new(
-                            ErrorCode::Conflict,
-                            format!("Restore not supported for this database because {error}."),
-                        )
-                    } else {
-                        storage_error(error)
-                    }
-                },
-            )?;
-            File::open(directory_path(&source)).map_err(storage_error)
-        })
-        .await?;
-        // The staging login can allocate schema storage. Keep its client
-        // separate from tenant processes so they cannot take its credential.
-        let command = as_account(reader, deadline)?
-            .args([std::env::current_exe().map_err(storage_error)?])
-            .args(["backup-worker", "stage-database"])
-            .args([ops.mysql_provider.name()])
-            .args([client_socket(&ops.fs)?])
-            // FD 1 carries a read-only copy of the selected SQL to the worker.
-            .with_output_file(source);
-        database::restore_backup_database(
+        restore_mysql(
             ops,
             db,
             password,
             owner.uid,
-            (sql_bytes, deadline),
-            |schema, password| {
-                let command = command
-                    .args([schema])
-                    .input(Zeroizing::new(password.as_bytes().to_vec()));
-                async move {
-                    run(
-                        ops,
-                        &command,
-                        deadline,
-                        "could not import the backup into the staging database",
-                    )
-                    .await
-                }
-            },
+            reader,
+            (source, deadline),
+            None,
         )
         .await?;
     } else {
@@ -1080,6 +1040,80 @@ async fn restore(
         .await?;
     }
     Ok(json!({}))
+}
+
+async fn restore_mysql(
+    ops: &Operations,
+    db: &validate::BackupDatabase,
+    password: &str,
+    uid: u32,
+    reader: Owner,
+    (source, deadline): (File, Instant),
+    receipt: Option<cpanel::RestoreReceipt>,
+) -> Result<(), ResponseError> {
+    let _service = timeout_at(deadline, ops.database_service.read())
+        .await
+        .map_err(|_| timed_out())?;
+    let sql_bytes = source.metadata().map_err(storage_error)?.len();
+    let cpanel_import = receipt.is_some();
+    let source = blocking(move || {
+        if !cpanel_import {
+            let file = File::open(directory_path(&source)).map_err(storage_error)?;
+            worker::verify_database_dump(BufReader::new(DeadlineReader(file, deadline))).map_err(
+                |error| {
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        ResponseError::new(
+                            ErrorCode::Conflict,
+                            format!("Restore not supported for this database because {error}."),
+                        )
+                    } else {
+                        storage_error(error)
+                    }
+                },
+            )?;
+        }
+        File::open(directory_path(&source)).map_err(storage_error)
+    })
+    .await?;
+    // The staging login can allocate schema storage. Keep its client
+    // separate from tenant processes so they cannot take its credential.
+    let command = as_account(reader, deadline)?
+        .args([std::env::current_exe().map_err(storage_error)?])
+        .args([
+            "backup-worker",
+            if cpanel_import {
+                "stage-cpanel-database"
+            } else {
+                "stage-database"
+            },
+        ])
+        .args([ops.mysql_provider.name()])
+        .args([client_socket(&ops.fs)?])
+        // FD 1 carries a read-only copy of the selected SQL to the worker.
+        .with_output_file(source);
+    database::restore_backup_database(
+        ops,
+        db,
+        password,
+        uid,
+        (sql_bytes, deadline),
+        receipt,
+        |schema, password| {
+            let command = command
+                .args([schema])
+                .input(Zeroizing::new(password.as_bytes().to_vec()));
+            async move {
+                run(
+                    ops,
+                    &command,
+                    deadline,
+                    "could not import the backup into the staging database",
+                )
+                .await
+            }
+        },
+    )
+    .await
 }
 
 fn extract(

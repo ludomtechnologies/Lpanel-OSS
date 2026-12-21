@@ -424,7 +424,7 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
     rows = db.execute(
         select(Database, Account)
         .join(Account)
-        .where(Account.owner_user_id == user.id)
+        .where(Account.owner_user_id == user.id, ~databases.cpanel_import_reserved())
         .order_by(Database.id)
     )
     return [

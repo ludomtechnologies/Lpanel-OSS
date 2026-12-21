@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
+    ffi::OsString,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
@@ -409,17 +410,21 @@ impl Desired<'_> {
 fn index_desired<'a>(
     fs: &FsRoot,
     state: &'a RebuildState,
+    vhost_names: &[OsString],
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Desired<'a>, ResponseError> {
-    let uids = verify_rebuild_accounts(fs, &state.accounts, deadline)?;
+    let owners = verify_rebuild_accounts(fs, &state.accounts, deadline)?;
     let mut accounts: HashMap<_, _> = state
         .accounts
         .iter()
-        .map(|account| (account.user.as_str(), (account.suspended, None)))
+        .zip(owners)
+        .map(|(account, owner)| (account.user.as_str(), (account.suspended, owner.uid, None)))
         .collect();
 
     let mut desired = Desired::default();
+    // The configuration locks also cover WAF enablement and account quotas.
+    let waf_enabled = !state.sites.is_empty() && crate::modsecurity::enabled(fs)?;
     let domains = validate::DomainValidator::new(read_env);
     let php_root = fs.system_path(PHP_ROOT);
     // A fresh rebuild has no existing error log configuration to preserve.
@@ -437,18 +442,17 @@ fn index_desired<'a>(
         .collect();
     // The configuration lock keeps these inventories stable during planning.
     // Empty installations can skip per-site probes for previous vhosts and rules.
-    let has_vhosts = !config_names(fs, Path::new(SITES_DIR))?.is_empty();
     let has_rules_state =
-        has_vhosts || (!state.sites.is_empty() && hosting_tools::has_saved_state(fs)?);
-    let waf_enabled = !state.sites.is_empty() && crate::modsecurity::enabled(fs)?;
+        !vhost_names.is_empty() || (!state.sites.is_empty() && hosting_tools::has_saved_state(fs)?);
     for site in &state.sites {
         check_deadline(deadline)?;
-        let (suspended, account_php) = accounts.get_mut(site.user.as_str()).ok_or_else(|| {
-            ResponseError::new(
-                ErrorCode::Validation,
-                "site refers to an account missing from desired state",
-            )
-        })?;
+        let (suspended, uid, account_pool) =
+            accounts.get_mut(site.user.as_str()).ok_or_else(|| {
+                ResponseError::new(
+                    ErrorCode::Validation,
+                    "site refers to an account missing from desired state",
+                )
+            })?;
         let (domain, aliases) = domains.site_names(&site.domain, &site.aliases)?;
         let pointers = site
             .pointers
@@ -466,7 +470,7 @@ fn index_desired<'a>(
                 ));
             }
         }
-        let quota = match *account_php {
+        let quota = match *account_pool {
             None => {
                 let dedicated = dedicated_pools.contains(&site.user)
                     || (slice_units.contains(&site.user)
@@ -493,11 +497,8 @@ fn index_desired<'a>(
                     },
                 )?;
                 desired.pool_users.insert(&site.user);
-                let uid = uids
-                    .get(site.user.as_str())
-                    .ok_or_else(|| fs_error(io::Error::other("missing verified account UID")))?;
                 let quota = vhost_quota_for_uid(fs, &site.user, *uid)?;
-                *account_php = Some((site.php.as_str(), quota));
+                *account_pool = Some((site.php.as_str(), quota));
                 quota
             }
             Some((php, quota)) if php == site.php => quota,
@@ -527,11 +528,19 @@ fn index_desired<'a>(
                 check_deadline(deadline)?;
                 let VhostInput { site, domain, .. } = input;
                 let path = vhost_path(domain);
-                let traffic_id = if has_vhosts {
-                    existing_traffic_id(fs, &site.user, domain, &path)?
-                } else {
-                    None
-                };
+                let saved = path.with_extension("off");
+                // Keep all candidates from the locked directory inventory.
+                // The readers still verify the configuration trust and owner.
+                let existing = [path.as_path(), saved.as_path()]
+                    .into_iter()
+                    .filter(|path| {
+                        path.file_name().is_some_and(|name| {
+                            vhost_names
+                                .binary_search_by(|entry| entry.as_os_str().cmp(name))
+                                .is_ok()
+                        })
+                    });
+                let traffic_id = existing_traffic_id(fs, &site.user, domain, existing.clone())?;
                 let (rules, stage_rules) = if has_rules_state
                     || site.site_tools.is_some()
                     || !site.protected_paths.is_empty()
@@ -542,6 +551,7 @@ fn index_desired<'a>(
                         domain,
                         site.site_tools.as_ref(),
                         &site.protected_paths,
+                        existing.clone(),
                     )?
                 } else {
                     (None, false)
@@ -554,7 +564,8 @@ fn index_desired<'a>(
                     )?,
                     _ => None,
                 };
-                let webp = has_vhosts && crate::site::images::webp_enabled(fs, &site.user, domain)?;
+                let webp = existing.clone().next().is_some()
+                    && crate::site::images::webp_enabled(fs, &site.user, domain)?;
                 Ok((path, traffic_id, rules, stage_rules, page_cache, webp))
             })
             .collect::<Result<Vec<_>, _>>()
@@ -600,7 +611,7 @@ fn index_desired<'a>(
                     traffic_id: None,
                 },
             )?;
-            normal.set_extension("off");
+            normal = saved;
         }
         desired.add(
             normal,
@@ -615,15 +626,15 @@ fn index_desired<'a>(
     Ok(desired)
 }
 
-fn existing_traffic_id(
+fn existing_traffic_id<'a>(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-    live: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
 ) -> Result<Option<String>, ResponseError> {
     let mut existing = None;
     // Rebuild can move the normal vhost between the live and saved paths.
-    for path in [live, &live.with_extension("off")] {
+    for path in paths {
         let file = match fs.open_trusted_file(path, 0o022) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound || untrusted_config(&error) => {
@@ -683,14 +694,17 @@ fn plan(
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Plan, ResponseError> {
-    let mut desired = index_desired(fs, state, deadline, read_env)?;
+    let vhost_dir = Path::new(SITES_DIR);
+    let vhost_names = config_names(fs, vhost_dir)?;
+    let mut desired = index_desired(fs, state, &vhost_names, deadline, read_env)?;
     let mut plan = Plan {
         dedicated_live: std::mem::take(&mut desired.dedicated_live),
         ..Plan::default()
     };
     plan.compare_directory(
         fs,
-        Path::new(SITES_DIR),
+        vhost_dir,
+        vhost_names,
         ConfigKind::Vhost,
         &mut desired,
         deadline,
@@ -702,16 +716,20 @@ fn plan(
             .filter(|name| validate::php_version_name(name).is_ok())
         {
             // Removed versions can leave stale pool files behind.
+            let directory = pool_directory(version);
             plan.compare_directory(
                 fs,
-                &pool_directory(version),
+                &directory,
+                config_names(fs, &directory)?,
                 ConfigKind::Pool,
                 &mut desired,
                 deadline,
             )?;
+            let directory = crate::site::account_php::directory(version);
             plan.compare_directory(
                 fs,
-                &crate::site::account_php::directory(version),
+                &directory,
+                config_names(fs, &directory)?,
                 ConfigKind::DedicatedPool,
                 &mut desired,
                 deadline,
@@ -944,6 +962,7 @@ impl Plan {
         &mut self,
         fs: &FsRoot,
         directory: &Path,
+        names: Vec<OsString>,
         kind: ConfigKind,
         desired: &mut Desired<'_>,
         deadline: Instant,
@@ -952,7 +971,7 @@ impl Plan {
             ConfigKind::Vhost => MANAGED_MARKER,
             ConfigKind::Pool | ConfigKind::DedicatedPool => POOL_MARKER,
         };
-        for name in config_names(fs, directory)? {
+        for name in names {
             check_deadline(deadline)?;
             let path = directory.join(&name);
             let extension = path.extension().and_then(|ext| ext.to_str());
@@ -1066,7 +1085,7 @@ fn live_pool(path: &Path) -> Option<(&str, &str)> {
     .then_some((version, user))
 }
 
-fn config_names(fs: &FsRoot, directory: &Path) -> Result<Vec<std::ffi::OsString>, ResponseError> {
+fn config_names(fs: &FsRoot, directory: &Path) -> Result<Vec<OsString>, ResponseError> {
     match fs.protected_names(directory) {
         Ok(names) => Ok(names),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),

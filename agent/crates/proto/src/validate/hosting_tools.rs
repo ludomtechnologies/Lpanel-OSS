@@ -53,6 +53,10 @@ pub struct SiteRules {
     pub redirects: Vec<Redirect>,
     pub errors: Vec<ErrorPage>,
     pub protection: Vec<Protection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub import_hold: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_generation: Option<String>,
 }
@@ -67,7 +71,11 @@ pub struct Protection {
 
 impl SiteRules {
     pub fn has_rules(&self) -> bool {
-        !self.redirects.is_empty() || !self.errors.is_empty() || !self.protection.is_empty()
+        !self.redirects.is_empty()
+            || !self.errors.is_empty()
+            || !self.protection.is_empty()
+            || !self.denied.is_empty()
+            || self.import_hold
     }
 
     pub fn validate(&self) -> Result<(), ResponseError> {
@@ -83,6 +91,10 @@ impl SiteRules {
         {
             return Err(invalid("invalid credential generation"));
         }
+        if self.denied.len() > MAX_SITE_RULES {
+            return Err(invalid("too many denied directory paths"));
+        }
+        rebuild_protected_paths(&self.denied)?;
         let mut input = SiteUpdate {
             user: String::new(),
             domain: String::new(),

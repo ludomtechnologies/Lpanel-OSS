@@ -391,15 +391,7 @@ pub(crate) async fn dispatch_with_env(
                         read_env,
                     )?;
                     reservations.check_available(templates.names())?;
-                    prepare_create(
-                        &fs,
-                        &templates,
-                        params.user,
-                        params.php,
-                        params.request_id,
-                        pool_changes,
-                        deadline,
-                    )
+                    prepare_create(&fs, &templates, &params, pool_changes, deadline)
                 }
                 Action::Delete => {
                     let (user, domain) = validate::site_delete_params(&params, &passwd)?;
@@ -581,12 +573,11 @@ fn inspect(
 fn prepare_create(
     fs: &FsRoot,
     templates: &SiteTemplates<'_>,
-    user: &str,
-    php: &str,
-    request_id: Option<&str>,
+    params: &validate::SiteCreateParams<'_>,
     pool_changes: PoolChanges,
     deadline: Instant,
 ) -> Result<(Option<ConfigTxn>, Value), ResponseError> {
+    let (user, php, request_id) = (params.user, params.php, params.request_id);
     let requested = unique_names(templates.names())?;
     let domain = templates.domain();
     let existing_vhosts = hosted_vhosts(fs, deadline, None)?;
@@ -604,6 +595,9 @@ fn prepare_create(
         let (_, suspended) = ready_account(fs, user)?;
         if account_pool(fs, user)?
             .is_some_and(|pool| pool.version == php && pool.disabled() == suspended)
+            && params.initial_tools.as_ref().is_none_or(|expected| {
+                hosting_tools::read(fs, user, domain).is_ok_and(|rules| &rules == expected)
+            })
         {
             return Ok((
                 None,
@@ -613,7 +607,7 @@ fn prepare_create(
     }
     let (owner, web_gid) = site_owner(fs, user)?;
     let root = crate::appinstall::docroot(fs, user, domain)?;
-    let mut vhost = templates.render_active_vhost(&root)?;
+    let mut vhost = templates.render_active_vhost(&root, params.initial_tools.as_ref())?;
     crate::traffic::enable_logging(&mut vhost.contents, domain, &crate::traffic::new_id()?)
         .map_err(fs_error)?;
     append_create_marker(&mut vhost.contents, request_id);
@@ -681,6 +675,11 @@ fn prepare_create(
                 .map_err(fs_error)?;
             add_php_apply(&mut txn, &pool.path, php, pool_changes)?;
         }
+    }
+    if let Some(rules) = &params.initial_tools {
+        paths.extend(hosting_tools::stage_rules(
+            fs, &mut txn, user, domain, rules, true,
+        )?);
     }
     txn.reload_for(nginx_command("reload"), paths)
         .map_err(fs_error)?;

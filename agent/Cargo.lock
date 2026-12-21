@@ -1210,6 +1210,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustix",
+ "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",

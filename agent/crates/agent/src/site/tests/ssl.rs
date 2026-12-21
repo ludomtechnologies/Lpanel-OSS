@@ -308,6 +308,85 @@ async fn failed_nginx_reload_restores_http_vhost_and_removes_candidate_pair() {
 }
 
 #[tokio::test]
+async fn imported_certificate_rolls_back_replays_and_stays_out_of_acme_renewal() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change().take(4))
+            .chain([output(1), output(0)])
+            .chain(successful_restart())
+            .chain(shared_pool_change()),
+    );
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    let original = fs::read(fixture.path(VHOST)).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["example.com".into()]).unwrap();
+    params.not_after = OffsetDateTime::now_utc() + time::Duration::days(10);
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "fixture CA");
+    let ca = rcgen::CertifiedIssuer::self_signed(ca, ca_key).unwrap();
+    let trust = fixture.path("etc/ssl/certs");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(trust.join("ca-certificates.crt"), ca.pem()).unwrap();
+    let bundle = format!(
+        "{}{}",
+        params.signed_by(&key, &ca).unwrap().pem(),
+        key.serialize_pem()
+    );
+    let ops = &fixture.ops;
+    let bundle = &bundle;
+    let import = |uid| async move {
+        super::super::ssl::install_cpanel(
+            ops,
+            &validate::cpanel::Service {
+                user: "alice".into(),
+                account_uid: uid,
+                domain: "example.com".into(),
+                archive: "b".repeat(32),
+                digest: "a".repeat(64),
+            },
+            zeroize::Zeroizing::new(bundle.to_owned()),
+            Instant::now() + CONFIG_TIMEOUT,
+            original_system_domains,
+        )
+        .await
+    };
+    assert!(matches!(
+        import(fixture.owner.uid + 1).await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    let error = import(fixture.owner.uid).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed), "{error:?}");
+    let directory = fixture.path(TLS_DIR);
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), original);
+    for file in [TLS_CERT_FILE, TLS_KEY_FILE, "custom-import"] {
+        assert!(!directory.join(file).exists());
+    }
+    let installed = import(fixture.owner.uid).await.unwrap();
+    let replay = import(fixture.owner.uid).await.unwrap();
+    assert_eq!(installed["expires_at"], replay["expires_at"]);
+    assert_eq!(
+        fs::metadata(directory.join(TLS_KEY_FILE)).unwrap().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        renew_due_with_env(
+            &fixture.ops,
+            &Map::new(),
+            Instant::now() + REQUEST_TIMEOUT,
+            original_system_domains
+        )
+        .await
+        .unwrap(),
+        json!({"results": []})
+    );
+    assert!(issuer.orders.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn failed_reissue_and_delete_restore_the_existing_pair() {
     let mut fixture = Fixture::with_outputs(
         successful_change()

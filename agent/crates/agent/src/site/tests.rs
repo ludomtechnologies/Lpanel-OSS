@@ -285,9 +285,16 @@ impl Fixture {
                     original_system_domains,
                 )
                 .unwrap();
+                let params = validate::SiteCreateParams {
+                    user: "alice",
+                    domain: "example.com",
+                    aliases: vec![],
+                    php: "8.3",
+                    request_id: None,
+                    initial_tools: None,
+                };
                 let (txn, result) =
-                    prepare_create(fs, &templates, "alice", "8.3", None, pool_changes, deadline)
-                        .unwrap();
+                    prepare_create(fs, &templates, &params, pool_changes, deadline).unwrap();
                 (txn.unwrap(), result)
             }
             Action::Delete => {
@@ -4171,4 +4178,35 @@ async fn expired_quota_request_never_publishes_policy() {
     assert!(matches!(error.code, ErrorCode::Validation));
     assert!(!fixture.path(QUOTA_POLICY).exists());
     assert!(fixture.runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn cpanel_access_rules_are_in_the_vhost_from_the_first_reload() {
+    let fixture = Fixture::with_outputs(successful_change());
+    let hash = format!("$2y$10${}", "A".repeat(53));
+    let request = json!({
+        "user": "alice", "domain": "example.com", "php": "8.3",
+        "request_id": "1".repeat(32),
+        "initial_tools": {
+            "revision": 1, "redirects": [], "errors": [], "denied": ["/blocked"],
+            "protection": [{"path": "/private", "username": "reader", "hash": hash}],
+            "credential_generation": "2".repeat(32),
+        }
+    });
+    assert_eq!(
+        fixture.site(Action::Create, request.clone()).await.unwrap()["docroot"],
+        DOCROOT
+    );
+    let configured = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    assert!(configured.contains(r"~^/blocked(?:/|\z)"));
+    assert!(configured.contains(r"~^/private(?:/|\z)"));
+    assert!(configured.contains("return 403 \"Forbidden\";"));
+    assert!(configured.contains("auth_basic_user_file"));
+    let saved = hosting_tools::read(&fixture.ops.fs, "alice", "example.com").unwrap();
+    assert_eq!(saved.denied, ["/blocked"]);
+    assert_eq!(saved.protection[0].hash, hash);
+    assert_eq!(
+        fixture.site(Action::Create, request).await.unwrap()["docroot"],
+        DOCROOT
+    );
 }

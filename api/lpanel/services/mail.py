@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from secrets import token_urlsafe
+from time import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -32,8 +34,10 @@ from lpanel.models import (
     MailListMember,
     MailSettings,
     MailTrackingOwnership,
+    OutboxEmail,
     Plan,
     Site,
+    User,
 )
 from lpanel.services import auth, client_budgets, jobs, sites
 from lpanel.services.audit import audit
@@ -364,7 +368,7 @@ def _view(
 
 def list_domains(db: Session, owner_user_id: int | None = None) -> list[MailView]:
     query = (
-        select(Site, Account, MailSettings, Job.status, MailDomainAuthorization.site_id)
+        select(Site, Account, MailSettings, Job, MailDomainAuthorization.site_id)
         .join(Account, Account.id == Site.account_id)
         .outerjoin(MailSettings, MailSettings.site_id == Site.id)
         .outerjoin(Job, Job.id == MailSettings.job_id)
@@ -378,11 +382,11 @@ def list_domains(db: Session, owner_user_id: int | None = None) -> list[MailView
             site,
             account,
             record,
-            status,
+            job.status if job else None,
             grant is not None,
-            published=owner_user_id is None,
+            published=owner_user_id is None or _unpublished_import(record, job),
         )
-        for site, account, record, status, grant in db.execute(query)
+        for site, account, record, job, grant in db.execute(query)
     ]
 
 
@@ -440,8 +444,22 @@ def _validate_edit(
     return forwarders, catch_all
 
 
+def _unpublished_import(record: MailSettings | None, job: Job | None) -> bool:
+    return (
+        record is not None
+        and record.revision != record.applied_revision
+        and job is not None
+        and isinstance(job.params.get("cpanel"), dict)
+    )
+
+
 def _edit_target(
-    db: Session, site_id: int, owner_user_id: int | None, revision: int | None
+    db: Session,
+    site_id: int,
+    owner_user_id: int | None,
+    revision: int | None,
+    *,
+    allow_import_clear: bool = False,
 ) -> tuple[Site, Account, MailSettings | None]:
     site, account = _site(db, site_id, owner_user_id)
     if account.deletion_pending or site.pending_action in {"create", "delete"}:
@@ -452,6 +470,10 @@ def _edit_target(
     old_job = db.get(Job, record.job_id, populate_existing=True) if record else None
     if old_job is not None and old_job.status in {"queued", "running"}:
         raise MailConflict("Wait for the current mail update to finish.")
+    if not allow_import_clear and _unpublished_import(record, old_job):
+        raise MailConflict(
+            "Resume the mail import or have an administrator clear it first."
+        )
     return site, account, record
 
 
@@ -551,20 +573,7 @@ def authorize(
     db.rollback()
     with write_transaction(db):
         site, account, record = _edit_target(db, site_id, None, revision)
-        try:
-            sites.check_system_names({site.domain}, settings)
-            if site.domain == "lpanel-smtp-probe.invalid":
-                raise MailConflict(
-                    "This domain is reserved for SMTP policy verification."
-                )
-            if domain_key(site.domain) == LIST_DOMAIN:
-                raise MailConflict("This domain is reserved for mailing list delivery.")
-            for address in (settings.smtp_from, settings.admin_email):
-                host = address.rpartition("@")[2] if "@" in address else ""
-                if host and domain_key(host) == site.domain:
-                    raise MailConflict("This domain is reserved for panel email.")
-        except (sites.SiteNameReserved, IDNAError, ValueError) as exc:
-            raise MailConflict(str(exc)) from None
+        _check_mail_domain(site.domain, settings)
         if db.get(MailDomainAuthorization, site_id) is None:
             require_license()
             db.add(MailDomainAuthorization(site_id=site_id))
@@ -577,6 +586,98 @@ def authorize(
         return _view(site, account, record, status, True, published=True)
 
 
+def _check_mail_domain(domain: str, settings: Settings) -> None:
+    try:
+        sites.check_system_names({domain}, settings)
+        if domain == "lpanel-smtp-probe.invalid":
+            raise MailConflict("This domain is reserved for SMTP policy verification.")
+        if domain_key(domain) == LIST_DOMAIN:
+            raise MailConflict("This domain is reserved for mailing list delivery.")
+        for address in (settings.smtp_from, settings.admin_email):
+            host = address.rpartition("@")[2] if "@" in address else ""
+            if host and domain_key(host) == domain:
+                raise MailConflict("This domain is reserved for panel email.")
+    except (sites.SiteNameReserved, IDNAError, ValueError) as exc:
+        raise MailConflict(str(exc)) from None
+
+
+def _open_import_window(window: JsonValue, now: float) -> bool:
+    if not isinstance(window, dict):
+        return False
+    start, stop = window.get("start"), window.get("stop")
+    return (
+        "start" in window
+        and "stop" in window
+        and (start is None or type(start) is int and start <= now)
+        and (stop is None or type(stop) is int and now < stop)
+    )
+
+
+def queue_cpanel_import(
+    db: Session,
+    site_id: int,
+    edit: MailEdit,
+    hashes: dict[str, str],
+    source: dict[str, JsonValue],
+    *,
+    settings: Settings,
+    import_id: int,
+    account_id: int,
+    actor_id: int,
+    ip: str,
+    vacation_windows: dict[str, JsonValue] | None = None,
+) -> int:
+    forwarders, catch_all = _validate_edit(edit, str(source["domain"]), [])
+    with auth.password_hash_slot():
+        mailboxes = [
+            SavedMailbox(
+                **item.model_dump(exclude={"password"}),
+                id=uuid4().hex,
+                password_hash=hashes.get(item.local) or _hash.hash(token_urlsafe(32)),
+            )
+            for item in edit.mailboxes
+        ]
+    with write_transaction(db):
+        site, account, record = _edit_target(db, site_id, None, edit.revision)
+        if account.id != account_id or site.domain != source["domain"]:
+            raise MailConflict("Mail domain ownership changed during the import.")
+        if record and (
+            MailConfig.model_validate(record.config).has_entries()
+            or PublishedMail.from_record(record).mailboxes
+            or record.revision != record.applied_revision
+        ):
+            raise MailConflict("The destination already has mail settings.")
+        _check_mail_domain(site.domain, settings)
+        _check_capacity(db, site, account, list(edit.mailboxes))
+        if db.get(MailDomainAuthorization, site_id) is None:
+            db.add(MailDomainAuthorization(site_id=site_id))
+            audit(db, "mail.authorize", f"site:{site_id}", user_id=actor_id, ip=ip)
+        _queue(
+            db,
+            site,
+            account,
+            record,
+            MailConfig(mailboxes=mailboxes, forwarders=forwarders, catch_all=catch_all),
+            authorized=True,
+            actor_id=actor_id,
+            ip=ip,
+            action="cpanel.mail",
+        )
+        saved = db.get_one(MailSettings, site_id)
+        child = db.get_one(Job, saved.job_id)
+        child.params = {
+            **child.params,
+            "cpanel": source,
+            "import_id": import_id,
+            "cpanel_vacation_windows": vacation_windows or {},
+            "reset_mailboxes": [
+                item.local for item in mailboxes if item.local not in hashes
+            ],
+            "owner_user_id": account.owner_user_id,
+        }
+        return child.id
+
+
 def clear(
     db: Session,
     site_id: int,
@@ -587,7 +688,9 @@ def clear(
 ) -> MailView:
     db.rollback()
     with write_transaction(db):
-        site, account, record = _edit_target(db, site_id, None, revision)
+        site, account, record = _edit_target(
+            db, site_id, None, revision, allow_import_clear=True
+        )
         return _clear_site(db, site, account, record, actor_id=actor_id, ip=ip)
 
 
@@ -612,7 +715,9 @@ def clear_account(
         ).all()
         results = []
         for site_id, revision in targets:
-            site, account, record = _edit_target(db, site_id, None, revision or 0)
+            site, account, record = _edit_target(
+                db, site_id, None, revision or 0, allow_import_clear=True
+            )
             if (
                 _blocks_deletion(record)
                 or db.get(MailDomainAuthorization, site_id) is not None
@@ -917,6 +1022,22 @@ def _load_job(
         if site.account_id != job.account_id:
             return None
         config = MailConfig.model_validate(record.config)
+        payload = record.config
+        if isinstance(job.params.get("cpanel"), dict):
+            now = time()
+            windows = job.params.get("cpanel_vacation_windows")
+            changed = False
+            for mailbox in config.mailboxes:
+                window = (
+                    windows.get(mailbox.local) if isinstance(windows, dict) else None
+                )
+                if mailbox.vacation is not None and not _open_import_window(
+                    window, now
+                ):
+                    mailbox.vacation = None
+                    changed = True
+            if changed:
+                payload = config.model_dump(mode="json")
         return (
             site_id,
             revision,
@@ -926,7 +1047,7 @@ def _load_job(
                 "site_id": site_id,
                 "revision": revision,
                 "mail_quota_mb": _mail_quota(db, account),
-                **record.config,
+                **payload,
                 "ownership_generation": tracking_generation(db, site_id),
             },
             _creates_entries(config, PublishedMail.from_record(record)),
@@ -976,15 +1097,26 @@ async def _publish(
     recovery: bool,
 ) -> jobs.JobOutcome | None:
     site_id, revision, params, _, _ = target
+    source = job.params.get("cpanel")
     try:
-        result = await agent.call(RECONCILE if recovery else APPLY, params)
+        if not recovery and isinstance(source, dict):
+            result = await agent.call(
+                "backup.cpanel_mail_apply",
+                {**params, "cpanel": source},
+                response_timeout=320,
+            )
+        else:
+            result = await agent.call(RECONCILE if recovery else APPLY, params)
     except AgentNotFoundError:
         return jobs.JobOutcome(error="The agent did not publish this mail update.")
-    except AgentError:
+    except AgentError as exc:
         if recovery:
             return None
         return jobs.JobOutcome(
-            error="Mail settings could not be applied.", reconcile=True
+            error=exc.message
+            if isinstance(source, dict)
+            else "Mail settings could not be applied.",
+            reconcile=True,
         )
     if not isinstance(result, dict) or result.get("revision") != revision:
         if recovery:
@@ -997,6 +1129,11 @@ async def _publish(
         record = db.get(MailSettings, site_id)
         if record is None or record.revision != revision or record.job_id != job.id:
             return False
+        was_applied = record.applied_revision == revision
+        if isinstance(source, dict) and params.get("mailboxes") != record.config.get(
+            "mailboxes"
+        ):
+            record.config = {**record.config, "mailboxes": params["mailboxes"]}
         config = MailConfig.model_validate(record.config)
         retained = {item.id for item in config.lists}
         for item in PublishedMail.from_record(record).lists:
@@ -1009,6 +1146,27 @@ async def _publish(
                 )
         record.applied_revision = revision
         record.applied_config = record.config
+        if isinstance(source, dict) and not was_applied:
+            reset = job.params.get("reset_mailboxes")
+            site, account = _site(db, site_id, None)
+            owner = db.get(User, account.owner_user_id)
+            if (
+                isinstance(reset, list)
+                and reset
+                and owner is not None
+                and owner.id == job.params.get("owner_user_id")
+                and owner.email
+                and owner.email_verified_at
+            ):
+                db.add(
+                    OutboxEmail(
+                        to=owner.email,
+                        template="cpanel_mail_reset",
+                        context={
+                            "mailboxes": [f"{local}@{site.domain}" for local in reset]
+                        },
+                    )
+                )
         if not config.has_entries():
             queued = db.scalar(
                 select(AuditLog)

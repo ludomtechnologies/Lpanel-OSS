@@ -44,6 +44,7 @@ pub(super) use renewal::renew_due_with_env;
 pub(super) const ACME_ISSUANCE_TIMEOUT: Duration = Duration::from_secs(180);
 pub(super) const MAX_CONCURRENT_ORDERS: usize = 4;
 const ISSUE_RECEIPT: &str = "issue-receipt";
+const CUSTOM_CERTIFICATE: &str = "custom-import";
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) struct IssuanceReservations {
@@ -496,6 +497,80 @@ async fn lock_config(ops: &Operations, deadline: Instant) -> Result<ConfigGuard,
         .map_err(config_error)
 }
 
+pub(crate) async fn install_cpanel(
+    ops: &Operations,
+    input: &validate::cpanel::Service,
+    bundle: zeroize::Zeroizing<String>,
+    deadline: Instant,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Value, ResponseError> {
+    let (user, domain) = (input.user.as_str(), input.domain.as_str());
+    let guard = lock_config(ops, deadline).await?;
+    let site = Site::load(&ops.fs, user, domain)?;
+    site.require_unsuspended()?;
+    if site.owner.uid != input.account_uid {
+        return Err(conflict("hosting account identity changed"));
+    }
+    site.validate_names(read_env)?;
+    ops.issuance_reservations
+        .check_available(site.names.iter().map(String::as_str))?;
+    let directory = certificate_dir(domain);
+    let marker = directory.join(CUSTOM_CERTIFICATE);
+    let identity = format!("{}:{}", input.account_uid, input.digest);
+    let recovered = match ops.fs.open_trusted_file(&marker, 0o077) {
+        Ok(file) => {
+            let mut receipt = String::new();
+            file.take(128)
+                .read_to_string(&mut receipt)
+                .map_err(fs_error)?;
+            if receipt != identity {
+                return Err(conflict("the site already has a custom certificate"));
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(fs_error(error)),
+    };
+    if !recovered && has_tls(&ops.fs, &directory).map_err(fs_error)? {
+        return Err(conflict("the site already has a certificate"));
+    }
+    let material = crate::backup::cpanel::services::tls::validate(
+        &bundle,
+        &site.names,
+        &crate::backup::cpanel::services::tls::system_roots(&ops.fs),
+    )
+    .map_err(|()| {
+        ResponseError::new(
+            ErrorCode::Validation,
+            "cPanel certificate, key or chain to a system trust root is invalid for this site",
+        )
+    })?;
+    if recovered {
+        return recovered_certificate(&ops.fs, user, domain, None);
+    }
+    let staged = ops
+        .fs
+        .stage_acme_certificate(
+            material.certificate.as_bytes(),
+            material.key.as_bytes(),
+            material.expires_at,
+        )
+        .map_err(fs_error)?;
+    let expires_at = format_expiry(material.expires_at)?;
+    let txn = site.prepare_install(
+        &ops.fs,
+        site.attachments(),
+        staged,
+        None,
+        Some(identity),
+        deadline,
+    )?;
+    txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
+        .await
+        .map_err(config_error)?;
+    Ok(json!({"expires_at": expires_at}))
+}
+
 struct Order<'a> {
     site: Site,
     names: Vec<String>,
@@ -625,7 +700,7 @@ impl<'a> Order<'a> {
                     "site configuration changed during certificate issuance",
                 ));
             }
-            current.prepare_install(&install_fs, attachments, staged, attempt, deadline)
+            current.prepare_install(&install_fs, attachments, staged, attempt, None, deadline)
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
@@ -798,6 +873,7 @@ impl Site {
         attachments: SiteAttachments<'_>,
         staged: StagedCertificate,
         attempt: Option<String>,
+        custom: Option<String>,
         deadline: Instant,
     ) -> Result<ConfigTxn, ResponseError> {
         if Instant::now() >= deadline {
@@ -825,6 +901,13 @@ impl Site {
                 agent_owner(),
             )
             .map_err(fs_error)?;
+        }
+        let marker = directory.join(CUSTOM_CERTIFICATE);
+        if let Some(receipt) = custom {
+            txn.stage(&marker, receipt, 0o600, agent_owner())
+                .map_err(fs_error)?;
+        } else if fs.path_exists(&marker).map_err(fs_error)? {
+            txn.stage_removal(&marker).map_err(fs_error)?;
         }
         txn.stage_rendered(
             &key_path,
@@ -947,7 +1030,12 @@ pub(super) fn stage_removal(
     dependencies: &mut Vec<PathBuf>,
 ) -> Result<(), ResponseError> {
     let directory = certificate_dir(domain);
-    for name in [TLS_CERT_FILE, TLS_KEY_FILE, ISSUE_RECEIPT] {
+    for name in [
+        TLS_CERT_FILE,
+        TLS_KEY_FILE,
+        ISSUE_RECEIPT,
+        CUSTOM_CERTIFICATE,
+    ] {
         let path = directory.join(name);
         match fs.path_exists(&path) {
             Ok(true) => {

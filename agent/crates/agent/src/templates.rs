@@ -153,15 +153,27 @@ impl<'a> SiteTemplates<'a> {
         )
     }
 
-    pub(crate) fn render_active_vhost(&self, root: &str) -> Result<RenderedConfig, ResponseError> {
-        render_vhost_with_root(
+    pub(crate) fn render_active_vhost(
+        &self,
+        root: &str,
+        tools: Option<&hosting_tools::Rules>,
+    ) -> Result<RenderedConfig, ResponseError> {
+        render_using_site_policy(
             self.fs,
             self.user,
             &self.domain,
             SiteAttachments::aliases_only(&self.aliases),
             false,
-            hosted_tls(self.fs, &self.domain)?,
-            root,
+            VhostOptions {
+                root,
+                has_tls: hosted_tls(self.fs, &self.domain)?,
+                rules: VhostRules {
+                    tools,
+                    ..VhostRules::default()
+                },
+                quota: account_quota::vhost_quota(self.fs, self.user)?,
+                wordpress_gate: None,
+            },
         )
     }
 
@@ -383,7 +395,7 @@ fn render_using_site_policy(
     suspended: bool,
     options: VhostOptions<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
-    let tools = (!suspended)
+    let tools = (!suspended && options.rules.tools.is_none())
         .then(|| hosting_tools::read(fs, user, domain))
         .transpose()?;
     let policy = if suspended {

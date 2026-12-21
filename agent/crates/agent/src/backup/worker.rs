@@ -10,8 +10,11 @@ use std::{
 
 use lpanel_proto::validate;
 use nix::{
-    sys::prctl,
-    unistd::{geteuid, getuid},
+    sys::{
+        prctl,
+        stat::{Mode, umask},
+    },
+    unistd::{Gid, Uid, getegid, geteuid, getuid, setgroups, setresgid, setresuid},
 };
 use rustix::fs::{MemfdFlags, memfd_create};
 use zeroize::Zeroizing;
@@ -24,6 +27,18 @@ use crate::{
 };
 
 pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
+    let args = if matches!(
+        action,
+        "copy-cpanel-mail" | "publish-cpanel-mail" | "clean-cpanel-mail"
+    ) {
+        let ([uid, gid], args) = args
+            .split_first_chunk()
+            .ok_or_else(|| io::Error::other("missing cPanel mail worker identity"))?;
+        drop_mail_privileges(uid, gid)?;
+        args
+    } else {
+        args
+    };
     if geteuid().is_root() || geteuid() != getuid() {
         return Err(io::Error::other(
             "backup worker requires an unprivileged account",
@@ -56,6 +71,53 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
                 (&stage, ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym),
             ])?;
             files::apply(&home, &stage)
+        }
+        ("prepare-cpanel", [limit, timeout]) => {
+            let limit = limit
+                .parse()
+                .map_err(|_| io::Error::other("invalid cPanel entry limit"))?;
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            let input = File::from(rustix::io::dup(io::stdin())?);
+            confine([(&stage, ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym)])?;
+            super::cpanel::prepare_worker(&stage, &input, limit, worker_timeout(timeout)?)
+        }
+        ("check-cpanel" | "publish-cpanel", [timeout]) => {
+            let home = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            let access = ACCOUNT_FILE_ACCESS | landlock::AccessFs::MakeSym;
+            confine([(&home, access), (&stage, access)])?;
+            super::cpanel::publish_worker(
+                &home,
+                &stage,
+                action == "check-cpanel",
+                worker_timeout(timeout)?,
+            )
+        }
+        ("copy-cpanel-mail", [domain, digest, targets, timeout]) => {
+            let targets = serde_json::from_str::<Vec<_>>(targets)
+                .map_err(|_| io::Error::other("invalid cPanel mailbox targets"))?;
+            let project = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            let source = File::from(rustix::io::dup(io::stdin())?);
+            confine([(&project, ACCOUNT_FILE_ACCESS)])?;
+            super::cpanel::copy_mail_worker(
+                &source,
+                &project,
+                domain,
+                digest,
+                &targets,
+                worker_timeout(timeout)?,
+            )
+        }
+        ("publish-cpanel-mail" | "clean-cpanel-mail", [ids, detail]) => {
+            let ids = serde_json::from_str::<Vec<String>>(ids)
+                .map_err(|_| io::Error::other("invalid cPanel mailbox IDs"))?;
+            let project = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            confine([(&project, ACCOUNT_FILE_ACCESS)])?;
+            if action == "publish-cpanel-mail" {
+                super::cpanel::publish_mail_worker(&project, detail, &ids)
+            } else {
+                super::cpanel::clean_mail_worker(&project, &ids, worker_timeout(detail)?)
+            }
         }
         ("copy-wordpress", []) => {
             let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
@@ -107,16 +169,57 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
                 .lock()
                 .write_all(crate::files::fingerprint_site_copy(&source, kind == "backup")?.as_ref())
         }
-        ("stage-database", [provider, socket, schema]) => {
+        ("stage-database" | "stage-cpanel-database", [provider, socket, schema]) => {
             let provider = Provider::from_name(provider)
                 .ok_or_else(|| io::Error::other("invalid MySQL provider"))?;
-            stage_database(provider, socket, schema)
+            stage_database(provider, socket, schema, action == "stage-cpanel-database")
         }
         _ => Err(io::Error::other("invalid backup worker command")),
     }
 }
 
-fn stage_database(provider: Provider, socket: &str, schema: &str) -> io::Result<()> {
+fn drop_mail_privileges(uid: &str, gid: &str) -> io::Result<()> {
+    let worker_id = |value: &str| {
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|id| *id >= 1000 && !matches!(*id, 65534 | 65535 | u32::MAX))
+            .ok_or_else(|| io::Error::other("invalid cPanel mail worker identity"))
+    };
+    let uid = Uid::from_raw(worker_id(uid)?);
+    let gid = Gid::from_raw(worker_id(gid)?);
+    if !geteuid().is_root() {
+        return Err(io::Error::other(
+            "cPanel mail worker must be started by the agent",
+        ));
+    }
+    // Drop IDs in this process so the archive and workspace descriptors
+    // never pass through an exec under a tenant identity.
+    prctl::set_dumpable(false)?;
+    setgroups(&[])?;
+    setresgid(gid, gid, gid)?;
+    setresuid(uid, uid, uid)?;
+    prctl::set_dumpable(false)?;
+    prctl::set_no_new_privs()?;
+    umask(Mode::from_bits_truncate(0o077));
+    let workspace = File::from(rustix::io::dup(io::stdout())?);
+    let workspace = files::check_home(workspace)?;
+    if workspace.metadata()?.st_gid() != getegid().as_raw() {
+        return Err(io::Error::other("unexpected cPanel mail workspace group"));
+    }
+    Ok(())
+}
+
+fn worker_timeout(value: &str) -> io::Result<std::time::Duration> {
+    let seconds = value
+        .parse::<u64>()
+        .ok()
+        .filter(|value| (1..=300).contains(value))
+        .ok_or_else(|| io::Error::other("invalid cPanel worker deadline"))?;
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+fn stage_database(provider: Provider, socket: &str, schema: &str, cpanel: bool) -> io::Result<()> {
     let mut password = Zeroizing::new(String::new());
     io::stdin().take(129).read_to_string(&mut password)?;
     let options = database_options(&password)?;
@@ -125,10 +228,12 @@ fn stage_database(provider: Provider, socket: &str, schema: &str) -> io::Result<
     if !sql.metadata()?.is_file() || sql.metadata()?.st_size() == 0 {
         return Err(io::Error::other("database dump is empty"));
     }
-    Err(stage_database_command(provider, socket, schema, &options)
-        .stdin(Stdio::from(sql))
-        .stdout(Stdio::null())
-        .exec())
+    Err(
+        stage_database_command(provider, socket, schema, &options, cpanel)
+            .stdin(Stdio::from(sql))
+            .stdout(Stdio::null())
+            .exec(),
+    )
 }
 
 fn stage_database_command(
@@ -136,6 +241,7 @@ fn stage_database_command(
     socket: &str,
     schema: &str,
     options: &File,
+    cpanel: bool,
 ) -> Command {
     let (client, client_options) = provider.client();
     let mut command = Command::new(client);
@@ -153,8 +259,12 @@ fn stage_database_command(
             "--skip-reconnect",
             "--batch",
             "--default-character-set=utf8mb4",
-            "--init-command=SET SESSION lock_wait_timeout=5, default_storage_engine=InnoDB, sql_mode='NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION'",
         ])
+        .arg(if cpanel {
+            "--init-command=SET SESSION lock_wait_timeout=5, time_zone='+00:00', autocommit=1, innodb_strict_mode=1, default_storage_engine=InnoDB, sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION'"
+        } else {
+            "--init-command=SET SESSION lock_wait_timeout=5, default_storage_engine=InnoDB, sql_mode='NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION'"
+        })
         .arg(format!("--socket={socket}"))
         .arg(format!("--user={schema}"))
         .args(["--", schema]);
@@ -250,6 +360,9 @@ pub(super) fn database_restore_reason(mut input: impl BufRead) -> io::Result<Opt
                         "the dump contains triggers, routines, events, or other SQL requiring a custom delimiter",
                     ));
                 }
+                if byte.eq_ignore_ascii_case(&b'R') && token.eq_ignore_ascii_case(b"EFERENCES") {
+                    return Ok(Some("the dump contains foreign keys"));
+                }
                 if [
                     &b"DIRECTORY"[..],
                     b"TABLESPACE",
@@ -316,6 +429,7 @@ fn restore_clients_use_the_staging_identity_and_disable_local_file_import() {
             crate::database::SOCKET,
             "lpanelr2stage1000",
             &options,
+            false,
         );
         assert_eq!(command.get_program(), expected);
         let args: Vec<_> = command

@@ -29,7 +29,8 @@ pub(crate) struct ProjectAttrs {
     padding: [u8; 8],
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Capacity {
     pub(crate) bytes: u64,
     pub(crate) inodes: u64,
@@ -71,11 +72,50 @@ pub(crate) fn enforced(store: &File) -> io::Result<bool> {
 }
 
 pub(crate) fn get_quota(store: &File, project: u32) -> io::Result<(Capacity, Capacity)> {
+    decode_quota(raw_quota(store, project)?)
+}
+
+fn raw_quota(store: &File, project: u32) -> io::Result<libc::dqblk> {
     let mut usage = std::mem::MaybeUninit::<libc::dqblk>::zeroed();
     quota_call(store, libc::Q_GETQUOTA as u32, project, usage.as_mut_ptr())?;
     // SAFETY: the successful Q_GETQUOTA syscall filled the zeroed dqblk.
-    let usage = unsafe { usage.assume_init() };
-    decode_quota(usage)
+    Ok(unsafe { usage.assume_init() })
+}
+
+pub(crate) fn require_unused_quota(store: &File, project: u32) -> io::Result<()> {
+    let fields = libc::QIF_SPACE | libc::QIF_INODES;
+    match raw_quota(store, project) {
+        Ok(actual)
+            if actual.dqb_valid & fields == fields
+                && actual.dqb_curspace == 0
+                && actual.dqb_curinodes == 0 =>
+        {
+            Ok(())
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other("mail project still has charged storage")),
+    }
+}
+
+pub(crate) fn clear_quota(store: &File, project: u32) -> io::Result<()> {
+    require_unused_quota(store, project)?;
+    let mut quota = encode_quota(Capacity::default());
+    quota_call(store, libc::Q_SETQUOTA as u32, project, &mut quota)?;
+    match raw_quota(store, project) {
+        Ok(actual)
+            if actual.dqb_valid & quota.dqb_valid == quota.dqb_valid
+                && actual.dqb_bhardlimit == 0
+                && actual.dqb_ihardlimit == 0 =>
+        {
+            Ok(())
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other(
+            "could not confirm release of mail project quota",
+        )),
+    }
 }
 
 pub(crate) fn decode_quota(usage: libc::dqblk) -> io::Result<(Capacity, Capacity)> {

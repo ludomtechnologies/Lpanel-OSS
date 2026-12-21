@@ -15,16 +15,18 @@ use super::{
     STATE_DIR, account_not_found, check_deadline, conflict, decode_account, fs_error, identity,
     login, open_local_db, owned_entry, ready_record, verify_owner,
 };
-use crate::{fs_root::FsRoot, rebuild::run_plan_workers};
+use crate::{
+    fs_root::{FsRoot, Owner},
+    rebuild::run_plan_workers,
+};
 
-pub(crate) fn verify_rebuild_accounts<'a>(
+pub(crate) fn verify_rebuild_accounts(
     fs: &FsRoot,
-    accounts: &'a [RebuildAccount],
+    accounts: &[RebuildAccount],
     deadline: Instant,
-) -> Result<HashMap<&'a str, u32>, ResponseError> {
-    let mut uids = HashMap::with_capacity(accounts.len());
+) -> Result<Vec<Owner>, ResponseError> {
     if accounts.is_empty() {
-        return Ok(uids);
+        return Ok(Vec::new());
     }
 
     let mut users = HashSet::with_capacity(accounts.len());
@@ -53,8 +55,11 @@ pub(crate) fn verify_rebuild_accounts<'a>(
             }
         })?;
     let verified = run_plan_workers(accounts.len(), |index, workers| {
-        let mut batch = Vec::with_capacity(accounts.len().div_ceil(workers));
-        for account in accounts.iter().skip(index).step_by(workers) {
+        let size = accounts.len().div_ceil(workers);
+        let start = index * size;
+        let accounts = &accounts[start..(start + size).min(accounts.len())];
+        let mut batch = Vec::with_capacity(accounts.len());
+        for account in accounts {
             check_deadline(deadline)?;
             let user = account.user.as_str();
             let name = format!("{user}.json");
@@ -69,12 +74,11 @@ pub(crate) fn verify_rebuild_accounts<'a>(
             if suspended != account.suspended {
                 return Err(conflict("hosting account suspension state does not match"));
             }
-            batch.push((user, owner.uid));
+            batch.push(owner);
         }
         Ok(batch)
     })?;
-    uids.extend(verified.into_iter().flatten());
-    Ok(uids)
+    Ok(verified.into_iter().flatten().collect())
 }
 
 fn index_local_db<'a>(

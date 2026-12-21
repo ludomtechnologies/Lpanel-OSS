@@ -159,7 +159,9 @@ function removeTarget() {
 
 <template>
   <section>
-    <PageHeader title="Backups" description="Manage automatic account backups, local retention, and off-server copies." />
+    <PageHeader title="Backups" description="Manage automatic account backups, local retention, and off-server copies.">
+      <RouterLink :to="{ name: 'cpanel-import' }" class="button-link">Import from cPanel</RouterLink>
+    </PageHeader>
     <p v-if="restoreStatus.data.value?.reason" class="notice" role="status">
       Database restore is unavailable because {{ restoreStatus.data.value.reason }}.
     </p>
