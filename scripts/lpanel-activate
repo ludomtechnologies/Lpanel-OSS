@@ -1757,7 +1757,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
   if [[ "$ROLE" == panel ]]; then
     mail_release_compatible "$old" "$new" ||
-      die "release switch would detach hosted mail from its database or abandon SMTP policy, mailbox filters, mailing lists, split delivery, or SMTP submission"
+      die "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery, or SMTP submission"
     remote_mysql_release_compatible "$new" ||
       die "target release cannot manage remote MySQL. Disable remote MySQL first."
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
@@ -2082,7 +2082,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       return 1
     fi
     if ! mail_release_compatible "$old" "$new" "$rollback_backup"; then
-      log "release switch would detach hosted mail from its database or abandon SMTP policy, mailbox filters, mailing lists, split delivery, or SMTP submission, or SMTP submission"
+      log "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery, or SMTP submission"
       rollback_now
       return 1
     fi
