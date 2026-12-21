@@ -134,6 +134,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async saveSettings(body: AdminSchema['SiteSettingsInput'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/settings', { body, signal }))
     },
+    async webmailSettings(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/webmail', { signal }))
+    },
+    async setWebmailEnabled(enabled: boolean, signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/tools/webmail', { body: { enabled }, signal }))
+    },
     async ftpSettings(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/tools/ftp', { signal }))
     },

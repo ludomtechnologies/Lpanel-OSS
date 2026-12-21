@@ -1114,6 +1114,64 @@ fn hosted_vhosts(
     Ok(vhosts)
 }
 
+const WEBMAIL_INCLUDE: &str = "    include /etc/nginx/lpanel/webmail/*.inc;\n";
+
+pub(crate) fn stage_webmail_redirects(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    domain: &str,
+    deadline: Instant,
+) -> Result<Vec<PathBuf>, ResponseError> {
+    let mut live = Vec::new();
+    for path in hosted_vhost_paths(fs)? {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let mut contents = String::new();
+        fs.open_trusted_file(&path, 0o022)
+            .and_then(|mut file| file.read_to_string(&mut contents))
+            .map_err(fs_error)?;
+        if server_names(&contents)
+            .iter()
+            .any(|name| hosted_names_overlap(name, domain))
+        {
+            return Err(conflict(
+                "The webmail hostname overlaps an existing hosted site.",
+            ));
+        }
+        let legacy_owner = contents
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("# lpanel-account: "));
+        if !(contents.as_bytes().starts_with(MANAGED_MARKER)
+            || legacy_owner.is_some_and(|user| validate::account_name(user).is_ok()))
+            || contents.contains(WEBMAIL_INCLUDE)
+        {
+            continue;
+        }
+        let at = contents
+            .find("\n    server_name ")
+            .and_then(|offset| {
+                contents[offset + 1..]
+                    .find('\n')
+                    .map(|length| offset + length + 2)
+            })
+            .ok_or_else(|| {
+                conflict("Cannot add the webmail redirect to a managed virtual host.")
+            })?;
+        contents.insert_str(at, WEBMAIL_INCLUDE);
+        if path.extension().is_some_and(|ext| ext == "off") {
+            txn.stage_saved_vhost_with_live_dependencies(&path, contents, 0o644, agent_owner())
+                .map_err(fs_error)?;
+        } else {
+            txn.stage(&path, contents, 0o644, agent_owner())
+                .map_err(fs_error)?;
+            live.push(path);
+        }
+    }
+    Ok(live)
+}
+
 fn hosted_vhost_paths(fs: &FsRoot) -> Result<impl Iterator<Item = PathBuf>, ResponseError> {
     let directory = Path::new(SITES_DIR);
     let files = match fs.protected_names(directory) {

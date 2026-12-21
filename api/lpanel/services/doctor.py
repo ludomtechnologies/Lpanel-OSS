@@ -26,7 +26,7 @@ from cryptography import x509
 from lpanel import db
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.config import Settings
-from lpanel.services import author_host, backups, dns_setup, system
+from lpanel.services import author_host, backups, dns_setup, system, webmail
 from lpanel.services.author_host import origin_tls as _origin_tls
 from lpanel.site_names import domain_key
 
@@ -442,6 +442,15 @@ def _powerdns(path: Path) -> str:
     return "PowerDNS is active, responds to ping, and has secure managed paths."
 
 
+def _webmail(path: Path) -> str:
+    status = asyncio.run(webmail.status(AgentClient(path)))
+    if status.issue:
+        raise ValueError(status.issue)
+    if not status.enabled:
+        return "Webmail is disabled."
+    return f"Roundcube is running at https://{status.host}/."
+
+
 def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
     agent_socket = _check("Agent socket", partial(_agent_socket, settings.agent_socket))
     yield agent_socket
@@ -451,6 +460,7 @@ def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
         yield _check("Authoritative DNS", partial(_powerdns, settings.agent_socket))
     if settings.mail_hosting:
         yield _check("Mail storage", partial(_mail_storage, settings.agent_socket))
+        yield _check("Webmail", partial(_webmail, settings.agent_socket))
     yield _database_restore_quota(settings.agent_socket)
     yield from _check_php_fpm()
     for name, probe in _checks(settings):

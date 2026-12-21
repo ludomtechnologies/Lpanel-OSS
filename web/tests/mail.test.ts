@@ -390,3 +390,20 @@ test('a client can invite a list member and see permanent refusals after approva
   await vi.waitFor(() => expect(root.content).toContain('No posts awaiting moderation.'))
   expect(root.content).toContain('Postfix permanently refused delivery to refused@example.org.')
 })
+
+test('the client mail page links to the dedicated webmail origin when available', async () => {
+  const url = 'https://webmail.mail.example.org/'
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    enabled: true, host: 'mail.example.org', webmail_url: url, domains: [domain],
+  }))
+  const app = renderer.createApp(ClientMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('client', 'https://panel.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => {
+    const link = root.findAll('a').find((node) => node.content === 'Open webmail')
+    expect(link?.props).toMatchObject({ href: url, target: '_blank', rel: 'noopener noreferrer' })
+  })
+})

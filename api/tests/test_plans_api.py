@@ -501,6 +501,7 @@ def test_admin_settings_persist_for_the_landing_page(
     assert saved.json() == {
         **LANDING_DEFAULTS,
         **values,
+        "brand_color": "#c63131",
         "revision": 1,
         "has_public_plan": True,
         "branding_configured": True,

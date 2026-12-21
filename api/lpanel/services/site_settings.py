@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from lpanel.config import DEFAULT_BRAND_NAME, Settings
 from lpanel.db import write_transaction
 from lpanel.models import Plan, Setting
+from lpanel.services import webmail
 from lpanel.services.audit import audit
 from lpanel.services.mailer import MailError, mailbox_address
 from lpanel.services.plans import Slug
@@ -29,6 +30,8 @@ def plain_text(value: str) -> str:
 
 
 PlainText = Annotated[str, AfterValidator(plain_text)]
+BrandColor = Annotated[str, StringConstraints(pattern=r"^#[0-9a-fA-F]{6}$")]
+DEFAULT_BRAND_COLOR = "#c63131"
 LandingIcon = Literal["shield", "code", "apps", "database", "lock", "layout"]
 
 
@@ -114,6 +117,7 @@ class SiteSettingsInput(BaseModel):
         | SkipJsonSchema[None]
     ) = None
     logo_url: HttpUrl | None = None
+    brand_color: BrandColor | SkipJsonSchema[None] = None
     signups_open: bool | SkipJsonSchema[None] = None
     promo_text: PlainText | None = Field(default=None, max_length=160)
     hero_headline: PlainText | None = Field(default=None, max_length=100)
@@ -141,7 +145,7 @@ class SiteSettingsInput(BaseModel):
         except MailError as exc:
             raise ValueError(str(exc)) from exc
 
-    @field_validator("brand_name", "signups_open", mode="before")
+    @field_validator("brand_name", "brand_color", "signups_open", mode="before")
     @classmethod
     def require_value(cls, value: object) -> object:
         if value is None:
@@ -183,6 +187,7 @@ class SiteSettingsView(BaseModel):
 
 
 class AdminSiteSettingsView(SiteSettingsView):
+    brand_color: BrandColor
     revision: int
     branding_configured: bool
     has_public_plan: bool
@@ -206,6 +211,15 @@ def settings_revision(db: Session) -> int:
 def signups_open(db: Session) -> bool:
     setting = db.get(Setting, "signups_open", populate_existing=True)
     return setting is not None and setting.value is True
+
+
+def brand_color(db: Session) -> str:
+    setting = db.get(Setting, "brand_color")
+    return (
+        setting.value
+        if setting is not None and isinstance(setting.value, str)
+        else DEFAULT_BRAND_COLOR
+    )
 
 
 def read_public_settings(db: Session, config: Settings) -> SiteSettingsView:
@@ -243,6 +257,7 @@ def read_site_settings(db: Session, config: Settings) -> AdminSiteSettingsView:
         pass
     return AdminSiteSettingsView(
         **site.model_dump(),
+        brand_color=brand_color(db),
         revision=settings_revision(db),
         branding_configured=site.brand_name.strip() not in {"", DEFAULT_BRAND_NAME}
         or site.logo_url is not None,
@@ -283,5 +298,10 @@ def save_site_settings(
             if data.signups_open is not None
             else {},
         )
+        if (
+            config.mail_hosting
+            and {"brand_name", "logo_url", "brand_color"} & values.keys()
+        ):
+            webmail.refresh_branding(db, user_id, ip)
         db.flush()
         return read_site_settings(db, config)

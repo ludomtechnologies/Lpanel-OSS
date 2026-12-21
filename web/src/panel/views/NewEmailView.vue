@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 
 import CopyText from '../../shared/components/CopyText.vue'
+import OpenWebmail from '../components/OpenWebmail.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import WizardCard from '../../shared/components/WizardCard.vue'
@@ -129,6 +130,7 @@ function next() {
           <p>Use the password you chose in the previous step. The copied settings omit it.</p>
           <div class="actions">
             <CopyText :text="settings.map(({ label, value }) => `${label}: ${value}`).join('\n')" label="Copy settings to send" />
+            <OpenWebmail v-if="status === 'applied'" :url="mail.data.value?.webmail_url" />
             <RouterLink class="button-link primary" :to="{ name: 'mail' }">Open Email</RouterLink>
           </div>
           <p><small><RouterLink :to="{ name: 'email-help' }">Mail app setup help</RouterLink></small></p>

@@ -29,6 +29,7 @@ from lpanel.routers.admin import (
     system,
     tools,
     waf,
+    webmail,
 )
 from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserView
@@ -60,6 +61,7 @@ router.include_router(apps.router)
 router.include_router(audit_log.router)
 router.include_router(backups.router)
 router.include_router(ftp.router)
+router.include_router(webmail.router)
 router.include_router(databases.router)
 router.include_router(firewall.router)
 router.include_router(orders.router)

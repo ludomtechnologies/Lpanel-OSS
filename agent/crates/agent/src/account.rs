@@ -1179,6 +1179,9 @@ pub(crate) fn config_error(error: ConfigError) -> ResponseError {
             ErrorCode::Conflict
         }
         ConfigError::NginxValidation(_)
+        | ConfigError::WebmailHttpsUnavailable
+        | ConfigError::WebmailSignInUnavailable
+        | ConfigError::WebmailImapUnavailable
         | ConfigError::CommandExit {
             phase: "config test",
             ..

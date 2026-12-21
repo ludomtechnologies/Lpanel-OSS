@@ -1934,6 +1934,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/tools/webmail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Webmail Settings */
+        get: operations["webmail_settings_api_admin_tools_webmail_get"];
+        /** Set Webmail */
+        put: operations["set_webmail_api_admin_tools_webmail_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/traffic/sites": {
         parameters: {
             query?: never;
@@ -4326,6 +4344,8 @@ export interface components {
         };
         /** AdminSiteSettingsView */
         AdminSiteSettingsView: {
+            /** Brand Color */
+            brand_color: string;
             /** Brand Name */
             brand_name: string;
             /** Branding Configured */
@@ -4867,6 +4887,17 @@ export interface components {
              * @enum {string}
              */
             status: "queued" | "running" | "ok" | "failed";
+        };
+        /** ClientMailOverview */
+        ClientMailOverview: {
+            /** Domains */
+            domains: components["schemas"]["MailView"][];
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string;
+            /** Webmail Url */
+            webmail_url: string | null;
         };
         /** ClientOrderReceipt */
         ClientOrderReceipt: {
@@ -6663,15 +6694,6 @@ export interface components {
              */
             kind: "discard" | "keep";
         };
-        /** MailOverview */
-        MailOverview: {
-            /** Domains */
-            domains: components["schemas"]["MailView"][];
-            /** Enabled */
-            enabled: boolean;
-            /** Host */
-            host: string;
-        };
         /** MailUsage */
         MailUsage: {
             /** Used Kib */
@@ -8382,6 +8404,8 @@ export interface components {
         };
         /** SiteSettingsInput */
         SiteSettingsInput: {
+            /** Brand Color */
+            brand_color?: string;
             /** Brand Name */
             brand_name?: string;
             /** Contact Email */
@@ -8905,6 +8929,33 @@ export interface components {
             domain: string;
             /** Id */
             id: number;
+        };
+        /** WebmailChange */
+        WebmailChange: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** WebmailJob */
+        WebmailJob: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** WebmailSettings */
+        WebmailSettings: {
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string | null;
+            /** Installed */
+            installed: boolean;
+            /** Issue */
+            issue: string | null;
+            /** Mail Hosting */
+            mail_hosting: boolean;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Url */
+            url: string | null;
         };
         /** WordPressCopyRequest */
         WordPressCopyRequest: {
@@ -13035,6 +13086,59 @@ export interface operations {
             };
         };
     };
+    webmail_settings_api_admin_tools_webmail_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebmailSettings"];
+                };
+            };
+        };
+    };
+    set_webmail_api_admin_tools_webmail_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebmailChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebmailJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_traffic_sites_api_admin_traffic_sites_get: {
         parameters: {
             query?: {
@@ -15023,7 +15127,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MailOverview"];
+                    "application/json": components["schemas"]["ClientMailOverview"];
                 };
             };
         };

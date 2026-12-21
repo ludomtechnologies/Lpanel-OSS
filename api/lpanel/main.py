@@ -54,6 +54,7 @@ from lpanel.services import (
     ssl,
     system,
     waf,
+    webmail,
     wordpress,
 )
 from lpanel.services.api_keys import SourceLimiter
@@ -120,6 +121,7 @@ def create_app(
         system.NGINX_STOP: partial(system.run_service_control, agent, engine),
         system.SERVICE_CONTROL: partial(system.run_service_control, agent, engine),
         ftp.CONFIGURE: partial(ftp.run_job, agent),
+        webmail.CONFIGURE: partial(webmail.run_job, agent, engine, settings),
         dns_setup.KIND: partial(dns_setup.run_job, engine, agent),
         runtime_jobs.INSTALL: partial(runtime_jobs.install, engine, agent),
         runtime_jobs.BUILD: partial(runtime_jobs.build, engine, agent, database_path),
@@ -156,6 +158,7 @@ def create_app(
                     runtime_jobs.INSTALL: 1,
                     runtime_jobs.BUILD: 4,
                     ftp.CONFIGURE: 1,
+                    webmail.CONFIGURE: 1,
                     postgresql.ENABLE: 1,
                     waf.ENABLE: 1,
                     ssh.ENABLE: 1,
@@ -182,6 +185,9 @@ def create_app(
                         system.reconcile_service_control, recovery_agent
                     ),
                     ftp.CONFIGURE: partial(ftp.run_job, agent),
+                    webmail.CONFIGURE: partial(
+                        webmail.recover_job, agent, engine, settings
+                    ),
                     waf.ENABLE: waf_enable_job,
                     backups.KIND: partial(backups.recover, *backup_args),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),

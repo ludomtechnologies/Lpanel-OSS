@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 
 import EmptyState from '../../shared/components/EmptyState.vue'
+import OpenWebmail from '../components/OpenWebmail.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
@@ -34,7 +35,10 @@ watch(
   <section aria-labelledby="mail-title">
     <PageHeader title="Email" description="Create email addresses and manage forwarding." heading-id="mail-title">
       <RouterLink class="button-link primary" :to="{ name: 'new-email' }">Create an email address</RouterLink>
-      <template #secondary><button type="button" :disabled="pending" @click="refresh">Refresh</button></template>
+      <template #secondary>
+        <OpenWebmail :url="data?.webmail_url" />
+        <button type="button" :disabled="pending" @click="refresh">Refresh</button>
+      </template>
     </PageHeader>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <EmptyState v-if="!data?.enabled" title="Mail hosting is disabled on this server." />
