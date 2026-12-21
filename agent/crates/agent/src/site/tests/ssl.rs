@@ -381,7 +381,12 @@ async fn imported_certificate_rolls_back_replays_and_stays_out_of_acme_renewal()
         )
         .await
         .unwrap(),
-        json!({"results": []})
+        json!({
+            "results": [],
+            "installed": {
+                "example.com": {"user": "alice", "expires_at": installed["expires_at"]}
+            }
+        })
     );
     assert!(issuer.orders.lock().unwrap().is_empty());
 }
