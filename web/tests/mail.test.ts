@@ -392,3 +392,52 @@ test('a client can invite a list member and see permanent refusals after approva
   await vi.waitFor(() => expect(root.content).toContain('No posts awaiting moderation.'))
   expect(root.content).toContain('Postfix permanently refused delivery to refused@example.org.')
 })
+
+test('the client can copy mail DNS records, check public DNS and request a rotation', async () => {
+  const clipboard = { writeText: vi.fn().mockResolvedValue(undefined) }
+  vi.stubGlobal('navigator', { clipboard })
+  const name = 'lp0123456789abcdef0123._domainkey.customer.example.net.'
+  const value = 'v=DKIM1; k=rsa; p=public'
+  const view = {
+    dns_mode: 'external', signing: 'active', active_selector: 'lp0123456789abcdef0123',
+    pending_selector: null, can_rotate: true, records: [{ name, type: 'TXT', value, ttl: 3600 }],
+  }
+  const calls: string[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    calls.push(path)
+    if (path === '/api/client/mail') {
+      return Response.json({ enabled: true, host: 'mail.example.org', domains: [domain] })
+    }
+    if (path === '/api/client/mail/7/dns') return Response.json(view)
+    if (path === '/api/client/mail/7/dns/check') {
+      expect(request.method).toBe('POST')
+      expect(request.headers.get('X-CSRF-Token')).toBe('session-csrf')
+      return Response.json([{ kind: 'DKIM', name, status: 'fail', message: 'Publish the TXT value shown for this selector.' }])
+    }
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'session-csrf' })
+    if (path === '/api/client/mail/7/dns/rotate') {
+      expect(request.method).toBe('POST')
+      expect(request.headers.get('X-CSRF-Token')).toBe('session-csrf')
+      return Response.json({ ...view, pending_selector: 'lp0123456789abcdef0124', can_rotate: false }, { status: 202 })
+    }
+    throw new Error(`Unexpected request: ${request.method} ${path}`)
+  })
+  const app = renderer.createApp(ClientMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('client', 'https://panel.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => root.button('Mail DNS and deliverability').click())
+  await vi.waitFor(() => expect(root.content).toContain('Add these TXT records at your DNS provider.'))
+  expect(calls).not.toContain('/api/client/mail/7/dns/check')
+  root.button('Copy').click()
+  await vi.waitFor(() => expect(clipboard.writeText).toHaveBeenCalledWith(value))
+  root.button('Check deliverability').click()
+  await vi.waitFor(() => expect(root.content).toContain('Publish the TXT value shown for this selector.'))
+  expect(root.content).toContain('Fail')
+  root.button('Rotate DKIM key').click()
+  await vi.waitFor(() => expect(root.content).toContain('lp0123456789abcdef0124'))
+})

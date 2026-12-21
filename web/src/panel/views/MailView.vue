@@ -6,6 +6,7 @@ import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
 import MailEditor from '../components/MailEditor.vue'
+import MailDns from '../components/MailDns.vue'
 import MailLists from '../components/MailLists.vue'
 import MailTracking from '../components/MailTracking.vue'
 import { useClientApi } from '../api'
@@ -15,9 +16,11 @@ const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mail domains.', { keepDataOnError: true })
 const selection = ref<number>()
 const showTracking = ref(false)
+const showDns = ref(false)
 const trackingKey = ref(0)
 const domain = computed(() => data.value?.domains.find(({ site_id }) => site_id === selection.value) ?? data.value?.domains[0])
 const canTrack = computed(() => domain.value?.authorized && domain.value.state === 'applied' && domain.value.mailboxes.length > 0)
+const canCheckDns = computed(() => domain.value?.authorized && domain.value.can_clear && domain.value.state === 'applied')
 
 watch(domain, () => { trackingKey.value += 1 })
 
@@ -60,8 +63,12 @@ watch(
           <button v-if="canTrack" type="button" :aria-expanded="showTracking" @click="showTracking = !showTracking">
             {{ showTracking ? 'Hide delivery tracking' : 'Delivery tracking' }}
           </button>
+          <button v-if="canCheckDns" type="button" :aria-expanded="showDns" @click="showDns = !showDns">
+            {{ showDns ? 'Hide mail DNS' : 'Mail DNS and deliverability' }}
+          </button>
         </div>
         <MailTracking v-if="canTrack && showTracking" :key="trackingKey" :site-id="domain.site_id" />
+        <MailDns v-if="canCheckDns && showDns" :key="domain.site_id" :site-id="domain.site_id" />
         <MailLists v-if="domain.authorized && domain.published_lists?.length"
           :key="domain.site_id" :site-id="domain.site_id" :domain="domain.domain" :lists="domain.published_lists" />
         <MailEditor v-if="domain.authorized" :key="`${domain.site_id}:${domain.revision}`"

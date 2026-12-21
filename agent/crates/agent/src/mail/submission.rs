@@ -44,7 +44,8 @@ pub(crate) fn service_override(name: &str) -> bool {
     })
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Sender<'a> {
     pub(super) login: String,
     account: &'a str,

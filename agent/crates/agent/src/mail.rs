@@ -25,6 +25,7 @@ use crate::{
     site,
 };
 
+pub(crate) mod dkim;
 pub(crate) mod queue;
 pub(crate) mod relay;
 mod render;
@@ -307,7 +308,8 @@ async fn publish_credentials_during_smtp_recovery(
         .get_mut(&input.domain)
         .ok_or_else(|| conflict("mail configuration was removed"))?;
     // A password-only edit has no routing changes left to publish.
-    if current.revoked.is_empty()
+    if !input.is_empty()
+        && current.revoked.is_empty()
         && generation == input.ownership_generation
         && input.mail_quota_mb == current.settings.mail_quota_mb
         && content_digest(input)?.as_ref() == content_digest(&current.settings)?.as_ref()
@@ -381,6 +383,16 @@ async fn publish_locked(
                 return Err(conflict("mail configuration revision was reused"));
             }
             if !current.credentials_pending {
+                if input.is_empty() {
+                    Box::pin(dkim::release(
+                        ops,
+                        guard,
+                        &domain,
+                        previous_generation,
+                        deadline,
+                    ))
+                    .await?;
+                }
                 finish_cleanup(ops, &mut domains, deadline).await?;
                 return Ok(json!({"revision": revision}));
             }
@@ -394,6 +406,16 @@ async fn publish_locked(
         && !current.credentials_pending
     {
         current.settings.revision = revision;
+        if input.is_empty() {
+            Box::pin(dkim::release(
+                ops,
+                guard,
+                &domain,
+                previous_generation,
+                deadline,
+            ))
+            .await?;
+        }
         finish_cleanup(ops, &mut domains, deadline).await?;
         write_state(fs, &domains)?;
         return Ok(json!({"revision": revision}));
@@ -458,6 +480,16 @@ async fn publish_locked(
         && !current.credentials_pending
     {
         current.settings.revision = revision;
+        if input.is_empty() {
+            Box::pin(dkim::release(
+                ops,
+                guard,
+                &domain,
+                previous_generation,
+                deadline,
+            ))
+            .await?;
+        }
         write_state(fs, &domains)?;
         return Ok(json!({"revision": revision}));
     }
@@ -487,6 +519,7 @@ async fn publish_locked(
     }
     let edited_account = input.user.clone();
     let has_mailboxes = !input.mailboxes.is_empty();
+    let remove_signing = input.is_empty() || !same_owner && domains.contains_key(&domain);
     domains.insert(
         domain.clone(),
         PublishedDomain {
@@ -520,10 +553,20 @@ async fn publish_locked(
     .await?;
     let postfix = postfix_unit(ops, deadline).await?;
     let tracking = tracking::prepare(fs, &domain, ownership_generation, has_mailboxes)?;
-    let (txn, sieve) = prepare(fs, &domains, version, host, tracking)?;
+    let (mut txn, sieve) = prepare(fs, &domains, version, host, tracking)?;
+    let signing = if remove_signing {
+        dkim::stage_removal(
+            fs,
+            &mut txn,
+            &domain,
+            previous_generation.or(ownership_generation),
+        )?
+    } else {
+        None
+    };
     Box::pin(txn.apply_mail_locked(
         guard,
-        sieve,
+        (sieve, signing),
         ops.runner.as_ref(),
         postfix,
         deadline,
@@ -894,7 +937,7 @@ fn certificates(fs: &FsRoot, host: &str) -> Result<(String, String), ResponseErr
     ))
 }
 
-fn root_owner() -> Owner {
+pub(crate) fn root_owner() -> Owner {
     Owner {
         uid: geteuid().as_raw(),
         gid: getegid().as_raw(),

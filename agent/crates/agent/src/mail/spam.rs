@@ -72,14 +72,16 @@ pub(crate) fn smtp_policy_file(path: &str) -> bool {
             | REDIS_CONFIG
             | RATE_CONFIG
             | OPTIONS
+            | super::dkim::CONFIG
     )
 }
 
-pub(crate) struct ApplyOptions {
+pub(crate) struct ApplyOptions<'a> {
     pub scanner: bool,
     pub redis: bool,
     pub managed: bool,
     pub reset: bool,
+    pub signing: Option<(&'a str, Option<&'a str>)>,
 }
 const GATE_BODY: &str = concat!(
     "# Managed by Lpanel mail spam policy\n",
@@ -278,6 +280,7 @@ async fn apply_policy(
                 redis,
                 managed,
                 reset,
+                signing: None,
             },
         ))
         .await
@@ -703,6 +706,63 @@ fn stage_rspamd(
     }
     stage_owned(fs, txn, ENABLED, enabled.then_some(""))?;
     Ok(())
+}
+
+pub(super) async fn replace_dkim(
+    ops: &Operations,
+    guard: &ConfigGuard,
+    mut txn: ConfigTxn,
+    body: Option<&str>,
+    signing: (&str, Option<&str>),
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    stage_owned(&ops.fs, &mut txn, super::dkim::CONFIG, body)?;
+    Box::pin(apply_dkim(ops, guard, txn, Some(signing), deadline)).await
+}
+
+pub(super) async fn apply_dkim(
+    ops: &Operations,
+    guard: &ConfigGuard,
+    mut txn: ConfigTxn,
+    signing: Option<(&str, Option<&str>)>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let fs = &ops.fs;
+    let policy = read_policy(fs)?.policy;
+    let scanner = policy.enabled;
+    let redis = policy.account_rate.is_some();
+    let postfix = read_file(fs, POSTFIX, MAX_STATE_BYTES).map_err(file_error)?;
+    let refresh_scanner = scanner && signing.is_some();
+    let postfix = if refresh_scanner {
+        let mut random = Zeroizing::new([0; 32]);
+        SystemRandom::new()
+            .fill(random.as_mut())
+            .map_err(|_| internal("cannot generate SMTP policy marker"))?;
+        let generation = data_encoding::HEXLOWER.encode(&random[..16]);
+        let probe_key = Zeroizing::new(data_encoding::HEXLOWER.encode(&random[16..]));
+        stage_rspamd(fs, &mut txn, &policy, redis, &generation, &probe_key)?;
+        postfix_policy(&postfix, &policy, &generation)
+            .ok_or_else(|| conflict("invalid managed SMTP policy block"))?
+    } else {
+        postfix
+    };
+    txn.stage(POSTFIX, postfix, 0o644, root_owner())
+        .map_err(file_error)?;
+    Box::pin(txn.apply_smtp_policy(
+        guard,
+        ops.runner.as_ref(),
+        deadline,
+        &ops.recovery,
+        ApplyOptions {
+            scanner,
+            redis,
+            managed: refresh_scanner,
+            reset: false,
+            signing: signing.filter(|_| scanner),
+        },
+    ))
+    .await
+    .map_err(config_error)
 }
 
 const HEADERS: &str = r#"
@@ -1328,16 +1388,44 @@ mod tests {
                         "submission verification"
                     }
                     ("/usr/bin/unshare", [_, _, _, _, _, _, _, mode, ..]) => {
+                        use std::os::unix::fs::PermissionsExt;
+
                         assert!(path(SMTP_POLICY_JOURNAL).is_file());
                         let candidate = path("/etc/postfix/.lpanel-mail-smtp-next-main.cf");
                         if args.len() > 8 {
                             assert!(candidate.is_file());
-                            assert_ne!(
-                                fs::read(candidate).unwrap(),
-                                fs::read(path(POSTFIX)).unwrap()
-                            );
+                            let staged = fs::read(candidate).unwrap();
+                            let live = fs::read(path(POSTFIX)).unwrap();
+                            if *mode == "postfix-rspamd"
+                                && args[8..].contains(&super::super::dkim::CONFIG)
+                            {
+                                assert_eq!(staged, live);
+                            } else {
+                                assert_ne!(staged, live);
+                            }
                         }
-                        assert!(["scanner", "postfix"].contains(mode));
+                        let (changes, trailing) = args[8..].as_chunks::<2>();
+                        assert!(trailing.is_empty());
+                        for [operation, key] in changes {
+                            if *operation == "write"
+                                && super::super::dkim::is_key_path(Path::new(key))
+                            {
+                                let key = path("/").join(key.trim_start_matches('/'));
+                                let candidate = key.with_file_name(format!(
+                                    ".lpanel-mail-smtp-next-{}",
+                                    key.file_name().unwrap().to_str().unwrap(),
+                                ));
+                                assert_eq!(
+                                    fs::metadata(candidate).unwrap().permissions().mode() & 0o777,
+                                    0o600
+                                );
+                                assert_eq!(
+                                    fs::metadata(key).unwrap().permissions().mode() & 0o777,
+                                    0o600
+                                );
+                            }
+                        }
+                        assert!(["scanner", "postfix", "postfix-rspamd"].contains(mode));
                         "validate"
                     }
                     (SYSTEMCTL, ["is-active", ..]) => "unit choice",
@@ -1407,6 +1495,38 @@ mod tests {
                         } else {
                             "redis stop"
                         }
+                    }
+                    (
+                        "/usr/sbin/runuser",
+                        [
+                            "-u",
+                            "postfix",
+                            "--",
+                            "/usr/bin/python3",
+                            "-I",
+                            "-",
+                            socket,
+                            domain,
+                            login,
+                            from,
+                            selector,
+                        ],
+                    ) if socket.ends_with(MILTER) => {
+                        assert_eq!(*domain, "customer.example");
+                        assert_eq!(*login, "lpanel-signing-probe@customer.example");
+                        assert_eq!(*from, "lpanel-signing-probe@customer.example");
+                        assert!(lpanel_proto::validate::valid_dkim_selector(selector));
+                        assert_eq!(
+                            command.stdin_bytes().unwrap(),
+                            include_bytes!("dkim_probe.py")
+                        );
+                        assert!(live.active.contains(RSPAMD));
+                        assert!(
+                            fs::read_to_string(path(SMTP_POLICY_JOURNAL))
+                                .unwrap()
+                                .contains("\"phase\":\"applying\"")
+                        );
+                        "dkim verification"
                     }
                     (
                         "/usr/sbin/runuser",
@@ -1613,6 +1733,175 @@ mod tests {
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    #[tokio::test]
+    async fn standalone_dkim_release_validates_rspamd_while_scanning_is_disabled() {
+        let (_temp, ops, runner) = policy_fixture();
+        let guard = Box::pin(ConfigGuard::acquire(
+            &ops.fs,
+            ops.runner.as_ref(),
+            deadline(),
+            &ops.recovery,
+        ))
+        .await
+        .unwrap();
+        let generation = std::num::NonZeroU64::new(1).unwrap();
+        let domain = "customer.example";
+        let key = super::super::dkim::seed_signing_selection(&ops.fs, domain, generation);
+        let config = ops.fs.system_path(super::super::dkim::CONFIG);
+        let key = ops.fs.system_path("/").join(key.trim_start_matches('/'));
+        let previous = fs::read(&config).unwrap();
+        *runner.fail.lock().unwrap() = Some("validate");
+        assert!(
+            super::super::dkim::release(&ops, &guard, domain, Some(generation), deadline())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&config).unwrap(), previous);
+        assert!(key.exists());
+        assert!(
+            runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| command.program == "/usr/bin/unshare"
+                    && command.args[7] == "postfix-rspamd")
+        );
+        super::super::dkim::release(&ops, &guard, domain, Some(generation), deadline())
+            .await
+            .unwrap();
+        assert!(!config.exists());
+        assert!(!key.exists());
+    }
+
+    #[tokio::test]
+    async fn dkim_selection_and_key_permissions_roll_back_on_validation_or_live_failure() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_temp, ops, runner) = policy_fixture();
+        apply_policy(&ops, rated(1), deadline()).await.unwrap();
+        let guard = Box::pin(ConfigGuard::acquire(
+            &ops.fs,
+            ops.runner.as_ref(),
+            deadline(),
+            &ops.recovery,
+        ))
+        .await
+        .unwrap();
+        let config = ops.fs.system_path(super::super::dkim::CONFIG);
+        let postfix = ops.fs.system_path(POSTFIX);
+        let initial_signing = ("customer.example", Some("lp0123456789abcdef0123"));
+        let next_signing = ("customer.example", Some("lp0123456789abcdef0124"));
+        replace_dkim(
+            &ops,
+            &guard,
+            ConfigTxn::new(ops.fs.clone()),
+            Some("selector = \"first\";\n"),
+            initial_signing,
+            deadline(),
+        )
+        .await
+        .unwrap();
+        let previous = fs::read(&config).unwrap();
+        let previous_postfix = fs::read(&postfix).unwrap();
+        let dir = "/etc/rspamd/lpanel-dkim/1";
+        fs::create_dir_all(ops.fs.system_path(dir)).unwrap();
+        let old = format!("{dir}/lp0123456789abcdef0123.pem");
+        let next = format!("{dir}/lp0123456789abcdef0124.pem");
+        ops.fs
+            .write_atomic(&old, b"old key", 0o640, root_owner())
+            .unwrap();
+        ops.fs
+            .write_atomic(&next, b"prepared key", 0o600, root_owner())
+            .unwrap();
+        let next_path = ops.fs.system_path("/").join(next.trim_start_matches('/'));
+        let old_path = ops.fs.system_path("/").join(old.trim_start_matches('/'));
+        let owner = Owner {
+            gid: getegid().as_raw().max(1),
+            ..root_owner()
+        };
+        let rotation = || {
+            let mut txn = ConfigTxn::new(ops.fs.clone());
+            txn.stage(&next, b"prepared key", 0o640, owner).unwrap();
+            txn.stage_removal(&old).unwrap();
+            txn
+        };
+        let assert_rolled_back = || {
+            let info = fs::metadata(&next_path).unwrap();
+            assert_eq!(info.mode() & 0o777, 0o600);
+            assert_eq!(info.gid(), root_owner().gid);
+            assert_eq!(fs::read(&next_path).unwrap(), b"prepared key");
+            assert_eq!(fs::read(&old_path).unwrap(), b"old key");
+            assert_eq!(fs::read(&config).unwrap(), previous);
+            assert_eq!(fs::read(&postfix).unwrap(), previous_postfix);
+            assert!(!ops.fs.system_path(SMTP_POLICY_JOURNAL).exists());
+        };
+        for failure in [
+            "validate",
+            "rspamd reload",
+            "smtp verification",
+            "dkim verification",
+        ] {
+            *runner.fail.lock().unwrap() = Some(failure);
+            assert!(
+                replace_dkim(
+                    &ops,
+                    &guard,
+                    rotation(),
+                    Some("selector = \"next\";\n"),
+                    next_signing,
+                    deadline()
+                )
+                .await
+                .is_err()
+            );
+            assert_rolled_back();
+        }
+        let interrupted = ops.clone();
+        let txn = rotation();
+        *runner.crash.lock().unwrap() = Some("dkim verification");
+        assert!(
+            tokio::spawn(async move {
+                replace_dkim(
+                    &interrupted,
+                    &guard,
+                    txn,
+                    Some("selector = \"next\";\n"),
+                    next_signing,
+                    deadline(),
+                )
+                .await
+            })
+            .await
+            .unwrap_err()
+            .is_panic()
+        );
+        assert_eq!(fs::metadata(&next_path).unwrap().mode() & 0o777, 0o640);
+        let guard = Box::pin(ConfigGuard::acquire(
+            &ops.fs,
+            ops.runner.as_ref(),
+            deadline(),
+            &ops.recovery,
+        ))
+        .await
+        .unwrap();
+        assert_rolled_back();
+        replace_dkim(
+            &ops,
+            &guard,
+            rotation(),
+            Some("selector = \"next\";\n"),
+            next_signing,
+            deadline(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::metadata(&next_path).unwrap().mode() & 0o777, 0o640);
+        assert!(!old_path.exists());
+        assert!(!ops.fs.system_path(SMTP_POLICY_JOURNAL).exists());
+        assert_eq!(read_policy(&ops.fs).unwrap().revision, 1);
     }
 
     #[tokio::test]

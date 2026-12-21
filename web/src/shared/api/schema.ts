@@ -2945,6 +2945,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/mail/{site_id}/dns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Mail Dns Records */
+        get: operations["mail_dns_records_api_client_mail__site_id__dns_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/dns/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check Mail Dns */
+        post: operations["check_mail_dns_api_client_mail__site_id__dns_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/dns/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate Mail Dkim */
+        post: operations["rotate_mail_dkim_api_client_mail__site_id__dns_rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/mail/{site_id}/lists/{local}": {
         parameters: {
             query?: never;
@@ -4727,6 +4778,23 @@ export interface components {
             expires_at: string | null;
             /** Last Error */
             last_error: string | null;
+        };
+        /** Check */
+        Check: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "SPF" | "DKIM" | "DMARC" | "MX" | "PTR";
+            /** Message */
+            message: string;
+            /** Name */
+            name: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pass" | "warn" | "fail";
         };
         /** ClearAccountMail */
         ClearAccountMail: {
@@ -7688,6 +7756,23 @@ export interface components {
              */
             dry_run?: boolean;
         };
+        /** Record */
+        Record: {
+            /** Expires At */
+            expires_at?: number | null;
+            /** Name */
+            name: string;
+            /** Ttl */
+            ttl: number;
+            /**
+             * Type
+             * @default TXT
+             * @constant
+             */
+            type?: "TXT";
+            /** Value */
+            value: string;
+        };
         /** RedirectRule */
         RedirectRule: {
             /**
@@ -8811,6 +8896,27 @@ export interface components {
              * Format: password
              */
             token: string;
+        };
+        /** View */
+        View: {
+            /** Active Selector */
+            active_selector: string | null;
+            /** Can Rotate */
+            can_rotate: boolean;
+            /**
+             * Dns Mode
+             * @enum {string}
+             */
+            dns_mode: "external" | "publishing" | "managed" | "conflict";
+            /** Pending Selector */
+            pending_selector: string | null;
+            /** Records */
+            records: components["schemas"]["Record"][];
+            /**
+             * Signing
+             * @enum {string}
+             */
+            signing: "pending" | "active" | "disabled" | "error" | "unsupported";
         };
         /** WafAudit */
         WafAudit: {
@@ -15064,6 +15170,99 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MailView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mail_dns_records_api_client_mail__site_id__dns_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_mail_dns_api_client_mail__site_id__dns_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Check"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_mail_dkim_api_client_mail__site_id__dns_rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
                 };
             };
             /** @description Validation Error */

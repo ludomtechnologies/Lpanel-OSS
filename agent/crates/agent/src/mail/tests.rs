@@ -267,6 +267,8 @@ struct MailRunner {
     fail_rollback_reload: AtomicBool,
     fail_live_master: AtomicBool,
     fail_submission_probe: AtomicBool,
+    fail_dkim_validation: AtomicBool,
+    fail_dkim_probe: AtomicBool,
     foreign_submission_listener: AtomicBool,
     rollback_sieve: Mutex<Option<(PathBuf, Vec<String>)>>,
     verified_addresses: Mutex<BTreeSet<String>>,
@@ -419,6 +421,16 @@ impl CommandRunner for MailRunner {
             let action = command.args[0].to_str().unwrap();
             let mut stdout = Vec::new();
             let status = match (program, action) {
+                ("/usr/bin/unshare", "--mount") if command.args[7] == "dkim" => {
+                    assert!(self.local(MAIL_JOURNAL).exists());
+                    if command.args[8..].iter().any(|arg| arg == dkim::CONFIG) {
+                        assert!(self.local(dkim::CONFIG).exists());
+                        i32::from(self.fail_dkim_validation.swap(false, Ordering::Relaxed))
+                    } else {
+                        assert!(command.args[8..].iter().any(|arg| arg == SPAM_ACCOUNTS));
+                        0
+                    }
+                }
                 ("/usr/bin/python3", "-I") if command.args[3] == "--listeners" => {
                     let master = fs::read_to_string(self.local(POSTFIX_MASTER)).unwrap();
                     stdout = if self.foreign_submission_listener.load(Ordering::Relaxed) {
@@ -580,10 +592,16 @@ impl CommandRunner for MailRunner {
                     0
                 }
                 (SYSTEMCTL, "is-active") => 0,
+                (SYSTEMCTL, "restart") if command.args.last().unwrap() == spam::RSPAMD => 0,
                 (SYSTEMCTL, "show") => {
                     if command.args[1] == "--property=ActiveState" {
                         assert_eq!(command.args.last().unwrap(), "rspamd.service");
                         stdout = b"active\n".to_vec();
+                    } else if matches!(
+                        command.args[1].to_str(),
+                        Some("--property=Requires" | "--property=After")
+                    ) {
+                        stdout = b"lpanel-smtp-policy-recovery.service\n".to_vec();
                     } else if !self.missing_guard.load(Ordering::Relaxed) {
                         assert_eq!(command.args[1], "--property=ExecStartPre");
                         stdout = b"{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I /etc/lpanel/mail-recover-on-start.py ; ignore_errors=no ; }\n".to_vec();
@@ -597,6 +615,21 @@ impl CommandRunner for MailRunner {
                 ("/usr/sbin/postconf", "-M") => {
                     stdout = fs::read(self.local(POSTFIX_MASTER)).unwrap();
                     i32::from(self.fail_live_master.swap(false, Ordering::Relaxed))
+                }
+                ("/usr/sbin/runuser", "-u")
+                    if command.args.get(6).is_some_and(|arg| {
+                        arg == "/var/spool/postfix/lpanel-rspamd/milter.sock"
+                    }) =>
+                {
+                    assert_eq!(
+                        command.stdin_bytes().unwrap(),
+                        include_bytes!("dkim_probe.py")
+                    );
+                    assert!(self.local(MAIL_JOURNAL).exists());
+                    assert_eq!(command.args[7], DOMAIN);
+                    let restored = command.args.len() == 11;
+                    assert_eq!(self.local(dkim::CONFIG).exists(), restored);
+                    i32::from(!restored && self.fail_dkim_probe.swap(false, Ordering::Relaxed))
                 }
                 ("/usr/sbin/runuser", "-u") if command.args.len() == 10 => {
                     let map = fs::read_to_string(self.local(SPAM_ACCOUNTS)).unwrap();
@@ -617,6 +650,14 @@ impl CommandRunner for MailRunner {
                     }
                 }
                 ("/usr/sbin/postfix", "reload") => {
+                    if self.local(SMTP_POLICY_JOURNAL).exists() {
+                        assert!(!self.local(MAIL_JOURNAL).exists());
+                        return Ok(Output {
+                            status: ExitStatus::from_raw(0),
+                            stdout,
+                            stderr: vec![],
+                        });
+                    }
                     assert!(self.local(MAIL_JOURNAL).exists());
                     if let Some(paths) = self.active_routes() {
                         let mut expected = self.rollback_sieve.lock().unwrap();
@@ -886,6 +927,8 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
         fail_rollback_reload: AtomicBool::new(false),
         fail_live_master: AtomicBool::new(false),
         fail_submission_probe: AtomicBool::new(false),
+        fail_dkim_validation: AtomicBool::new(false),
+        fail_dkim_probe: AtomicBool::new(false),
         foreign_submission_listener: AtomicBool::new(false),
         rollback_sieve: Mutex::new(None),
         verified_addresses: Mutex::default(),
@@ -2038,6 +2081,195 @@ fn mailbox_spam_rules_require_authenticated_identity_before_allowing_a_sender() 
 }
 
 #[tokio::test]
+async fn clearing_mail_rolls_back_routing_and_dkim_together() {
+    let (_root, ops, runner) = fixture();
+    let current = settings();
+    let generation = current.ownership_generation.unwrap();
+    let apply = |input, recovery| {
+        publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + SERVICE_TIMEOUT,
+            recovery,
+            test_storage,
+        )
+    };
+    apply(current.clone(), false).await.unwrap();
+    ops.fs
+        .write_atomic(
+            SPAM_POLICY,
+            &serde_json::to_vec(&validate::SpamPolicyRevision {
+                revision: 1,
+                reset_id: None,
+                policy: validate::SpamPolicy {
+                    enabled: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap(),
+            0o600,
+            root_owner(),
+        )
+        .unwrap();
+    let key = dkim::seed_signing_selection(&ops.fs, DOMAIN, generation);
+    let pending = format!("/etc/rspamd/lpanel-dkim/{generation}/lp0123456789abcdef0124.pem");
+    ops.fs
+        .write_atomic(&pending, b"prepared key", 0o600, root_owner())
+        .unwrap();
+    let routes = runner.active_routes().unwrap();
+    let main = fs::read(runner.local(POSTFIX)).unwrap();
+    let signing = fs::read(runner.local(dkim::CONFIG)).unwrap();
+    let mut empty = current;
+    empty.revision += 1;
+    empty.mailboxes.clear();
+    empty.forwarders.clear();
+    empty.catch_all = None;
+    assert!(empty.is_empty());
+
+    let assert_restored = || {
+        let state = read_state(&ops.fs).unwrap();
+        assert_eq!(state[DOMAIN].settings.revision, empty.revision - 1);
+        assert!(!state[DOMAIN].settings.is_empty());
+        assert_eq!(runner.active_routes().unwrap(), routes);
+        assert_eq!(fs::read(runner.local(POSTFIX)).unwrap(), main);
+        assert_eq!(fs::read(runner.local(dkim::CONFIG)).unwrap(), signing);
+        assert!(runner.local(&key).exists());
+        assert_eq!(fs::read(runner.local(&pending)).unwrap(), b"prepared key");
+        assert_eq!(
+            fs::metadata(runner.local(&pending)).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(!runner.local(MAIL_JOURNAL).exists());
+    };
+    for fault in [
+        &runner.fail_dkim_validation,
+        &runner.fail_dkim_probe,
+        &runner.fail_postfix_apply,
+    ] {
+        fault.store(true, Ordering::Relaxed);
+        assert!(apply(empty.clone(), false).await.is_err());
+        assert_restored();
+    }
+
+    runner.crash_on_route_check.store(true, Ordering::Relaxed);
+    let interrupted = ops.clone();
+    let clearing = empty.clone();
+    assert!(
+        tokio::spawn(async move {
+            publish(
+                &interrupted,
+                clearing,
+                Some(HOST),
+                Instant::now() + SERVICE_TIMEOUT,
+                false,
+                test_storage,
+            )
+            .await
+        })
+        .await
+        .unwrap_err()
+        .is_panic()
+    );
+    assert!(!runner.local(dkim::CONFIG).exists());
+    assert!(runner.local(&key).exists());
+    drop(
+        Box::pin(ConfigGuard::acquire(
+            &ops.fs,
+            ops.runner.as_ref(),
+            Instant::now() + SERVICE_TIMEOUT,
+            &ops.recovery,
+        ))
+        .await
+        .unwrap(),
+    );
+    assert_restored();
+
+    assert_eq!(
+        apply(empty.clone(), false).await.unwrap()["revision"],
+        empty.revision
+    );
+    assert!(!runner.local(dkim::CONFIG).exists());
+    assert!(!runner.local(&key).exists());
+    assert!(!runner.local(&pending).exists());
+    assert!(read_state(&ops.fs).unwrap()[DOMAIN].settings.is_empty());
+}
+
+#[tokio::test]
+async fn clearing_mail_validates_remaining_dkim_config_with_scanning_disabled() {
+    let (_root, ops, runner) = fixture();
+    let current = settings();
+    let apply = |input| {
+        publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + SERVICE_TIMEOUT,
+            false,
+            test_storage,
+        )
+    };
+    apply(current.clone()).await.unwrap();
+    let removed =
+        dkim::seed_signing_selection(&ops.fs, DOMAIN, current.ownership_generation.unwrap());
+    let survivor =
+        dkim::seed_signing_selection(&ops.fs, "other.example", NonZeroU64::new(123).unwrap());
+    let previous = fs::read(runner.local(dkim::CONFIG)).unwrap();
+    let routes = runner.active_routes().unwrap();
+    let mut empty = current;
+    empty.revision += 1;
+    empty.mailboxes.clear();
+    empty.forwarders.clear();
+    empty.catch_all = None;
+    runner.fail_dkim_validation.store(true, Ordering::Relaxed);
+    assert!(apply(empty.clone()).await.is_err());
+    assert_eq!(fs::read(runner.local(dkim::CONFIG)).unwrap(), previous);
+    assert_eq!(runner.active_routes().unwrap(), routes);
+    assert!(runner.local(&removed).exists());
+    apply(empty).await.unwrap();
+    let config = fs::read_to_string(runner.local(dkim::CONFIG)).unwrap();
+    assert!(!config.contains(DOMAIN));
+    assert!(config.contains("other.example"));
+    assert!(!runner.local(&removed).exists());
+    assert!(runner.local(&survivor).exists());
+}
+
+#[tokio::test]
+async fn clearing_mail_removes_prepared_dkim_without_an_active_selector() {
+    let (_root, ops, runner) = fixture();
+    let mut current = settings();
+    let apply = |input| {
+        publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + SERVICE_TIMEOUT,
+            false,
+            test_storage,
+        )
+    };
+    apply(current.clone()).await.unwrap();
+    let generation = current.ownership_generation.unwrap();
+    let directory = format!("/etc/rspamd/lpanel-dkim/{generation}");
+    fs::create_dir_all(runner.local(&directory)).unwrap();
+    let key = format!("{directory}/lp0123456789abcdef0124.pem");
+    ops.fs
+        .write_atomic(&key, b"prepared key", 0o600, root_owner())
+        .unwrap();
+
+    current.revision += 1;
+    current.mailboxes.clear();
+    current.forwarders.clear();
+    current.catch_all = None;
+    runner.fail_postfix_apply.store(true, Ordering::Relaxed);
+    assert!(apply(current.clone()).await.is_err());
+    assert_eq!(fs::read(runner.local(&key)).unwrap(), b"prepared key");
+    apply(current).await.unwrap();
+    assert!(!runner.local(&key).exists());
+    assert!(!runner.local(dkim::CONFIG).exists());
+}
+
+#[tokio::test]
 async fn publishing_and_clearing_hosted_mail_preserves_the_outbound_relay() {
     let (root, ops, _) = fixture();
     let main = root.path().join("etc/postfix/main.cf");
@@ -2102,6 +2334,10 @@ fn submission_sender_permissions_follow_explicit_aliases_within_the_account() {
             ("info@example.net", "hello@example.net"),
             ("info@second.example.net", "hello@example.net"),
         ]
+    );
+    assert_eq!(
+        dkim::probe_identities(senders, "second.example.net"),
+        ("hello@example.net".into(), "info@second.example.net".into())
     );
 }
 
@@ -2286,4 +2522,95 @@ async fn submission_outage_keeps_password_reset_and_removal_effective() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn dkim_preparation_is_private_idempotent_and_bound_to_the_mail_owner() {
+    use lpanel_proto::validate::{DkimAction, MailDkim};
+
+    let (_temp, ops, _) = fixture();
+    let input = settings();
+    let generation = input.ownership_generation.unwrap();
+    let revision = NonZeroU64::new(input.revision).unwrap();
+    let (_, tracking_state) = tracking::prepare(&ops.fs, DOMAIN, Some(generation), true).unwrap();
+    ops.fs
+        .write_atomic(
+            TRACKING_STATE,
+            tracking_state.as_slice(),
+            0o600,
+            root_owner(),
+        )
+        .unwrap();
+    write_state(
+        &ops.fs,
+        &BTreeMap::from([(
+            DOMAIN.into(),
+            PublishedDomain {
+                settings: input,
+                retired: vec![],
+                revoked: vec![],
+                credentials_pending: false,
+                project: None,
+            },
+        )]),
+    )
+    .unwrap();
+    let ops = Operations::new(
+        ops.fs,
+        Arc::new(crate::command::RealRunner),
+        RecoveryHealth::default(),
+    );
+    let prepare = |selector: &str, generation| MailDkim {
+        user: "alice".into(),
+        domain: DOMAIN.into(),
+        site_id: NonZeroU64::new(8).unwrap(),
+        revision,
+        ownership_generation: generation,
+        selector: selector.into(),
+        action: DkimAction::Prepare,
+        public_key: None,
+    };
+    let first = "lp0123456789abcdef0123";
+    let next = "lp0123456789abcdef0124";
+    let deadline = || Instant::now() + Duration::from_secs(20);
+    let public = dkim::configure(&ops, prepare(first, generation), deadline())
+        .await
+        .unwrap();
+    let key_path = ops
+        .fs
+        .system_path("/")
+        .join(format!("etc/rspamd/lpanel-dkim/{generation}/{first}.pem"));
+    let private = fs::read_to_string(&key_path).unwrap();
+    assert!(private.starts_with("-----BEGIN PRIVATE KEY-----"));
+    assert_eq!(fs::metadata(&key_path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(public["public_key"].as_str().unwrap().len(), 392);
+    assert_eq!(public.as_object().unwrap().len(), 2);
+    assert_eq!(
+        dkim::configure(&ops, prepare(first, generation), deadline())
+            .await
+            .unwrap(),
+        public
+    );
+    assert_eq!(fs::read_to_string(key_path).unwrap(), private);
+    assert_ne!(
+        dkim::configure(&ops, prepare(next, generation), deadline())
+            .await
+            .unwrap(),
+        public
+    );
+    assert!(
+        dkim::configure(
+            &ops,
+            prepare(next, NonZeroU64::new(99).unwrap()),
+            deadline()
+        )
+        .await
+        .is_err()
+    );
+    assert!(!ops.fs.system_path(dkim::CONFIG).exists());
+    let stale = MailDkim {
+        revision: NonZeroU64::new(revision.get() + 1).unwrap(),
+        ..prepare(next, generation)
+    };
+    assert!(dkim::configure(&ops, stale, deadline()).await.is_err());
 }

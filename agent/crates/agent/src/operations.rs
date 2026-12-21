@@ -609,6 +609,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("mail.reconcile", |ops, params, deadline| {
         Box::pin(mail::apply(ops, params, deadline, true))
     }),
+    ("mail.dkim", |ops, params, deadline| {
+        Box::pin(mail::dkim::dispatch(ops, params, deadline))
+    }),
     ("mail.configure_spam", |ops, params, deadline| {
         Box::pin(mail::configure_spam(ops, params, deadline))
     }),

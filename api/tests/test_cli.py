@@ -29,11 +29,11 @@ from typer.testing import CliRunner, Result
 from lpanel import cli, db
 from lpanel.config import Settings
 from lpanel.environment import read_environment_file
-from lpanel.models import AuditLog, User
+from lpanel.models import AuditLog, DnsZone, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0073"
+HEAD_REVISION = "0075"
 runner = CliRunner()
 
 
@@ -168,6 +168,7 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "webdav_logins",
             "git_repositories",
             "git_deploy_keys",
+            "mail_dns",
             "mail_domain_authorizations",
             "mail_list_members",
             "mail_list_posts",
@@ -233,6 +234,42 @@ def test_migrate_preserves_existing_full_backup_metadata(db_path: Path) -> None:
             "SELECT id, size_bytes, base_archive, remote_attempts, remote_retry_at "
             "FROM account_backups"
         ).one() == ("a" * 32, 512, None, 0, None)
+    engine.dispose()
+
+
+def test_mail_dns_migration_marks_only_untouched_default_spf(db_path: Path) -> None:
+    db_url = f"sqlite:///{db_path}"
+    engine = db.create_db_engine(db_url, mode="rwc")
+    with db.migration_transaction(engine) as connection:
+        config = db.migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0074")
+        for domain, spf in (
+            ("untouched.example", "v=spf1 mx -all"),
+            ("owner-edited.example", "v=spf1 mx -all"),
+            ("custom.example", "v=spf1 ip4:8.8.8.8 -all"),
+        ):
+            records = [{"name": "@", "type": "TXT", "ttl": 300, "value": spf}]
+            connection.exec_driver_sql(
+                "INSERT INTO dns_zones (domain, site_id, account_id, owner_user_id, "
+                "records, nameservers, revision, published_revision, retiring, failed, "
+                "retry_at, deadline_ns) VALUES (?, 1, 1, 1, ?, '[]', 3, 3, 0, 0, 0, 0)",
+                (domain, json.dumps(records)),
+            )
+        connection.exec_driver_sql(
+            "INSERT INTO audit_log (action, target, details) "
+            "VALUES ('dns.change', 'dns:owner-edited.example', '{}')"
+        )
+
+    db.migrate(db_url)
+    with Session(engine) as session:
+        for domain, expected in (
+            ("untouched.example", ["template-spf"]),
+            ("owner-edited.example", []),
+            ("custom.example", []),
+        ):
+            zone = session.get(DnsZone, domain)
+            assert zone is not None and zone.record_sources == expected
     engine.dispose()
 
 

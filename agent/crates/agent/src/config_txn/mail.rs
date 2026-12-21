@@ -4,7 +4,7 @@ use crate::mail::{
     DOVEADM, DOVECOT, LIST_SERVICE, PASSWD, POSTFIX, POSTFIX_MAPS, POSTFIX_MASTER, ROUTE_BASES,
     SERVICE_TIMEOUT, SIEVE_CURRENT, SIEVE_DIR, SPAM_ACCOUNTS, STATE, SYSTEMCTL, SieveScripts,
     TRACKING_STATE, USERDB, active_routes, admission_generation, admission_master,
-    admission_service, is_route_generation, prepared_postfix_config, read_probe_file,
+    admission_service, dkim, is_route_generation, prepared_postfix_config, read_probe_file,
     reload_spam_accounts, submission, valid_routes, verify_mail_map, verify_routes,
     verify_split_access, verify_users,
 };
@@ -62,6 +62,8 @@ struct MailJournal {
     sieve_removals: Vec<PathBuf>,
     #[serde(default)]
     next_sieve: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dkim_removal: Option<dkim::Removal>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -125,12 +127,31 @@ impl MailJournal {
                         .prepared_transport
                         .as_deref()
                         .is_some_and(|path| target == Path::new(path))
-                    || is_sieve(target))
+                    || is_sieve(target)
+                    || journal
+                        .dkim_removal
+                        .as_ref()
+                        .is_some_and(|removal| removal.contains(target)))
             {
                 return Err(journal_error(path, io::Error::other("invalid mail backup")));
             }
             fs.validate_backup(backup)
                 .map_err(|source| journal_error(path, source))?;
+        }
+        if let Some(removal) = &journal.dkim_removal
+            && (journal.credentials_only
+                || journal.listeners_only
+                || !removal.valid()
+                || removal.changes_config() && !targets.contains(Path::new(dkim::CONFIG))
+                || removal
+                    .keys
+                    .iter()
+                    .any(|path| !targets.contains(path.as_path())))
+        {
+            return Err(journal_error(
+                path,
+                io::Error::other("invalid mail DKIM removal"),
+            ));
         }
         if journal.credentials_only {
             if targets
@@ -571,17 +592,21 @@ pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
                     }
                 }
                 return restore_files(fs, &journal, |path| {
-                    matches!(
-                        path.to_str(),
-                        Some(
-                            POSTFIX
-                                | POSTFIX_MASTER
-                                | PASSWD
-                                | DOVECOT
-                                | SIEVE_CURRENT
-                                | submission::ACTIVE
+                    journal
+                        .dkim_removal
+                        .as_ref()
+                        .is_some_and(|removal| removal.contains(path))
+                        || matches!(
+                            path.to_str(),
+                            Some(
+                                POSTFIX
+                                    | POSTFIX_MASTER
+                                    | PASSWD
+                                    | DOVECOT
+                                    | SIEVE_CURRENT
+                                    | submission::ACTIVE
+                            )
                         )
-                    )
                 });
             }
             MailPhase::Committed if extended_routes(&journal) => {
@@ -730,11 +755,27 @@ async fn recover(
     // Keep the journal armed for an unverified Postfix rollback. Restore
     // LMTP and the prior filters and credentials even on that error path.
     let files = restore_files(fs, &journal, |path| {
-        matches!(path.to_str(), Some(PASSWD | DOVECOT | SIEVE_CURRENT))
+        matches!(
+            path.to_str(),
+            Some(PASSWD | DOVECOT | SIEVE_CURRENT | dkim::CONFIG)
+        ) || journal
+            .dkim_removal
+            .as_ref()
+            .is_some_and(|removal| removal.contains(path))
             || routes.is_ok() && !matches!(path.to_str(), Some(POSTFIX | POSTFIX_MASTER))
     });
     let mut failures = Vec::new();
     if let Some(runner) = runner {
+        if files.is_ok()
+            && let Some(removal) = &journal.dkim_removal
+        {
+            failures.extend(
+                removal
+                    .reload_and_verify(fs, runner, true, deadline)
+                    .await
+                    .err(),
+            );
+        }
         if files.is_ok() && routes.is_ok() && journal.accounts_changed {
             failures.extend(reload_spam_accounts(fs, runner, deadline).await.err());
         }
@@ -1596,6 +1637,7 @@ impl ConfigTxn {
             users_added: false,
             sieve_removals: Vec::new(),
             next_sieve: None,
+            dkim_removal: None,
         };
         journal.store(fs)?;
         let result = async {
@@ -1712,6 +1754,7 @@ impl ConfigTxn {
             users_added: false,
             sieve_removals: Vec::new(),
             next_sieve: None,
+            dkim_removal: None,
         };
         journal.store(fs)?;
         let result = async {
@@ -1772,7 +1815,7 @@ impl ConfigTxn {
     pub(crate) async fn apply_mail_locked(
         mut self,
         _guard: &ConfigGuard,
-        sieve: SieveScripts,
+        (sieve, dkim_removal): (SieveScripts, Option<dkim::Removal>),
         runner: &dyn CommandRunner,
         postfix_unit: &str,
         deadline: Instant,
@@ -1783,6 +1826,14 @@ impl ConfigTxn {
             .map_err(|_| ConfigError::MailStartupGuardMissing(STARTUP_HOOK.into()))?;
         for service in ["dovecot.service", postfix_unit] {
             verify_guard(runner, service, deadline).await?;
+        }
+        if dkim_removal.as_ref().is_some_and(|removal| removal.scanner) {
+            crate::mail::spam::verify_startup_dependency(
+                runner,
+                crate::mail::spam::RSPAMD,
+                deadline,
+            )
+            .await?;
         }
         let previous_config = read_probe_file(fs, POSTFIX)?;
         let previous_sender_map = submission::active_map(&previous_config)?;
@@ -1934,6 +1985,7 @@ impl ConfigTxn {
                 .map(|file| file.path.clone())
                 .collect(),
             next_sieve: Some(generation.clone()),
+            dkim_removal,
         };
         journal.store(fs)?;
         let result = async {
@@ -1955,6 +2007,16 @@ impl ConfigTxn {
             write_candidate(fs, file(USERDB)?, "union", union.as_bytes())?;
             let sources = stage_sieve(fs, &generation, &sieve, deadline)?;
             validate_candidates(fs, runner, &journal.next_routes, &generation, deadline).await?;
+            let rspamd_changes = files
+                .iter()
+                .filter(|file| {
+                    matches!(file.path.to_str(), Some(dkim::CONFIG | SPAM_ACCOUNTS))
+                        && changed.contains(file.path.as_path())
+                })
+                .collect::<Vec<_>>();
+            if !rspamd_changes.is_empty() {
+                super::smtp_policy::validate_mail_rspamd(runner, rspamd_changes, deadline).await?;
+            }
             if extended_postfix(&journal) {
                 validate_postfix_candidate(fs, runner, &journal.next_routes, "next", deadline)
                     .await?;
@@ -2030,6 +2092,21 @@ impl ConfigTxn {
             check_deadline(deadline)?;
             journal.phase = MailPhase::Publishing;
             journal.store(fs)?;
+            if let Some(removal) = &journal.dkim_removal
+                && removal.changes_config()
+            {
+                let backup = journal.backup(dkim::CONFIG)?;
+                if removal.remove_config {
+                    fs.remove_backed_up(backup).map_err(|source| {
+                        file_error("remove DKIM signing configuration", backup.path(), source)
+                    })?;
+                } else {
+                    publish(fs, backup, "next")?;
+                }
+                removal
+                    .reload_and_verify(fs, runner, false, deadline)
+                    .await?;
+            }
             // Stop and drain existing LMTP workers before moving the link.
             // Use a listener-free configuration for any Dovecot reload
             // needed while verifying the mailbox and credential changes.
@@ -2107,6 +2184,18 @@ impl ConfigTxn {
                 publish(fs, journal.backup(USERDB)?, "next")?;
                 reload_dovecot(runner, deadline).await?;
                 verify_users(fs, runner, deadline).await?;
+            }
+            if let Some(removal) = &journal.dkim_removal {
+                for key in &removal.keys {
+                    check_deadline(deadline)?;
+                    let backup = journal
+                        .backups
+                        .iter()
+                        .find(|backup| backup.path() == key)
+                        .ok_or(ConfigError::MissingCommand("retired DKIM key backup"))?;
+                    fs.remove_backed_up(backup)
+                        .map_err(|source| file_error("remove retired DKIM key", key, source))?;
+                }
             }
             check_deadline(deadline)?;
             journal.phase = MailPhase::Committed;

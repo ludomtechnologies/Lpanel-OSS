@@ -1008,6 +1008,9 @@ async def _publish(
         record.applied_revision = revision
         record.applied_config = record.config
         if not config.has_entries():
+            from lpanel.services import mail_dns
+
+            mail_dns.mail_cleared(db, tracking_generation(db, site_id))
             queued = db.scalar(
                 select(AuditLog)
                 .where(

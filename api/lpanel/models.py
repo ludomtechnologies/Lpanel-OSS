@@ -81,6 +81,9 @@ class DnsZone(Base):
     account_id: Mapped[int]
     owner_user_id: Mapped[int] = mapped_column(index=True)
     records: Mapped[list[JsonValue]] = mapped_column(JSON)
+    record_sources: Mapped[list[str | None]] = mapped_column(
+        JSON, default=list, server_default="[]"
+    )
     nameservers: Mapped[list[str]] = mapped_column(JSON)
     revision: Mapped[int] = mapped_column(default=1)
     published_revision: Mapped[int] = mapped_column(default=0)
@@ -737,6 +740,15 @@ class MailSettings(Base):
     applied_config: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
     config: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
     job_id: Mapped[int]
+
+
+class MailDns(Base):
+    __tablename__ = "mail_dns"
+
+    # Keep cleanup state after the mail ownership generation disappears.
+    generation: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    state: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    retry_at: Mapped[int]
 
 
 class WordPressUpdateRule(Base):

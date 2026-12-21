@@ -41,6 +41,7 @@ from lpanel.services import (
     guard,
     login_events,
     mail,
+    mail_dns,
     mail_lists,
     mail_spam,
     mail_submission,
@@ -214,6 +215,11 @@ def create_app(
         submission_worker = asyncio.create_task(
             mail_submission.run(engine, recovery_agent, stop)
         )
+        mail_dns_worker = asyncio.create_task(
+            mail_dns.run(
+                engine, recovery_agent, settings, stop, licensing.require_active
+            )
+        )
         credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
         login_event_worker = asyncio.create_task(
             login_events.run(engine, recovery_agent, stop)
@@ -273,6 +279,7 @@ def create_app(
                     raise
             finally:
                 submission_worker.cancel()
+                mail_dns_worker.cancel()
                 guard_schedule.cancel()
                 login_event_worker.cancel()
                 guard_uploads.cancel()
@@ -297,6 +304,7 @@ def create_app(
                 )
                 await asyncio.gather(
                     submission_worker,
+                    mail_dns_worker,
                     guard_schedule,
                     guard_uploads,
                     guard_audits,
