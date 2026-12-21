@@ -1343,7 +1343,8 @@ async fn startup_replaces_an_active_legacy_smtp_relay_once() {
         .unwrap();
     let network = app.network_service();
     let unit = fixture.path(queue::unit_path(&network));
-    let current = app.network_unit();
+    let slice = app.compatible_slice(&fixture.ops.fs).unwrap();
+    let current = app.network_unit(&slice);
     let legacy = current.replace(
         "Description=Hosted app network and account SMTP relay\n",
         "",

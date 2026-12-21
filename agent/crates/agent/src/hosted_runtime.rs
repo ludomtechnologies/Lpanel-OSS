@@ -1359,6 +1359,7 @@ async fn restore_record(
             let socket = queue::state(runner, &app.unit("socket"), deadline)
                 .await
                 .map_err(config_error)?;
+            let slice = app.compatible_slice(fs)?;
             let mut network_current = true;
             if app.spec.port.is_some() {
                 network::require(fs)?;
@@ -1376,10 +1377,9 @@ async fn restore_record(
                         .open_trusted_file(&queue::unit_path(&network), 0o022)
                         .and_then(|file| file.take(MAX_RECORD).read_to_string(&mut installed))
                         .is_ok()
-                        && installed == app.network_unit();
+                        && installed == app.network_unit(&slice);
                 }
             }
-            let slice = app.compatible_slice(fs)?;
             let current = crate::account_slice::installed(fs, unit).map_err(internal)?;
             if service == ServiceState::Active
                 && socket == ServiceState::Active
