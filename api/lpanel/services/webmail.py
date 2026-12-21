@@ -21,7 +21,7 @@ from lpanel.config import Settings
 from lpanel.db import write_transaction
 from lpanel.models import Job, Setting
 from lpanel.services import jobs, system
-from lpanel.services.monitoring.probes import public_destination
+from lpanel.services.public_network import public_destination
 from lpanel.site_names import domain_key
 
 CONFIGURE = "webmail.configure"
