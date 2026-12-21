@@ -117,7 +117,7 @@ async function verify() {
 <template>
   <Card aria-labelledby="verify-email-title">
     <h2 id="verify-email-title">{{ orderOnly ? 'Confirm your hosting order' : 'Verify your email' }}</h2>
-    <p v-if="orderOnly && confirmed" role="status">Your order was confirmed and is awaiting review.</p>
+    <p v-if="orderOnly && confirmed" role="status">Your order was confirmed. Check <a href="/billing">Billing</a> for any invoice to pay.</p>
     <p v-else-if="reviewing" role="status">Loading signup details…</p>
     <form v-else-if="token && (review || (!signup && !orderOnly))" method="post" @submit.prevent="verify">
       <dl v-if="review">

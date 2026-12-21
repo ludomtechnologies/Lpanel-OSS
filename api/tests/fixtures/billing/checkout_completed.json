@@ -1,0 +1,21 @@
+{
+  "id": "evt_billingpaid",
+  "type": "checkout.session.completed",
+  "livemode": false,
+  "data": {
+    "object": {
+      "id": "cs_test_billingsession",
+      "object": "checkout.session",
+      "livemode": false,
+      "customer": "cus_billingcustomer",
+      "mode": "payment",
+      "status": "complete",
+      "payment_status": "paid",
+      "amount_total": 1101,
+      "currency": "usd",
+      "client_reference_id": "1",
+      "metadata": {"lpanel_attempt": "filled-by-test"},
+      "url": null
+    }
+  }
+}

@@ -128,12 +128,14 @@ function submit() {
             <td role="cell" data-label="Status">
               <Badge :tone="orderTone[order.status]">{{ order.status }}</Badge>
               <p v-if="order.status === 'pending' && !order.confirmed_at">Awaiting order confirmation</p>
+              <p v-if="order.billing_status === 'unpaid'">Awaiting payment</p>
+              <p v-else-if="order.billing_status === 'paid'">Invoice paid</p>
               <p v-if="order.provision_error">{{ order.provision_error }}</p>
             </td>
             <td role="cell" data-label="Admin note">{{ order.admin_note || '—' }}</td>
             <td role="cell" data-label="Actions">
               <RowActions v-if="order.status === 'pending'" :label="`Actions for ${target(order)}`">
-                <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">Approve</button>
+                <button type="button" :disabled="busy || !!decision || !order.confirmed_at || order.billing_status === 'unpaid'" @click="choose(order, true)">Approve</button>
                 <button type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
               </RowActions>
               <RowActions v-else-if="order.retry_mode" :label="`Actions for ${target(order)}`">

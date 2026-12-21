@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient
 from lpanel.models import Account, Order, Plan, User
-from lpanel.services import accounts, hosted_config, php_policy, resellers
+from lpanel.services import accounts, hosted_config, php_policy, resellers, stripe
 from lpanel.services.audit import audit
 
 PlanPeriod = Literal["monthly", "yearly"]
@@ -294,10 +294,24 @@ def create_plan(
             plan = Plan(reseller_id=user_id, **fields.model_dump())
             resellers.require_plan_capacity(plan, allocation)
         _validate_php_policy(db, plan, installed, requested)
+        _validate_billing_price(db, plan)
         db.add(plan)
         db.flush()
         audit(db, "plan.create", f"plan:{plan.id}", user_id=user_id, ip=ip)
     return plan
+
+
+def _validate_billing_price(db: Session, plan: Plan) -> None:
+    from lpanel.services import billing
+
+    if plan.reseller_id is not None or plan.price_cents == 0:
+        return
+    rules = billing.policy(db)
+    if rules.enabled:
+        try:
+            billing.invoice_tax(plan.price_cents, plan.currency, rules.tax_basis_points)
+        except stripe.StripeError as exc:
+            raise PlanConflict(str(exc)) from exc
 
 
 def _installed_for_policy(agent: AgentClient | None, requested: set[str]) -> list[str]:
@@ -385,6 +399,8 @@ def update_plan(
             plan.revision += 1
             for field, value in changes.items():
                 setattr(plan, field, value)
+            if changes.keys() & {"price_cents", "currency"}:
+                _validate_billing_price(db, plan)
             if policy_change:
                 _validate_php_policy(db, plan, installed, requested)
             desired_capacity = resellers.AllocatedCapacity.model_validate(plan)

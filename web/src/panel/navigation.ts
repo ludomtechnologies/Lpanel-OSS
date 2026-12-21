@@ -1,4 +1,4 @@
-import { Activity, ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Package, Settings2, ShieldCheck, Terminal, UserRound, Users } from '@lucide/vue'
+import { Activity, ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Package, Receipt, Settings2, ShieldCheck, Terminal, UserRound, Users } from '@lucide/vue'
 
 import type { Command, NavigationGroup, NavigationItem } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -30,6 +30,7 @@ const icons = {
   'login-logs': ShieldCheck,
   'api-keys': KeyRound,
   upgrade: ArrowUpCircle,
+  billing: Receipt,
 }
 
 const pages: NavigationItem[] = clientRoutes.map(({ name, meta }) => ({
@@ -46,7 +47,7 @@ export const groups = [
   group('Usage', ['resource-usage', 'disk-usage']),
   group('Security', ['guard', 'login-logs']),
   group('Advanced', ['ssh', 'terminal', 'git']),
-  group('Account', ['profile', 'api-keys', 'upgrade']),
+  group('Account', ['profile', 'api-keys', 'upgrade', 'billing']),
 ]
 
 export const extraCommands: Command[] = [

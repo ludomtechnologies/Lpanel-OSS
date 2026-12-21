@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     smtp_port: int = 25
     smtp_from: str = ""
     secret_key: SecretStr = SecretStr("")
+    stripe_secret_key: SecretStr = SecretStr("")
+    stripe_webhook_secret: SecretStr = SecretStr("")
+    stripe_test_reconciliation_key: SecretStr = SecretStr("")
+    stripe_live_reconciliation_key: SecretStr = SecretStr("")
+    stripe_test_webhook_secret: SecretStr = SecretStr("")
+    stripe_live_webhook_secret: SecretStr = SecretStr("")
+    stripe_test_mode: bool = True
     repo: str = "ludomtechnologies/Lpanel-OSS"
     update_channel: Literal["stable", "beta"] = "stable"
     auto_update: bool = True

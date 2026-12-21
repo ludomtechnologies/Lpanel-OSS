@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -18,6 +18,7 @@ from lpanel.routers import (
     admin,
     api_keys,
     auth,
+    billing,
     client,
     nodes,
     public,
@@ -26,11 +27,16 @@ from lpanel.routers import (
 )
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.client.git_repositories import transport_router as git_transport
-from lpanel.routers.dependencies import LicenseRestrictionResponse
+from lpanel.routers.dependencies import (
+    LicenseRestrictionResponse,
+    require_admin,
+    require_client,
+)
 from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
     appinstall,
     backups,
+    billing_worker,
     client_budgets,
     database_quota,
     dns,
@@ -209,6 +215,9 @@ def create_app(
         )
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
+        billing_jobs = asyncio.create_task(
+            billing_worker.run(engine, settings, agent, database_path, licensing, stop)
+        )
         mail_list_cleanup = asyncio.create_task(mail_lists.run_cleanup(engine, stop))
         credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
         login_event_worker = asyncio.create_task(
@@ -273,6 +282,7 @@ def create_app(
                 guard_uploads.cancel()
                 guard_audits.cancel()
                 guard_upload_alerts.cancel()
+                billing_jobs.cancel()
                 await asyncio.gather(backup_remote, return_exceptions=True)
                 await asyncio.gather(
                     mail_worker,
@@ -296,6 +306,7 @@ def create_app(
                     guard_audits,
                     guard_upload_alerts,
                     login_event_worker,
+                    billing_jobs,
                     return_exceptions=True,
                 )
 
@@ -308,6 +319,7 @@ def create_app(
     app.state.phpmyadmin_launches = LaunchLimiter()
     app.state.guard_request_limits = GuardRequestLimits()
     app.state.wordpress_reads = client_budgets.ReadBudget()
+    app.state.billing_requests = client_budgets.ReadBudget("stripe")
     app.state.backup_downloads = backups.DownloadLimiter()
     app.state.api_key_sources = {"admin": SourceLimiter(), "client": SourceLimiter()}
     app.include_router(auth.router)
@@ -316,6 +328,19 @@ def create_app(
     app.include_router(admin.versioned_router)
     app.include_router(resellers.router)
     app.include_router(client.router)
+    app.include_router(
+        billing.admin_router,
+        prefix="/api/admin",
+        tags=["admin"],
+        dependencies=[Depends(require_admin)],
+    )
+    app.include_router(
+        billing.client_router,
+        prefix="/api/client",
+        tags=["client"],
+        dependencies=[Depends(require_client)],
+    )
+    app.include_router(billing.webhook_router)
     app.include_router(git_transport)
     app.include_router(public.router)
     app.include_router(nodes.router)

@@ -352,7 +352,7 @@ test('a replacement order confirmation sends only the token and clears it from t
   }
   submit(form)
   await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/confirm-order'))
-  expect(root.content).toContain('Your order was confirmed and is awaiting review.')
+  expect(root.content).toContain('Your order was confirmed. Check Billing for any invoice to pay.')
   expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST', 'GET', 'POST'])
   const [, details, , post] = requests
   expect(await details.json()).toEqual({ token })

@@ -252,6 +252,7 @@ def redeem_signup(db: Db, request: Request, token: str, password: str | None) ->
     try:
         result = orders.confirm_signup(
             db,
+            get_settings(request),
             token,
             client_ip(request),
             password=password,
@@ -261,6 +262,8 @@ def redeem_signup(db: Db, request: Request, token: str, password: str | None) ->
         raise too_many_attempts() from None
     except auth.PasswordHashBusy:
         raise password_hash_busy() from None
+    except orders.OrderConflict as exc:
+        raise HTTPException(409, str(exc)) from None
     if result == "changed":
         raise HTTPException(
             409, "This plan is unavailable or its terms changed. Sign up again."

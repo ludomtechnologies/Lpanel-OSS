@@ -1,6 +1,6 @@
 import {
   Activity, ArrowUpCircle, ClipboardList, Database, Folder, Globe, KeyRound, LayoutDashboard,
-  ListChecks, Mail, Package, Server, Settings, Shield, ShieldCheck, Users, Wrench,
+  ListChecks, Mail, Package, Receipt, Server, Settings, Shield, ShieldCheck, Users, Wrench,
 } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
@@ -15,6 +15,7 @@ const icons = {
   clients: Users,
   resellers: Users,
   orders: ClipboardList,
+  billing: Receipt,
   plans: Package,
   accounts: Server,
   'disk-usage': Database,
@@ -55,7 +56,7 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 
 export const groups = [
   group('Overview', ['home']),
-  group('Customers', ['clients', 'resellers', 'accounts', 'orders', 'plans']),
+  group('Customers', ['clients', 'resellers', 'accounts', 'orders', 'billing', 'plans']),
   group('Hosting', ['sites', 'files', 'dns', 'databases', 'mail', 'backups']),
   group('Security', ['guard', 'firewall', 'settings-modsecurity', 'settings-ssh', 'login-logs', 'api-keys']),
   group('Server', ['servers', 'monitoring', 'services', 'traffic', 'settings-php', 'settings-app-runtimes', 'disk-usage', 'jobs']),

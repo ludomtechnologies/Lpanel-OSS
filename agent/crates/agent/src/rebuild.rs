@@ -44,8 +44,8 @@ use crate::templates::SiteTemplates;
 
 pub(crate) use session::Sessions;
 
-const MAX_RENDER_WORKERS: usize = 4;
-const CONFIGS_PER_RENDER_WORKER: usize = 1_024;
+const MAX_PLANNING_WORKERS: usize = 4;
+const ITEMS_PER_PLANNING_WORKER: usize = 1_024;
 
 pub(crate) async fn dispatch(
     ops: &Operations,
@@ -59,7 +59,7 @@ pub(crate) async fn dispatch_with_env(
     ops: &Operations,
     params: &Map<String, Value>,
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + Sync + 'static,
 ) -> Result<Value, ResponseError> {
     let mut params = params.clone();
     let deadline = match validate::take_dispatch_deadline(&mut params)? {
@@ -125,7 +125,7 @@ async fn apply(
     state: Arc<RebuildState>,
     session_id: Option<String>,
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + Sync + 'static,
 ) -> Result<Value, ResponseError> {
     // Keep both configuration locks through rollback, even if the RPC times out.
     tokio::spawn(async move {
@@ -226,6 +226,13 @@ struct HostedSite {
     waf: Option<validate::waf::Policy>,
 }
 
+struct InspectedSite {
+    site: Arc<HostedSite>,
+    path: PathBuf,
+    traffic_id: Option<String>,
+    stage_rules: bool,
+}
+
 impl DesiredFile {
     fn render(&self, fs: &FsRoot) -> Result<String, ResponseError> {
         let config = match self {
@@ -288,7 +295,7 @@ fn index_desired<'a>(
     fs: &FsRoot,
     state: &'a RebuildState,
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Sync,
 ) -> Result<Desired<'a>, ResponseError> {
     verify_rebuild_accounts(fs, &state.accounts, deadline)?;
     let mut accounts: HashMap<_, _> = state
@@ -298,7 +305,6 @@ fn index_desired<'a>(
         .collect();
 
     let mut desired = Desired::default();
-    let domains = validate::DomainValidator::new(read_env);
     let php_root = fs.system_path(PHP_ROOT);
     let mut checked_php = HashSet::new();
     for site in &state.sites {
@@ -309,22 +315,8 @@ fn index_desired<'a>(
                 "site refers to an account missing from desired state",
             )
         })?;
-        let (domain, aliases) = domains.site_names(&site.domain, &site.aliases)?;
-        let pointers = site
-            .pointers
-            .iter()
-            .map(|name| domains.validate(name))
-            .collect::<Result<Vec<_>, _>>()?;
         if checked_php.insert(site.php.as_str()) {
             validate::php_version_at(&site.php, &php_root)?;
-        }
-        for name in std::iter::once(&domain).chain(&aliases).chain(&pointers) {
-            if !desired.names.insert(name.clone()) {
-                return Err(ResponseError::new(
-                    ErrorCode::Validation,
-                    format!("duplicate site name or alias: {name}"),
-                ));
-            }
         }
         match *account_php {
             None => {
@@ -350,27 +342,72 @@ fn index_desired<'a>(
                 ));
             }
         }
-        let mut normal = vhost_path(&domain);
-        let traffic_id = existing_traffic_id(fs, &site.user, &domain, &normal)?;
-        let (rules, stage_rules) = hosting_tools::rebuild_rules(
-            fs,
-            &site.user,
-            &domain,
-            site.site_tools.as_ref(),
-            &site.protected_paths,
-        )?;
-        let hosted = Arc::new(HostedSite {
-            user: site.user.clone(),
-            rules,
-            domain,
-            aliases,
-            pointers,
-            waf: site.waf.clone(),
-        });
+    }
+
+    let inspected = rebuild_workers(state.sites.len(), |worker, workers| {
+        let batch_size = state.sites.len().div_ceil(workers).max(1);
+        let domains = validate::DomainValidator::new(&read_env);
+        state
+            .sites
+            .iter()
+            .skip(worker * batch_size)
+            .take(batch_size)
+            .map(|site| {
+                check_deadline(deadline)?;
+                let (domain, aliases) = domains.site_names(&site.domain, &site.aliases)?;
+                let pointers = site
+                    .pointers
+                    .iter()
+                    .map(|name| domains.validate(name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let path = vhost_path(&domain);
+                let traffic_id = existing_traffic_id(fs, &site.user, &domain, &path)?;
+                let (rules, stage_rules) = hosting_tools::rebuild_rules(
+                    fs,
+                    &site.user,
+                    &domain,
+                    site.site_tools.as_ref(),
+                    &site.protected_paths,
+                )?;
+                Ok(InspectedSite {
+                    site: Arc::new(HostedSite {
+                        user: site.user.clone(),
+                        rules,
+                        domain,
+                        aliases,
+                        pointers,
+                        waf: site.waf.clone(),
+                    }),
+                    path,
+                    traffic_id,
+                    stage_rules,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    for InspectedSite {
+        site: hosted,
+        path: mut normal,
+        traffic_id,
+        stage_rules,
+    } in inspected.into_iter().flatten()
+    {
+        check_deadline(deadline)?;
+        for name in std::iter::once(&hosted.domain)
+            .chain(&hosted.aliases)
+            .chain(&hosted.pointers)
+        {
+            if !desired.names.insert(name.clone()) {
+                return Err(ResponseError::new(
+                    ErrorCode::Validation,
+                    format!("duplicate site name or alias: {name}"),
+                ));
+            }
+        }
         if stage_rules {
             desired.rules.push(hosted.clone());
         }
-        if *suspended {
+        if accounts[hosted.user.as_str()].0 {
             desired.add(
                 normal.clone(),
                 DesiredFile::Vhost {
@@ -458,7 +495,7 @@ fn plan(
     fs: &FsRoot,
     state: &RebuildState,
     deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Sync,
 ) -> Result<Plan, ResponseError> {
     let mut desired = index_desired(fs, state, deadline, read_env)?;
     let mut plan = Plan::default();
@@ -518,57 +555,58 @@ fn plan(
     Ok(plan)
 }
 
+fn rebuild_workers<T: Send>(
+    items: usize,
+    work: impl Fn(usize, usize) -> Result<T, ResponseError> + Sync,
+) -> Result<Vec<T>, ResponseError> {
+    let count = thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(MAX_PLANNING_WORKERS)
+        .min(items.div_ceil(ITEMS_PER_PLANNING_WORKER))
+        .max(1);
+    if count == 1 {
+        return work(0, 1).map(|result| vec![result]);
+    }
+
+    // The caller holds the configuration locks until all read-only workers finish.
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let work = &work;
+    let runtime = runtime.as_ref();
+    thread::scope(|scope| {
+        let workers = (1..count)
+            .map(|worker| {
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    let _runtime = runtime.map(tokio::runtime::Handle::enter);
+                    work(worker, count)
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(fs_error)?;
+        let first = work(0, count);
+        let results: Vec<_> = std::iter::once(first)
+            .chain(workers.into_iter().map(|worker| {
+                worker.join().unwrap_or_else(|_| {
+                    Err(fs_error(io::Error::other("rebuild planning worker failed")))
+                })
+            }))
+            .collect();
+        results.into_iter().collect()
+    })
+}
+
 impl Plan {
     fn validate_new_configs(&self, fs: &FsRoot, deadline: Instant) -> Result<(), ResponseError> {
-        fn render_all<'a>(
-            files: impl IntoIterator<Item = &'a DesiredFile>,
-            fs: &FsRoot,
-            deadline: Instant,
-        ) -> Result<(), ResponseError> {
-            for file in files {
+        let files: Vec<_> = self.create.values().collect();
+        rebuild_workers(files.len(), |worker, workers| {
+            // Paths sort by service. Interleave them so each worker gets a
+            // share of the more expensive nginx vhosts and the PHP-FPM pools.
+            for file in files.iter().skip(worker).step_by(workers) {
                 check_deadline(deadline)?;
                 file.render(fs)?;
             }
             Ok(())
-        }
-
-        let worker_count = thread::available_parallelism()
-            .map_or(1, |count| count.get())
-            .min(MAX_RENDER_WORKERS)
-            .min(self.create.len().div_ceil(CONFIGS_PER_RENDER_WORKER));
-        if worker_count <= 1 {
-            return render_all(self.create.values(), fs, deadline);
-        }
-
-        // Each render is read-only. The caller holds the configuration locks
-        // until all workers finish, and the workers discard their rendered text.
-        let files: Vec<_> = self.create.values().collect();
-        let batch_size = files.len().div_ceil(worker_count);
-        let (first, rest) = files.split_at(batch_size);
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        let runtime = runtime.as_ref();
-        thread::scope(|scope| {
-            let workers = rest
-                .chunks(batch_size)
-                .map(|batch| {
-                    thread::Builder::new().spawn_scoped(scope, move || {
-                        let _runtime = runtime.map(tokio::runtime::Handle::enter);
-                        render_all(batch.iter().copied(), fs, deadline)
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()
-                .map_err(fs_error)?;
-            let mut result = render_all(first.iter().copied(), fs, deadline);
-            for worker in workers {
-                let rendered = worker.join().unwrap_or_else(|_| {
-                    Err(fs_error(io::Error::other(
-                        "configuration render worker failed",
-                    )))
-                });
-                result = result.and(rendered);
-            }
-            result
-        })
+        })?;
+        Ok(())
     }
 
     fn response(&self) -> Value {

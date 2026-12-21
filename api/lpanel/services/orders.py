@@ -8,7 +8,7 @@ from secrets import compare_digest, token_hex
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import Engine, Select, delete, or_, select
+from sqlalchemy import Engine, Select, delete, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -32,6 +32,8 @@ from lpanel.models import (
 from lpanel.services import (
     accounts,
     auth,
+    billing,
+    checkout_attempts,
     hosted_config,
     jobs,
     mailer,
@@ -40,6 +42,7 @@ from lpanel.services import (
     resellers,
     site_settings,
     sites,
+    stripe,
     system,
 )
 from lpanel.services.audit import audit
@@ -124,6 +127,16 @@ def signup(
             raise OrderConflict(
                 "This plan changed. Reload and review it before signing up."
             )
+        rules = billing.policy(db)
+        if rules.enabled and snapshot.price_cents > 0:
+            try:
+                billing.invoice_tax(
+                    snapshot.price_cents, snapshot.currency, rules.tax_basis_points
+                )
+            except stripe.StripeError as exc:
+                raise OrderConflict(
+                    "This plan is unavailable for payment. Contact the hosting provider."
+                ) from exc
         user = db.scalar(select(User).where(User.email == email))
         order = _latest_signup_order(db, user)
         if not _signup_eligible(db, user, order):
@@ -289,7 +302,7 @@ def _can_replace_order(db: Session, order: Order) -> bool:
     return order.status == "rejected" or failed_retry_mode(db, order) == "edit"
 
 
-def _available_primary_domain(
+def available_primary_domain(
     db: Session, owner_id: int, domain: str, settings: Settings
 ) -> str:
     try:
@@ -424,8 +437,21 @@ def request_replacement(
             raise OrderConflict("The plan must allow at least one site.")
         if not accounts.valid_disk_quota(plan.disk_mb):
             raise OrderConflict("The plan disk quota must be 1–4,294,967,295 MiB.")
-        domain = _available_primary_domain(db, user.id, domain, settings)
-        return _new_client_order(db, user, snapshot, domain, ip)
+        domain = available_primary_domain(db, user.id, domain, settings)
+        order = _new_client_order(db, user, snapshot, domain, ip)
+        _issue_order_invoice(db, settings, order, user)
+        return order
+
+
+def _issue_order_invoice(
+    db: Session, settings: Settings, order: Order, owner: User
+) -> None:
+    try:
+        billing.issue_order_invoice(db, settings, order, owner)
+    except stripe.StripeError as exc:
+        raise OrderConflict(
+            "This plan is unavailable for payment. Contact the hosting provider."
+        ) from exc
 
 
 def _signup_eligible(db: Session, user: User | None, order: Order | None) -> bool:
@@ -478,6 +504,7 @@ def signup_review(db: Session, token: str) -> SignupReview | None:
 
 def confirm_signup(
     db: Session,
+    settings: Settings,
     token: str,
     ip: str,
     *,
@@ -550,6 +577,7 @@ def confirm_signup(
         order.confirmed_at = now
         db.flush()
         audit(db, "order.confirm", f"order:{order.id}", user_id=user.id, ip=ip)
+        _issue_order_invoice(db, settings, order, user)
     return "confirmed"
 
 
@@ -732,6 +760,7 @@ def approve(
     database_path: Path,
     primary_domain: str | None = None,
     authorize_provisioning: Callable[[], None],
+    automatic_payment: bool = False,
 ) -> Job:
     with db.begin():
         upgrade_account_id = db.scalar(
@@ -746,6 +775,33 @@ def approve(
             order = _reviewed_order(db, order_id, revision)
             if order.status not in ("pending", "failed"):
                 raise OrderConflict("This order has already been decided.")
+            invoice = billing.order_invoice(db, order)
+            if order.billing_closing_at is not None:
+                raise OrderConflict("This order is awaiting rejection.")
+            if invoice is not None and (
+                invoice.cancel_requested_at is not None or invoice.paid_needs_refund
+            ):
+                raise OrderConflict("This order's payment requires billing review.")
+            if invoice is not None and billing.status(invoice) != "paid":
+                raise OrderConflict("The order's invoice must be paid before approval.")
+            if invoice is not None and invoice.test_mode != settings.stripe_test_mode:
+                raise OrderConflict("The order was paid in a different Stripe mode.")
+            if automatic_payment and (
+                invoice is None
+                or not invoice.auto_approve
+                or order.status != "pending"
+                or billing.policy(db).require_approval
+                or not billing.verified_domain(invoice, auth.utcnow())
+            ):
+                raise OrderConflict("This order is not awaiting automatic approval.")
+            if automatic_payment:
+                try:
+                    available_primary_domain(
+                        db, order.user_id, order.primary_domain, settings
+                    )
+                except (sites.SiteConflict, sites.SiteValidationError) as exc:
+                    raise OrderConflict(str(exc)) from None
+                audit(db, "billing.order_queued", f"order:{order.id}")
             if primary_domain is not None and (
                 order.status != "failed" or order.upgrade_account_id is not None
             ):
@@ -757,6 +813,8 @@ def approve(
                 raise OrderConflict("The order's plan no longer exists.")
             if order.upgrade_account_id is None:
                 authorize_provisioning()
+                if invoice is not None:
+                    invoice.auto_approve = False
                 return _approve_hosting(
                     db, order, user, note, user_id, ip, settings, primary_domain
                 )
@@ -809,7 +867,7 @@ def _approve_hosting(
                 raise OrderConflict(
                     "Resume provisioning with the original domain to reconcile the account."
                 )
-            domain = _available_primary_domain(
+            domain = available_primary_domain(
                 db, order.user_id, primary_domain, settings
             )
             details = {
@@ -919,9 +977,43 @@ def reject(
                 )
         elif order.status != "pending":
             raise OrderConflict("This order has already been decided.")
-        order.status = "rejected"
-        _record_decision(db, order, "order.reject", note, user_id, ip)
-        _queue_notice(db, order, "order_rejected")
+        invoice = billing.order_invoice(db, order)
+        waiting_for_checkout = (
+            invoice is not None and checkout_attempts.active(db, invoice.id) is not None
+        )
+        if order.billing_closing_at is None:
+            closing_at = auth.utcnow()
+            if invoice is not None and invoice.cancel_requested_at is None:
+                invoice.cancel_requested_at = closing_at
+            if waiting_for_checkout:
+                # Keep the reviewed revision so the same reject request can be
+                # retried after Checkout settles. This write only closes billing.
+                db.execute(
+                    update(Order)
+                    .where(Order.id == order.id)
+                    .values(billing_closing_at=closing_at)
+                )
+                audit(
+                    db,
+                    "order.reject_requested",
+                    f"order:{order.id}",
+                    user_id=user_id,
+                    ip=ip,
+                )
+            else:
+                order.billing_closing_at = closing_at
+        if not waiting_for_checkout:
+            if invoice is not None:
+                if billing.status(invoice) == "unpaid":
+                    billing.void_invoice(db, invoice, user_id, ip)
+                invoice.auto_approve = False
+            order.status = "rejected"
+            _record_decision(db, order, "order.reject", note, user_id, ip)
+            _queue_notice(db, order, "order_rejected")
+    if waiting_for_checkout:
+        raise OrderConflict(
+            "Wait for the customer's open Stripe checkout to settle or expire."
+        )
 
 
 def _queue_notice(db: Session, order: Order, template: str) -> None:
@@ -954,6 +1046,11 @@ def _outcome(
         order.status = "provisioned" if error is None else "failed"
         order.provision_error = error
         if error is None:
+            invoice = billing.order_invoice(db, order)
+            if invoice is not None and isinstance(result, dict):
+                account_id = result.get("account_id")
+                if type(account_id) is int:
+                    billing.start_order_schedule(db, invoice, account_id)
             _queue_notice(db, order, "order_approved")
         audit(
             db,

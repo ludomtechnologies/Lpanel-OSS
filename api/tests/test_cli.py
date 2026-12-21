@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0072"
+HEAD_REVISION = "0075"
 runner = CliRunner()
 
 
@@ -152,6 +152,11 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "plans",
             "orders",
             "accounts",
+            "billing_invoices",
+            "checkout_attempts",
+            "billing_schedules",
+            "stripe_customers",
+            "stripe_events",
             "dedicated_ip_reservations",
             "reseller_bandwidth_usage",
             "account_backups",
@@ -253,6 +258,70 @@ def test_migrate_from_r7_4_indexes_quarantine_receipts(db_path: Path) -> None:
         assert connection.execute(lookup, params).fetchone() == (1,)
         plan = connection.execute(f"EXPLAIN QUERY PLAN {lookup}", params).fetchall()
         assert any("ix_audit_log_action_target" in row[3] for row in plan), plan
+
+
+def test_migrate_billing_checkout_and_payment_history(db_path: Path) -> None:
+    db_url = f"sqlite:///{db_path}"
+    engine = db.create_db_engine(db_url, mode="rwc")
+    with db.migration_transaction(engine) as connection:
+        config = db.migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0074")
+        for attempt, session_id, paid_at in (
+            ("reserved", None, None),
+            ("open", "cs_test_open", None),
+            ("paid", "cs_test_paid", "2026-12-19 10:30:00"),
+        ):
+            connection.exec_driver_sql(
+                """
+                INSERT INTO billing_invoices (
+                    owner_id, issuer_name, customer_name, customer_email, description,
+                    currency, subtotal_cents, tax_basis_points, tax_cents, total_cents,
+                    issued_at, due_on, billing_period, test_mode, checkout_token,
+                    checkout_started_at, checkout_session_id, paid_at, cancel_requested_at
+                ) VALUES (
+                    1, 'Hosting', 'Client', 'client@example.test', 'Hosting plan',
+                    'USD', 1000, 0, 0, 1000, '2026-12-19', '2026-12-19',
+                    'monthly', 1, ?, '2026-12-19 10:00:00', ?, ?, '2026-12-19 10:15:00'
+                )
+                """,
+                (attempt, session_id, paid_at),
+            )
+        connection.exec_driver_sql(
+            "INSERT INTO stripe_events VALUES ('evt_paid', 3, '2026-12-19 10:30:01')"
+        )
+    db.migrate(db_url)
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT token, session_id, outcome FROM checkout_attempts ORDER BY invoice_id"
+        ).all() == [
+            ("reserved", None, None),
+            ("open", "cs_test_open", None),
+            ("paid", "cs_test_paid", "paid"),
+        ]
+        assert connection.exec_driver_sql(
+            "SELECT paid_needs_refund FROM billing_invoices ORDER BY id"
+        ).scalars().all() == [0, 0, 1]
+        assert (
+            connection.exec_driver_sql(
+                "SELECT target FROM audit_log WHERE action = 'billing.invoice_paid_needs_refund'"
+            ).scalar_one()
+            == "invoice:3"
+        )
+        assert connection.exec_driver_sql(
+            "SELECT id, invoice_id FROM stripe_events"
+        ).one() == ("evt_paid", 3)
+    with db.migration_transaction(engine) as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0074")
+        assert connection.exec_driver_sql(
+            "SELECT checkout_token, checkout_session_id FROM billing_invoices ORDER BY id"
+        ).all() == [
+            ("reserved", None),
+            ("open", "cs_test_open"),
+            ("paid", "cs_test_paid"),
+        ]
+    engine.dispose()
 
 
 def test_migrate_from_live_fix_node_release(db_path: Path) -> None:

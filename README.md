@@ -93,6 +93,8 @@ Enable optional FTPS under **Admin → Tools**. FTP passwords use Argon2id with 
 
 For plan-based client shell access, see [Jailed SSH setup](docs/JAILED-SSH.md).
 
+For client invoices and Stripe payments, see [Hosting billing setup](docs/BILLING.md).
+
 Authoritative DNS is enabled on new panel servers. The installer defaults to
 `ns1` and `ns2` under the Client Panel Domain’s parent and prints the DNS-only
 A records to create. Allow inbound UDP and TCP port 53. Use

@@ -699,6 +699,7 @@ def delete(
     user_id: int | None,
     ip: str | None,
 ) -> None:
+    from lpanel.services import auth, billing, checkout_attempts
     from lpanel.services.hosting_quota import BandwidthReading
 
     pending_action = Database.pending_operation["action"].as_string()
@@ -736,13 +737,23 @@ def delete(
             was_pending = account.deletion_pending
             owner = db.get_one(User, account.owner_user_id)
             reseller_id = owner.reseller_id
+            if account.billing_cancel_requested_at is None:
+                account.billing_cancel_requested_at = auth.utcnow()
+            waiting_for_checkout = checkout_attempts.has_active_renewal(db, account_id)
+            details: dict[str, object] = {"username": username}
+            if waiting_for_checkout:
+                details["waiting_for_checkout"] = True
             audit(
                 db,
                 "account.delete_requested",
                 f"account:{account_id}",
                 user_id=user_id,
                 ip=ip,
-                details={"username": username},
+                details=details,
+            )
+        if waiting_for_checkout:
+            raise AccountConflict(
+                "Wait for the account's Stripe checkout to settle or expire."
             )
 
         bandwidth = None
@@ -837,6 +848,8 @@ def delete(
                     datetime.now(UTC).strftime("%Y-%m"),
                     capacity.bandwidth_gb * resellers.GIGABYTE,
                 )
+            for invoice in db.scalars(billing.unpaid_renewals(account_id)):
+                billing.void_invoice(db, invoice, user_id, ip)
             db.delete(account)
             audit(
                 db,

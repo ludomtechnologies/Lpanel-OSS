@@ -294,12 +294,18 @@ async def process_queue(
     else:
         return
 
+    # All lanes share a SQLite queue. Serialize claims so simultaneous idle
+    # polls leave executor threads and database access available to requests
+    # and running jobs. Handlers and outcome writes stay independent.
+    claim_lock = asyncio.Lock()
+
     if not dedicated_workers:
         await _process_jobs(
             engine,
             handlers,
             stop,
             claim_next_job,
+            claim_lock,
             recovery_handlers,
             deque(interrupted),
         )
@@ -312,6 +318,7 @@ async def process_queue(
                 handlers,
                 stop,
                 partial(claim_next_job, exclude_kinds=tuple(dedicated_workers)),
+                claim_lock,
                 recovery_handlers,
                 deque(job for job in interrupted if job.kind not in dedicated_workers),
             )
@@ -327,6 +334,7 @@ async def process_queue(
                         handlers,
                         stop,
                         claim,
+                        claim_lock,
                         recovery_handlers,
                         deque(lane[slot::count]),
                     )
@@ -338,6 +346,7 @@ async def _process_jobs(
     handlers: Mapping[str, JobHandler],
     stop: asyncio.Event,
     claim: Callable[[Engine], Job | None],
+    claim_lock: asyncio.Lock,
     recovery_handlers: Mapping[str, RecoveryHandler],
     pending: deque[Job],
 ) -> None:
@@ -384,7 +393,10 @@ async def _process_jobs(
                     continue
                 if stop.is_set():
                     return
-            job = await run_db_operation(claim, engine)
+            async with claim_lock:
+                if stop.is_set():
+                    return
+                job = await run_db_operation(claim, engine)
         except SQLAlchemyError as exc:
             logger.error("Job queue database operation failed (%s)", type(exc).__name__)
             if stop.is_set():
