@@ -27,11 +27,11 @@ onMounted(() => globalThis.addEventListener?.('beforeunload', unload))
 onScopeDispose(() => globalThis.removeEventListener?.('beforeunload', unload))
 
 const groups = [
-  { label: 'Panel', items: ['general', 'landing', 'email', 'notifications'] },
+  { label: 'Panel', items: ['general', 'landing', 'email', 'webmail', 'notifications'] },
   { label: 'Hosting', items: ['quick-apps', 'php', 'app-runtimes', 'ftp'] },
   { label: 'Security & tools', items: ['modsecurity', 'ssh', 'phpmyadmin'] },
 ].map(({ label, items }) => ({ label, items: settingsSections.filter(({ id }) => items.includes(id)) }))
-const icons = { general: Settings2, landing: Globe, email: Mail, notifications: Bell, 'quick-apps': AppWindow, php: MonitorCog,
+const icons = { general: Settings2, landing: Globe, email: Mail, webmail: Mail, notifications: Bell, 'quick-apps': AppWindow, php: MonitorCog,
   'app-runtimes': Boxes, ftp: Upload, modsecurity: Shield, ssh: Terminal, phpmyadmin: Database }
 
 async function select(event: globalThis.Event) {

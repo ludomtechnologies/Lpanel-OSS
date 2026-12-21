@@ -231,7 +231,7 @@ test('admin settings guard stale saves and the license view follows the current 
   const writeText = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
   const settings: AdminSchema['AdminSiteSettingsView'] = {
-    brand_name: 'Example Hosting', logo_url: null, signups_open: false, revision: 0,
+    brand_name: 'Example Hosting', brand_color: '#c63131', logo_url: null, signups_open: false, revision: 0,
     branding_configured: true, has_public_plan: false, smtp_sender: null,
     promo_text: null, hero_headline: 'Web hosting', hero_subheadline: 'Compare hosting plans.',
     featured_plan_slug: null, features: [], faq: [], contact_email: null, terms_url: null, privacy_url: null,

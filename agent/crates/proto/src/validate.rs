@@ -20,6 +20,7 @@ mod firewall;
 pub mod git;
 pub mod hosting_tools;
 pub mod waf;
+pub mod webmail;
 pub use firewall::*;
 mod mail;
 pub use mail::*;
@@ -27,7 +28,14 @@ mod backup;
 pub use backup::*;
 
 const RESERVED_USERS: &[&str] = &[
-    "root", "admin", "www-data", "nginx", "mysql", "lpanel", "postfix",
+    "root",
+    "admin",
+    "www-data",
+    "nginx",
+    "mysql",
+    "lpanel",
+    "postfix",
+    "lpanel-webmail",
 ];
 const LANDING_DOMAIN: &str = "LPANEL_LANDING_DOMAIN";
 // Older installs serve admin on the panel domain. Only author installs have an account portal.

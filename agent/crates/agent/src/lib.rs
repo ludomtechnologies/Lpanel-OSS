@@ -54,6 +54,7 @@ mod system_info;
 pub mod templates;
 mod tools;
 mod traffic;
+mod webmail;
 
 pub use phpmyadmin::{
     prepare_storage as prepare_phpmyadmin_storage, unmount_storage as unmount_phpmyadmin_storage,
@@ -281,6 +282,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "php.remove"
         | "php.enable_source"
         | "ftp.configure"
+        | "webmail.configure"
         | "mail.configure_spam"
         | "waf.enable" => php_versions::PACKAGE_TIMEOUT,
         "ssh.enable" => ssh::component::TIMEOUT,

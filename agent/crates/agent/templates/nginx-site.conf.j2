@@ -74,6 +74,7 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
 {% endif %}
     server_name {{ domain }}{% for alias in aliases %} {{ alias }}{% endfor %};
+    include /etc/nginx/lpanel/webmail/*.inc;
 
     access_log {{ access_log }};
 {% if quota_log %}

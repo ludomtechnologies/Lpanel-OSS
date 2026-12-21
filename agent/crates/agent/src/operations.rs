@@ -238,6 +238,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("ftp.manage", |ops, params, deadline| {
         Box::pin(crate::ftp::dispatch(ops, params, deadline, false))
     }),
+    ("webmail.status", |ops, params, deadline| {
+        Box::pin(crate::webmail::status(ops, params, deadline))
+    }),
+    ("webmail.configure", |ops, params, deadline| {
+        Box::pin(crate::webmail::configure(ops, params, deadline))
+    }),
     ("ftp.configure", |ops, params, deadline| {
         Box::pin(crate::ftp::dispatch(ops, params, deadline, true))
     }),

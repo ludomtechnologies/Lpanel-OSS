@@ -44,6 +44,7 @@ pub(crate) mod hosted_network_package;
 pub(crate) mod packages;
 pub(crate) mod redis_package;
 mod repository;
+pub(crate) mod webmail_package;
 pub(crate) use packages::{DistributionDependency, DistributionInstall};
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
 pub(crate) use repository::migrate_repository;

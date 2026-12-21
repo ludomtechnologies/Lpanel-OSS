@@ -27,6 +27,7 @@ from lpanel.services import (
     mail_delivery,
     mail_lists,
     mail_spam,
+    webmail,
 )
 
 client_router = APIRouter(prefix="/mail")
@@ -40,13 +41,18 @@ class MailOverview(BaseModel):
     domains: list[mail.MailView]
 
 
+class ClientMailOverview(MailOverview):
+    webmail_url: str | None
+
+
 @client_router.get("")
-def client_domains(request: Request, user: Client, db: Db) -> MailOverview:
+def client_domains(request: Request, user: Client, db: Db) -> ClientMailOverview:
     settings = get_settings(request)
-    return MailOverview(
+    return ClientMailOverview(
         enabled=settings.mail_hosting,
         host=settings.mail_host,
         domains=mail.list_domains(db, user.id),
+        webmail_url=webmail.client_url(db, settings),
     )
 
 

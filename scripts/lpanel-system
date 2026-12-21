@@ -17,7 +17,6 @@
 set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
-SYSTEMD_DIR=/etc/systemd/system
 ETC=/etc/lpanel
 ACCOUNT_ETC=/etc/lpanel-account
 AUTHOR_ETC=/etc/lpanel-author
@@ -2068,6 +2067,13 @@ cmd_remove_vhosts() (
   for conf in "${NGINX_SYSTEM_VHOSTS[@]}"; do
     files+=("$NGINX_DIR/$conf.conf")
   done
+  for target in "$NGINX_DIR/roundcube-webmail.conf" "${NGINX_PROBE_CONFIG%/*}/webmail/redirect.inc"; do
+    if [[ -e "$target" || -L "$target" ]]; then
+      [[ ! -L "$target" && -f "$target" && "$(head -n 1 -- "$target")" == '# Managed by Lpanel webmail' ]] ||
+        die "unmanaged Roundcube configuration: $target"
+      files+=("$target")
+    fi
+  done
   if [[ -e "$waf_link" || -L "$waf_link" ]]; then
     [[ -L "$waf_link" && "$(readlink -- "$waf_link")" == /run/lpanel-waf/sites ]] ||
       die "unexpected WAF include link: $waf_link"
@@ -2163,6 +2169,9 @@ EOF
     rm -f -- "$target" || return 1
   done
   sync -- "$NGINX_DIR" || return 1
+  if [[ -d "${NGINX_PROBE_CONFIG%/*}/webmail" ]]; then
+    sync -- "${NGINX_PROBE_CONFIG%/*}/webmail" || return 1
+  fi
   if [[ -d "${NGINX_PROBE_CONFIG%/*}" ]]; then sync -- "${NGINX_PROBE_CONFIG%/*}" || return 1; fi
   nginx -t -q || die "nginx rejected the removal; restoring previous config"
   if [[ $active -eq 1 ]]; then

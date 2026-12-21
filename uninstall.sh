@@ -17,6 +17,7 @@ NODE_NGINX_INCLUDE="$NGINX_DIR/conf.d/lpanel-apps.conf"
 PMA_TMP="$VAR/pma-tmp"
 SITE_LOG_ROOT="$ROOT/var/log/lpanel-site-errors"
 PMA_SOCKET="$ROOT/run/php/lpanel-pma.sock"
+WEBMAIL_SOCKET="$ROOT/run/php/lp-lpanel-webmail.sock"
 CREDENTIALS="$ROOT/root/lpanel-credentials.txt"
 UPDATE_LOCK="$ROOT/run/lpanel-update.lock"
 
@@ -279,11 +280,12 @@ load_paths() {
     mount_paths+=("$path")
   done
   if [[ "$role" == panel ]]; then
-    mount_paths+=("$PMA_TMP" "$PMA_SOCKET" "$NGINX_DIR/conf.d/"lpanel-{00-default,00-realip,panel,landing,mail,admin,account,author,uninstall-probe}.conf
+    mount_paths+=("$PMA_TMP" "$PMA_SOCKET" "$WEBMAIL_SOCKET" "$NGINX_DIR/conf.d/"lpanel-{00-default,00-realip,panel,landing,mail,admin,account,author,uninstall-probe}.conf
+      "$NGINX_DIR/conf.d/roundcube-webmail.conf" "$NGINX_DIR/lpanel/webmail/redirect.inc"
       "$NGINX_DIR/lpanel/nginx-probe.conf" "$ROOT/run/lpanel-nginx/probe.sock"
       "$ROOT/etc/letsencrypt/renewal-hooks/deploy/50-lpanel-render")
     if [[ "$purge" == 1 ]]; then
-      mount_paths+=("$NGINX_DIR/conf.d/lpanel-sites.conf" "$NGINX_DIR/lpanel/sites" "$ETC/ssl")
+      mount_paths+=("$NGINX_DIR/conf.d/lpanel-sites.conf" "$NGINX_DIR/lpanel/sites" "$NGINX_DIR/lpanel/webmail" "$ETC/ssl")
       for user in "${users[@]}"; do
         mount_paths+=("$ROOT/home/$user" "$ROOT/home/.lpanel-deleting/$user" "$AGENT_STATE/accounts/$user.json"
           "$ROOT/etc/php/"*/fpm/pool.d/"lp-$user".{conf,off})
@@ -292,6 +294,11 @@ load_paths() {
     for path in "$ROOT/etc/php/"*/fpm/pool.d/lpanel-pma.conf; do
       [[ -f "$path" && ! -L "$path" && "$(head -n 1 -- "$path")" == '; Managed by Lpanel (phpMyAdmin)' ]] ||
         die "unmanaged phpMyAdmin pool: $path"
+      mount_paths+=("$path")
+    done
+    for path in "$ROOT/etc/php/"*/fpm/pool.d/lp-lpanel-webmail.conf; do
+      [[ -f "$path" && ! -L "$path" && "$(head -n 1 -- "$path")" == '; Managed by Lpanel webmail' ]] ||
+        die "unmanaged Roundcube pool: $path"
       mount_paths+=("$path")
     done
   elif [[ "$purge" == 1 ]]; then
@@ -490,19 +497,28 @@ restore_files() {
   done <"$backup/paths"
 }
 
-pma_version() {
-  local version="${1%/fpm/pool.d/lpanel-pma.conf}"
+pool_version() {
+  local version="${1%/fpm/pool.d/*}"
   version="${version##*/}"
   [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || return 1
   printf '%s\n' "$version"
 }
 
-save_pma_state() {
-  local path version unit state staged
-  staged="$(mktemp "$STATE/.pma-state.XXXXXX")"
-  pma_socket_state snapshot >"$staged"
+pool_socket() {
+  case "$1" in
+    pma) printf '%s\n' "$PMA_SOCKET" ;;
+    webmail) printf '%s\n' "$WEBMAIL_SOCKET" ;;
+    *) return 1 ;;
+  esac
+}
+
+save_pool_state() {
+  local component="$1" path version unit state staged
+  shift
+  staged="$(mktemp "$STATE/.$component-state.XXXXXX")"
+  pool_socket_state "$component" snapshot >"$staged"
   for path in "$@"; do
-    version="$(pma_version "$path")" || return 1
+    version="$(pool_version "$path")" || return 1
     unit="php$version-fpm.service"
     state="$(systemctl show --property=ActiveState --value "$unit")" || return 1
     case "$state" in
@@ -512,18 +528,18 @@ save_pma_state() {
     esac
   done
   sync -- "$staged"
-  mv -fT -- "$staged" "$STATE/pma-state"
+  mv -fT -- "$staged" "$STATE/$component-state"
   sync -- "$STATE"
 }
 
-reload_pma_pools() {
-  local action="$1"
+reload_pools() {
+  local component="$1" action="$2"
   local path version unit
   local -a state
-  shift
-  mapfile -t state <"$STATE/pma-state" || return 1
+  shift 2
+  mapfile -t state <"$STATE/$component-state" || return 1
   for path in "$@"; do
-    version="$(pma_version "$path")" || return 1
+    version="$(pool_version "$path")" || return 1
     "$ROOT/usr/sbin/php-fpm$version" -t || return 1
   done
   for unit in "${state[@]:1}"; do
@@ -535,14 +551,16 @@ reload_pma_pools() {
     systemctl is-active --quiet -- "$unit" || return 1
   done
   if [[ "$action" == restore ]]; then
-    pma_socket_state "${state[0]}"
+    pool_socket_state "$component" "${state[0]}"
   else
-    pma_socket_state closed
+    pool_socket_state "$component" closed
   fi
 }
 
-pma_socket_state() {
-  python3 -I - "$PMA_SOCKET" "$1" <<'PY'
+pool_socket_state() {
+  local socket
+  socket="$(pool_socket "$1")" || return 1
+  python3 -I - "$socket" "$2" <<'PY'
 import socket
 import sys
 import time
@@ -567,8 +585,8 @@ for attempt in range(30):
     time.sleep(0.1)
 else:
     if expected == "closed":
-        sys.exit("PHP-FPM still accepts connections on the phpMyAdmin socket")
-    sys.exit("Could not verify that the phpMyAdmin socket accepts connections")
+        sys.exit(f"PHP-FPM still accepts connections on {path}")
+    sys.exit(f"Could not verify the PHP-FPM socket state at {path}")
 PY
 }
 
@@ -581,7 +599,7 @@ recover_phase() {
   restore_files "$phase" || return 1
   case "$phase" in
     units) systemctl daemon-reload || return 1 ;;
-    pma-pool) reload_pma_pools restore "${paths[@]}" || return 1 ;;
+    pma-pool|webmail-pool) reload_pools "${phase%-pool}" restore "${paths[@]}" || return 1 ;;
     nginx) nginx -t -q || return 1 ;;
   esac
   # Once the restored entries and service state are durable, retire the
@@ -598,7 +616,7 @@ finish_uninstall() {
   if [[ "$status" != 0 ]]; then
     printf '[lpanel-uninstall] Uninstall is incomplete. Re-run to resume: sudo bash %q\n' "$STATE/uninstall.sh" >&2
     if [[ "$running_phases" == 1 ]]; then
-      recover_phase units && recover_phase pma-pool && recover_phase nginx ||
+      recover_phase units && recover_phase webmail-pool && recover_phase pma-pool && recover_phase nginx ||
         printf '[lpanel-uninstall] Rollback incomplete. Backups are retained in %s.\n' "$STATE" >&2
     fi
   fi
@@ -657,13 +675,14 @@ for user in users:
 PY
 }
 
-remove_pma_pool() {
-  local pools=("$ROOT/etc/php/"*/fpm/pool.d/lpanel-pma.conf)
-  (( ${#pools[@]} )) || { pma_socket_state closed; return; }
-  save_pma_state "${pools[@]}"
-  backup_files pma-pool "${pools[@]}"
+remove_tool_pool() {
+  local component="$1" filename="$2"
+  local pools=("$ROOT/etc/php/"*/fpm/pool.d/"$filename")
+  (( ${#pools[@]} )) || { pool_socket_state "$component" closed; return; }
+  save_pool_state "$component" "${pools[@]}"
+  backup_files "$component-pool" "${pools[@]}"
   remove_files "${pools[@]}"
-  reload_pma_pools apply "${pools[@]}"
+  reload_pools "$component" apply "${pools[@]}"
 }
 
 remove_pma_mount() {
@@ -776,6 +795,11 @@ remove_data() {
     fi
     remove_system_identities
     if [[ -d "$NGINX_DIR/lpanel" && ! -L "$NGINX_DIR/lpanel" ]]; then
+      if [[ -d "$NGINX_DIR/lpanel/webmail" && ! -L "$NGINX_DIR/lpanel/webmail" ]]; then
+        check_mounts strict "$NGINX_DIR/lpanel/webmail"
+        rmdir --ignore-fail-on-non-empty -- "$NGINX_DIR/lpanel/webmail"
+        sync -- "$NGINX_DIR/lpanel"
+      fi
       rmdir --ignore-fail-on-non-empty -- "$NGINX_DIR/lpanel"
       sync -- "$NGINX_DIR"
     fi
@@ -986,6 +1010,7 @@ main() {
   trap 'exit 143' TERM
 
   recover_phase units
+  recover_phase webmail-pool
   recover_phase pma-pool
   recover_phase nginx
   if [[ ! -f "$STATE/maintenance.done" ]]; then
@@ -1027,8 +1052,12 @@ main() {
     mark_phase nginx
   fi
   if [[ "$role" == panel && ! -f "$STATE/pma-pool.done" ]]; then
-    remove_pma_pool
+    remove_tool_pool pma lpanel-pma.conf
     mark_phase pma-pool
+  fi
+  if [[ "$role" == panel && ! -f "$STATE/webmail-pool.done" ]]; then
+    remove_tool_pool webmail lp-lpanel-webmail.conf
+    mark_phase webmail-pool
   fi
   if [[ "$role" == panel && ! -f "$STATE/pma-storage.done" ]]; then
     remove_pma_mount

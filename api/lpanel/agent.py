@@ -23,6 +23,7 @@ _OPERATION_TIMEOUTS = {
     "runtime.manage": 125.0,
     "ftp.manage": 185.0,
     "ftp.configure": 700.0,
+    "webmail.configure": 700.0,
     "git.repository": 65.0,
     "account.suspend": 180.0,
     "account.sync_quota": 50.0,

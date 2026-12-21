@@ -67,9 +67,11 @@ mod unix_listener;
 use php_unit::ensure_php_stop_policy;
 pub(crate) use php_unit::{PHP_SERVICE_TIMEOUT, verify_php_stop_policy};
 
-pub(crate) use php_switch::fastcgi_probe;
 #[cfg(test)]
-pub(crate) use php_switch::{PHP_PROBE_REQUEST, PROBE_DIR as PHP_PROBE_DIR};
+pub(crate) use php_switch::PHP_PROBE_REQUEST;
+#[cfg(test)]
+pub(crate) use php_switch::PROBE_DIR as PHP_PROBE_DIR;
+pub(crate) use php_switch::fastcgi_probe;
 use php_switch::{
     php_service_version, probe_config_path, require_php_boot_enablement, restore_php_switch,
 };
@@ -341,6 +343,12 @@ pub enum ConfigError {
     },
     #[error("nginx configuration test failed ({0})")]
     NginxValidation(&'static str),
+    #[error("The webmail HTTPS origin did not complete a verified loopback request.")]
+    WebmailHttpsUnavailable,
+    #[error("Roundcube did not serve its sign-in page with the webmail script policy.")]
+    WebmailSignInUnavailable,
+    #[error("The local IMAPS service did not complete verified TLS and answer CAPABILITY.")]
+    WebmailImapUnavailable,
     #[error("config transaction worker failed: {0}")]
     Worker(#[from] JoinError),
     #[error("transaction journal {path:?}: {source}")]
@@ -765,7 +773,8 @@ impl Journal {
                     }
                     _ => false,
                 }
-                || quota_offline_paths(self.backups.iter().map(Backup::path)))
+                || quota_offline_paths(self.backups.iter().map(Backup::path))
+                || webmail_offline_paths(self.backups.iter().map(Backup::path)))
     }
 
     fn has_nginx_probe(&self) -> bool {
@@ -794,11 +803,10 @@ impl Journal {
                     command
                         .systemctl_args()
                         .is_some_and(|args| args.iter().any(|arg| arg == b"nginx.service"))
-                        && command
-                            .paths
-                            .iter()
-                            .flatten()
-                            .any(|path| path.parent() == Some(Path::new(SITES_DIR)))
+                        && command.paths.iter().flatten().any(|path| {
+                            path.parent() == Some(Path::new(SITES_DIR))
+                                || path == Path::new(crate::webmail::VHOST)
+                        })
                 }))
     }
 
@@ -828,8 +836,10 @@ impl Journal {
         command: &'a JournalCommand,
         service: &JournalService,
     ) -> Option<(&'a Path, &'a str)> {
-        if self.is_site_transaction() && command.is_reload() && command.php_pool.is_some() {
-            command.php_pools(service).next()
+        if command.is_reload() && command.php_pool.is_some() {
+            command
+                .php_pools(service)
+                .find(|(_, user)| self.is_site_transaction() || *user == crate::webmail::USER)
         } else {
             None
         }
@@ -1302,6 +1312,7 @@ pub struct ConfigTxn {
     wordpress_cutover: Option<WordPressCutover>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     ftp_publication: Option<PathBuf>,
+    webmail_readiness: Option<String>,
     require_active_services: bool,
     require_active_nginx: bool,
     existing_php_pool: Option<String>,
@@ -1380,6 +1391,7 @@ impl ConfigTxn {
             wordpress_cutover: None,
             phpmyadmin: None,
             ftp_publication: None,
+            webmail_readiness: None,
             require_active_services: false,
             require_active_nginx: false,
             existing_php_pool: None,
@@ -1406,6 +1418,10 @@ impl ConfigTxn {
 
     pub(crate) fn require_ftp_publication(&mut self, root: PathBuf) {
         self.ftp_publication = Some(root);
+    }
+
+    pub(crate) fn require_webmail_readiness(&mut self, host: String) {
+        self.webmail_readiness = Some(host);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1717,6 +1733,15 @@ impl ConfigTxn {
                 }))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
+                && webmail_offline_paths(self.files.iter().map(|file| file.path.as_path()))
+                && self.files.iter().all(|file| {
+                    crate::webmail::is_config_file(&file.path)
+                        || self
+                            .saved_vhosts_with_live_dependencies
+                            .contains(&file.path)
+                }))
+            || (self.tests.is_empty()
+                && self.reloads.is_empty()
                 && matches!(self.files.as_slice(), [file]
                     if file.content.is_some()
                         && (appinstall::is_install_manifest(&file.path)
@@ -1948,6 +1973,7 @@ impl ConfigTxn {
             wordpress_cutover,
             phpmyadmin,
             ftp_publication,
+            webmail_readiness,
             require_active_services,
             require_active_nginx,
             existing_php_pool,
@@ -2351,6 +2377,9 @@ impl ConfigTxn {
                         verify_restart(runner, service, false, deadline).await?;
                     }
                 }
+            }
+            if let Some(host) = &webmail_readiness {
+                crate::webmail::verify_readiness(runner, host, deadline).await?;
             }
             if let Some(root) = &ftp_publication {
                 // Recovery reapplies the restored registry without checking
@@ -3781,6 +3810,19 @@ async fn recover_inner(
     }
     let mut service_recovery_pending = None;
     for path in &paths {
+        if path == Path::new(crate::php_versions::webmail_package::JOURNAL) {
+            if let Err(error) = crate::php_versions::webmail_package::recover(
+                fs,
+                runner,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .await
+            {
+                record_service_error(report, "Roundcube package transaction", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         if path == Path::new(crate::php_versions::ftp_package::JOURNAL) {
             if let Err(error) = crate::php_versions::ftp_package::recover(
                 fs,
@@ -4474,6 +4516,9 @@ fn php_pool_user<'a>(path: &'a Path, unit: &str) -> Option<&'a str> {
     if path == pma_pool_path(version) {
         return Some(PMA_USER);
     }
+    if path == pool_path(crate::webmail::USER, version) {
+        return Some(crate::webmail::USER);
+    }
     let user = path
         .file_name()?
         .to_str()?
@@ -4486,6 +4531,13 @@ fn php_pool_user<'a>(path: &'a Path, unit: &str) -> Option<&'a str> {
 fn is_disabled_vhost(path: &Path) -> bool {
     path.parent() == Some(Path::new(SITES_DIR))
         && path.extension().is_some_and(|extension| extension == "off")
+}
+
+fn webmail_offline_paths<'a>(mut paths: impl Iterator<Item = &'a Path> + Clone) -> bool {
+    paths
+        .clone()
+        .any(|path| path == Path::new(crate::webmail::PUBLICATION))
+        && paths.all(|path| crate::webmail::is_config_file(path) || is_disabled_vhost(path))
 }
 
 fn quota_offline_paths<'a>(paths: impl Iterator<Item = &'a Path>) -> bool {

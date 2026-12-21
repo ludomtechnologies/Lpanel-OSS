@@ -10,6 +10,7 @@ server {
     listen 80;
     listen [::]:80;
     server_name example.com www.example.com;
+    include /etc/nginx/lpanel/webmail/*.inc;
 
     access_log /var/log/nginx/domains/example.com.access.log;
     access_log /var/log/nginx/domains/.lpanel-quota-<uid>.log lpanel_quota_a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947 if=$lpanel_log_bandwidth;

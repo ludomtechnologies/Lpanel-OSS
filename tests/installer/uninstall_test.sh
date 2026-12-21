@@ -92,6 +92,9 @@ case "$1" in
     ;;
   reload)
     [[ "$*" == 'reload -- php8.3-fpm.service' ]]
+    if [[ ! -f "$uninstall_root/etc/php/8.3/fpm/pool.d/lp-lpanel-webmail.conf" ]]; then
+      touch "$uninstall_root/webmail-reloaded"
+    fi
     if [[ ! -f "$uninstall_root/etc/php/8.3/fpm/pool.d/lpanel-pma.conf" &&
           -e "$uninstall_root/fail-pma-reload" ]]; then
       rm -- "$uninstall_root/pma-active"
@@ -292,6 +295,10 @@ STUB
     printf 'vhost %s\n' "$conf" >"$uninstall_root/etc/nginx/conf.d/$conf.conf"
   done
   printf 'server_names_hash_bucket_size 512;\n' >>"$uninstall_root/etc/nginx/conf.d/lpanel-00-default.conf"
+  mkdir -p "$uninstall_root/etc/nginx/lpanel/webmail"
+  printf '# Managed by Lpanel webmail\n' >"$uninstall_root/etc/nginx/conf.d/roundcube-webmail.conf"
+  printf '# Managed by Lpanel webmail\n' >"$uninstall_root/etc/nginx/lpanel/webmail/redirect.inc"
+  printf '; Managed by Lpanel webmail\n' >"$uninstall_root/etc/php/8.3/fpm/pool.d/lp-lpanel-webmail.conf"
   printf 'include /etc/nginx/lpanel/sites/*.conf;\n' >"$uninstall_root/etc/nginx/conf.d/lpanel-sites.conf"
   cat >"$uninstall_root/etc/nginx/lpanel/nginx-probe.conf" <<EOF
 # managed-by: lpanel
@@ -328,6 +335,9 @@ assert_removed() {
   for unit in "$repo/packaging/systemd/panel/"*.{service,timer,socket,slice}; do
     [[ ! -e "$uninstall_root/etc/systemd/system/${unit##*/}" ]]
   done
+  [[ ! -e "$uninstall_root/etc/nginx/conf.d/roundcube-webmail.conf" &&
+     ! -e "$uninstall_root/etc/nginx/lpanel/webmail/redirect.inc" &&
+     ! -e "$uninstall_root/etc/php/8.3/fpm/pool.d/lp-lpanel-webmail.conf" ]]
   [[ ! -e "$uninstall_root/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf" &&
      ! -L "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-update.timer" &&
      ! -L "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-renew.timer" &&
@@ -461,6 +471,7 @@ cmp "$test_tmp/original-renewal" "$renewal/malformed.conf"
 [[ ! -e "$deploy/50-lpanel-render" && -e "$deploy/admin-hook" ]]
 [[ -f "$uninstall_root/etc/letsencrypt/live/panel.example.test/fullchain.pem" ]]
 [[ ! -e "$uninstall_root/pma-mounted" && ! -e "$uninstall_root/etc/php/8.3/fpm/pool.d/lpanel-pma.conf" ]]
+[[ -e "$uninstall_root/webmail-reloaded" ]]
 [[ ! -e "$uninstall_root/temporary-logins" ]]
 [[ -f "$uninstall_root/firewall-retired" ]]
 grep -Fxq -- '-t' "$uninstall_root/php.calls"
@@ -761,7 +772,8 @@ users = {"complete": ("alice",), "partial": ("alice", "bob"), "resume": ("bob",)
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
     server.bind(str(root / sys.argv[3].lstrip("/")))
     server.listen()
-    server.settimeout(10)
+    # The shell fixtures can take time to reach agent startup on a busy runner.
+    server.settimeout(60)
     for user in users:
         conn, _ = server.accept()
         with conn, conn.makefile("rb") as request:
@@ -784,6 +796,11 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
 PY
   ) &
   agent_pid=$!
+  local deadline=$((SECONDS + 10))
+  until [[ -S "$uninstall_root$fake_agent_socket" ]]; do
+    (( SECONDS < deadline )) && kill -0 "$agent_pid" || return 1
+    sleep 0.05
+  done
 }
 
 wait_fake_agent() {

@@ -22,6 +22,7 @@ const { data: settings, pending, error, refresh } = useSettingsResource(api.sett
 const save = useAction()
 const brandName = ref('')
 const logoUrl = ref('')
+const brandColor = ref('#c63131')
 const signupsOpen = ref(false)
 const landing = ref<LandingDraft>()
 const stale = ref(false)
@@ -31,6 +32,7 @@ const update = computed<AdminSchema['SiteSettingsInput'] | null>(() => {
   const changes: AdminSchema['SiteSettingsInput'] = { revision: current.revision }
   if (props.section === 'general') {
     if (brandName.value !== current.brand_name) changes.brand_name = brandName.value
+    if (brandColor.value.toLowerCase() !== current.brand_color.toLowerCase()) changes.brand_color = brandColor.value
     const logo = logoUrl.value || null
     if (logo !== current.logo_url) changes.logo_url = logo
     if (signupsOpen.value !== current.signups_open) changes.signups_open = signupsOpen.value
@@ -48,6 +50,7 @@ function restoreDraft(current = settings.value) {
   if (!current) return
   brandName.value = current.brand_name
   logoUrl.value = current.logo_url ?? ''
+  brandColor.value = current.brand_color
   signupsOpen.value = current.signups_open
   landing.value = landingDraft(current)
 }
@@ -89,6 +92,9 @@ async function reloadSettings() {
             </SettingsField>
             <SettingsField label="Logo URL" help="Use a logo hosted on the same domain as the panel or storefront.">
               <input v-model.trim="logoUrl" type="url" maxlength="2083">
+            </SettingsField>
+            <SettingsField label="Webmail accent color" help="Used on the Roundcube sign-in page and mail toolbar.">
+              <input v-model="brandColor" type="color">
             </SettingsField>
             <SettingsField label="Client signups" help="Let new clients register from the public landing page.">
               <input v-model="signupsOpen" type="checkbox" role="switch" aria-label="Open signups to clients">
