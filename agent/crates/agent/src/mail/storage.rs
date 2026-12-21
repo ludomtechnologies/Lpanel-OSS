@@ -8,7 +8,7 @@ use std::{
 
 use nix::{
     dir::Dir,
-    fcntl::{AtFlags, OFlag, openat},
+    fcntl::AtFlags,
     sys::{
         stat::{Mode, fstatat, mkdirat},
         statfs::{EXT4_SUPER_MAGIC, fstatfs},

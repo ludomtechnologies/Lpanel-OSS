@@ -157,7 +157,10 @@ pub(crate) fn rebuild_rules<'a>(
     let Some(snapshot) = snapshot else {
         // A legacy database only recorded the expected protected directories.
         // Refuse a rebuild until the API has imported the matching agent state.
-        if local.has_rules() || !expected.is_empty() || vhost_has_rules_at(fs, user, existing)? {
+        if local.has_rules()
+            || !expected.is_empty()
+            || vhost_has_rules_at(fs, user, domain, existing)?
+        {
             return Err(missing());
         }
         return Ok((None, false));
@@ -166,7 +169,8 @@ pub(crate) fn rebuild_rules<'a>(
     if expected
         .iter()
         .any(|path| !snapshot.protection.iter().any(|rule| &rule.path == path))
-        || !snapshot.has_rules() && (local.has_rules() || vhost_has_rules_at(fs, user, existing)?)
+        || !snapshot.has_rules()
+            && (local.has_rules() || vhost_has_rules_at(fs, user, domain, existing)?)
     {
         return Err(missing());
     }
@@ -186,6 +190,7 @@ fn vhost_has_rules(fs: &FsRoot, user: &str, domain: &str) -> Result<bool, Respon
     vhost_has_rules_at(
         fs,
         user,
+        domain,
         [live.as_path(), live.with_extension("off").as_path()],
     )
 }
@@ -193,6 +198,7 @@ fn vhost_has_rules(fs: &FsRoot, user: &str, domain: &str) -> Result<bool, Respon
 fn vhost_has_rules_at<'a>(
     fs: &FsRoot,
     user: &str,
+    domain: &str,
     paths: impl IntoIterator<Item = &'a Path>,
 ) -> Result<bool, ResponseError> {
     for path in paths {
