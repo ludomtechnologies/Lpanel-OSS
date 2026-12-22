@@ -1668,10 +1668,61 @@ printf 'saved pool\n' >"$pools/lp-alice.off"
 activate --rollback
 [[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
 [[ "$(cat "$sites/example.com.conf")" == 'suspension page' && "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
+rm "$sites/example.com.conf" "$pools/lp-alice.off"
+
+# The previous API only serializes English or a missing personal preference.
+cp "$old/scripts/lpanel-activate" "$test_root/old-activation-with-locales"
+sed -i '/^# lpanel-expanded-locales-v1$/d' "$old/scripts/lpanel-activate"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE users (role TEXT, locale TEXT)")
+    db.executemany("INSERT INTO users VALUES (?, ?)", [
+        ("admin", "fil"), ("client", "es"), ("client", "en"),
+        ("client", "en-GB"), ("client", None),
+    ])
+    db.execute("CREATE TRIGGER reject_locale_reset BEFORE UPDATE OF locale ON users "
+               "BEGIN SELECT RAISE(IGNORE); END")
+PY
+user_locales() {
+  python3 - "$db" <<'PY'
+import json
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    print(json.dumps(db.execute("SELECT role, locale FROM users ORDER BY rowid").fetchall()))
+PY
+}
+locales_before="$(user_locales)"
+if update --rollback >"$test_root/locale-output" 2>&1 ||
+   ! grep -Fq 'could not prepare user language preferences' "$test_root/locale-output"; then
+  cat "$test_root/locale-output" >&2
+  exit 1
+fi
+[[ "$(readlink "$prefix/current")" == "$new" && "$(user_locales)" == "$locales_before" ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TRIGGER reject_locale_reset")
+PY
+printf '1.2.3\n' >"$test_root/fail-api-start"
+if update --rollback >"$test_root/locale-output" 2>&1; then exit 1; fi
+[[ "$(readlink "$prefix/current")" == "$new" && "$(user_locales)" == "$locales_before" ]]
+rm "$test_root/fail-api-start"
+update --rollback
+[[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
+[[ "$(user_locales)" == '[["admin", null], ["client", null], ["client", "en"], ["client", "en-GB"], ["client", null]]' ]]
+cp "$test_root/old-activation-with-locales" "$old/scripts/lpanel-activate"
+activate --rollback
+[[ "$(readlink "$prefix/current")" == "$new" ]]
 
 # If the renderer dies mid-validation, activation must recover nginx using
 # the release that owns the journal before rolling back the release.
-rm "$sites/example.com.conf" "$pools/lp-alice.off"
 touch "$test_root/kill-render"
 : >"$test_root/systemctl.calls"
 if TMPDIR="$test_root" activate "$old" >"$test_root/kill-output" 2>&1 ||

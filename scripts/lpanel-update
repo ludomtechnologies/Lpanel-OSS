@@ -258,6 +258,10 @@ if [[ "$MODE" == rollback ]]; then
       ! grep -Fxq '# lpanel-remote-mysql-v1' "$rollback_activator"; then
     rollback_activator="$PREFIX/current/scripts/lpanel-activate"
   fi
+  if grep -Fxq '# lpanel-expanded-locales-v1' "$PREFIX/current/scripts/lpanel-activate" 2>/dev/null &&
+      ! grep -Fxq '# lpanel-expanded-locales-v1' "$rollback_activator"; then
+    rollback_activator="$PREFIX/current/scripts/lpanel-activate"
+  fi
   if LPANEL_ACTIVATION_RESULT="$rollback_result" LPANEL_MANAGE_PENDING_UPDATE=1 \
      "$rollback_activator" "${activation_args[@]}" "${args[@]}"; then
     CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
@@ -636,6 +640,13 @@ if [[ "$ROLE" == panel ]]; then
   if [[ -n "$old_release" ]] &&
       grep -Fxq '# lpanel-remote-mysql-v1' "$old_release/scripts/lpanel-activate" 2>/dev/null &&
       ! grep -Fxq '# lpanel-remote-mysql-v1' "$activator"; then
+    activator="$old_release/scripts/lpanel-activate"
+    candidate_activator=0
+    managed_pending=1
+  fi
+  if [[ -n "$old_release" ]] &&
+      grep -Fxq '# lpanel-expanded-locales-v1' "$old_release/scripts/lpanel-activate" 2>/dev/null &&
+      ! grep -Fxq '# lpanel-expanded-locales-v1' "$activator"; then
     activator="$old_release/scripts/lpanel-activate"
     candidate_activator=0
     managed_pending=1

@@ -80,8 +80,12 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
     const files = await readdir(output, { recursive: true })
     const assets = files.filter((file) => /\.(?:html|css|js)$/.test(file))
     expect(assets.some((file) => file.endsWith('.js'))).toBe(true)
-    const localeChunk = assets.find((file) => /^assets\/en-GB-.*\.js$/.test(file))
-    expect(localeChunk).toBeDefined()
+    const html = await readFile(join(output, 'index.html'), 'utf8')
+    for (const locale of ['en-GB', 'fil', 'es']) {
+      const chunk = assets.find(file => new RegExp(`^assets/${locale}-.*\\.js$`).test(file))
+      expect(chunk, locale).toBeDefined()
+      expect(html).not.toContain(chunk)
+    }
     let hasBundledBrand = false
     for (const file of assets) {
       const source = await readFile(join(output, file), 'utf8')
@@ -96,8 +100,6 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
         expect(source).not.toMatch(/<style\b|\sstyle\s*=|<script\b(?![^>]*\bsrc\s*=)/i)
       }
     }
-    const html = await readFile(join(output, 'index.html'), 'utf8')
-    expect(html).not.toContain(localeChunk)
     expect(html).toMatch(/<title>[^<]*LUDOM PANEL[^<]*<\/title>/)
     expect(hasBundledBrand).toBe(true)
     expect(files).toEqual(expect.arrayContaining(brandAssets))

@@ -6,7 +6,9 @@ import en from './locales/en.json'
 
 export type Locale = NonNullable<components['schemas']['UserView']['locale']>
 export const defaultLocale: Locale = 'en'
-export const localeLabels = { en: 'English', 'en-GB': 'English (UK)' } satisfies Record<Locale, string>
+export const localeLabels = {
+  en: 'English', 'en-GB': 'English (UK)', fil: 'Filipino', es: 'Español',
+} satisfies Record<Locale, string>
 
 const messages: Partial<Record<Locale, Record<string, string>>> = { en }
 export const i18n = createI18n({
@@ -24,7 +26,11 @@ export function t(key: MessageKey, values: Record<string, unknown> = {}, plural?
   return plural === undefined ? i18n.global.t(key, values) : i18n.global.t(key, values, plural)
 }
 
-const loaders = { 'en-GB': () => import('./locales/en-GB.json') } satisfies Record<Exclude<Locale, 'en'>, () => Promise<unknown>>
+const loaders = {
+  'en-GB': () => import('./locales/en-GB.json'),
+  fil: () => import('./locales/fil.json'),
+  es: () => import('./locales/es.json'),
+} satisfies Record<Exclude<Locale, 'en'>, () => Promise<unknown>>
 
 export async function loadLocale(locale: Locale) {
   if (locale !== 'en' && !i18n.global.availableLocales.includes(locale)) {

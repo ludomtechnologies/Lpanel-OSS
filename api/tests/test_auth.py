@@ -109,7 +109,8 @@ def mail_token(settings: Settings, template: str) -> str:
         return token
 
 
-def test_language_preference_and_default(settings: Settings) -> None:
+@pytest.mark.parametrize("locale", ["en-GB", "fil", "es"])
+def test_language_preference_and_default(settings: Settings, locale: str) -> None:
     with (
         browser(settings, "admin") as admin,
         browser(settings, "client") as client,
@@ -123,7 +124,7 @@ def test_language_preference_and_default(settings: Settings) -> None:
         )
         assert client.get("/api/auth/me").json()["locale"] is None
         admin_settings = admin.get("/api/admin/settings").json()
-        change = {"revision": admin_settings["revision"], "default_locale": "en-GB"}
+        change = {"revision": admin_settings["revision"], "default_locale": locale}
         assert admin.put("/api/admin/settings", json=change).status_code == 403
         assert (
             client.put(
@@ -135,14 +136,14 @@ def test_language_preference_and_default(settings: Settings) -> None:
             admin.put("/api/admin/settings", json=change, headers=csrf(admin)).json()[
                 "default_locale"
             ]
-            == "en-GB"
+            == locale
         )
-        assert public.get("/api/public/site").json()["default_locale"] == "en-GB"
+        assert public.get("/api/public/site").json()["default_locale"] == locale
 
         path = "/api/auth/me/locale"
         assert client.put(path, json={"locale": "en"}).status_code == 403
         assert (
-            client.put(path, json={"locale": "es"}, headers=csrf(client)).status_code
+            client.put(path, json={"locale": "fr"}, headers=csrf(client)).status_code
             == 422
         )
         assert (
@@ -160,10 +161,10 @@ def test_language_preference_and_default(settings: Settings) -> None:
         assert admin.get("/api/admin/me").json()["locale"] is None
         assert client.get("/api/auth/me").json()["locale"] == "en"
         assert (
-            admin.put(path, json={"locale": "en-GB"}, headers=csrf(admin)).json()[
+            admin.put(path, json={"locale": locale}, headers=csrf(admin)).json()[
                 "locale"
             ]
-            == "en-GB"
+            == locale
         )
         assert (
             client.put(path, json={"locale": None}, headers=csrf(client)).json()[
@@ -181,7 +182,7 @@ def test_language_preference_and_default(settings: Settings) -> None:
         ).all()
         assert [entry.details for entry in entries] == [
             {"locale": "en"},
-            {"locale": "en-GB"},
+            {"locale": locale},
             {"locale": None},
         ]
 

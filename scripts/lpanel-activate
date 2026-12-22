@@ -10,6 +10,7 @@
 # lpanel-panel-firewall-v1
 # lpanel-percona-v1
 # lpanel-remote-mysql-v1
+# lpanel-expanded-locales-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 # lpanel-dns-db-restore-v1
 # lpanel-dns-cluster-v1
@@ -756,6 +757,29 @@ PY
   else
     rm -f -- "$dest"
   fi
+}
+
+reset_unsupported_user_locales() {
+  # Releases predating Filipino and Spanish validate the stored preference
+  # when returning a user. Clear unsupported values before starting their API.
+  as_service_user /usr/bin/python3 -I - "$DB_FILE" <<'PY'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+
+path = Path(sys.argv[1]).absolute()
+with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+    db.execute("BEGIN IMMEDIATE")
+    columns = {column[1] for column in db.execute("PRAGMA table_info(users)")}
+    if not columns:
+        sys.exit("could not find the users table")
+    if "locale" in columns:
+        unsupported = "locale IS NOT NULL AND locale NOT IN ('en', 'en-GB')"
+        db.execute(f"UPDATE users SET locale = NULL WHERE {unsupported}")
+        if db.execute(f"SELECT 1 FROM users WHERE {unsupported} LIMIT 1").fetchone():
+            sys.exit("could not clear unsupported language preferences")
+PY
 }
 
 trusted_backup() {
@@ -2124,6 +2148,16 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
           rollback_now
           return 1
         fi
+      fi
+    fi
+    if grep -Fxq '# lpanel-expanded-locales-v1' "$old/scripts/lpanel-activate" 2>/dev/null &&
+       ! grep -Fxq '# lpanel-expanded-locales-v1' "$new/scripts/lpanel-activate" &&
+       [[ -n "$dbbak" ]] && { [[ $RESTORE_DB -eq 0 ]] || [[ -n "$rollback_backup" ]]; }; then
+      db_dirty=1
+      if ! reset_unsupported_user_locales; then
+        log "could not prepare user language preferences for $new_ver"
+        rollback_now
+        return 1
       fi
     fi
   fi

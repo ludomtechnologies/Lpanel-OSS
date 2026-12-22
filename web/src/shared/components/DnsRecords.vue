@@ -19,9 +19,9 @@ const examples = {
   AAAA: '2001:db8::1',
   CNAME: 'www.example.net.',
   MX: '10 mail.example.net.',
-  get TXT() { return t('vSpf1MxAll') },
-  get SRV() { return t('value1055060SipExampleNet') },
-  get CAA() { return t('value0IssueLetsencryptOrg') },
+  TXT: 'v=spf1 mx -all',
+  SRV: '10 5 5060 sip.example.net.',
+  CAA: '0 issue letsencrypt.org',
 }
 const draft = ref<Record[]>([])
 watch(() => props.records, (records) => { draft.value = records.map((record) => ({ ...record })) }, { immediate: true })

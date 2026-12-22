@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest'
 import AdminMailView from '../src/admin/views/MailView.vue'
 import ClientMailView from '../src/panel/views/MailView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
+import { i18n, loadLocale } from '../src/shared/i18n'
 import { renderer, TestNode } from './renderer'
 
 const domain = {
@@ -28,8 +29,35 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  i18n.global.locale.value = 'en'
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test.each([
+  [
+    'Burahin ang email',
+    'Aalisin din ang pahintulot para sa lokal na paghahatid ng email. Hintaying mailapat ang pagbabago sa email bago burahin ang site.',
+  ],
+  [
+    'Burahin ang email ng account',
+    'Aalisin din ang mga setting at pahintulot sa email ng bawat site sa account na ito.',
+  ],
+])('the Filipino %s confirmation describes the permanent deletion and its scope', async (button, scope) => {
+  await loadLocale('fil')
+  i18n.global.locale.value = 'fil'
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    enabled: true, host: 'mail.example.org', domains: [domain],
+  }))
+  const app = renderer.createApp(AdminMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('admin', 'https://admin.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => root.button(button).click())
+  expect(root.content).toContain('Permanenteng buburahin ang mga nakaimbak na mensahe, mga miyembro ng mailing list, at mga post na nakabinbin.')
+  expect(root.content).toContain(scope)
 })
 
 test('the client can add mailboxes and forwarders and check quota usage', async () => {

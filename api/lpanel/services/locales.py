@@ -7,7 +7,7 @@ from lpanel.db import write_transaction
 from lpanel.models import User
 from lpanel.services.audit import audit
 
-Locale = Literal["en", "en-GB"]
+Locale = Literal["en", "en-GB", "fil", "es"]
 DEFAULT_LOCALE: Locale = "en"
 
 

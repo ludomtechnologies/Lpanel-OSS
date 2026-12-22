@@ -5522,7 +5522,7 @@ export interface components {
              * @default en
              * @enum {string}
              */
-            default_locale?: "en" | "en-GB";
+            default_locale?: "en" | "en-GB" | "fil" | "es";
             /** Faq */
             faq: components["schemas"]["LandingFaq"][];
             /** Featured Plan Slug */
@@ -8323,7 +8323,7 @@ export interface components {
         /** LocalePreference */
         LocalePreference: {
             /** Locale */
-            locale: ("en" | "en-GB") | null;
+            locale: ("en" | "en-GB" | "fil" | "es") | null;
         };
         /** LogEntry */
         LogEntry: {
@@ -9544,7 +9544,7 @@ export interface components {
              * @default en
              * @enum {string}
              */
-            default_locale?: "en" | "en-GB";
+            default_locale?: "en" | "en-GB" | "fil" | "es";
             /** Faq */
             faq: components["schemas"]["LandingFaq"][];
             /** Featured Plan Slug */
@@ -10435,7 +10435,7 @@ export interface components {
              * Default Locale
              * @enum {string}
              */
-            default_locale?: "en" | "en-GB";
+            default_locale?: "en" | "en-GB" | "fil" | "es";
             /** Faq */
             faq?: components["schemas"]["LandingFaq"][] | null;
             /** Featured Plan Slug */
@@ -10926,7 +10926,7 @@ export interface components {
             /** Id */
             id: number;
             /** Locale */
-            locale?: ("en" | "en-GB") | null;
+            locale?: ("en" | "en-GB" | "fil" | "es") | null;
             /** Name */
             name: string;
             /**

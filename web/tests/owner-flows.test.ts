@@ -14,6 +14,7 @@ import ClientLogin from '../src/panel/LoginView.vue'
 import { clientPanelRoutes } from '../src/panel/routes'
 import { clientTasks } from '../src/panel/tasks'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
+import { i18n, loadLocale } from '../src/shared/i18n'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
@@ -45,6 +46,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  i18n.global.locale.value = 'en'
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -219,6 +221,38 @@ test('email wizard checks for duplicates, preserves existing mailbox settings an
   expect(body.mailboxes[0]).toEqual(mailDomain.mailboxes[0])
   expect(body.mailboxes[1]).toMatchObject({ local: 'hello', quota_mb: 100 })
   expect(root.content).not.toContain(body.mailboxes[1].password)
+})
+
+test('Filipino inbox setup reports that a failed inbox could not be verified', async () => {
+  await loadLocale('fil')
+  i18n.global.locale.value = 'fil'
+  let created = false
+  const { root } = await mount('client', '/mail/new', (request, path) => {
+    if (request.method === 'PUT' && path === '/api/client/mail/8') {
+      created = true
+      return Response.json(mailDomain, { status: 202 })
+    }
+    if (created && path === '/api/client/mail') {
+      return Response.json({ enabled: true, host: 'mail.example.test', domains: [{ ...mailDomain, state: 'failed' }] })
+    }
+  })
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
+  input(root.findAll('form')[0].findAll('input')[0], 'hello')
+  submit(root)
+  await nextTick()
+  input(root.findAll('form')[0].findAll('input')[0], 'example-test-password')
+  submit(root)
+  await vi.waitFor(() => expect(root.content).toContain('Hindi namin nakumpirmang handa na ang inbox. Buksan ang Email para suriin ang domain.'))
+})
+
+test('Filipino domain setup reports that a failed connection could not be verified', async () => {
+  await loadLocale('fil')
+  i18n.global.locale.value = 'fil'
+  const { root } = await mount('client', '/sites/connect-domain', (_request, path) => {
+    if (path === domainConnection) return Response.json({ address: '192.0.2.4', status: 'unavailable' })
+  })
+  await vi.waitFor(() => expect(root.content).toContain('192.0.2.4'))
+  await vi.waitFor(() => expect(root.content).toContain('Hindi namin nakumpirma ang koneksyon. Suriin ang mga DNS record at subukang muli.'))
 })
 
 test('domain help shows the assigned record and refreshes the actual connection status', async () => {

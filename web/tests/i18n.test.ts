@@ -2,15 +2,17 @@
 
 import { createPinia } from 'pinia'
 import { ESLint } from 'eslint'
-import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest'
 import { effectScope, h, ref } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 import { actions as adminActions, groups as adminGroups } from '../src/admin/navigation'
 import { adminRoutes } from '../src/admin/routes'
 import ClientLogin from '../src/panel/LoginView.vue'
+import { restoreSummary } from '../src/panel/restore-flow'
 import { CSRF_HEADER, createPanelApi, panelApiKey, type PanelUser } from '../src/shared/api/panel'
 import { panelCommands } from '../src/shared/command-search'
+import DnsRecords from '../src/shared/components/DnsRecords.vue'
 import LanguagePicker from '../src/shared/components/LanguagePicker.vue'
 import { formatDate, formatNumber, formatRelativeTime } from '../src/shared/format'
 import { followLocale, i18n, loadLocale, t, type Locale } from '../src/shared/i18n'
@@ -160,6 +162,84 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+describe('Filipino security and data-loss messages', () => {
+  beforeEach(async () => {
+    await loadLocale('fil')
+    i18n.global.locale.value = 'fil'
+  })
+
+  test('the firewall distinguishes blocking and allowing unmatched incoming traffic', () => {
+    expect(t('enableFirewall')).toBe('I-enable ang firewall')
+    expect(t('defaultPolicy')).toBe('Default na patakaran')
+    expect(t('dropIncomingTrafficOutsideTheRulesBelow'))
+      .toBe('I-block ang papasok na trapikong hindi saklaw ng mga panuntunan sa ibaba')
+    expect(t('acceptIncomingTrafficOutsideTheRulesBelow'))
+      .toBe('Payagan ang papasok na trapikong hindi saklaw ng mga panuntunan sa ibaba')
+    expect(t('applyFor90Seconds')).toBe('Ilapat nang 90 segundo')
+    expect(t('rollBackNow')).toBe('Ibalik agad ang mga dating panuntunan')
+    expect(t('thePreviousRulesWillReturnAtValueUnlessYou', { value: '15:30' }))
+      .toBe('Babalik ang mga dating panuntunan sa 15:30 kung hindi mo kukumpirmahing panatilihin ang mga pagbabago.')
+  })
+
+  test('the client 2FA reset identifies the client and describes all four revocations', () => {
+    expect(t('reset2fa')).toBe('I-reset ang 2FA')
+    expect(t('resetTwoFactorSignIn')).toBe('I-reset ang 2FA')
+    expect(t('resetTwoFactorSignInForName', { name: 'Maria' })).toBe('I-reset ang 2FA ni Maria')
+    expect(t('resetTwoFactorSignInForName2', { name: 'Maria' })).toBe('I-reset ang 2FA ni Maria?')
+    expect(t('thisRevokesTheClientsSessionsApiKeysRecoveryCodes')).toBe(
+      'Matatapos ang lahat ng session ng kliyente at mawawalan ng bisa ang mga API key at recovery code niya. ' +
+      'Aalisin din ang lahat ng browser niya sa listahan ng mga pinagkakatiwalaang browser.',
+    )
+  })
+
+  test('file restore identifies the backup and distinguishes overwritten and retained files', () => {
+    expect(t('confirmFileRestore')).toBe('Kumpirmahin ang pag-restore ng mga file')
+    expect(restoreSummary('customer', '21 Disyembre 2026')).toBe(
+      'Ibalik ang mga file ng customer mula sa backup noong 21 Disyembre 2026. ' +
+      'Papalitan ang mga kasalukuyang file na may katapat sa backup. ' +
+      'Mananatili ang mga mas bagong file na walang katapat sa backup.',
+    )
+  })
+
+  test('saving mail settings explicitly confirms permanent deletion of the selected addresses’ data', () => {
+    expect(t('removeMailAddresses')).toBe('Alisin ang mga email address')
+    expect(t('saveAndDelete')).toBe('I-save at burahin')
+    expect(t('savingRemovesTheSelectedAddressesAndPermanently')).toBe(
+      'Kapag nag-save ka, aalisin ang mga napiling email address. ' +
+      'Permanenteng buburahin ang kanilang mga mensahe sa mailbox, ' +
+      'mga listahan ng miyembro ng mailing list, at mga post na nakabinbin.',
+    )
+  })
+
+  test('FTPS distinguishes enabling and disabling in its actions and progress messages', () => {
+    expect(t('disableFtps')).toBe('I-disable ang FTPS')
+    expect(t('disablingFtps')).toBe('Dini-disable ang FTPS')
+    expect(t('enableFtps')).toBe('I-enable ang FTPS')
+    expect(t('enablingFtps')).toBe('Ine-enable ang FTPS')
+    expect(t('installAndEnableFtps')).toBe('I-install at i-enable ang FTPS')
+    expect(t('restartFtps')).toBe('I-restart ang FTPS')
+    expect(t('configuringFtps')).toBe('Kino-configure ang FTPS')
+  })
+})
+
+test.each(['en', 'fil', 'es'] as const)('DNS record examples keep their wire syntax in %s', async (locale) => {
+  await loadLocale(locale)
+  i18n.global.locale.value = locale
+  const app = renderer.createApp(DnsRecords, {
+    records: (['CAA', 'TXT', 'SRV'] as const).map(type => ({ name: '@', type, ttl: 300, value: '' })),
+    limit: 10,
+    editable: true,
+    busy: false,
+    buttonLabel: t('saveChanges'),
+  })
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  expect(root.findAll('input').map(node => node.props.placeholder).filter(value => value && value !== '@'))
+    .toEqual(['0 issue letsencrypt.org', 'v=spf1 mx -all', '10 5 5060 sip.example.net.'])
+})
+
 test('admin navigation and settings search use the active locale with an existing router', async () => {
   const router = createRouter({ history: createMemoryHistory(), routes: adminRoutes })
   const commands = () => panelCommands(router, 'admin', adminGroups.flatMap(group => group.items), [], adminActions)
@@ -218,7 +298,12 @@ test('the panel default updates sign-in copy, document language, and date format
   expect(formatRelativeTime(date - 60_000, date)).toBe('1 minute ago')
 })
 
-test('the language picker persists a user override and can return to the panel default', async () => {
+test.each([
+  ['en', 'Panel sign-in'],
+  ['fil', 'Mag-sign in sa panel'],
+  ['es', 'Iniciar sesión en el panel'],
+] as const)('the language picker persists %s and can return to the panel default', async (locale, signIn) => {
+  await loadLocale(locale)
   const pinia = createPinia()
   const session = useSessionStore(pinia)
   const saved: unknown[] = []
@@ -253,13 +338,13 @@ test('the language picker persists a user override and can return to the panel d
   await vi.waitFor(() => expect(t('panelSignIn')).toBe('Sign in to the panel'))
 
   const [select] = root.findAll('select')
-  chooseLocale(select, 'en')
-  await vi.waitFor(() => expect(t('panelSignIn')).toBe('Panel sign-in'))
-  expect(session.user?.locale).toBe('en')
+  chooseLocale(select, locale)
+  await vi.waitFor(() => expect(t('panelSignIn')).toBe(signIn))
+  expect(session.user?.locale).toBe(locale)
   chooseLocale(select, '')
   await vi.waitFor(() => expect(t('panelSignIn')).toBe('Sign in to the panel'))
   expect(session.user?.locale).toBeNull()
-  expect(saved).toEqual([{ locale: 'en' }, { locale: null }])
+  expect(saved).toEqual([{ locale }, { locale: null }])
 })
 
 test('a stale language picker sends only the token of the displayed account', async () => {
