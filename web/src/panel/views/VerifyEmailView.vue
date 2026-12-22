@@ -126,12 +126,12 @@ async function verify() {
         <dt>{{ t('primaryDomain') }}</dt><dd>{{ review.primary_domain }}</dd>
         <dt>{{ t('plan') }}</dt><dd>{{ review.name }} ({{ review.slug }})</dd>
         <dt>{{ t('price') }}</dt><dd>{{ review.currency }} {{ formatNumber(review.price_cents / 100, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }} / {{ review.period === 'monthly' ? t('month') : t('year') }}</dd>
-        <dt>{{ t('sites') }}</dt><dd>{{ review.max_sites }}</dd>
-        <dt>{{ t('databases') }}</dt><dd>{{ review.max_databases }}</dd>
-        <dt>{{ t('storage') }}</dt><dd>{{ review.disk_mb }} MB</dd>
-        <dt>{{ t('bandwidth') }}</dt><dd>{{ review.bandwidth_gb }} GB</dd>
-        <dt>{{ t('inodeLimit') }}</dt><dd>{{ review.inode_limit ?? t('unlimited') }}</dd>
-        <dt>{{ t('dedicatedIps') }}</dt><dd>{{ review.dedicated_ips ?? 0 }}</dd>
+        <dt>{{ t('sites') }}</dt><dd>{{ formatNumber(review.max_sites) }}</dd>
+        <dt>{{ t('databases') }}</dt><dd>{{ formatNumber(review.max_databases) }}</dd>
+        <dt>{{ t('storage') }}</dt><dd>{{ formatNumber(review.disk_mb) }} MB</dd>
+        <dt>{{ t('bandwidth') }}</dt><dd>{{ formatNumber(review.bandwidth_gb) }} GB</dd>
+        <dt>{{ t('inodeLimit') }}</dt><dd>{{ review.inode_limit == null ? t('unlimited') : formatNumber(review.inode_limit) }}</dd>
+        <dt>{{ t('dedicatedIps') }}</dt><dd>{{ formatNumber(review.dedicated_ips ?? 0) }}</dd>
       </dl>
       <label v-if="!orderOnly" class="field">{{ t('chooseYourPassword') }}
         <input v-model="password" type="password" autocomplete="new-password" :disabled="pending" required>

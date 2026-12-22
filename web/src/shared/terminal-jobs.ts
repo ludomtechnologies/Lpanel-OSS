@@ -1,4 +1,4 @@
-import { t } from './i18n'
+import { isMessageKey, t, type MessageKey } from './i18n'
 
 import { computed, onScopeDispose, provide, inject, ref, shallowReactive, watch, type InjectionKey } from 'vue'
 
@@ -18,10 +18,19 @@ export type TerminalSnapshot = {
 }
 export type UpdateLoader = (id: string, signal: AbortSignal) => Promise<TerminalSnapshot>
 type Source = 'job' | 'update' | 'local'
+export type JobTitle = string | { key: MessageKey; name?: string }
+
+function isJobTitle(value: unknown): value is JobTitle {
+  return typeof value === 'string' || (
+    value !== null && typeof value === 'object' && 'key' in value && isMessageKey(value.key)
+    && (!('name' in value) || typeof value.name === 'string')
+  )
+}
+
 type Entry = {
   id: string
   source: Source
-  title: string
+  title: JobTitle
   href: string
   startedAt: string
 }
@@ -60,7 +69,9 @@ function createTerminalJobs(loadJob: PanelApi['job'], loadUpdate?: UpdateLoader)
   }
 
   function change(entry: TerminalEntry, patch: Partial<TerminalEntry>) {
-    entries.set(keyFor(entry.source, entry.id), { ...entry, ...patch })
+    const key = keyFor(entry.source, entry.id)
+    const current = entries.get(key)
+    if (current) entries.set(key, { ...current, ...patch })
   }
 
   function stop() {
@@ -132,7 +143,7 @@ function createTerminalJobs(loadJob: PanelApi['job'], loadUpdate?: UpdateLoader)
       const saved: unknown = JSON.parse(globalThis.sessionStorage?.getItem(storageKey) ?? '[]')
       if (!Array.isArray(saved)) return
       for (const entry of saved.slice(-20)) {
-        if (!entry || typeof entry.id !== 'string' || typeof entry.title !== 'string'
+        if (!entry || typeof entry.id !== 'string' || !isJobTitle(entry.title)
           || typeof entry.startedAt !== 'string' || typeof entry.href !== 'string'
           || (entry.href && !/^\/(?![/\\])/.test(entry.href))) continue
         if (entry.source === 'job' ? validJobId(entry.id)
@@ -146,14 +157,18 @@ function createTerminalJobs(loadJob: PanelApi['job'], loadUpdate?: UpdateLoader)
     visibilityChanged()
   }
 
-  function track(id: string, title = '', href = '', open = true, source: 'job' | 'update' = 'job', job?: Job) {
+  function track(id: string, title: JobTitle = '', href = '', open = true, source: 'job' | 'update' = 'job', job?: Job) {
     const key = keyFor(source, id)
     if (source === 'job' ? !validJobId(id) : !/^[a-f0-9]{32}$/.test(id)) return
-    if (!entries.has(key)) {
+    const existing = entries.get(key)
+    if (!existing) {
       entries.set(key, {
         id, source, title, href, startedAt: new Date().toISOString(),
         ...(job ? { snapshot: { status: job.status, startedAt: job.created_at, finishedAt: job.finished_at, job } } : {}),
       })
+      persist()
+    } else if (typeof title !== 'string' && typeof existing.title === 'string' && existing.href === href) {
+      change(existing, { title })
       persist()
     }
     if (open) active.value = key
@@ -216,7 +231,7 @@ export function useTerminalJobs() {
   return terminal
 }
 
-export function useManagedTerminalJob(getPendingId: () => string | null | undefined, title: string, href: string, settled: (job?: Job) => void) {
+export function useManagedTerminalJob(getPendingId: () => string | null | undefined, title: JobTitle, href: string, settled: (job?: Job) => void) {
   const terminal = useTerminalJobs()
   const key = ref('')
   const job = computed(() => terminal.entries.get(key.value)?.snapshot?.job)

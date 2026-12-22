@@ -158,7 +158,10 @@ function removeRetained() {
                 <dt>{{ t('filesystemQuotas') }}</dt>
                 <dd>{{ account.hosting_quota.filesystem_enforced ? t('enforced') : t('enforcementUnavailable') }}</dd>
                 <dt>{{ t('inodes') }}</dt>
-                <dd>{{ account.hosting_quota.inodes ?? t('unavailable') }} / {{ account.hosting_quota.inode_limit ?? t('unlimited') }}</dd>
+                <dd>
+                  {{ account.hosting_quota.inodes == null ? t('unavailable') : formatNumber(account.hosting_quota.inodes) }} /
+                  {{ account.hosting_quota.inode_limit == null ? t('unlimited') : formatNumber(account.hosting_quota.inode_limit) }}
+                </dd>
                 <template v-if="account.hosting_quota.dedicated_ip">
                   <dt>{{ t('dedicatedIp') }}</dt><dd class="mono">{{ account.hosting_quota.dedicated_ip }}</dd>
                 </template>
@@ -171,7 +174,7 @@ function removeRetained() {
               <dt>{{ t('fileStorage') }}</dt>
               <dd>{{ account.database_quota?.file_bytes == null ? t('unavailable') : `${formatNumber(account.database_quota.file_bytes / 2 ** 20, { maximumFractionDigits: 2 })} MiB` }}</dd>
               <template v-if="account.disk_used_mb == null">
-                <dt>{{ t('disk') }}</dt><dd>{{ t('diskmbMibAllowance', { diskMb: account.plan.disk_mb }) }}</dd>
+                <dt>{{ t('disk') }}</dt><dd>{{ t('diskmbMibAllowance', { diskMb: formatNumber(account.plan.disk_mb) }) }}</dd>
               </template>
               <template v-if="account.database_quota">
                 <dt>{{ t('diskQuotaStatus') }}</dt>
@@ -181,7 +184,7 @@ function removeRetained() {
                 <dt>{{ t('lastVerified') }}</dt><dd>{{ formatDate(account.database_quota.last_verified_at ?? null) }}</dd>
               </template>
               <template v-if="account.bandwidth_used_gb == null">
-                <dt>{{ t('bandwidth') }}</dt><dd>{{ t('bandwidthgbGbAllowance', { bandwidthGb: account.plan.bandwidth_gb }) }}</dd>
+                <dt>{{ t('bandwidth') }}</dt><dd>{{ t('bandwidthgbGbAllowance', { bandwidthGb: formatNumber(account.plan.bandwidth_gb) }) }}</dd>
               </template>
             </dl>
             <p v-if="account.bandwidth_used_gb != null && account.hosting_quota?.bandwidth_blocked" role="status">

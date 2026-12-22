@@ -18,6 +18,7 @@ import { siteRoute, siteTabGroups, siteTabs } from '../src/panel/site-tabs'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { panelCommands, searchCommands } from '../src/shared/command-search'
 import ConfirmDialog from '../src/shared/components/ConfirmDialog.vue'
+import { i18n } from '../src/shared/i18n'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
@@ -199,11 +200,12 @@ test('type-to-confirm rejects the wrong value and permits the exact value once',
   const confirm = vi.fn()
   const close = vi.fn()
   const app = renderer.createApp(ConfirmDialog, { title: 'Delete site', message: 'Remove example.test?', action: 'Delete', danger: true,
-    verification: 'example.test', onConfirm: confirm, onClose: close })
+    verification: 'example.test', onConfirm: confirm, onClose: close }).use(i18n)
   const root = new TestNode('root')
   app.mount(root)
   onTestFinished(() => app.unmount())
   const form = root.findAll('form')[0]!
+  expect(form.content).toContain('Type example.test to confirm')
   const submit = form.props.onSubmit as (event: Event) => void
   const input = form.findAll('input')[0]!
   expect(root.button('Delete').props.disabled).toBe(true)

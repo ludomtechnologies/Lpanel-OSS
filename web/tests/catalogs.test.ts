@@ -21,6 +21,7 @@ function messageTokens(message: string, label: string) {
 }
 
 const english = readCatalog('en')
+const mistranslations = /\b(?:itapon ang utos|tseke\p{L}*|cheque\p{L}*|mesa\p{L}*|octalo|exos|tumugtog)\b/iu
 
 test('the English source catalog contains non-empty messages', () => {
   for (const [key, value] of Object.entries(english)) {
@@ -39,5 +40,18 @@ test.each(['fil', 'es'])('%s matches the English catalog', (locale) => {
     expect(value, label).toEqual(expect.any(String))
     expect(value.trim(), label).not.toBe('')
     expect(messageTokens(value, label), label).toEqual(messageTokens(source, `en.${key}`))
+    expect(value, label).not.toMatch(mistranslations)
   }
+})
+
+test.each([
+  ['fil', /magre-restart ang MariaDB/i, /authenticator app/i, /recovery code/i],
+  ['es', /MariaDB se reiniciará/i, /aplicación de autenticación/i, /código de recuperación/i],
+] as const)('%s names the restart and the required sign-in app', (locale, restart, app, recovery) => {
+  const catalog = readCatalog(locale)
+  expect(catalog.mariadbRestartsToPrepareRemoteAccessClientsWithAn).toMatch(restart)
+  expect(catalog.yourPanelRequiresAnAuthenticatorAppBefore).toMatch(app)
+  expect(catalog.scanTheQrCodeInYourAuthenticator).toMatch(app)
+  expect(catalog.authenticatorOrRecoveryCode).toMatch(app)
+  expect(catalog.authenticatorOrRecoveryCode).toMatch(recovery)
 })

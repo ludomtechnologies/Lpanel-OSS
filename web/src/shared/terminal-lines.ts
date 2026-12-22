@@ -12,6 +12,7 @@ export type TerminalLine = { at: string; text: string; tone: Tone; label?: strin
 const jobTitles = new Map<string, MessageKey>([
   ['appinstall.run', 'applicationInstallation'],
   ['appinstall.update', 'updatingApplication'],
+  ['app_store.change', 'appStoreChange'],
   ['runtime.install', 'installingAppRuntimes'],
   ['dns.configure', 'configuringAuthoritativeDns'],
   ['runtime.build', 'preparingHostedApp'],
@@ -60,10 +61,13 @@ export function installTarget(job?: Job) {
 }
 
 export function terminalTitle(entry: TerminalEntry) {
+  if (typeof entry.title !== 'string') return t(entry.title.key, { name: entry.title.name })
   const job = entry.snapshot?.job
   const target = installTarget(job)
   const title = job && jobTitles.get(job.kind)
-  return entry.title || (target && `${target.is_copy ? t('copying') : t('installing2')} ${appLabels[target.app]} on ${target.domain}`)
+  return entry.title || (target && t(target.is_copy ? 'copyingAppOnDomain' : 'installingAppOnDomain', {
+    name: appLabels[target.app], domain: target.domain,
+  }))
     || (title && t(title)) || t('jobProgress')
 }
 

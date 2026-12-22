@@ -28,7 +28,9 @@ function submit() {
     <slot />
     <form @submit.prevent="submit">
       <label v-if="verification" class="field">
-        <span>{{ t('type') }} <strong>{{ verification }}</strong> {{ t('toConfirm') }}</span>
+        <i18n-t keypath="typeToConfirm" tag="span" scope="global">
+          <template #verification><strong>{{ verification }}</strong></template>
+        </i18n-t>
         <input v-model="typed" autocomplete="off" autocapitalize="off" spellcheck="false" required>
       </label>
       <div class="actions">

@@ -106,6 +106,31 @@ test('extraction lint follows rendered variables and catches native input labels
   ])
 })
 
+test('extraction lint follows script bindings and selected object properties into the template', async () => {
+  const [result] = await new ESLint().lintText(`
+    <script setup lang="ts">
+    import { computed, reactive, ref } from 'vue'
+    import { t } from '../../shared/i18n'
+    const heading = 'Server status'
+    const messages = reactive({ active: 'Service is running', cancelled: t('cancelled'), id: 'running' })
+    const resources = ref({ node: { ready: 'Node is reachable' } })
+    const summary = computed(() => resources.value.node)
+    </script>
+    <template>
+      <h1>{{ heading }}</h1>
+      <p>{{ messages.active }}</p>
+      <p :aria-label="summary?.['ready']">{{ messages.cancelled }}</p>
+      <i :class="messages.id" />
+      <p v-for="messages in []" :key="messages.id">{{ messages.active }}</p>
+    </template>
+  `, { filePath: 'src/admin/views/ExampleView.vue' })
+  expect(result.messages).toEqual([
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Server status') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Service is running') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Node is reachable') }),
+  ])
+})
+
 test.each([
   ['src/shared/example.css', (css: string) => css, 2],
   ['src/landing/ExampleView.vue', (css: string) => `<template><div /></template>\n<style scoped>\n${css}</style>`, 4],

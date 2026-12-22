@@ -3,7 +3,7 @@
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 
 import AppStore from '../src/admin/views/AppStore.vue'
-import { i18n, loadLocale } from '../src/shared/i18n'
+import { i18n, loadLocale, t } from '../src/shared/i18n'
 import { mountAdminTerminal } from './terminal-fixture'
 
 const image = `docker.io/library/ghost@sha256:${'a'.repeat(64)}`
@@ -65,6 +65,45 @@ test.each([
     expect(heading?.content).toBe('Ghost setup credentials')
   })
   expect(await (fetchMock.mock.calls[2][0] as Request).json()).toMatchObject({ action, app: 'ghost' })
+  i18n.global.locale.value = 'en'
+  await vi.waitFor(() => {
+    const heading = root.findAll('h2').find(node => node.parent?.props.class === 'terminal-titlebar')
+    expect(heading?.content).toBe(t(titleKey, { name: 'Ghost' }))
+  })
+})
+
+test('updates the title of a pending App Store job discovered when the page loads', async () => {
+  await loadLocale('es')
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ enabled: true, pending_job_id: '48', entries: [] }))
+    .mockResolvedValue(Response.json({ id: '48', kind: 'app_store.change', status: 'running', result: null }))
+  const root = await mountAdminTerminal(AppStore, '/app-store')
+  const title = () => root.findAll('h2').find(node => node.parent?.props.class === 'terminal-titlebar')?.content
+  await vi.waitFor(() => expect(title()).toBe(t('appStoreChange')))
+  i18n.global.locale.value = 'es'
+  await vi.waitFor(() => expect(title()).toBe(t('appStoreChange')))
+})
+
+test('recovers a localized App Store title from a session with a previously translated title', async () => {
+  await loadLocale('fil')
+  i18n.global.locale.value = 'fil'
+  const storage = {
+    removeItem: vi.fn(),
+    getItem: vi.fn(() => JSON.stringify([
+      { id: '48', source: 'job', title: 'App store change', href: '/app-store', startedAt: '2026-12-01T00:00:00Z' },
+    ])),
+    setItem: vi.fn(),
+  }
+  vi.stubGlobal('sessionStorage', storage)
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
+    new URL((input as Request).url).pathname.endsWith('/jobs/48')
+      ? Response.json({ id: '48', kind: 'app_store.change', status: 'running', result: null })
+      : Response.json({ enabled: true, pending_job_id: '48', entries: [] }),
+  )
+  const root = await mountAdminTerminal(AppStore, '/app-store')
+  const terminalLabel = () => t('openTerminalForTerminaltitle', { terminalTitle: t('appStoreChange') })
+  await vi.waitFor(() => expect(root.findAll('button').some(node => node.props['aria-label'] === terminalLabel())).toBe(true))
+  expect(storage.setItem).toHaveBeenCalledWith('lpanel.terminal-jobs.admin.1', expect.stringContaining('"key":"appStoreChange"'))
 })
 
 test('enables the optional component and tracks the job', async () => {

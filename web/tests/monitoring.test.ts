@@ -7,10 +7,12 @@ import type { Component } from 'vue'
 import MonitoringView from '../src/admin/views/MonitoringView.vue'
 import UptimeView from '../src/panel/views/UptimeView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
+import { i18n, loadLocale, t } from '../src/shared/i18n'
 import { contiguousPoints, formatMetric } from '../src/shared/monitoring'
 import { renderer, TestNode } from './renderer'
 
 afterEach(() => {
+  i18n.global.locale.value = 'en'
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -48,6 +50,7 @@ test('the admin switches servers, metric series, and history windows', async () 
     if (url.pathname === '/api/admin/monitoring/servers') return Response.json([
       { key: 'panel', label: 'Panel server', sampled_at: 300, live: true, alerts: [] },
       { key: 'node:01', label: 'Web node', sampled_at: 300, live: true, alerts: ['Memory'] },
+      { key: 'node:02', label: 'Panel server', sampled_at: 300, live: true, alerts: [] },
     ])
     if (url.pathname.endsWith('/samples')) return Response.json({
       step: 15, start: 0, end: 300, sampled_at: 300, cores: 4,
@@ -75,6 +78,11 @@ test('the admin switches servers, metric series, and history windows', async () 
   await vi.waitFor(() => expect(requests.some(url => url.searchParams.get('metric') === 'network.eth0.rx_bytes_per_s'
     && url.searchParams.get('window') === '7d')).toBe(true))
   await vi.waitFor(() => expect(root.findAll('canvas')[0]?.props['aria-label']).toContain('Network · eth0 · Receive bytes/s'))
+  await loadLocale('fil')
+  i18n.global.locale.value = 'fil'
+  const label = (key: string) => server.options.find(option => option.value === key)?.content
+  await vi.waitFor(() => expect(label('panel')).toBe(t('panelServer')))
+  expect(label('node:02')).toBe('Panel server')
 })
 
 test('the client sees monthly coverage and opens only the selected site incident log', async () => {

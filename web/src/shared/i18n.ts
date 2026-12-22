@@ -22,6 +22,10 @@ export const i18n = createI18n({
 
 export type MessageKey = keyof typeof en
 
+export function isMessageKey(value: unknown): value is MessageKey {
+  return typeof value === 'string' && Object.hasOwn(en, value)
+}
+
 export function t(key: MessageKey, values: Record<string, unknown> = {}, plural?: number): string {
   return plural === undefined ? i18n.global.t(key, values) : i18n.global.t(key, values, plural)
 }

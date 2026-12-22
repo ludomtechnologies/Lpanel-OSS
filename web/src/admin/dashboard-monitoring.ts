@@ -31,7 +31,8 @@ export function useDashboardMonitoring({ breakdown = false } = {}) {
   const nodes = useResource(api.servers, () => t('couldNotLoadJoinedServers'))
   const serverOptions = computed(() => {
     const reported = servers.data.value ?? [{ key: 'panel', label: t('panelServer') }]
-    return [...reported, ...(nodes.data.value?.items ?? []).filter(({ id }) =>
+    return [...reported.map(item => item.key === 'panel' && item.label === 'Panel server'
+      ? { ...item, label: t('panelServer') } : item), ...(nodes.data.value?.items ?? []).filter(({ id }) =>
       !reported.some(({ key }) => key === 'node:' + id),
     ).map(({ id, name }) => ({ key: 'node:' + id, label: name }))]
   })

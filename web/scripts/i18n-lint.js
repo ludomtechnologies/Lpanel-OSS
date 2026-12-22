@@ -75,14 +75,27 @@ function withoutHtmlMessages(value) {
   return value.replace(htmlMessage, '').replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '')
 }
 
-function outputStrings(node, visit, resolve, seen = new Set()) {
+function outputStrings(node, visit, resolve, path = [], seen = new Set()) {
   if (!node || seen.has(node)) return
-  seen.add(node)
-  const output = value => outputStrings(value, visit, resolve, seen)
-  if (node.type === 'Literal' || node.type === 'TemplateLiteral') visit(node)
-  if (node.type === 'TemplateLiteral') node.expressions.forEach(output)
-  if (node.type === 'Identifier') resolve(node).forEach(output)
-  if (['TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression'].includes(node.type)) output(node.expression)
+  const next = new Set(seen).add(node)
+  const output = (value, selection = path) => outputStrings(value, visit, resolve, selection, next)
+  if (!path.length && (node.type === 'Literal' || node.type === 'TemplateLiteral')) visit(node)
+  if (node.type === 'TemplateLiteral') node.expressions.forEach(value => output(value))
+  if (node.type === 'Identifier') resolve(node).forEach(value => output(value))
+  if (['TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression', 'ChainExpression'].includes(node.type)) output(node.expression)
+  if (node.type === 'MemberExpression') {
+    const key = node.computed ? node.property.type === 'Literal' && node.property.value : node.property.name
+    if (typeof key === 'string' || typeof key === 'number') output(node.object, [String(key), ...path])
+  }
+  if (node.type === 'ObjectExpression' && path.length) {
+    const [key, ...remaining] = path
+    for (const property of node.properties) {
+      if (property.type === 'SpreadElement') output(property.argument)
+      else if ((!property.computed || property.key.type === 'Literal') && String(keyName(property.key)) === key) {
+        output(property.value, remaining)
+      }
+    }
+  }
   if (node.type === 'ArrowFunctionExpression' && node.expression) output(node.body)
   if (node.type === 'ConditionalExpression') {
     output(node.consequent)
@@ -96,9 +109,16 @@ function outputStrings(node, visit, resolve, seen = new Set()) {
     output(node.left)
     output(node.right)
   }
-  if (node.type === 'ArrayExpression') node.elements.forEach(output)
-  if (node.type === 'CallExpression' && ['ref', 'shallowRef', 'computed'].includes(node.callee.name)) {
-    output(node.arguments[0])
+  if (node.type === 'ArrayExpression') {
+    if (!path.length) node.elements.forEach(value => output(value))
+    else if (/^\d+$/.test(path[0])) output(node.elements[Number(path[0])], path.slice(1))
+  }
+  if (node.type === 'CallExpression') {
+    const name = node.callee.name
+    if (['ref', 'shallowRef', 'computed'].includes(name)) {
+      output(node.arguments[0], path[0] === 'value' ? path.slice(1) : path)
+    }
+    if (['reactive', 'shallowReactive'].includes(name)) output(node.arguments[0])
   }
 }
 
