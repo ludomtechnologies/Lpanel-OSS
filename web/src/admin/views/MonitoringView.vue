@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { adminStatus } from '../status'
+import { formatDate, formatRelativeTime } from '../../shared/format'
+import { t } from '../../shared/i18n'
+
 import { Activity, Cpu, HardDrive, MemoryStick, Network, RefreshCw, Server } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 
@@ -20,15 +24,19 @@ import { settingsRead } from '../settings-form'
 const api = useAdminApi()
 const { server, period, serverOptions, values, trends, live, liveError, graphs, trafficDevice, diskDevice,
   age, stale, pending, chartError, refresh, autoRefresh, servers, receivedAt } = useDashboardMonitoring({ breakdown: true })
-const periods = [
-  ['live', 'Live'], ['1h', '1 hour'], ['24h', '24 hours'], ['7d', '7 days'], ['30d', '30 days'],
-] as const
-const services = useResource(settingsRead(api.managedServices), 'Could not load panel services.', { keepDataOnError: true })
+const sampleAge = computed(() => {
+  const sample = live.value?.sampled_at
+  return sample ? formatRelativeTime(sample * 1000, (sample + (age.value ?? 0)) * 1000) : ''
+})
+const periods = computed(() => [
+  ['live', t('live')], ['1h', t('count1Hour')], ['24h', t('count24Hours')], ['7d', t('count7Days')], ['30d', t('count30Days')],
+] as const)
+const services = useResource(settingsRead(api.managedServices), () => t('couldNotLoadPanelServices'), { keepDataOnError: true })
 const chosenServer = computed(() => servers.data.value?.find(({ key }) => key === server.value))
 const metric = ref('')
 const explorer = useResource((signal) => metric.value
   ? api.metricHistory(server.value, period.value === 'live' ? '1h' : period.value, metric.value, signal)
-  : Promise.resolve(null), 'Could not load metric history.')
+  : Promise.resolve(null), () => t('couldNotLoadMetricHistory'))
 watch([server, period, metric], () => {
   explorer.data.value = null
   void explorer.refresh()
@@ -46,16 +54,16 @@ const networkTrend = computed(() => {
   return live.value.buckets.flatMap(({ at, values }) => values[rx] !== undefined && values[tx] !== undefined ? [{ at, value: values[rx] + values[tx] }] : [])
 })
 const tiles = computed(() => [
-  { label: 'CPU', icon: Cpu, reading: readings('cpu.total'), detail: live.value?.cores ? `${live.value.cores} cores` : 'All cores', points: trends.value?.cpu },
-  { label: 'Memory', icon: MemoryStick, reading: readings('memory.percent'), detail: `${readings('memory.used')} / ${readings('memory.total')}`, points: trends.value?.memory },
-  { label: 'Disk space', icon: HardDrive, reading: readings(rootDiskMetric), detail: 'Root filesystem', points: live.value && metricPoints(live.value, rootDiskMetric) },
-  { label: 'Load', icon: Activity, reading: readings('load.1m'), detail: '1-minute average', points: live.value && metricPoints(live.value, 'load.1m'), rate: true },
-  { label: 'Network', icon: Network, reading: networkReading.value, detail: live.value?.network ?? 'No active interface', points: networkTrend.value, rate: true },
+  { label: 'CPU', icon: Cpu, reading: readings('cpu.total'), detail: live.value?.cores ? t('coresCores', { cores: live.value.cores }) : t('allCores'), points: trends.value?.cpu },
+  { label: t('memory'), icon: MemoryStick, reading: readings('memory.percent'), detail: `${readings('memory.used')} / ${readings('memory.total')}`, points: trends.value?.memory },
+  { label: t('diskSpace'), icon: HardDrive, reading: readings(rootDiskMetric), detail: t('rootFilesystem'), points: live.value && metricPoints(live.value, rootDiskMetric) },
+  { label: t('load'), icon: Activity, reading: readings('load.1m'), detail: t('count1MinuteAverage'), points: live.value && metricPoints(live.value, 'load.1m'), rate: true },
+  { label: t('network'), icon: Network, reading: networkReading.value, detail: live.value?.network ?? t('noActiveInterface'), points: networkTrend.value, rate: true },
 ])
 const filesystems = computed(() => Object.keys(values.value).filter((key) => key.startsWith('disk.space.') && key.endsWith('.percent'))
   .map((key) => ({ name: key.slice(11, -8), percent: readings(key) })))
 const metricCatalog = useResource(settingsRead((signal) => api.metricHistory(server.value, '1h', undefined, signal)),
-  'Could not load the metric catalog.')
+  () => t('couldNotLoadTheMetricCatalog'))
 watch(server, () => {
   metricCatalog.data.value = null
   void metricCatalog.refresh()
@@ -75,105 +83,105 @@ function reload() {
 
 <template>
   <section class="monitoring-page">
-    <PageHeader title="Monitoring" description="Resource usage, device activity, and service health.">
-      <button type="button" :disabled="pending" @click="reload"><RefreshCw :size="16" aria-hidden="true" /> Refresh</button>
+    <PageHeader :title="t('monitoring')" :description="t('resourceUsageDeviceActivityAndServiceHealth')">
+      <button type="button" :disabled="pending" @click="reload"><RefreshCw :size="16" aria-hidden="true" /> {{ t('refresh') }}</button>
     </PageHeader>
-    <section class="admin-surface monitoring-toolbar" aria-label="Monitoring controls">
-      <label class="field">Server
+    <section class="admin-surface monitoring-toolbar" :aria-label="t('monitoringControls')">
+      <label class="field">{{ t('server') }}
         <select v-model="server"><option v-for="item in serverOptions" :key="item.key" :value="item.key">{{ item.label }}</option></select>
       </label>
-      <div class="segmented monitor-periods" role="group" aria-label="Time range">
+      <div class="segmented monitor-periods" role="group" :aria-label="t('timeRange')">
         <button v-for="[key, label] in periods" :key="key" type="button" :aria-pressed="period === key" @click="period = key">{{ label }}</button>
       </div>
       <div class="monitor-freshness">
-        <label><input v-model="autoRefresh" type="checkbox" role="switch"> Auto-refresh</label>
-        <small v-if="live?.sampled_at" :title="new Date(live.sampled_at * 1000).toLocaleString()">Last sample {{ age ?? 0 }}s ago</small>
-        <small v-else>Awaiting first sample</small>
+        <label><input v-model="autoRefresh" type="checkbox" role="switch"> {{ t('autoRefresh') }}</label>
+        <small v-if="live?.sampled_at" :title="formatDate(live.sampled_at * 1000)">{{ t('lastSampleTime', { time: sampleAge }) }}</small>
+        <small v-else>{{ t('awaitingFirstSample') }}</small>
       </div>
     </section>
     <ResourceState :pending="false" :error="servers.error.value" @retry="servers.refresh">
       <div class="actions" v-if="stale || chosenServer?.alerts.length">
-        <StatusPill v-if="stale" tone="warning">{{ live?.sampled_at ? 'Samples delayed' : 'Awaiting samples' }}</StatusPill>
-        <StatusPill v-for="alert in chosenServer?.alerts" :key="alert" tone="warning">{{ alert }} above threshold</StatusPill>
+        <StatusPill v-if="stale" tone="warning">{{ live?.sampled_at ? t('samplesDelayed') : t('awaitingSamples') }}</StatusPill>
+        <StatusPill v-for="alert in chosenServer?.alerts" :key="alert" tone="warning">{{ t('alertAboveThreshold', { alert }) }}</StatusPill>
       </div>
     </ResourceState>
     <ResourceState :pending="pending && !live" :error="liveError" @retry="refresh">
       <div v-if="live" class="monitor-kpis">
         <DashboardSparkline v-for="tile in tiles" :key="tile.label" :label="tile.label" :reading="tile.reading" :detail="tile.detail"
-          :description="`${tile.label} trend for the last 15 minutes`" :points="tile.points" :start="trends?.start" :step="trends?.step" :rate="tile.rate" />
+          :description="t('labelTrendForTheLast15Minutes', { label: tile.label })" :points="tile.points" :start="trends?.start" :step="trends?.step" :rate="tile.rate" />
       </div>
     </ResourceState>
     <ResourceState :pending="pending && !graphs" :error="chartError" @retry="refresh">
       <div class="monitor-charts">
         <article class="admin-surface monitor-chart">
-          <h2>CPU utilization</h2><DashboardTrend title="CPU utilization" unit="%" :data="graphs?.cpu" />
+          <h2>{{ t('cpuUtilization') }}</h2><DashboardTrend :title="t('cpuUtilization')" unit="%" :data="graphs?.cpu" />
         </article>
         <article class="admin-surface monitor-chart">
-          <h2>Memory utilization</h2><DashboardTrend title="Memory utilization" unit="%" :data="graphs?.memory" />
+          <h2>{{ t('memoryUtilization') }}</h2><DashboardTrend :title="t('memoryUtilization')" unit="%" :data="graphs?.memory" />
         </article>
         <article class="admin-surface monitor-chart">
-          <h2>Network throughput</h2>
-          <label v-if="live?.interfaces.length" class="field monitor-device">Interface
+          <h2>{{ t('networkThroughput') }}</h2>
+          <label v-if="live?.interfaces.length" class="field monitor-device">{{ t('interface') }}
             <select :value="trafficDevice || live.network" @change="trafficDevice = ($event.target as globalThis.HTMLSelectElement).value">
               <option v-for="item in live.interfaces" :key="item">{{ item }}</option>
             </select>
           </label>
-          <DashboardTrend title="Network throughput" unit="Mbit/s" :data="graphs?.traffic" />
+          <DashboardTrend :title="t('networkThroughput')" unit="Mbit/s" :data="graphs?.traffic" />
         </article>
         <article class="admin-surface monitor-chart">
-          <h2>Disk throughput</h2>
-          <label v-if="live?.disks.length" class="field monitor-device">Device
+          <h2>{{ t('diskThroughput') }}</h2>
+          <label v-if="live?.disks.length" class="field monitor-device">{{ t('device') }}
             <select :value="diskDevice || live.disk" @change="diskDevice = ($event.target as globalThis.HTMLSelectElement).value">
               <option v-for="item in live.disks" :key="item">{{ item }}</option>
             </select>
           </label>
-          <DashboardTrend title="Disk throughput" unit="MB/s" :data="graphs?.disk" />
+          <DashboardTrend :title="t('diskThroughput')" unit="MB/s" :data="graphs?.disk" />
         </article>
       </div>
     </ResourceState>
     <div class="monitor-charts">
       <section class="admin-surface" aria-labelledby="monitor-disks">
-        <h2 id="monitor-disks">Disks and filesystems</h2>
-        <DataTable v-if="live?.disks.length" label="Disk devices" :rows="live.disks" compact v-slot="{ rows }">
-          <thead><tr><th scope="col">Device</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead>
+        <h2 id="monitor-disks">{{ t('disksAndFilesystems') }}</h2>
+        <DataTable v-if="live?.disks.length" :label="t('diskDevices')" :rows="live.disks" compact v-slot="{ rows }">
+          <thead><tr><th scope="col">{{ t('device') }}</th><th scope="col">{{ t('read') }}</th><th scope="col">{{ t('write') }}</th></tr></thead>
           <tbody><tr v-for="name in rows" :key="name"><th scope="row"><code>{{ name }}</code></th>
-            <td data-label="Read">{{ readings(`disk.io.${name}.read_bytes_per_s`) }}</td><td data-label="Write">{{ readings(`disk.io.${name}.write_bytes_per_s`) }}</td>
+            <td :data-label="t('read')">{{ readings(`disk.io.${name}.read_bytes_per_s`) }}</td><td :data-label="t('write')">{{ readings(`disk.io.${name}.write_bytes_per_s`) }}</td>
           </tr></tbody>
         </DataTable>
-        <p v-else>No disk readings reported.</p>
+        <p v-else>{{ t('noDiskReadingsReported') }}</p>
         <dl v-if="filesystems.length" class="monitor-filesystems">
-          <template v-for="item in filesystems" :key="item.name"><dt>{{ item.name }}</dt><dd>{{ item.percent }} used</dd></template>
+          <template v-for="item in filesystems" :key="item.name"><dt>{{ item.name }}</dt><dd>{{ t('percentUsed', { percent: item.percent }) }}</dd></template>
         </dl>
       </section>
       <section class="admin-surface" aria-labelledby="monitor-network">
-        <h2 id="monitor-network">Network interfaces</h2>
-        <DataTable v-if="live?.interfaces.length" label="Network interfaces" :rows="live.interfaces" compact v-slot="{ rows }">
-          <thead><tr><th scope="col">Device</th><th scope="col">Receive</th><th scope="col">Transmit</th></tr></thead>
+        <h2 id="monitor-network">{{ t('networkInterfaces') }}</h2>
+        <DataTable v-if="live?.interfaces.length" :label="t('networkInterfaces')" :rows="live.interfaces" compact v-slot="{ rows }">
+          <thead><tr><th scope="col">{{ t('device') }}</th><th scope="col">{{ t('receive') }}</th><th scope="col">{{ t('transmit') }}</th></tr></thead>
           <tbody><tr v-for="name in rows" :key="name"><th scope="row"><code>{{ name }}</code></th>
-            <td data-label="Receive">{{ readings(`network.${name}.rx_bytes_per_s`) }}</td><td data-label="Transmit">{{ readings(`network.${name}.tx_bytes_per_s`) }}</td>
+            <td :data-label="t('receive')">{{ readings(`network.${name}.rx_bytes_per_s`) }}</td><td :data-label="t('transmit')">{{ readings(`network.${name}.tx_bytes_per_s`) }}</td>
           </tr></tbody>
         </DataTable>
-        <p v-else>No interface readings reported.</p>
+        <p v-else>{{ t('noInterfaceReadingsReported') }}</p>
       </section>
     </div>
     <section class="admin-surface" aria-labelledby="monitor-services">
-      <div class="section-heading"><h2 id="monitor-services">{{ server === 'panel' ? 'Panel services' : 'Node health' }}</h2><RouterLink v-if="server === 'panel'" :to="{ name: 'services' }">Manage services</RouterLink></div>
+      <div class="section-heading"><h2 id="monitor-services">{{ server === 'panel' ? t('panelServices') : t('nodeHealth') }}</h2><RouterLink v-if="server === 'panel'" :to="{ name: 'services' }">{{ t('manageServices') }}</RouterLink></div>
       <ResourceState v-if="server === 'panel'" :pending="services.pending.value && !services.data.value" :error="services.error.value" @retry="services.refresh">
         <ul v-if="services.data.value?.services.length" class="monitor-services">
           <li v-for="service in services.data.value.services" :key="service.service">
             <Server :size="16" aria-hidden="true" /><strong>{{ service.service }}</strong>
-            <StatusPill :tone="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : undefined">{{ service.status ?? 'Unavailable' }}</StatusPill>
+            <StatusPill :tone="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : undefined">{{ adminStatus(service.status) }}</StatusPill>
           </li>
         </ul>
-        <p v-else>No managed service readings reported.</p>
+        <p v-else>{{ t('noManagedServiceReadingsReported') }}</p>
       </ResourceState>
-      <p v-else><StatusPill :tone="chosenServer?.live ? 'success' : 'warning'">{{ chosenServer?.live ? 'Reporting samples' : 'Awaiting samples' }}</StatusPill> Service checks are available for the panel server.</p>
+      <p v-else><StatusPill :tone="chosenServer?.live ? 'success' : 'warning'">{{ chosenServer?.live ? t('reportingSamples') : t('awaitingSamples') }}</StatusPill> {{ t('serviceChecksAreAvailableForThePanelServer') }}</p>
     </section>
     <section class="admin-surface">
-      <h2>Explore metrics</h2>
+      <h2>{{ t('exploreMetrics') }}</h2>
       <ResourceState :pending="metricCatalog.pending.value && !metricOptions.length" :error="metricCatalog.error.value" @retry="metricCatalog.refresh">
-        <label class="field monitor-device">Metric
-        <select v-model="metric"><option value="">Choose a metric</option><option v-for="key in metricOptions" :key="key" :value="key">{{ describeMetric(key) }}</option></select>
+        <label class="field monitor-device">{{ t('metric') }}
+        <select v-model="metric"><option value="">{{ t('chooseAMetric') }}</option><option v-for="key in metricOptions" :key="key" :value="key">{{ describeMetric(key) }}</option></select>
       </label>
       </ResourceState>
       <ResourceState v-if="metric" :pending="explorer.pending.value" :error="explorer.error.value" @retry="explorer.refresh">

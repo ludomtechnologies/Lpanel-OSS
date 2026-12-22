@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { formatNumber } from '../../shared/format'
+import { t } from '../../shared/i18n'
+
 import { Activity, Archive, Radar, RotateCcw, ShieldAlert, ShieldCheck, ShieldOff, ShieldQuestionMark } from '@lucide/vue'
 import { computed } from 'vue'
 
@@ -18,11 +21,10 @@ const api = useAdminApi()
 const { data, pending, error, refresh } = useResource(
   (signal) => globalThis.document?.hidden ? Promise.resolve(null) :
     api.guardDashboard(globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(9_000)])),
-  'Could not load live Guard activity.', { keepDataOnError: true },
+  () => t('couldNotLoadLiveGuardActivity'), { keepDataOnError: true },
 )
 const read = () => { if (!pending.value && !globalThis.document?.hidden) void refresh() }
 useVisiblePolling(read, 3_000)
-const format = new Intl.NumberFormat()
 const threatTrend = computed(() => {
   const days = data.value?.days ?? []
   if (!days.some(({ count }) => count > 0)) return
@@ -30,11 +32,11 @@ const threatTrend = computed(() => {
   const points = days.map(({ at, count }) => ({ at, value: count }))
   return {
     start: points[0].at, end: points.at(-1)!.at, step,
-    series: [{ label: 'Findings', latest: points.at(-1)!.value, points }],
+    series: [{ label: t('findings'), latest: points.at(-1)!.value, points }],
   }
 })
 function progress(value: unknown) {
-  return typeof value === 'number' ? format.format(value) : '—'
+  return typeof value === 'number' ? formatNumber(value) : '—'
 }
 </script>
 
@@ -51,59 +53,59 @@ function progress(value: unknown) {
               <ShieldCheck v-else :size="36" />
             </span>
             <div class="protection-heading">
-              <p>Protection status</p>
+              <p>{{ t('protectionStatus') }}</p>
               <h2>{{ protectionStatus(policy, data.last_scan?.status === 'failed', hasThreats).label }}</h2>
               <div class="actions">
-                <StatusPill :tone="policy?.scheduled ? 'success' : undefined">Scheduled {{ policy?.scheduled ? 'on' : policy ? 'off' : '—' }}</StatusPill>
-                <StatusPill :tone="policy?.on_upload ? 'success' : undefined">On-upload {{ policy?.on_upload ? 'on' : policy ? 'off' : '—' }}</StatusPill>
+                <StatusPill :tone="policy?.scheduled ? 'success' : undefined">{{ t('scheduled') }} {{ policy?.scheduled ? t('on2') : policy ? t('off2') : '—' }}</StatusPill>
+                <StatusPill :tone="policy?.on_upload ? 'success' : undefined">{{ t('onUpload') }} {{ policy?.on_upload ? t('on2') : policy ? t('off2') : '—' }}</StatusPill>
               </div>
             </div>
             <div class="protection-scan">
               <p v-if="data.last_scan?.finished_at">
-                Last scan {{ relativeTime(data.last_scan.finished_at) }}
-                <small :title="formatDate(data.last_scan.finished_at)">{{ data.last_scan_account ?? 'Account removed' }} · {{ data.last_scan.status === 'ok' ? 'Complete' : 'Failed' }}</small>
+                {{ t('lastScanValue', { value: relativeTime(data.last_scan.finished_at) }) }}
+                <small :title="formatDate(data.last_scan.finished_at)">{{ data.last_scan_account ?? t('accountRemoved') }} · {{ data.last_scan.status === 'ok' ? t('complete') : t('failed') }}</small>
               </p>
-              <p v-else>No account scan completed yet.</p>
-              <p v-if="data.last_scan?.result?.clamav">YARA rules · ClamAV {{ data.last_scan.result.clamav }}</p>
+              <p v-else>{{ t('noAccountScanCompletedYet') }}</p>
+              <p v-if="data.last_scan?.result?.clamav">{{ t('yaraRulesClamavClamav', { clamav: data.last_scan.result.clamav }) }}</p>
               <div class="actions">
-                <button id="scan-account" type="button" class="primary" :disabled="scanDisabled" @click="scan"><Radar :size="16" aria-hidden="true" /> Scan now</button>
-                <a href="#guard-account">{{ accountName ? 'Account: ' + accountName : 'Choose account' }}</a>
+                <button id="scan-account" type="button" class="primary" :disabled="scanDisabled" @click="scan"><Radar :size="16" aria-hidden="true" /> {{ t('scanNow') }}</button>
+                <a href="#guard-account">{{ accountName ? t('account2') + accountName : t('chooseAccount') }}</a>
               </div>
             </div>
           </section>
 
           <section v-if="data.active.length || data.queued" class="admin-surface guard-live">
-            <div class="section-heading"><h2>Scan progress</h2><StatusPill tone="info">{{ data.active.length ? 'Scanning' : 'Queued' }}</StatusPill></div>
-            <p v-if="data.queued">{{ format.format(data.queued) }} awaiting scan</p>
+            <div class="section-heading"><h2>{{ t('scanProgress') }}</h2><StatusPill tone="info">{{ data.active.length ? t('scanning') : t('queued') }}</StatusPill></div>
+            <p v-if="data.queued">{{ t('valueAwaitingScan', { value: formatNumber(data.queued) }) }}</p>
             <article v-for="{ job, account, findings } in data.active" :key="job.id" class="guard-progress">
-              <div><strong>{{ account ?? 'Account removed' }}</strong>
-                <small v-if="job.result?.observed_at">Last checkpoint {{ relativeTime(String(job.result.observed_at)) }}</small>
+              <div><strong>{{ account ?? t('accountRemoved') }}</strong>
+                <small v-if="job.result?.observed_at">{{ t('lastCheckpointValue', { value: relativeTime(String(job.result.observed_at)) }) }}</small>
               </div>
-              <progress aria-label="Account scan in progress" />
-              <div v-if="job.result?.last_path"><small>Last inspected</small><code><bdi>{{ job.result.last_path }}</bdi></code></div>
+              <progress :aria-label="t('accountScanInProgress')" />
+              <div v-if="job.result?.last_path"><small>{{ t('lastInspected') }}</small><code><bdi>{{ job.result.last_path }}</bdi></code></div>
               <dl>
-                <div><dt>Files scanned</dt><dd>{{ progress(job.result?.scanned) }}</dd></div>
-                <div><dt>Findings recorded during scan</dt><dd>{{ progress(findings) }}</dd></div>
-                <div><dt>Speed</dt><dd>{{ job.result?.files_per_second == null ? '—' : progress(job.result.files_per_second) + ' files/s' }}</dd></div>
+                <div><dt>{{ t('filesScanned') }}</dt><dd>{{ progress(job.result?.scanned) }}</dd></div>
+                <div><dt>{{ t('findingsRecordedDuringScan') }}</dt><dd>{{ progress(findings) }}</dd></div>
+                <div><dt>{{ t('speed') }}</dt><dd>{{ job.result?.files_per_second == null ? '—' : progress(job.result.files_per_second) + t('filesS') }}</dd></div>
               </dl>
             </article>
           </section>
 
           <div class="guard-kpis">
-            <StatTile label="Files scanned" :value="format.format(data.files_24h)" :icon="Radar" :hint="`Account scans · 24h / ${format.format(data.files_7d)} in 7d`" />
-            <StatTile label="Threats found" :value="format.format(data.threats)" :icon="ShieldAlert" hint="Last 7 days · recorded findings" />
-            <StatTile label="Quarantined" :value="format.format(data.quarantined)" :icon="Archive" hint="Last 7 days · unique files" />
-            <StatTile label="Restored" :value="format.format(data.restored)" :icon="RotateCcw" hint="Last 7 days · includes recovered files" />
+            <StatTile :label="t('filesScanned')" :value="formatNumber(data.files_24h)" :icon="Radar" :hint="t('accountScans24hValueIn7d', { value: formatNumber(data.files_7d) })" />
+            <StatTile :label="t('threatsFound')" :value="formatNumber(data.threats)" :icon="ShieldAlert" :hint="t('last7DaysRecordedFindings')" />
+            <StatTile :label="t('quarantined')" :value="formatNumber(data.quarantined)" :icon="Archive" :hint="t('last7DaysUniqueFiles')" />
+            <StatTile :label="t('restored')" :value="formatNumber(data.restored)" :icon="RotateCcw" :hint="t('last7DaysIncludesRecoveredFiles')" />
           </div>
 
           <div class="guard-analysis">
             <section class="admin-surface guard-history">
-              <h2>Threats over time</h2>
-              <DashboardTrend v-if="threatTrend" title="Threats over time" time-zone="UTC" unit="findings" :data="threatTrend" />
-              <EmptyState v-else title="No threats found" description="No Guard findings were recorded in the last seven days." />
+              <h2>{{ t('threatsOverTime') }}</h2>
+              <DashboardTrend v-if="threatTrend" :title="t('threatsOverTime')" time-zone="UTC" unit="findings" :data="threatTrend" />
+              <EmptyState v-else :title="t('noThreatsFound')" :description="t('noGuardFindingsWereRecordedInTheLastSeven')" />
             </section>
             <section class="admin-surface guard-feed">
-              <div class="section-heading"><h2>Recent activity</h2><StatusPill tone="success">Live</StatusPill></div>
+              <div class="section-heading"><h2>{{ t('recentActivity') }}</h2><StatusPill tone="success">{{ t('live') }}</StatusPill></div>
               <ol v-if="data.activity.length">
                 <li v-for="event in data.activity" :key="event.id">
                   <Activity :size="16" aria-hidden="true" />
@@ -114,20 +116,20 @@ function progress(value: unknown) {
                   <time :datetime="event.at" :title="formatDate(event.at)">{{ relativeTime(event.at) }}</time>
                 </li>
               </ol>
-              <p v-else>No recent Guard activity.</p>
+              <p v-else>{{ t('noRecentGuardActivity') }}</p>
             </section>
           </div>
 
           <div class="guard-analysis guard-breakdown">
             <section class="admin-surface">
-              <h2>Top affected accounts</h2>
-              <dl v-if="data.accounts.length"><template v-for="item in data.accounts" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ format.format(item.count) }}</dd></template></dl>
-              <p v-else>No accounts had recorded findings in the last seven days.</p>
+              <h2>{{ t('topAffectedAccounts') }}</h2>
+              <dl v-if="data.accounts.length"><template v-for="item in data.accounts" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ formatNumber(item.count) }}</dd></template></dl>
+              <p v-else>{{ t('noAccountsHadRecordedFindingsInTheLastSeven') }}</p>
             </section>
             <section class="admin-surface">
-              <h2>Threat types</h2>
-              <dl v-if="data.rules.length"><template v-for="item in data.rules" :key="item.label"><dt><code>{{ item.label }}</code></dt><dd>{{ format.format(item.count) }}</dd></template></dl>
-              <p v-else>No detection rules recorded in the last seven days.</p>
+              <h2>{{ t('threatTypes') }}</h2>
+              <dl v-if="data.rules.length"><template v-for="item in data.rules" :key="item.label"><dt><code>{{ item.label }}</code></dt><dd>{{ formatNumber(item.count) }}</dd></template></dl>
+              <p v-else>{{ t('noDetectionRulesRecordedInTheLastSevenDays') }}</p>
             </section>
           </div>
         </div>

@@ -1,3 +1,6 @@
+import { formatNumber } from '../shared/format'
+import { t } from '../shared/i18n'
+
 import type { RouteLocationRaw } from 'vue-router'
 
 import type { GuardFinding } from '../shared/api/guard'
@@ -5,14 +8,14 @@ import type { AdminSchema } from './api'
 
 export type Condition = 'very-good' | 'good' | 'medium' | 'critical'
 export const conditionLabel: Record<Condition, string> = {
-  'very-good': 'Very good', good: 'Good', medium: 'Medium', critical: 'Critical',
+  get 'very-good'() { return t('veryGood') }, get good() { return t('good') }, get medium() { return t('medium2') }, get critical() { return t('critical') },
 }
-export const capacityRule = 'Below 40% is Very good, 40–69% is Good, 70–89% is Medium, and 90% or more is Critical.'
+export const capacityRule = () => t('below40IsVeryGood4069IsGood')
 
 export function loadStatus(load?: number, cores = 0) {
   if (load === undefined || cores < 1 || !Number.isFinite(load) || load < 0) return
   const percent = load * 100 / cores
-  return { percent, label: percent < 40 ? 'Smooth' : percent < 70 ? 'Normal' : percent < 90 ? 'Busy' : 'Heavy' }
+  return { percent, label: percent < 40 ? t('smooth') : percent < 70 ? t('normal') : percent < 90 ? t('busy') : t('heavy') }
 }
 
 export function capacityCondition(used?: number, total?: number): Condition | undefined {
@@ -27,7 +30,7 @@ export function securityCondition(findings: Pick<GuardFinding, 'severity' | 'sta
   if (findings && firewall === true) return findings.length ? 'good' : 'very-good'
 }
 
-export const securityRule = 'Firewall on with no open findings is Very good. Low findings are Good. Firewall off or medium findings are Medium. High findings or failed quarantine are Critical.'
+export const securityRule = () => t('firewallOnWithNoOpenFindingsIsVeryGood')
 
 export type AttentionState = {
   remoteBackup?: boolean
@@ -53,38 +56,38 @@ export function dashboardAttention(state: AttentionState) {
   const items: { title: string; help: string; action: string; to: RouteLocationRaw }[] = []
   const add = (title: string, help: string, action: string, destination: string | RouteLocationRaw) =>
     items.push({ title, help, action, to: typeof destination === 'string' ? { name: destination } : destination })
-  if (state.remoteBackup === false) add('Backups have no remote destination', 'A server failure could take your websites and local backups with it.', 'Set up backups', { name: 'backups', hash: '#remote-backup-destination' })
-  if (state.firewallPending) add('Firewall changes need confirmation', 'The previous rules return automatically if the changes expire.', 'Review firewall', 'firewall')
-  else if (state.firewall === false) add('Firewall is off', 'Unwanted connections can reach more services on this server.', 'Turn on firewall', 'firewall')
-  if (state.orders) add(`${state.orders} ${state.orders === 1 ? 'order' : 'orders'} waiting for review`, 'Customers are waiting for their hosting to be approved.', 'Review orders', 'orders')
-  if (state.update) add('Panel update available', 'Install the latest fixes and improvements.', 'Install update', { name: 'updates', hash: '#install-update' })
-  if (state.failedUpdate) add('An update needs attention', 'Check the last attempt before updating again.', 'Review update', 'updates')
-  if (state.guard) add(`Guard found ${state.guard} ${state.guard === 1 ? 'threat to review' : 'threats to review'}`, 'Review suspicious files to protect the websites on this server.', 'View findings', { name: 'guard', query: state.guardAccount ? { account: state.guardAccount } : undefined })
-  if (state.disk !== undefined && state.disk >= 90) add(`Disk ${Math.floor(state.disk)}% full`, 'Websites, email, and backups may stop saving new data when storage fills up.', 'See disk usage', 'disk-usage')
-  if (state.email === false) add('Email sending needs setup', 'Customers may miss sign-in and order emails.', 'Set up email', 'settings-email')
-  if (state.failedJobs) add(`${state.failedJobs} ${state.failedJobs === 1 ? 'task failed' : 'tasks failed'}`, 'Review what happened and check whether the task needs to run again.', 'Review tasks', 'jobs')
-  if (state.certificates) add(`${state.certificates} website ${state.certificates === 1 ? 'certificate needs renewal' : 'certificates need renewal'}`,
-    'Visitors may see a security warning if a certificate expires.', 'Review certificates', { name: 'sites', query: { certificate: state.certificateDomain ?? 'all' } })
+  if (state.remoteBackup === false) add(t('backupsHaveNoRemoteDestination'), t('aServerFailureCouldTakeYourWebsitesAndLocal'), t('setUpBackups'), { name: 'backups', hash: '#remote-backup-destination' })
+  if (state.firewallPending) add(t('firewallChangesNeedConfirmation'), t('thePreviousRulesReturnAutomaticallyIfTheChangesExpire'), t('reviewFirewall'), 'firewall')
+  else if (state.firewall === false) add(t('firewallIsOff'), t('unwantedConnectionsCanReachMoreServicesOnThisServer'), t('turnOnFirewall'), 'firewall')
+  if (state.orders) add(t('ordersWaitingForReview', { count: formatNumber(state.orders) }, state.orders), t('customersAreWaitingForTheirHostingToBeApproved'), t('reviewOrders'), 'orders')
+  if (state.update) add(t('panelUpdateAvailable'), t('installTheLatestFixesAndImprovements'), t('installUpdate'), { name: 'updates', hash: '#install-update' })
+  if (state.failedUpdate) add(t('anUpdateNeedsAttention'), t('checkTheLastAttemptBeforeUpdatingAgain'), t('reviewUpdate'), 'updates')
+  if (state.guard) add(t('guardThreatsToReview', { count: formatNumber(state.guard) }, state.guard), t('reviewSuspiciousFilesToProtectTheWebsitesOnThis'), t('viewFindings'), { name: 'guard', query: state.guardAccount ? { account: state.guardAccount } : undefined })
+  if (state.disk !== undefined && state.disk >= 90) add(t('diskPercentFull', { percent: formatNumber(Math.floor(state.disk)) }), t('websitesEmailAndBackupsMayStopSavingNewData'), t('seeDiskUsage'), 'disk-usage')
+  if (state.email === false) add(t('emailSendingNeedsSetup'), t('customersMayMissSignInAndOrderEmails'), t('setUpEmail'), 'settings-email')
+  if (state.failedJobs) add(t('failedTaskCount', { count: formatNumber(state.failedJobs) }, state.failedJobs), t('reviewWhatHappenedAndCheckWhetherTheTaskNeeds'), t('reviewTasks'), 'jobs')
+  if (state.certificates) add(t('certificateRenewalCount', { count: formatNumber(state.certificates) }, state.certificates),
+    t('visitorsMaySeeASecurityWarningIfACertificate'), t('reviewCertificates'), { name: 'sites', query: { certificate: state.certificateDomain ?? 'all' } })
   if (state.license === 'grace' || state.license === 'restricted') {
-    add(state.license === 'grace' ? 'License renewal needs attention' : 'License is restricted',
-      'A current license keeps new hosting and updates available.', 'Review license', 'license')
+    add(state.license === 'grace' ? t('licenseRenewalNeedsAttention') : t('licenseIsRestricted'),
+      t('aCurrentLicenseKeepsNewHostingAndUpdatesAvailable'), t('reviewLicense'), 'license')
   }
-  if (state.services) add(`${state.services} ${state.services === 1 ? 'service is' : 'services are'} down`, 'Some websites or hosting tools may be unavailable.', 'Review services', 'services')
-  if (state.missingRuntimes?.length) add('App runtimes need attention', `Install ${state.missingRuntimes.join(', ')} to make enabled features available to hosting accounts.`, 'Manage app runtimes', 'settings-app-runtimes')
-  if (state.recovery) add('Server changes need review', 'A configuration change could not be fully recovered. Check the server details below and review its services.', 'Review services', 'services')
+  if (state.services) add(t('unavailableServiceCount', { count: formatNumber(state.services) }, state.services), t('someWebsitesOrHostingToolsMayBeUnavailable'), t('reviewServices'), 'services')
+  if (state.missingRuntimes?.length) add(t('appRuntimesNeedAttention'), t('installValueToMakeEnabledFeaturesAvailableToHosting', { value: state.missingRuntimes.join(', ') }), t('manageAppRuntimes'), 'settings-app-runtimes')
+  if (state.recovery) add(t('serverChangesNeedReview'), t('aConfigurationChangeCouldNotBeFullyRecoveredCheck'), t('reviewServices'), 'services')
   return items
 }
 
 export function adminChecklist(state: { email?: boolean; plan?: boolean; backup?: boolean; firewall?: boolean; scan?: boolean; updates?: boolean; twoFactor?: boolean; runtimes?: boolean }) {
   return [
-    { label: 'Set up email sending', done: state.email, to: { name: 'settings-email' } },
-    { label: 'Create the first hosting plan', done: state.plan, to: { name: 'plans', query: { create: '1' } } },
-    { label: 'Choose a remote backup destination and schedule', done: state.backup, to: { name: 'backups' } },
-    { label: 'Turn on the firewall', done: state.firewall, to: { name: 'firewall' } },
-    { label: 'Schedule a daily security scan', done: state.scan, to: { name: 'guard' } },
-    { label: 'Set up app runtimes', done: state.runtimes, to: { name: 'settings-app-runtimes' } },
-    { label: 'Enable automatic updates', done: state.updates, to: { name: 'updates' } },
-    { label: 'Admin two-step sign-in', done: state.twoFactor, to: { name: 'two-factor' } },
+    { get label() { return t('setUpEmailSending') }, done: state.email, to: { name: 'settings-email' } },
+    { get label() { return t('createTheFirstHostingPlan') }, done: state.plan, to: { name: 'plans', query: { create: '1' } } },
+    { get label() { return t('chooseARemoteBackupDestinationAndSchedule') }, done: state.backup, to: { name: 'backups' } },
+    { get label() { return t('turnOnTheFirewall') }, done: state.firewall, to: { name: 'firewall' } },
+    { get label() { return t('scheduleADailySecurityScan') }, done: state.scan, to: { name: 'guard' } },
+    { get label() { return t('setUpAppRuntimes') }, done: state.runtimes, to: { name: 'settings-app-runtimes' } },
+    { get label() { return t('enableAutomaticUpdates') }, done: state.updates, to: { name: 'updates' } },
+    { get label() { return t('adminTwoStepSignIn') }, done: state.twoFactor, to: { name: 'two-factor' } },
   ]
 }
 
@@ -110,9 +113,9 @@ export function graphData(samples: Samples, metrics: [string, string][]) {
 }
 
 export const adminTasks = [
-  { label: 'New customer', to: { name: 'new-customer' }, help: 'Give a registered customer a plan and website.' },
-  { label: 'New hosting plan', to: { name: 'plans', query: { create: '1' } }, help: 'Choose limits and a price.' },
-  { label: 'Create website', to: { name: 'admin-new-website' }, help: 'Add a site to an existing hosting account.' },
-  { label: 'Check for updates', to: { name: 'updates', hash: '#check-updates' }, help: 'Find the latest panel release.' },
-  { label: 'Scan for threats', to: { name: 'guard', hash: '#scan-account' }, help: 'Check a hosting account for suspicious files.' },
+  { get label() { return t('newCustomer') }, to: { name: 'new-customer' }, get help() { return t('giveARegisteredCustomerAPlanAndWebsite') } },
+  { get label() { return t('newHostingPlan') }, to: { name: 'plans', query: { create: '1' } }, get help() { return t('chooseLimitsAndAPrice') } },
+  { get label() { return t('createWebsite') }, to: { name: 'admin-new-website' }, get help() { return t('addASiteToAnExistingHostingAccount') } },
+  { get label() { return t('checkForUpdates') }, to: { name: 'updates', hash: '#check-updates' }, get help() { return t('findTheLatestPanelRelease') } },
+  { get label() { return t('scanForThreats') }, to: { name: 'guard', hash: '#scan-account' }, get help() { return t('checkAHostingAccountForSuspiciousFiles') } },
 ] as const

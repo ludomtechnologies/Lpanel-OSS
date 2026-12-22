@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Translation } from 'vue-i18n'
+
 import { Check } from '@lucide/vue'
 
 import type { PublicPlan } from './api'
@@ -9,10 +11,11 @@ defineProps<{ plan: PublicPlan }>()
 
 <template>
   <p v-if="plan.description" class="landing-description">{{ plan.description }}</p>
-  <p class="landing-price">
-    <span class="landing-currency">{{ plan.currency }}</span> <strong>{{ priceAmount(plan) }}</strong>
-    <span> / {{ pricePeriod(plan) }}</span>
-  </p>
+  <Translation scope="global" tag="p" keypath="planPrice" class="landing-price">
+    <template #currency><span class="landing-currency">{{ plan.currency }}</span></template>
+    <template #amount><strong>{{ priceAmount(plan) }}</strong></template>
+    <template #period><span>{{ pricePeriod(plan) }}</span></template>
+  </Translation>
   <slot />
   <dl class="landing-limits">
     <template v-for="limit in planLimits" :key="limit.label">

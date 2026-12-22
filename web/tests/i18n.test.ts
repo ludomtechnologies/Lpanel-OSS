@@ -6,11 +6,14 @@ import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import { effectScope, h, ref } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
+import { actions as adminActions, groups as adminGroups } from '../src/admin/navigation'
+import { adminRoutes } from '../src/admin/routes'
 import ClientLogin from '../src/panel/LoginView.vue'
 import { CSRF_HEADER, createPanelApi, panelApiKey, type PanelUser } from '../src/shared/api/panel'
+import { panelCommands } from '../src/shared/command-search'
 import LanguagePicker from '../src/shared/components/LanguagePicker.vue'
 import { formatDate, formatNumber, formatRelativeTime } from '../src/shared/format'
-import { followLocale, i18n, t, type Locale } from '../src/shared/i18n'
+import { followLocale, i18n, loadLocale, t, type Locale } from '../src/shared/i18n'
 import { useSessionStore } from '../src/shared/session'
 import { useToasts } from '../src/shared/toasts'
 import { renderer, TestNode } from './renderer'
@@ -26,7 +29,8 @@ function chooseLocale(select: TestNode, value: string) {
   change({ currentTarget: select })
 }
 
-test('extraction lint flags template and script copy and permits translation calls and technical terms', async () => {
+test.each(['src/panel/views/Example.vue', 'src/admin/views/Example.vue', 'src/landing/Example.vue'])(
+  'extraction lint flags template and script copy in %s', async (filePath) => {
   const lint = new ESLint()
   const [result] = await lint.lintText(`
     <script setup lang="ts">
@@ -39,8 +43,90 @@ test('extraction lint flags template and script copy and permits translation cal
       <p>LUDOM PANEL</p>
       <p>{{ $t('reports') }}</p>
     </template>
-  `, { filePath: 'src/panel/views/Example.vue' })
+  `, { filePath })
   expect(result.messages.filter(message => message.ruleId === 'i18n/no-hardcoded-copy')).toHaveLength(4)
+  },
+)
+
+test('extraction lint checks HTML metadata and permits source catalog placeholders', async () => {
+  const [result] = await new ESLint().lintText(`
+    <!doctype html>
+    <html lang="en">
+      <head>
+        <title>%i18n:defaultHostingHeadline% | LUDOM PANEL</title>
+        <meta name="description" content="Compare our hosting plans">
+        <meta name="twitter:title" content="Hosting for small businesses">
+        <meta property="og:image:alt" content="A screenshot of the control panel">
+        <meta name="twitter:description" content="%i18n:defaultHostingDescription%">
+        <meta name="twitter:card" content="summary_large_image">
+      </head>
+    </html>
+  `, { filePath: 'src/landing/index.html' })
+  expect(result.messages).toEqual([
+    expect.objectContaining({
+      ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Compare our hosting plans'),
+    }),
+    expect.objectContaining({
+      ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Hosting for small businesses'),
+    }),
+    expect.objectContaining({
+      ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('A screenshot of the control panel'),
+    }),
+  ])
+})
+
+test('extraction lint follows rendered variables and catches native input labels', async () => {
+  const [result] = await new ESLint().lintText(`
+    <script setup lang="ts">
+    import { computed } from 'vue'
+    import { t } from '../../shared/i18n'
+    const label = 'Restart service'
+    const cancel = 'Cancel operation'
+    const reset = computed(() => cancel)
+    const action = 'delete'
+    const translated = t('confirm')
+    </script>
+    <template>
+      <button>{{ label }}</button>
+      <input type="submit" value="Save changes">
+      <input type="reset" :value="reset">
+      <input :type="action === 'delete' ? 'button' : 'radio'" value="Choose a service">
+      <input type="button" :value="translated">
+      <input type="radio" :value="action">
+      <p v-for="action in []" :key="action">{{ action }}</p>
+    </template>
+  `, { filePath: 'src/admin/views/ExampleView.vue' })
+  expect(result.messages).toEqual([
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Restart service') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Cancel operation') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Save changes') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', message: expect.stringContaining('Choose a service') }),
+  ])
+})
+
+test.each([
+  ['src/shared/example.css', (css: string) => css, 2],
+  ['src/landing/ExampleView.vue', (css: string) => `<template><div /></template>\n<style scoped>\n${css}</style>`, 4],
+  ['src/landing/example.html', (css: string) => `<!doctype html>\n<html><head><style>\n${css}</style></head></html>`, 4],
+] as const)('extraction lint checks generated content in %s', async (filePath, wrap, line) => {
+  const [result] = await new ESLint().lintText(wrap(String.raw`
+    .literal::before { content: 'Restart service'; }
+    .escaped::before { CoN\74 ent: '\0052 estart service'; }
+    .alternate::before { content: '' / 'Accessible status'; }
+    .indirect::before { content: var(--copy); }
+    .unknown-attribute::before { content: attr(data-copy); }
+    .localized::before { content: attr(data-label) / ''; }
+    .decorative::before { content: '!'; }
+    .empty::after { content: ''; }
+    .other { font-family: 'Restart service'; }
+  `), { filePath })
+  expect(result.messages).toEqual([
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', line, message: expect.stringContaining('Restart service') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', line: line + 1 }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', line: line + 2, message: expect.stringContaining('Accessible status') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', line: line + 3, message: expect.stringContaining('var(--copy)') }),
+    expect.objectContaining({ ruleId: 'i18n/no-hardcoded-copy', line: line + 4, message: expect.stringContaining('attr(data-copy)') }),
+  ])
 })
 
 test('extraction lint flags confirmation actions in script objects', async () => {
@@ -72,6 +158,30 @@ afterEach(() => {
   i18n.global.locale.value = 'en'
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test('admin navigation and settings search use the active locale with an existing router', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: adminRoutes })
+  const commands = () => panelCommands(router, 'admin', adminGroups.flatMap(group => group.items), [], adminActions)
+  expect(commands()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ label: 'Dashboard' }),
+    expect.objectContaining({ label: 'Require admin approval for paid orders' }),
+  ]))
+
+  await loadLocale('en-GB')
+  const original = i18n.global.getLocaleMessage('en-GB')
+  const english = i18n.global.getLocaleMessage('en')!
+  // Reuse the precompiled fixture messages to exercise the runtime-only build.
+  i18n.global.setLocaleMessage('en-GB', {
+    ...original, dashboard: english.overview, requireAdminApprovalForPaidOrders: english.approveOrder,
+  })
+  onTestFinished(() => i18n.global.setLocaleMessage('en-GB', original))
+  i18n.global.locale.value = 'en-GB'
+  expect(adminGroups[0].items[0].label).toBe('Overview')
+  expect(commands()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ label: 'Overview' }),
+    expect.objectContaining({ label: 'Approve order', to: expect.objectContaining({ hash: '#paid-order-approval' }) }),
+  ]))
 })
 
 test('the panel default updates sign-in copy, document language, and date formatting', async () => {

@@ -20,8 +20,8 @@ export const i18n = createI18n({
 
 export type MessageKey = keyof typeof en
 
-export function t(key: MessageKey, values: Record<string, unknown> = {}): string {
-  return i18n.global.t(key, values)
+export function t(key: MessageKey, values: Record<string, unknown> = {}, plural?: number): string {
+  return plural === undefined ? i18n.global.t(key, values) : i18n.global.t(key, values, plural)
 }
 
 const loaders = { 'en-GB': () => import('./locales/en-GB.json') } satisfies Record<Exclude<Locale, 'en'>, () => Promise<unknown>>

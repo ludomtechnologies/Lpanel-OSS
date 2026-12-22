@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
+
 import { computed, ref, watch } from 'vue'
 
 import ResourceState from '../../shared/components/PanelResourceState.vue'
@@ -13,7 +15,7 @@ import StatusPill from '../../shared/components/StatusPill.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useSettingsResource(api.appSettings, 'Could not load app settings.')
+const { data, pending, error, refresh } = useSettingsResource(api.appSettings, () => t('couldNotLoadAppSettings'))
 const { busy, run } = useAction()
 const drafts = ref<AdminSchema['AppSettings'][] | null>(null)
 type SetDraft = { slug: string; plugins: string; theme: string }
@@ -62,43 +64,43 @@ function save() {
       Object.assign(app, saved)
       if (app.app === 'wordpress') sets.value = setDrafts(saved)
     }
-    toast.show('Quick app settings saved.')
-  }, 'Could not save app settings.')
+    toast.show(t('quickAppSettingsSaved'))
+  }, t('couldNotSaveAppSettings'))
 }
 </script>
 
 <template>
   <section class="admin-surface" aria-labelledby="app-settings-title">
-    <h3 id="app-settings-title" tabindex="-1">Quick apps</h3>
+    <h3 id="app-settings-title" tabindex="-1">{{ t('quickApps') }}</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <form class="quick-app-grid" method="post" @submit.prevent="save">
         <fieldset v-for="app in drafts" :key="app.app" :disabled="busy">
             <legend>{{ appLabels[app.app] }}</legend>
-            <SettingsField :label="`Offer ${appLabels[app.app]} for new installs`">
+            <SettingsField :label="t('offerValueForNewInstalls', { value: appLabels[app.app] })">
               <input :id="`${app.app}-installer`" v-model="app.enabled" type="checkbox" role="switch">
-              <StatusPill :tone="app.enabled ? 'success' : undefined">{{ app.enabled ? 'Enabled' : 'Disabled' }}</StatusPill>
+              <StatusPill :tone="app.enabled ? 'success' : undefined">{{ app.enabled ? t('enabled') : t('disabled') }}</StatusPill>
             </SettingsField>
-            <SettingsField label="Default version">
-              <input :id="`${app.app}-default-version`" v-model="app.default_version" type="text" maxlength="128" :placeholder="app.app === 'laravel' ? 'e.g. ^12.0' : 'Choose at install time'">
+            <SettingsField :label="t('defaultVersion')">
+              <input :id="`${app.app}-default-version`" v-model="app.default_version" type="text" maxlength="128" :placeholder="app.app === 'laravel' ? t('eG120') : t('chooseAtInstallTime')">
             </SettingsField>
             <template v-if="app.app === 'wordpress'">
               <fieldset v-for="(set, index) in sets" :key="index" class="form-grid">
-                <legend>WordPress extension set</legend>
-                <label class="field">Set name
+                <legend>{{ t('wordpressExtensionSet') }}</legend>
+                <label class="field">{{ t('setName') }}
                   <input v-model.trim="set.slug" required maxlength="100" pattern="[a-z0-9][a-z0-9_\-]*">
                 </label>
-                <label class="field">WordPress.org plugin slugs (up to five, separated by commas)
+                <label class="field">{{ t('wordpressOrgPluginSlugsUpToFiveSeparatedBy') }}
                   <input v-model.trim="set.plugins" maxlength="510">
                 </label>
-                <label class="field">WordPress.org theme slug
+                <label class="field">{{ t('wordpressOrgThemeSlug') }}
                   <input v-model.trim="set.theme" maxlength="100" pattern="[a-z0-9][a-z0-9_\-]*">
                 </label>
-                <button type="button" @click="sets.splice(index, 1)">Remove set</button>
+                <button type="button" @click="sets.splice(index, 1)">{{ t('removeSet') }}</button>
               </fieldset>
-              <button type="button" :disabled="sets.length >= 20" @click="sets.push({ slug: '', plugins: '', theme: '' })">Add extension set</button>
+              <button type="button" :disabled="sets.length >= 20" @click="sets.push({ slug: '', plugins: '', theme: '' })">{{ t('addExtensionSet') }}</button>
             </template>
         </fieldset>
-        <SettingsSave v-if="dirty" :busy="busy" label="Save quick app settings" submit @discard="discard" />
+        <SettingsSave v-if="dirty" :busy="busy" :label="t('saveQuickAppSettings')" submit @discard="discard" />
       </form>
     </ResourceState>
   </section>

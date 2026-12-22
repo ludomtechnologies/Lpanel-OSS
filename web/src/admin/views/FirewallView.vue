@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { formatDate } from '../../shared/format'
+import { t } from '../../shared/i18n'
+
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -8,7 +11,7 @@ import { useAdminApi } from '../api'
 import { splitLines, useAction, useResource } from '../resource'
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.firewall, 'Could not load the firewall.')
+const { data, pending, error, refresh } = useResource(api.firewall, () => t('couldNotLoadTheFirewall'))
 const { busy, run } = useAction()
 const enabled = ref(false)
 const defaultDrop = ref(true)
@@ -18,7 +21,7 @@ const allow = ref('')
 const deny = ref('')
 const notice = ref('')
 const locked = computed(() => pending.value || busy.value)
-const sourceNames = { ssh: 'SSH', nginx: 'Nginx', postfix: 'Postfix', dovecot: 'Dovecot', panel: 'Panel login' }
+const sourceNames = { ssh: 'SSH', nginx: 'Nginx', postfix: 'Postfix', dovecot: 'Dovecot', get panel() { return t('panelLogin') } }
 let expiryTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 
 watch(data, (status, previous) => {
@@ -36,7 +39,7 @@ watch(data, (status, previous) => {
   if (status.pending) {
     expiryTimer = globalThis.setTimeout(async () => {
       await refresh()
-      if (data.value && !data.value.pending) notice.value = 'The previous firewall rules were restored.'
+      if (data.value && !data.value.pending) notice.value = t('thePreviousFirewallRulesWereRestored')
     }, (status.pending.remaining_seconds + 1) * 1000)
   }
 })
@@ -48,7 +51,7 @@ function stage() {
   notice.value = ''
   const portList = ports.value.trim().split(/[\s,]+/).filter(Boolean)
   if (portList.some((port) => !/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
-    notice.value = 'Enter valid TCP port numbers between 1 and 65535.'
+    notice.value = t('enterValidTcpPortNumbersBetween1And65535')
     return
   }
   void run(async (signal) => {
@@ -60,7 +63,7 @@ function stage() {
       },
     }, signal)
     if (!signal.aborted) data.value = result
-  }, 'Could not apply the firewall changes.')
+  }, t('couldNotApplyTheFirewallChanges'))
 }
 
 function decide(keep: boolean) {
@@ -70,8 +73,8 @@ function decide(keep: boolean) {
     const result = await api.decideFirewall(keep, { revision: status.revision }, signal)
     if (signal.aborted) return
     data.value = result
-    notice.value = keep ? 'Firewall changes kept.' : 'The previous firewall rules were restored.'
-  }, 'Could not finish the firewall change. Refresh the firewall status.')
+    notice.value = keep ? t('firewallChangesKept') : t('thePreviousFirewallRulesWereRestored')
+  }, t('couldNotFinishTheFirewallChangeRefreshTheFirewall'))
 }
 
 function unban(ip: string) {
@@ -80,84 +83,84 @@ function unban(ip: string) {
     const result = await api.unbanFirewallIp(ip, signal)
     if (signal.aborted) return
     data.value = result
-    notice.value = `Temporary ban removed for ${ip}.`
-  }, 'Could not remove the ban.')
+    notice.value = t('temporaryBanRemovedForIp', { ip })
+  }, t('couldNotRemoveTheBan'))
 }
 
 function expiry(seconds: number) {
-  return new Date(seconds * 1000).toLocaleString()
+  return formatDate(seconds * 1000)
 }
 </script>
 
 <template>
   <section>
-    <PageHeader title="Firewall" description="Control incoming traffic and review temporary bans for failed sign-ins.">
-      <button type="button" :disabled="locked" @click="refresh">Refresh</button>
+    <PageHeader :title="t('firewall')" :description="t('controlIncomingTrafficAndReviewTemporaryBansForFailed')">
+      <button type="button" :disabled="locked" @click="refresh">{{ t('refresh') }}</button>
     </PageHeader>
     <p v-if="notice" role="status">{{ notice }}</p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
         <section v-if="data.pending" class="admin-surface" aria-labelledby="firewall-review">
-          <h3 id="firewall-review">Confirm firewall changes</h3>
-          <p>The previous rules will return at {{ expiry(data.pending.expires_at) }} unless you keep these changes.</p>
-          <p v-if="data.pending.protected_ip">Panel access is protected for <code>{{ data.pending.protected_ip }}</code>.</p>
+          <h3 id="firewall-review">{{ t('confirmFirewallChanges') }}</h3>
+          <p>{{ t('thePreviousRulesWillReturnAtValueUnlessYou', { value: expiry(data.pending.expires_at) }) }}</p>
+          <p v-if="data.pending.protected_ip">{{ t('panelAccessIsProtectedFor') }} <code>{{ data.pending.protected_ip }}</code>.</p>
           <div class="actions">
-            <button type="button" class="primary" :disabled="locked" @click="decide(true)">Keep changes</button>
-            <button type="button" :disabled="locked" @click="decide(false)">Roll back now</button>
+            <button type="button" class="primary" :disabled="locked" @click="decide(true)">{{ t('keepChanges') }}</button>
+            <button type="button" :disabled="locked" @click="decide(false)">{{ t('rollBackNow') }}</button>
           </div>
         </section>
         <form class="admin-surface admin-form" @submit.prevent="stage">
-          <h3 id="firewall-rules">Traffic rules</h3>
+          <h3 id="firewall-rules">{{ t('trafficRules') }}</h3>
           <fieldset :disabled="locked || !!data.pending">
             <label class="field">
-              <span><input id="firewall-enabled" v-model="enabled" type="checkbox"> Enable firewall</span>
+              <span><input id="firewall-enabled" v-model="enabled" type="checkbox"> {{ t('enableFirewall') }}</span>
             </label>
-            <label class="field">Default policy
+            <label class="field">{{ t('defaultPolicy') }}
               <select id="firewall-default-policy" v-model="defaultDrop">
-                <option :value="true">Drop incoming traffic outside the rules below</option>
-                <option :value="false">Accept incoming traffic outside the rules below</option>
+                <option :value="true">{{ t('dropIncomingTrafficOutsideTheRulesBelow') }}</option>
+                <option :value="false">{{ t('acceptIncomingTrafficOutsideTheRulesBelow') }}</option>
               </select>
             </label>
-            <label class="field">Allowed TCP ports
+            <label class="field">{{ t('allowedTcpPorts') }}
               <input v-model="ports" type="text" placeholder="22, 80, 443">
-              <small>Separate port numbers with commas. Include your SSH port to keep remote terminal access.</small>
+              <small>{{ t('separatePortNumbersWithCommasIncludeYourSshPort') }}</small>
             </label>
             <div class="form-grid">
-              <label class="field">Allowed IP addresses and CIDRs
-                <textarea v-model="allow" rows="4" spellcheck="false" placeholder="One address or CIDR per line" />
-                <small>These sources can reach all ports and bypass temporary bans. Explicit denies take precedence.</small>
+              <label class="field">{{ t('allowedIpAddressesAndCidrs') }}
+                <textarea v-model="allow" rows="4" spellcheck="false" :placeholder="t('oneAddressOrCidrPerLine')" />
+                <small>{{ t('theseSourcesCanReachAllPortsAndBypassTemporary') }}</small>
               </label>
-              <label class="field">Denied IP addresses and CIDRs
-                <textarea v-model="deny" rows="4" spellcheck="false" placeholder="One address or CIDR per line" />
-                <small>Deny rules match the IP that connects to this server. Use Cloudflare to block visitor IPs on proxied domains.</small>
+              <label class="field">{{ t('deniedIpAddressesAndCidrs') }}
+                <textarea v-model="deny" rows="4" spellcheck="false" :placeholder="t('oneAddressOrCidrPerLine')" />
+                <small>{{ t('denyRulesMatchTheIpThatConnectsToThis') }}</small>
               </label>
             </div>
             <label class="field">
-              <span><input v-model="bruteForce" type="checkbox"> Ban sources for 15 minutes after repeated authentication failures</span>
-              <small>Network bans apply to direct connections. Proxied panel sign-ins use the panel’s sign-in limits.</small>
+              <span><input v-model="bruteForce" type="checkbox"> {{ t('banSourcesFor15MinutesAfterRepeatedAuthenticationFailures') }}</span>
+              <small>{{ t('networkBansApplyToDirectConnectionsProxiedPanelSign') }}</small>
             </label>
-            <button type="submit" class="primary">Apply for 90 seconds</button>
+            <button type="submit" class="primary">{{ t('applyFor90Seconds') }}</button>
           </fieldset>
         </form>
         <section class="admin-surface" aria-labelledby="firewall-bans">
-          <h3 id="firewall-bans">Temporary bans</h3>
-          <DataTable v-if="data.bans.length" label="Temporary bans">
+          <h3 id="firewall-bans">{{ t('temporaryBans') }}</h3>
+          <DataTable v-if="data.bans.length" :label="t('temporaryBans')">
             <thead role="rowgroup"><tr role="row">
-              <th role="columnheader" scope="col">IP address</th><th role="columnheader" scope="col">Source</th>
-              <th role="columnheader" scope="col">Expires</th><th role="columnheader" scope="col">Actions</th>
+              <th role="columnheader" scope="col">{{ t('ipAddress') }}</th><th role="columnheader" scope="col">{{ t('source') }}</th>
+              <th role="columnheader" scope="col">{{ t('expires') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th>
             </tr></thead>
             <tbody role="rowgroup">
               <tr v-for="ban in data.bans" :key="ban.ip" role="row">
                 <th role="rowheader" scope="row" class="mono">{{ ban.ip }}</th>
-                <td role="cell" data-label="Source">{{ sourceNames[ban.source] }}</td>
-                <td role="cell" data-label="Expires">{{ expiry(ban.expires_at) }}</td>
-                <td role="cell" data-label="Actions">
-                  <button type="button" :disabled="locked || !!data.pending" :aria-label="`Unban ${ban.ip}`" @click="unban(ban.ip)">Unban</button>
+                <td role="cell" :data-label="t('source')">{{ sourceNames[ban.source] }}</td>
+                <td role="cell" :data-label="t('expires')">{{ expiry(ban.expires_at) }}</td>
+                <td role="cell" :data-label="t('actions')">
+                  <button type="button" :disabled="locked || !!data.pending" :aria-label="t('unbanIp', { ip: ban.ip })" @click="unban(ban.ip)">{{ t('unban') }}</button>
                 </td>
               </tr>
             </tbody>
           </DataTable>
-          <EmptyState v-else title="No active bans." />
+          <EmptyState v-else :title="t('noActiveBans')" />
         </section>
       </template>
     </ResourceState>

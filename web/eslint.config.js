@@ -17,9 +17,19 @@ export default defineConfig(
     },
   },
   {
-    files: ['src/panel/**/*.{vue,ts}', 'src/shared/**/*.{vue,ts}', 'src/admin/LoginView.vue', 'src/admin/views/EmailLinkView.vue'],
-    ignores: ['src/shared/api/schema.ts', 'src/shared/i18n.ts'],
+    files: ['src/**/*.{vue,ts,js}'],
+    ignores: ['src/shared/api/schema.ts'],
     plugins: { i18n },
     rules: { 'i18n/no-hardcoded-copy': 'error' },
+  },
+  {
+    files: ['src/**/*.html'],
+    plugins: { i18n },
+    processor: 'i18n/html',
+  },
+  {
+    files: ['src/**/*.css'],
+    plugins: { i18n },
+    processor: 'i18n/css',
   },
 )

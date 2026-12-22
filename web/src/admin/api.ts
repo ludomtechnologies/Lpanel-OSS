@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import { ApiError, checkResponse, responseData, usePanelApi, type PanelApi } from '../shared/api/panel'
 import type { components, paths } from '../shared/api/schema'
 
@@ -9,7 +11,7 @@ function planCatalog(result: { response: Response; data?: AdminSchema['AdminPlan
 }
 
 export function createAdminApi({ role, client: api }: PanelApi) {
-  if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
+  if (role !== 'admin') throw new Error(t('administratorApiRequiresTheAdminPanel'))
 
   return {
     async cliPhp(account_id: string | number, signal: AbortSignal) {

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
+
 import { computed, ref, watch } from 'vue'
 import { Boxes, Braces, Database, TriangleAlert } from '@lucide/vue'
 
@@ -16,10 +18,10 @@ import SettingsSave from '../components/SettingsSave.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useSettingsResource(api.runtimeStatus, 'Could not load app runtimes.')
+const { data, pending, error, refresh } = useSettingsResource(api.runtimeStatus, () => t('couldNotLoadAppRuntimes'))
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
-const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, 'App runtime change', '/settings/app-runtimes', () => { void refresh() })
+const { track, tracking } = useManagedTerminalJob(() => data.value?.pending_job_id, t('appRuntimeChange'), '/settings/app-runtimes', () => { void refresh() })
 const node = computed(() => data.value?.inventory.runtimes.filter(({ kind }) => kind === 'node') ?? [])
 const python = computed(() => data.value?.inventory.runtimes.filter(({ kind }) => kind === 'python') ?? [])
 const redis = computed(() => data.value?.inventory.redis_available ?? false)
@@ -55,22 +57,22 @@ function saveSettings() {
       const updated = await api.saveRedisSettings(redis, signal)
       if (data.value && !signal.aborted) data.value = { ...data.value, redis_enabled: updated.enabled }
     }
-    toast.show('App runtime settings saved.')
-  }, 'Could not save app runtime settings.')
+    toast.show(t('appRuntimeSettingsSaved'))
+  }, t('couldNotSaveAppRuntimeSettings'))
 }
 
 function change(change: Parameters<typeof api.changeRuntimePackage>[0], title: string) {
   void run(async (signal) => {
     const job = await api.changeRuntimePackage(change, signal)
     if (!signal.aborted) track(job.job_id, title)
-  }, 'Could not queue the runtime change.')
+  }, t('couldNotQueueTheRuntimeChange'))
 }
 
 function removeNode(version: string) {
   confirmation.value = {
-    title: `Remove Node.js ${version}?`, message: 'A version can be removed after all apps using it have been removed.',
-    action: 'Remove version', danger: true,
-    run: () => change({ action: 'node_remove', version }, `Removing Node.js ${version}`),
+    title: t('removeNodeJsVersion', { version }), message: t('aVersionCanBeRemovedAfterAllAppsUsing'),
+    action: t('removeVersion'), danger: true,
+    run: () => change({ action: 'node_remove', version }, t('removingNodeVersion', { version })),
   }
 }
 </script>
@@ -80,68 +82,68 @@ function removeNode(version: string) {
     <div v-if="data" class="runtime-settings">
       <section class="card runtime-card" aria-labelledby="node-runtime-title">
         <div class="runtime-heading"><Braces :size="21" aria-hidden="true" /><h2 id="node-runtime-title">Node.js</h2>
-          <StatusPill :tone="data.node_enabled ? 'success' : undefined">{{ data.node_enabled ? 'Enabled' : 'Off' }}</StatusPill>
+          <StatusPill :tone="data.node_enabled ? 'success' : undefined">{{ data.node_enabled ? t('enabled') : t('off') }}</StatusPill>
         </div>
-        <SettingsField label="Allow Node.js apps" help="Let clients provision apps using installed Node.js versions."><input v-model="nodeEnabled" type="checkbox" role="switch" :disabled="busy"></SettingsField>
-        <p v-if="data.node_enabled && !node.length" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> Install a version to let clients create Node.js apps.</p>
+        <SettingsField :label="t('allowNodeJsApps')" :help="t('letClientsProvisionAppsUsingInstalledNodeJsVersions')"><input v-model="nodeEnabled" type="checkbox" role="switch" :disabled="busy"></SettingsField>
+        <p v-if="data.node_enabled && !node.length" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> {{ t('installAVersionToLetClientsCreateNodeJs') }}</p>
         <div class="runtime-versions">
-          <h3>Installed versions</h3>
-          <p v-if="!node.length">Node.js is not installed.</p>
+          <h3>{{ t('installedVersions') }}</h3>
+          <p v-if="!node.length">{{ t('nodeJsIsNotInstalled') }}</p>
           <ul v-else>
             <li v-for="version in node" :key="version.version">
               <code>{{ version.version }}</code>
-              <button v-if="version.managed" :disabled="busy || tracking" type="button" @click="removeNode(version.version)" :aria-label="`Remove Node.js ${version.version}`">Remove</button>
+              <button v-if="version.managed" :disabled="busy || tracking" type="button" @click="removeNode(version.version)" :aria-label="t('removeNodeJsVersion2', { version: version.version })">{{ t('remove') }}</button>
             </li>
           </ul>
         </div>
-        <form class="runtime-install" @submit.prevent="major && change({ action: 'node_install', major }, `Installing Node.js ${major} LTS`)">
-          <label class="field">Release line<select v-model="major" required :disabled="tracking">
-            <option v-for="line in data.inventory.node_lts" :key="line" :value="line">Node.js {{ line }} LTS</option>
+        <form class="runtime-install" @submit.prevent="major && change({ action: 'node_install', major }, t('installingNodeLts', { major }))">
+          <label class="field">{{ t('releaseLine') }}<select v-model="major" required :disabled="tracking">
+            <option v-for="line in data.inventory.node_lts" :key="line" :value="line">{{ t('nodeJsLineLts', { line }) }}</option>
           </select></label>
-          <button type="submit" class="primary" :disabled="busy || tracking || !major">Install Node.js</button>
+          <button type="submit" class="primary" :disabled="busy || tracking || !major">{{ t('installNodeJs') }}</button>
         </form>
       </section>
 
       <section class="card runtime-card" aria-labelledby="python-runtime-title">
         <div class="runtime-heading"><Boxes :size="21" aria-hidden="true" /><h2 id="python-runtime-title">Python</h2>
-          <StatusPill :tone="data.python_enabled ? 'success' : undefined">{{ data.python_enabled ? 'Enabled' : 'Off' }}</StatusPill>
+          <StatusPill :tone="data.python_enabled ? 'success' : undefined">{{ data.python_enabled ? t('enabled') : t('off') }}</StatusPill>
         </div>
-        <SettingsField label="Allow Python apps" help="Let clients provision apps using the system Python runtime."><input v-model="pythonEnabled" type="checkbox" role="switch" :disabled="busy"></SettingsField>
-        <p v-if="data.python_enabled && !python.length" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> Python 3 is missing from the server.</p>
-        <p v-else-if="python.length">Available versions <code>{{ python.map(({ version }) => version).join(', ') }}</code></p>
-        <p v-else>Python 3 is not installed.</p>
+        <SettingsField :label="t('allowPythonApps')" :help="t('letClientsProvisionAppsUsingTheSystemPythonRuntime')"><input v-model="pythonEnabled" type="checkbox" role="switch" :disabled="busy"></SettingsField>
+        <p v-if="data.python_enabled && !python.length" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> {{ t('python3IsMissingFromTheServer') }}</p>
+        <p v-else-if="python.length">{{ t('availableVersions') }} <code>{{ python.map(({ version }) => version).join(', ') }}</code></p>
+        <p v-else>{{ t('python3IsNotInstalled') }}</p>
       </section>
 
       <section class="card runtime-card" aria-labelledby="port-network-title">
-        <div class="runtime-heading"><h2 id="port-network-title">Port-mode networking</h2>
-          <StatusPill :tone="data.inventory.port_network_available ? 'success' : undefined">{{ data.inventory.port_network_available ? 'Installed' : 'Required' }}</StatusPill>
+        <div class="runtime-heading"><h2 id="port-network-title">{{ t('portModeNetworking') }}</h2>
+          <StatusPill :tone="data.inventory.port_network_available ? 'success' : undefined">{{ data.inventory.port_network_available ? t('installed') : t('required') }}</StatusPill>
         </div>
         <template v-if="!data.inventory.port_network_available">
-          <p>Port-mode apps require the distribution slirp4netns package for outbound connections. Installing Node.js also installs it.</p>
-          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'network_install' }, 'Installing port-mode networking')">Install port-mode networking</button></div>
+          <p>{{ t('portModeAppsRequireTheDistributionSlirp4netnsPackageFor') }}</p>
+          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'network_install' }, t('installingPortModeNetworking'))">{{ t('installPortModeNetworking') }}</button></div>
         </template>
       </section>
 
       <section class="card runtime-card" aria-labelledby="redis-runtime-title">
         <div class="runtime-heading"><Database :size="21" aria-hidden="true" /><h2 id="redis-runtime-title">Redis</h2>
-          <StatusPill :tone="data.redis_enabled && redis ? 'success' : undefined">{{ data.redis_enabled && redis ? 'Enabled' : redis ? 'Installed' : 'Not installed' }}</StatusPill>
+          <StatusPill :tone="data.redis_enabled && redis ? 'success' : undefined">{{ data.redis_enabled && redis ? t('enabled') : redis ? t('installed') : t('notInstalled') }}</StatusPill>
         </div>
-        <p v-if="redis && data.inventory.redis_version">Installed version <code>{{ data.inventory.redis_version }}</code></p>
-        <p v-if="data.redis_enabled && !redis" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> Install Redis to restore provisioning.</p>
-        <SettingsField v-if="redis || data.redis_enabled" label="Enable Redis provisioning" help="Let eligible hosting accounts create private caches."><input v-model="redisEnabled" type="checkbox" role="switch" :disabled="busy || tracking"></SettingsField>
+        <p v-if="redis && data.inventory.redis_version">{{ t('installedVersion') }} <code>{{ data.inventory.redis_version }}</code></p>
+        <p v-if="data.redis_enabled && !redis" class="runtime-attention"><TriangleAlert :size="16" aria-hidden="true" /> {{ t('installRedisToRestoreProvisioning') }}</p>
+        <SettingsField v-if="redis || data.redis_enabled" :label="t('enableRedisProvisioning')" :help="t('letEligibleHostingAccountsCreatePrivateCaches')"><input v-model="redisEnabled" type="checkbox" role="switch" :disabled="busy || tracking"></SettingsField>
         <template v-if="!redis">
-          <p>Install the distribution package so clients can create private caches.</p>
-          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'redis_install' }, 'Installing Redis')">Install Redis</button></div>
+          <p>{{ t('installTheDistributionPackageSoClientsCanCreatePrivate') }}</p>
+          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'redis_install' }, t('installingRedis'))">{{ t('installRedis') }}</button></div>
         </template>
       </section>
       <section class="card runtime-card" aria-labelledby="image-tools-title">
         <div class="runtime-heading">
-          <h2 id="image-tools-title">Image optimization</h2>
-          <StatusPill :tone="data.inventory.image_tools_available ? 'success' : undefined">{{ data.inventory.image_tools_available ? 'Installed' : 'Not installed' }}</StatusPill>
+          <h2 id="image-tools-title">{{ t('imageOptimization') }}</h2>
+          <StatusPill :tone="data.inventory.image_tools_available ? 'success' : undefined">{{ data.inventory.image_tools_available ? t('installed') : t('notInstalled') }}</StatusPill>
         </div>
         <template v-if="!data.inventory.image_tools_available">
-          <p>Install jpegoptim, optipng and cwebp from the distribution so clients can optimize images on their sites.</p>
-          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'image_install' }, 'Installing image optimization tools')">Install image tools</button></div>
+          <p>{{ t('installJpegoptimOptipngAndCwebpFromTheDistributionSo') }}</p>
+          <div><button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'image_install' }, t('installingImageOptimizationTools'))">{{ t('installImageTools') }}</button></div>
         </template>
       </section>
       <SettingsSave v-if="dirty" :busy="busy" :disabled="tracking" @discard="discard" @save="saveSettings" />

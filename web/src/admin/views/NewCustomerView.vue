@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
+
 import { computed, ref, watch } from 'vue'
 import { onBeforeRouteUpdate } from 'vue-router'
 
@@ -15,7 +17,7 @@ const api = useAdminApi()
 const records = useResource(async (signal) => {
   const [accounts, plans, sites] = await Promise.all([api.accounts(signal), api.plans(signal), api.sites(signal)])
   return { accounts, plans, sites }
-}, 'Could not load the hosting options. Try again in a moment.')
+}, () => t('couldNotLoadTheHostingOptionsTryAgainIn'))
 const clients = useResource(async (signal) => {
   const rows: AdminSchema['ClientView'][] = []
   if (props.websiteOnly) return rows
@@ -26,9 +28,9 @@ const clients = useResource(async (signal) => {
     cursor = page.next_before_id ?? undefined
   } while (cursor)
   return rows
-}, 'Could not load the customer list. Try again in a moment.')
+}, () => t('couldNotLoadTheCustomerListTryAgainIn'))
 const { busy, run } = useAction()
-const steps = computed(() => props.websiteOnly ? ['Website address', 'Review and create'] : ['Customer and plan', 'Website address', 'Review and create'])
+const steps = computed(() => props.websiteOnly ? [t('websiteAddress'), t('reviewAndCreate')] : [t('customerAndPlan'), t('websiteAddress'), t('reviewAndCreate')])
 const step = ref(0)
 const clientId = ref<AdminSchema['ClientView']['id']>()
 const planId = ref<AdminSchema['AdminPlanView']['id']>()
@@ -51,7 +53,7 @@ const plan = computed(() => plans.value.find(({ id }) => id === planId.value))
 const account = computed(() => accounts.value.find(({ id }) => id === accountId.value))
 const address = computed(() => websiteAddress(domain.value))
 const summary = computed(() => props.websiteOnly
-  ? [{ label: 'Website address', value: address.value }, { label: 'Hosting account', value: account.value?.username ?? '' }]
+  ? [{ label: t('websiteAddress'), value: address.value }, { label: t('hostingAccount'), value: account.value?.username ?? '' }]
   : customerSummary(client.value?.email ?? client.value?.name ?? '', plan.value?.name ?? '', address.value, username.value))
 watch([customerList, plans, taken], ([customers, options, names]) => {
   const defaults = customerDefaults(customers, options, names)
@@ -77,16 +79,16 @@ function next() {
   message.value = ''
   const review = steps.value.length - 1
   if (!props.websiteOnly && (!client.value || !plan.value)) {
-    message.value = 'Choose a registered customer and a hosting plan.'
+    message.value = t('chooseARegisteredCustomerAndAHostingPlan')
     return
   }
   if (step.value >= review - 1 && (!address.value || (props.websiteOnly && !account.value))) {
-    message.value = 'Choose a hosting account and enter a website address such as mybusiness.com.'
+    message.value = t('chooseAHostingAccountAndEnterAWebsiteAddress')
     return
   }
   if (!props.websiteOnly && step.value >= review - 1 && !createdAccount.value
     && (!/^[a-z][a-z0-9]{2,14}$/.test(username.value) || taken.value.includes(username.value))) {
-    message.value = 'Choose an unused account name with 3 to 15 lowercase letters and numbers. Start with a letter.'
+    message.value = t('chooseAnUnusedAccountNameWith3To15')
     return
   }
   if (step.value < review) step.value++
@@ -107,90 +109,90 @@ function submit() {
       }
       if (!target || signal.aborted) return
       if (!Number.isSafeInteger(target.id)) {
-        message.value = 'The hosting account is ready. Open Hosting accounts to review it before adding a website.'
+        message.value = t('theHostingAccountIsReadyOpenHostingAccountsTo')
         return
       }
       createdSite.value = await api.createSite({ account_id: target.id, domain: siteAddress }, signal)
     } catch (error) {
       if (signal.aborted) return
       message.value = wizardError(error, target
-        ? 'Check whether this address already appears under Websites. Check the address and try again if it is missing.'
-        : 'Check the hosting account name and plan. If you lost the connection, look for the account before retrying.',
-      target ? 'This website address may already be used. Choose another address or review your websites.'
-        : 'This hosting account name may already be used. Check Hosting accounts and choose a different name.')
+        ? t('checkWhetherThisAddressAlreadyAppearsUnderWebsitesCheck')
+        : t('checkTheHostingAccountNameAndPlanIfYou'),
+      target ? t('thisWebsiteAddressMayAlreadyBeUsedChooseAnother')
+        : t('thisHostingAccountNameMayAlreadyBeUsedCheck'))
       return
     }
     if (!signal.aborted && secure.value && Number.isSafeInteger(createdSite.value.id)) {
       try {
         await api.issueSsl(createdSite.value.id, signal)
-        certificateNote.value = 'We requested a free certificate. The website address must point here before it can be issued.'
+        certificateNote.value = t('weRequestedAFreeCertificateTheWebsiteAddressMust')
       } catch (error) {
-        certificateNote.value = wizardError(error, 'Request a free certificate from Websites once the website address points here.')
+        certificateNote.value = wizardError(error, t('requestAFreeCertificateFromWebsitesOnceTheWebsite'))
       }
     }
-  }, 'Check Hosting accounts and Websites before retrying this setup.', false)
+  }, t('checkHostingAccountsAndWebsitesBeforeRetryingThisSetup'), false)
 }
 </script>
 
 <template>
   <section class="easy-touch">
-    <PageHeader :title="websiteOnly ? 'Create website' : 'New customer'"
-      :description="websiteOnly ? 'Add a website to an existing hosting account.' : 'Choose a registered customer, a hosting plan, and their first website address.'" />
+    <PageHeader :title="websiteOnly ? t('createWebsite') : t('newCustomer')"
+      :description="websiteOnly ? t('addAWebsiteToAnExistingHostingAccount') : t('chooseARegisteredCustomerAHostingPlanAndTheir')" />
     <ResourceState :pending="records.pending.value || clients.pending.value" :error="records.error.value || clients.error.value"
       @retry="records.refresh(); clients.refresh()">
-      <p v-if="!websiteOnly">If your customer hasn’t signed up yet, ask them to sign up and verify their email. <RouterLink :to="{ name: 'orders' }">Review signup orders</RouterLink>.</p>
-      <p v-if="!websiteOnly && !plans.length">A hosting plan needs at least one website slot. <RouterLink :to="{ name: 'plans', query: { create: '1' } }">Create a hosting plan</RouterLink>.</p>
-      <p v-if="websiteOnly && !accounts.length">No hosting account has room for a website. <RouterLink :to="{ name: 'new-customer' }">Set up hosting for a customer</RouterLink>.</p>
+      <p v-if="!websiteOnly">{{ t('ifYourCustomerHasntSignedUpYetAskThem') }} <RouterLink :to="{ name: 'orders' }">{{ t('reviewSignupOrders') }}</RouterLink>.</p>
+      <p v-if="!websiteOnly && !plans.length">{{ t('aHostingPlanNeedsAtLeastOneWebsiteSlot') }} <RouterLink :to="{ name: 'plans', query: { create: '1' } }">{{ t('createAHostingPlan') }}</RouterLink>.</p>
+      <p v-if="websiteOnly && !accounts.length">{{ t('noHostingAccountHasRoomForAWebsite') }} <RouterLink :to="{ name: 'new-customer' }">{{ t('setUpHostingForACustomer') }}</RouterLink>.</p>
       <WizardCard v-if="websiteOnly ? accounts.length : plans.length && customerList.length" :steps="steps" :step="step" :error="message">
         <form v-if="!createdSite" method="post" @submit.prevent="next">
           <fieldset :disabled="busy">
             <template v-if="!websiteOnly && step === 0">
-              <label class="field">Registered customer
+              <label class="field">{{ t('registeredCustomer') }}
                 <select v-model="clientId" @change="username = suggestedUsername(client?.email ?? client?.name ?? '', taken)">
                   <option v-for="item in customerList" :key="item.id" :value="item.id">{{ item.name }} · {{ item.email }}</option>
                 </select>
               </label>
-              <label class="field">Hosting plan
+              <label class="field">{{ t('hostingPlan') }}
                 <select v-model="planId"><option v-for="item in plans" :key="item.id" :value="item.id">{{ item.name }}</option></select>
-                <small>The plan sets the website and storage limits for this account.</small>
+                <small>{{ t('thePlanSetsTheWebsiteAndStorageLimitsFor') }}</small>
               </label>
             </template>
             <template v-else-if="step === steps.length - 2">
-              <label v-if="websiteOnly" class="field">Hosting account
+              <label v-if="websiteOnly" class="field">{{ t('hostingAccount') }}
                 <select v-model="accountId"><option v-for="item in accounts" :key="item.id" :value="item.id">{{ item.username }}</option></select>
               </label>
-              <label class="field">Website address
+              <label class="field">{{ t('websiteAddress') }}
                 <input v-model.trim="domain" required maxlength="253" autocomplete="off" placeholder="mybusiness.com">
-                <small>Enter the domain the customer owns. They can connect it after setup.</small>
+                <small>{{ t('enterTheDomainTheCustomerOwnsTheyCanConnect') }}</small>
               </label>
               <details class="easy-advanced">
-                <summary>Advanced options</summary>
-                <label v-if="!websiteOnly" class="field">Hosting account name
+                <summary>{{ t('advancedOptions') }}</summary>
+                <label v-if="!websiteOnly" class="field">{{ t('hostingAccountName') }}
                   <input v-model.trim="username" maxlength="15" :readonly="!!createdAccount">
-                  <small>Use 3 to 15 lowercase letters and numbers, starting with a letter.</small>
+                  <small>{{ t('use3To15LowercaseLettersAndNumbersStarting') }}</small>
                 </label>
-                <label class="check-row"><input v-model="secure" type="checkbox"> Request a free security certificate</label>
+                <label class="check-row"><input v-model="secure" type="checkbox"> {{ t('requestAFreeSecurityCertificate') }}</label>
               </details>
             </template>
             <template v-else>
               <dl class="guided-summary">
                 <div v-for="row in summary" :key="row.label"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></div>
-                <div><dt>Secure browsing (HTTPS)</dt><dd>{{ secure ? 'Request a free certificate' : 'Set up later' }}</dd></div>
+                <div><dt>{{ t('secureBrowsingHttps') }}</dt><dd>{{ secure ? t('requestAFreeCertificate') : t('setUpLater') }}</dd></div>
               </dl>
-              <p v-if="createdAccount" class="notice">Hosting account {{ createdAccount.username }} is ready. Try creating the website again.</p>
+              <p v-if="createdAccount" class="notice">{{ t('hostingAccountUsernameIsReadyTryCreatingTheWebsite', { username: createdAccount.username }) }}</p>
             </template>
             <div class="actions">
-              <button class="primary" type="submit">{{ busy ? 'Creating…' : step < steps.length - 1 ? 'Continue' : websiteOnly || createdAccount ? 'Create website' : 'Create hosting and website' }}</button>
-              <button v-if="step > 0 && !(createdAccount && step === 1)" type="button" @click="step--; message = ''">Back</button>
-              <RouterLink v-if="!busy" :to="{ name: 'home' }">Back to dashboard</RouterLink>
+              <button class="primary" type="submit">{{ busy ? t('creating') : step < steps.length - 1 ? t('continue') : websiteOnly || createdAccount ? t('createWebsite') : t('createHostingAndWebsite') }}</button>
+              <button v-if="step > 0 && !(createdAccount && step === 1)" type="button" @click="step--; message = ''">{{ t('back') }}</button>
+              <RouterLink v-if="!busy" :to="{ name: 'home' }">{{ t('backToDashboard') }}</RouterLink>
             </div>
           </fieldset>
         </form>
         <template v-else>
-          <h3>{{ createdSite.domain }} was created</h3>
-          <p v-if="busy" role="status">Finishing setup…</p>
+          <h3>{{ t('domainWasCreated', { domain: createdSite.domain }) }}</h3>
+          <p v-if="busy" role="status">{{ t('finishingSetup') }}</p>
           <p v-if="certificateNote" role="status">{{ certificateNote }}</p>
-          <RouterLink v-if="!busy" class="button-link primary" :to="{ name: 'sites' }">View websites</RouterLink>
+          <RouterLink v-if="!busy" class="button-link primary" :to="{ name: 'sites' }">{{ t('viewWebsites') }}</RouterLink>
         </template>
       </WizardCard>
     </ResourceState>

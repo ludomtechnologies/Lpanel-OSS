@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
+
 import { ref } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -15,11 +17,11 @@ type Entry = AdminSchema['AppStoreEntry']
 type Change = AdminSchema['AppStoreEnable'] | AdminSchema['AppStoreInstall'] | AdminSchema['AppStoreAction']
 
 const api = useAdminApi()
-const { data, pending, error, refresh } = useSettingsResource(api.appStore, 'Could not load the app store.')
+const { data, pending, error, refresh } = useSettingsResource(api.appStore, () => t('couldNotLoadTheAppStore'))
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const { track, tracking } = useManagedTerminalJob(
-  () => data.value?.pending_job_id, 'App store change', '/app-store', () => { void refresh() },
+  () => data.value?.pending_job_id, t('appStoreChange'), '/app-store', () => { void refresh() },
 )
 const domains = ref<Partial<Record<Entry['app'], string>>>({})
 const volumeSizes = ref<Record<Entry['app'], number>>({ n8n: 1024, ghost: 1024, 'uptime-kuma': 1024 })
@@ -41,26 +43,27 @@ function change(body: Change, label: string) {
     logs.value = undefined
     const job = await api.changeAppStore(body, signal)
     if (!signal.aborted) track(job.job_id, label)
-  }, 'Could not queue the app store change.')
+  }, t('couldNotQueueTheAppStoreChange'))
 }
 
 function install(row: Entry) {
   const domain = domains.value[row.app]?.trim()
   if (domain) void change({
     action: 'install', app: row.app, domain, volume_mib: volumeSizes.value[row.app],
-  }, `Install ${row.name}`)
+  }, t('installNamedApp', { name: row.name }))
 }
 
 function confirm(row: Entry, action: 'publish' | 'remove') {
-  const label = action === 'publish' ? 'Make public' : 'Remove'
+  const label = action === 'publish' ? t('makePublic') : t('remove')
+  const title = t(action === 'publish' ? 'makeNamedAppPublic' : 'removeNamedApp', { name: row.name })
   confirmation.value = {
-    title: `${label} ${row.name}`,
+    title,
     message: action === 'publish'
-      ? 'Finish creating the app’s administrator account before removing setup protection.'
-      : 'The app will go offline and its latest volume backup will be kept on this server.',
+      ? t('finishCreatingTheAppsAdministratorAccountBeforeRemovingSetup')
+      : t('theAppWillGoOfflineAndItsLatestVolume'),
     action: label,
     danger: action === 'remove',
-    run: () => { void change({ action, app: row.app }, `${label} ${row.name}`) },
+    run: () => { void change({ action, app: row.app }, title) },
   }
 }
 
@@ -68,70 +71,70 @@ function readLogs(row: Entry) {
   return run(async (signal) => {
     const result = await api.appStoreLogs(row.app, signal)
     if (!signal.aborted) logs.value = { name: row.name, text: result.text }
-  }, 'Could not read app logs.')
+  }, t('couldNotReadAppLogs'))
 }
 
 function readSetup(row: Entry) {
   return run(async (signal) => {
     const result = await api.appStoreSetup(row.app, signal)
     if (!signal.aborted) setup.value = { name: row.name, ...result }
-  }, 'Could not read the setup credentials.')
+  }, t('couldNotReadTheSetupCredentials'))
 }
 </script>
 
 <template>
-  <PageHeader title="App store">
-    <button type="button" :disabled="pending || busy || tracking" @click="refresh">Refresh</button>
+  <PageHeader :title="t('appStore')">
+    <button type="button" :disabled="pending || busy || tracking" @click="refresh">{{ t('refresh') }}</button>
   </PageHeader>
   <ResourceState :pending="pending" :error="error" @retry="refresh">
     <template v-if="data">
       <section v-if="!data.enabled" class="admin-surface">
-        <p>Enable the app store to install the distribution’s Podman package and run catalog apps on this server.</p>
-        <button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'enable' }, 'Enable app store')">Enable app store</button>
+        <p>{{ t('enableTheAppStoreToInstallTheDistributionsPodman') }}</p>
+        <button class="primary" type="button" :disabled="busy || tracking" @click="change({ action: 'enable' }, t('enableAppStore'))">{{ t('enableAppStore') }}</button>
       </section>
-      <DataTable label="Catalog apps" :rows="data.entries" compact>
+      <DataTable :label="t('catalogApps')" :rows="data.entries" compact>
         <template #default="{ rows }">
           <thead role="rowgroup">
-            <tr role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Deployment</th><th role="columnheader" scope="col">Actions</th></tr>
+            <tr role="row"><th role="columnheader" scope="col">{{ t('app2') }}</th><th role="columnheader" scope="col">{{ t('deployment') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th></tr>
           </thead>
           <tbody role="rowgroup">
             <tr role="row" v-for="row in rows" :key="row.app">
               <th role="rowheader" scope="row">
                 {{ row.name }} <span class="muted">{{ row.version }}</span>
-                <details><summary>Catalog image</summary><code class="app-store-image">{{ row.image }}</code></details>
+                <details><summary>{{ t('catalogImage') }}</summary><code class="app-store-image">{{ row.image }}</code></details>
               </th>
-              <td role="cell" data-label="Deployment">
+              <td role="cell" :data-label="t('deployment')">
                 <template v-if="row.installed">
                   <a :href="appUrl(row.installed.domain)" target="_blank" rel="noopener noreferrer">{{ row.installed.domain }}</a>
                   <StatusPill :tone="row.installed.active ? 'success' : undefined">
-                    {{ row.installed.active ? 'Running' : row.installed.running ? 'Unavailable' : 'Stopped' }}
+                    {{ row.installed.active ? t('running') : row.installed.running ? t('unavailable') : t('stopped') }}
                   </StatusPill>
-                  <div v-if="row.installed.setup_required" class="muted">Setup protected</div>
-                  <div class="muted">{{ row.installed.volume_mib }} MiB volume limit</div>
+                  <div v-if="row.installed.setup_required" class="muted">{{ t('setupProtected') }}</div>
+                  <div class="muted">{{ t('volumeMibMibVolumeLimit', { volume_mib: row.installed.volume_mib }) }}</div>
                 </template>
-                <span v-else>Available</span>
-                <div v-if="row.backup" class="muted">Volume backup saved</div>
+                <span v-else>{{ t('available') }}</span>
+                <div v-if="row.backup" class="muted">{{ t('volumeBackupSaved') }}</div>
               </td>
-              <td role="cell" data-label="Actions">
+              <td role="cell" :data-label="t('actions')">
                 <div v-if="row.installed" class="actions app-store-actions">
-                  <button v-if="row.installed.running" type="button" :disabled="busy || tracking" @click="change({ action: 'stop', app: row.app }, `Stop ${row.name}`)">Stop</button>
-                  <button v-if="!row.installed.active" type="button" :disabled="busy || tracking" @click="change({ action: 'start', app: row.app }, `Start ${row.name}`)">Start</button>
-                  <button v-if="row.installed.image !== row.image" type="button" :disabled="busy || tracking" @click="change({ action: 'update', app: row.app }, `Update ${row.name}`)">Update</button>
-                  <button type="button" :disabled="busy || tracking" @click="change({ action: 'backup', app: row.app }, `Back up ${row.name}`)">Back up</button>
-                  <button type="button" :disabled="busy" @click="readLogs(row)">Logs</button>
+                  <button v-if="row.installed.running" type="button" :disabled="busy || tracking" @click="change({ action: 'stop', app: row.app }, t('stopNamedApp', { name: row.name }))">{{ t('stop') }}</button>
+                  <button v-if="!row.installed.active" type="button" :disabled="busy || tracking" @click="change({ action: 'start', app: row.app }, t('startNamedApp', { name: row.name }))">{{ t('start') }}</button>
+                  <button v-if="row.installed.image !== row.image" type="button" :disabled="busy || tracking" @click="change({ action: 'update', app: row.app }, t('updateNamedApp', { name: row.name }))">{{ t('update') }}</button>
+                  <button type="button" :disabled="busy || tracking" @click="change({ action: 'backup', app: row.app }, t('backUpApp', { name: row.name }))">{{ t('backUp') }}</button>
+                  <button type="button" :disabled="busy" @click="readLogs(row)">{{ t('logs') }}</button>
                   <template v-if="row.installed.setup_required">
-                    <button type="button" :disabled="busy || tracking" @click="readSetup(row)">Setup credentials</button>
-                    <button type="button" :disabled="busy || tracking || !row.installed.active" @click="confirm(row, 'publish')">Make public</button>
+                    <button type="button" :disabled="busy || tracking" @click="readSetup(row)">{{ t('setupCredentials') }}</button>
+                    <button type="button" :disabled="busy || tracking || !row.installed.active" @click="confirm(row, 'publish')">{{ t('makePublic') }}</button>
                   </template>
-                  <button type="button" :disabled="busy || tracking" @click="confirm(row, 'remove')">Remove</button>
+                  <button type="button" :disabled="busy || tracking" @click="confirm(row, 'remove')">{{ t('remove') }}</button>
                 </div>
                 <form v-else-if="data.enabled" class="actions app-store-actions" @submit.prevent="install(row)">
-                  <input v-model="domains[row.app]" required maxlength="253" autocomplete="off" placeholder="app.example.com" :aria-label="`Domain for ${row.name}`">
-                  <label>Volume limit (MiB)
+                  <input v-model="domains[row.app]" required maxlength="253" autocomplete="off" placeholder="app.example.com" :aria-label="t('domainForName', { name: row.name })">
+                  <label>{{ t('volumeLimitMib') }}
                     <input v-model.number="volumeSizes[row.app]" type="number" required min="128" max="16384">
                   </label>
-                  <button type="submit" :disabled="busy || tracking">Install</button>
-                  <button v-if="row.logs_available" type="button" :disabled="busy" @click="readLogs(row)">Logs</button>
+                  <button type="submit" :disabled="busy || tracking">{{ t('install') }}</button>
+                  <button v-if="row.logs_available" type="button" :disabled="busy" @click="readLogs(row)">{{ t('logs') }}</button>
                 </form>
               </td>
             </tr>
@@ -139,15 +142,15 @@ function readSetup(row: Entry) {
         </template>
       </DataTable>
       <section v-if="setup" class="admin-surface">
-        <h3>{{ setup.name }} setup credentials</h3>
-        <p>Use these in the browser’s sign-in prompt. Then create the administrator account in the app.</p>
-        <dl><dt>Username</dt><dd><code>{{ setup.username }}</code></dd><dt>Password</dt><dd><code>{{ setup.password }}</code></dd></dl>
-        <button type="button" @click="setup = undefined">Hide credentials</button>
+        <h3>{{ t('nameSetupCredentials', { name: setup.name }) }}</h3>
+        <p>{{ t('useTheseInTheBrowsersSignInPromptThen') }}</p>
+        <dl><dt>{{ t('username') }}</dt><dd><code>{{ setup.username }}</code></dd><dt>{{ t('password') }}</dt><dd><code>{{ setup.password }}</code></dd></dl>
+        <button type="button" @click="setup = undefined">{{ t('hideCredentials') }}</button>
       </section>
       <section v-if="logs" class="admin-surface">
-        <h3>{{ logs.name }} logs</h3>
-        <pre class="app-store-logs">{{ logs.text || 'No log entries.' }}</pre>
-        <button type="button" @click="logs = undefined">Close logs</button>
+        <h3>{{ t('nameLogs', { name: logs.name }) }}</h3>
+        <pre class="app-store-logs">{{ logs.text || t('noLogEntries') }}</pre>
+        <button type="button" @click="logs = undefined">{{ t('closeLogs') }}</button>
       </section>
     </template>
   </ResourceState>

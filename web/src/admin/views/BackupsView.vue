@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
+
 import { computed, ref, watch } from 'vue'
 
 import PageHeader from '../../shared/components/PageHeader.vue'
@@ -10,9 +12,9 @@ import { formatDate, useAction, useResource } from '../resource'
 type Schedule = AdminSchema['ScheduleInput']
 const api = useAdminApi()
 const toast = useToasts()
-const schedules = useResource(api.backupSchedules, 'Could not load backup schedules.')
-const target = useResource(api.backupTarget, 'Could not load the remote target.')
-const restoreStatus = useResource(api.databaseRestoreStatus, 'Could not check database restore availability.')
+const schedules = useResource(api.backupSchedules, () => t('couldNotLoadBackupSchedules'))
+const target = useResource(api.backupTarget, () => t('couldNotLoadTheRemoteTarget'))
+const restoreStatus = useResource(api.databaseRestoreStatus, () => t('couldNotCheckDatabaseRestoreAvailability'))
 const scheduleAction = useAction()
 const targetAction = useAction()
 const accountId = ref('')
@@ -38,7 +40,7 @@ const folderId = ref('')
 const driveAuthorizationFailed = ref(false)
 const destination = computed(() => {
   const current = target.data.value
-  if (current?.kind === 'drive') return 'Google Drive'
+  if (current?.kind === 'drive') return t('googleDrive')
   if (current?.kind === 's3') return current.bucket
   return current?.host
 })
@@ -103,8 +105,8 @@ function saveSchedule() {
     const updated = await api.saveBackupSchedule(id, { frequency: frequency.value, keep: keep.value }, signal)
     if (signal.aborted) return
     schedules.data.value = schedules.data.value?.map((row) => row.account_id === id ? updated : row) ?? [updated]
-    toast.show('Backup schedule saved.')
-  }, 'Could not save the backup schedule.')
+    toast.show(t('backupScheduleSaved'))
+  }, t('couldNotSaveTheBackupSchedule'))
 }
 
 function clearCredentials() {
@@ -142,8 +144,8 @@ function saveTarget() {
     if (signal.aborted) return
     clearCredentials()
     target.data.value = saved
-    toast.show('Remote backup target saved.')
-  }, 'Could not save the remote backup target.')
+    toast.show(t('remoteBackupTargetSaved'))
+  }, t('couldNotSaveTheRemoteBackupTarget'))
 }
 
 function removeTarget() {
@@ -152,115 +154,115 @@ function removeTarget() {
     if (signal.aborted) return
     target.data.value = null
     clearCredentials()
-    toast.show('Remote uploads disabled.')
-  }, 'Could not remove the remote backup target.')
+    toast.show(t('remoteUploadsDisabled'))
+  }, t('couldNotRemoveTheRemoteBackupTarget'))
 }
 </script>
 
 <template>
   <section>
-    <PageHeader title="Backups" description="Manage automatic account backups, local retention, and off-server copies.">
-      <RouterLink :to="{ name: 'cpanel-import' }" class="button-link">Import from cPanel</RouterLink>
+    <PageHeader :title="t('backups')" :description="t('manageAutomaticAccountBackupsLocalRetentionAndOffServer')">
+      <RouterLink :to="{ name: 'cpanel-import' }" class="button-link">{{ t('importFromCpanel') }}</RouterLink>
     </PageHeader>
     <p v-if="restoreStatus.data.value?.reason" class="notice" role="status">
-      Database restore is unavailable because {{ restoreStatus.data.value.reason }}.
+      {{ t('databaseRestoreIsUnavailableBecauseReason', { reason: restoreStatus.data.value.reason }) }}
     </p>
     <ResourceState :pending="false" :error="restoreStatus.error.value" @retry="restoreStatus.refresh" />
     <section class="admin-surface">
-      <h2 id="backup-schedules">Account schedules</h2>
+      <h2 id="backup-schedules">{{ t('accountSchedules') }}</h2>
       <ResourceState :pending="schedules.pending.value" :error="schedules.error.value" @retry="schedules.refresh">
         <form v-if="selected" method="post" @submit.prevent="saveSchedule">
           <fieldset class="backup-fields" :disabled="scheduleAction.busy.value">
             <div class="form-grid">
-              <label class="field">Hosting account
+              <label class="field">{{ t('hostingAccount') }}
                 <select v-model="accountId">
                   <option v-for="row in schedules.data.value" :key="row.account_id" :value="row.account_id">{{ row.username }}</option>
                 </select>
               </label>
-              <label class="field">Frequency
+              <label class="field">{{ t('frequency') }}
                 <select v-model="frequency">
-                  <option value="disabled">Manual only</option>
-                  <option value="daily">Daily</option>
-                  <option value="weekly">Weekly</option>
+                  <option value="disabled">{{ t('manualOnly') }}</option>
+                  <option value="daily">{{ t('daily') }}</option>
+                  <option value="weekly">{{ t('weekly') }}</option>
                 </select>
               </label>
-              <label class="field">Local archives to keep
+              <label class="field">{{ t('localArchivesToKeep') }}
                 <input v-model.number="keep" type="number" min="1" max="30" step="1" required>
               </label>
             </div>
-            <p v-if="selected.next_run_at">Next backup {{ formatDate(selected.next_run_at) }}</p>
-            <button class="primary" type="submit">Save schedule</button>
+            <p v-if="selected.next_run_at">{{ t('nextBackupValue', { value: formatDate(selected.next_run_at) }) }}</p>
+            <button class="primary" type="submit">{{ t('saveSchedule') }}</button>
           </fieldset>
         </form>
-        <p v-else class="muted">No hosting accounts are available.</p>
+        <p v-else class="muted">{{ t('noHostingAccountsAreAvailable') }}</p>
       </ResourceState>
     </section>
 
     <section class="admin-surface remote-target">
-      <h2 id="remote-backup-destination">Remote backup destination</h2>
-      <p v-if="driveAuthorizationFailed" role="alert">Google Drive authorization failed. Authorize Drive access again and save the new refresh token below.</p>
-      <p v-else-if="target.data.value?.kind === 'drive'">Google Drive is configured.</p>
-      <p v-else-if="destination">Uploading to {{ destination }}.</p>
-      <p v-else-if="!target.pending.value && !target.error.value">Remote uploads are disabled.</p>
-      <p>New backups are kept locally and copied to the configured target.</p>
+      <h2 id="remote-backup-destination">{{ t('remoteBackupDestination') }}</h2>
+      <p v-if="driveAuthorizationFailed" role="alert">{{ t('googleDriveAuthorizationFailedAuthorizeDriveAccessAgainAnd') }}</p>
+      <p v-else-if="target.data.value?.kind === 'drive'">{{ t('googleDriveIsConfigured') }}</p>
+      <p v-else-if="destination">{{ t('uploadingToDestination', { destination }) }}</p>
+      <p v-else-if="!target.pending.value && !target.error.value">{{ t('remoteUploadsAreDisabled') }}</p>
+      <p>{{ t('newBackupsAreKeptLocallyAndCopiedToThe') }}</p>
       <ResourceState :pending="target.pending.value" :error="target.error.value" @retry="target.refresh" />
       <form v-if="!target.pending.value" method="post" autocomplete="off" @submit.prevent="saveTarget">
           <fieldset class="backup-fields" :disabled="targetAction.busy.value">
             <div class="form-grid">
-              <label class="field">Target type
+              <label class="field">{{ t('targetType') }}
                 <select v-model="kind">
-                  <option value="s3">S3-compatible storage</option>
+                  <option value="s3">{{ t('s3CompatibleStorage') }}</option>
                   <option value="sftp">SFTP</option>
-                  <option value="ftps">FTPS (explicit TLS)</option>
-                  <option value="ftp">FTP (unencrypted)</option>
-                  <option value="drive">Google Drive</option>
+                  <option value="ftps">{{ t('ftpsExplicitTls') }}</option>
+                  <option value="ftp">{{ t('ftpUnencrypted') }}</option>
+                  <option value="drive">{{ t('googleDrive') }}</option>
                 </select>
               </label>
-              <label v-if="kind !== 'drive'" class="field">{{ kind === 's3' ? 'Remote prefix' : 'Destination directory' }}
+              <label v-if="kind !== 'drive'" class="field">{{ kind === 's3' ? t('remotePrefix') : t('destinationDirectory') }}
                 <input v-model.trim="prefix" maxlength="512">
-                <small v-if="kind !== 's3'">Use an existing private directory. Leave blank to use the login directory.</small>
+                <small v-if="kind !== 's3'">{{ t('useAnExistingPrivateDirectoryLeaveBlankToUse') }}</small>
               </label>
               <template v-if="kind === 's3'">
-                <label class="field">Bucket<input v-model.trim="bucket" maxlength="63" required></label>
-                <label class="field">Region<input v-model.trim="region" maxlength="64" required></label>
-                <label class="field">Custom HTTPS endpoint<input v-model.trim="endpoint" type="url" placeholder="Use AWS S3 by default"></label>
-                <label class="field">Access key<input v-model="accessKey" type="password" maxlength="256" required></label>
-                <label class="field">Secret key<input v-model="secretKey" type="password" maxlength="256" required></label>
+                <label class="field">{{ t('bucket') }}<input v-model.trim="bucket" maxlength="63" required></label>
+                <label class="field">{{ t('region') }}<input v-model.trim="region" maxlength="64" required></label>
+                <label class="field">{{ t('customHttpsEndpoint') }}<input v-model.trim="endpoint" type="url" :placeholder="t('useAwsS3ByDefault')"></label>
+                <label class="field">{{ t('accessKey') }}<input v-model="accessKey" type="password" maxlength="256" required></label>
+                <label class="field">{{ t('secretKey') }}<input v-model="secretKey" type="password" maxlength="256" required></label>
               </template>
               <template v-else-if="kind === 'drive'">
-                <label class="field">OAuth client ID<input v-model.trim="clientId" maxlength="256" required></label>
-                <label class="field">OAuth client secret
+                <label class="field">{{ t('oauthClientId') }}<input v-model.trim="clientId" maxlength="256" required></label>
+                <label class="field">{{ t('oauthClientSecret') }}
                   <input v-model="clientSecret" type="password" maxlength="512">
-                  <small v-if="target.data.value?.kind === 'drive' && target.data.value.client_id === clientId">Leave blank to keep the saved secret for this OAuth client.</small>
+                  <small v-if="target.data.value?.kind === 'drive' && target.data.value.client_id === clientId">{{ t('leaveBlankToKeepTheSavedSecretForThis') }}</small>
                 </label>
-                <label class="field">OAuth refresh token<input v-model="refreshToken" type="password" maxlength="2048" required></label>
-                <label class="field">Drive folder ID<input v-model.trim="folderId" maxlength="256" required></label>
+                <label class="field">{{ t('oauthRefreshToken') }}<input v-model="refreshToken" type="password" maxlength="2048" required></label>
+                <label class="field">{{ t('driveFolderId') }}<input v-model.trim="folderId" maxlength="256" required></label>
               </template>
               <template v-else>
-                <label class="field">Host<input v-model.trim="host" required></label>
-                <label class="field">Port<input v-model.number="port" type="number" min="1" max="65535" required></label>
-                <label class="field">Username<input v-model.trim="username" maxlength="128" required></label>
-                <label class="field">Password<input v-model="password" type="password" maxlength="1024" required></label>
-                <label v-if="kind === 'sftp'" class="field">Host key fingerprint
-                  <input v-model.trim="fingerprint" placeholder="SHA256:…" minlength="50" maxlength="50" required>
+                <label class="field">{{ t('host') }}<input v-model.trim="host" required></label>
+                <label class="field">{{ t('port2') }}<input v-model.number="port" type="number" min="1" max="65535" required></label>
+                <label class="field">{{ t('username') }}<input v-model.trim="username" maxlength="128" required></label>
+                <label class="field">{{ t('password') }}<input v-model="password" type="password" maxlength="1024" required></label>
+                <label v-if="kind === 'sftp'" class="field">{{ t('hostKeyFingerprint') }}
+                  <input v-model.trim="fingerprint" :placeholder="t('sha2562')" minlength="50" maxlength="50" required>
                 </label>
               </template>
             </div>
-            <p v-if="kind === 'ftp'">FTP sends the password and backup contents unencrypted.</p>
-            <p v-if="kind === 'ftp' || kind === 'ftps'">The server must support passive transfers and MLSD directory listings.</p>
+            <p v-if="kind === 'ftp'">{{ t('ftpSendsThePasswordAndBackupContentsUnencrypted') }}</p>
+            <p v-if="kind === 'ftp' || kind === 'ftps'">{{ t('theServerMustSupportPassiveTransfersAndMlsdDirectory') }}</p>
             <details v-if="kind === 'drive'">
-              <summary>Set up Google Drive access</summary>
+              <summary>{{ t('setUpGoogleDriveAccess') }}</summary>
               <ol>
-                <li>Enable the Drive API in your Google Cloud project. Create a web OAuth client and register the HTTPS URL for <code>developers.google.com/oauthplayground</code> as an authorized redirect URI.</li>
-                <li>For an external OAuth app, set its publishing status to In production before obtaining the refresh token. Tokens issued for Drive access while the app is in Testing expire after seven days. If you already created a Testing token, obtain a new one after publishing.</li>
-                <li>In the OAuth Playground settings, select offline access and use your own OAuth credentials. Under Drive API v3, authorize the scope ending in <code>drive.file</code> and exchange the authorization code for a refresh token.</li>
-                <li>In the Playground, send a POST request over HTTPS to <code>www.googleapis.com/drive/v3/files</code> with a JSON body of <code>{"name":"LUDOM PANEL backups","mimeType":"application/vnd.google-apps.folder"}</code>. Use the returned <code>id</code> as the Drive folder ID.</li>
+                <li>{{ t('enableTheDriveApiInYourGoogleCloudProject') }} <code>{{ t('developersGoogleComOauthplayground') }}</code> {{ t('asAnAuthorizedRedirectUri') }}</li>
+                <li>{{ t('forAnExternalOauthAppSetItsPublishingStatus') }}</li>
+                <li>{{ t('inTheOauthPlaygroundSettingsSelectOfflineAccessAnd') }} <code>{{ t('driveFile') }}</code> {{ t('andExchangeTheAuthorizationCodeForARefreshToken') }}</li>
+                <li>{{ t('inThePlaygroundSendAPostRequestOverHttps') }} <code>{{ t('wwwGoogleapisComDriveV3Files') }}</code> {{ t('withAJsonBodyOf') }} <code>{{ t('nameLudomPanelBackupsMimetypeApplicationVndGoogleApps') }}</code>{{ t('useTheReturned') }} <code>{{ t('id') }}</code> {{ t('asTheDriveFolderId') }}</li>
               </ol>
             </details>
-            <p v-if="kind === 'ftp' || kind === 'ftps' || kind === 'drive'">Remote cleanup follows local retention and keeps the last verified recovery point for active accounts. Cleanup pauses when this destination is disabled or replaced.</p>
+            <p v-if="kind === 'ftp' || kind === 'ftps' || kind === 'drive'">{{ t('remoteCleanupFollowsLocalRetentionAndKeepsTheLast') }}</p>
             <div class="actions">
-              <button class="primary" type="submit">Save target</button>
-              <button class="danger" v-if="target.data.value || target.error.value" type="button" @click="removeTarget">Disable uploads</button>
+              <button class="primary" type="submit">{{ t('saveTarget') }}</button>
+              <button class="danger" v-if="target.data.value || target.error.value" type="button" @click="removeTarget">{{ t('disableUploads') }}</button>
             </div>
           </fieldset>
       </form>

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { adminStatus } from '../status'
+import { t } from '../../shared/i18n'
+
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useAdminApi, type AdminSchema } from '../api'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -14,7 +17,7 @@ const MailQueue = defineAsyncComponent(() => import('../components/MailQueue.vue
 
 const api = useAdminApi()
 const showQueue = ref(false)
-const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mailboxes.')
+const { data, pending, error, refresh } = useResource(api.mail, () => t('couldNotLoadMailboxes'))
 const rows = computed(() => data.value?.domains.flatMap((domain) =>
   domain.mailboxes.map((mailbox) => ({ domain, mailbox, address: `${mailbox.local}@${domain.domain}` })),
 ) ?? [])
@@ -45,41 +48,41 @@ watch([updating, pending, error], ([updating, loading, failure], _previous, clea
 
 function authorize(domain: AdminSchema['MailView']) {
   confirmation.value = {
-    title: `Authorize mail for ${domain.domain}?`,
-    message: 'When this site has mail settings, this server will route its email locally. Verify that you control mail delivery for the domain before authorizing it.',
-    action: 'Authorize local mail',
+    title: t('authorizeMailForDomain', { domain: domain.domain }),
+    message: t('whenThisSiteHasMailSettingsThisServerWill'),
+    action: t('authorizeLocalMail'),
     run: () => void action.run(async (signal) => {
       await api.authorizeMail(domain.site_id, domain.revision, signal)
       if (!signal.aborted) await refresh()
-    }, 'Could not authorize mail hosting.'),
+    }, t('couldNotAuthorizeMailHosting')),
   }
 }
 
 function clear(domain: AdminSchema['MailView']) {
   confirmation.value = {
-    title: `Clear mail for ${domain.domain}?`,
-    message: 'This permanently deletes stored messages, mailing list members and pending posts. It also revokes local delivery authorization. Wait for the mail change to apply before deleting the site.',
-    action: 'Clear mail and delete messages',
+    title: t('clearMailForDomain', { domain: domain.domain }),
+    message: t('thisPermanentlyDeletesStoredMessagesMailingListMembersAnd'),
+    action: t('clearMailAndDeleteMessages'),
     danger: true,
     verification: 'DELETE',
     run: () => void action.run(async (signal) => {
       await api.clearMail(domain.site_id, domain.revision, signal)
       if (!signal.aborted) await refresh()
-    }, 'Could not clear mail settings.'),
+    }, t('couldNotClearMailSettings')),
   }
 }
 
 function clearAccount(id: number, account: string) {
   confirmation.value = {
-    title: `Clear mail for account ${account}?`,
-    message: 'This permanently deletes stored messages, mailing list members and pending posts. It clears mail settings and authorization for every site on the account.',
-    action: 'Clear account mail and delete messages',
+    title: t('clearMailForAccountAccount', { account }),
+    message: t('thisPermanentlyDeletesStoredMessagesMailingListMembersAnd2'),
+    action: t('clearAccountMailAndDeleteMessages'),
     danger: true,
     verification: 'DELETE',
     run: () => void action.run(async (signal) => {
       await api.clearAccountMail(id, signal)
       if (!signal.aborted) await refresh()
-    }, 'Could not clear account mail.'),
+    }, t('couldNotClearAccountMail')),
   }
 }
 
@@ -91,24 +94,24 @@ function saveRelay(domain: AdminSchema['MailView']) {
       delete splitHosts.value[domain.site_id]
       await refresh()
     }
-  }, 'Could not save split delivery.')
+  }, t('couldNotSaveSplitDelivery'))
 }
 
 function checkUsage(site: number, local: string, address: string) {
   void action.run(async (signal) => {
     const result = await api.mailUsage(site, local, signal)
     if (!signal.aborted) usage.value[address] = result.used_kib
-  }, 'Could not load mailbox usage.')
+  }, t('couldNotLoadMailboxUsage'))
 }
 </script>
 
 <template>
   <section aria-labelledby="mailboxes-title">
-    <PageHeader title="Mailboxes" description="Manage local mail authorization and review mailbox usage." heading-id="mailboxes-title">
-      <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
+    <PageHeader :title="t('mailboxes')" :description="t('manageLocalMailAuthorizationAndReviewMailboxUsage')" heading-id="mailboxes-title">
+      <button class="primary" type="button" :disabled="pending" @click="refresh">{{ t('refresh') }}</button>
       <template #secondary>
         <button type="button" :aria-expanded="showQueue" @click="showQueue = !showQueue">
-          {{ showQueue ? 'Hide mail queue' : 'Mail queue' }}
+          {{ showQueue ? t('hideMailQueue') : t('mailQueue') }}
         </button>
       </template>
     </PageHeader>
@@ -116,71 +119,71 @@ function checkUsage(site: number, local: string, address: string) {
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <SpamPolicy v-if="data?.enabled && data.spam_policy" :key="data.spam_policy.revision"
         :settings="data.spam_policy" @saved="refresh" />
-      <DataTable v-if="data?.domains.length" label="Mail domains" :rows="data.domains" :search-text="domain => domain.domain" :sort-text="domain => domain.domain" v-slot="{ rows: displayed }">
+      <DataTable v-if="data?.domains.length" :label="t('mailDomains')" :rows="data.domains" :search-text="domain => domain.domain" :sort-text="domain => domain.domain" v-slot="{ rows: displayed }">
         <thead role="rowgroup"><tr role="row">
-          <th role="columnheader" scope="col">Domain</th>
-          <th role="columnheader" scope="col">Authorization</th>
-          <th role="columnheader" scope="col">Settings</th>
-          <th role="columnheader" scope="col">Actions</th>
+          <th role="columnheader" scope="col">{{ t('domain') }}</th>
+          <th role="columnheader" scope="col">{{ t('authorization') }}</th>
+          <th role="columnheader" scope="col">{{ t('settings') }}</th>
+          <th role="columnheader" scope="col">{{ t('actions') }}</th>
         </tr></thead>
         <tbody role="rowgroup">
           <tr v-for="domain in displayed" :key="domain.site_id" role="row">
-            <th role="rowheader" scope="row">{{ domain.domain }} <small>Site #{{ domain.site_id }}</small></th>
-            <td role="cell" data-label="Authorization">{{ domain.authorized ? 'Authorized' : 'Awaiting authorization' }}</td>
-            <td role="cell" data-label="Settings">
-              {{ domain.state }}
+            <th role="rowheader" scope="row">{{ domain.domain }} <small>{{ t('siteSiteId', { site_id: domain.site_id }) }}</small></th>
+            <td role="cell" :data-label="t('authorization')">{{ domain.authorized ? t('authorized') : t('awaitingAuthorization') }}</td>
+            <td role="cell" :data-label="t('settings')">
+              {{ adminStatus(domain.state) }}
               <form v-if="data.enabled && domain.authorized" @submit.prevent="saveRelay(domain)">
-                <label class="field">Split delivery relay for {{ domain.domain }}
+                <label class="field">{{ t('splitDeliveryRelayForDomain', { domain: domain.domain }) }}
                   <input :value="splitHosts[domain.site_id] ?? domain.split_delivery ?? ''"
-                    maxlength="253" placeholder="Disabled"
+                    maxlength="253" :placeholder="t('disabled')"
                     @input="splitHosts[domain.site_id] = ($event.target as HTMLInputElement).value">
                 </label>
-                <p v-if="domain.split_delivery">Unknown recipients are relayed to {{ domain.split_delivery }}.</p>
-                <button type="submit" :disabled="action.busy.value || domain.state === 'pending'">Save split delivery</button>
+                <p v-if="domain.split_delivery">{{ t('unknownRecipientsAreRelayedToSplitDelivery', { split_delivery: domain.split_delivery }) }}</p>
+                <button type="submit" :disabled="action.busy.value || domain.state === 'pending'">{{ t('saveSplitDelivery') }}</button>
               </form>
             </td>
-            <td role="cell" data-label="Actions">
+            <td role="cell" :data-label="t('actions')">
               <button v-if="data.enabled && !domain.authorized" type="button"
                 :disabled="action.busy.value || domain.state === 'pending'"
-                @click="authorize(domain)">Authorize mail</button>
+                @click="authorize(domain)">{{ t('authorizeMail') }}</button>
               <button v-if="domain.authorized || domain.can_clear" class="danger" type="button"
                 :disabled="action.busy.value || domain.state === 'pending'"
-                @click="clear(domain)">Clear mail</button>
+                @click="clear(domain)">{{ t('clearMail') }}</button>
             </td>
           </tr>
         </tbody>
       </DataTable>
-      <DataTable v-if="mailAccounts.size" label="Accounts with mail">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+      <DataTable v-if="mailAccounts.size" :label="t('accountsWithMail')">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('account') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th></tr></thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="[id, account] in mailAccounts" :key="id">
             <th role="rowheader" scope="row">{{ account.name }}</th>
-            <td role="cell" data-label="Actions"><button class="danger" type="button" :disabled="action.busy.value || account.pending"
-              @click="clearAccount(id, account.name)">Clear account mail</button></td>
+            <td role="cell" :data-label="t('actions')"><button class="danger" type="button" :disabled="action.busy.value || account.pending"
+              @click="clearAccount(id, account.name)">{{ t('clearAccountMail') }}</button></td>
           </tr>
         </tbody>
       </DataTable>
-      <DataTable v-if="rows.length" label="Mailboxes" :rows="rows" :search-text="row => row.address" :sort-text="row => row.address" v-slot="{ rows: displayed }">
+      <DataTable v-if="rows.length" :label="t('mailboxes')" :rows="rows" :search-text="row => row.address" :sort-text="row => row.address" v-slot="{ rows: displayed }">
         <thead role="rowgroup"><tr role="row">
-          <th role="columnheader" scope="col">Address</th><th role="columnheader" scope="col">Account</th>
-          <th role="columnheader" scope="col">Quota</th><th role="columnheader" scope="col">Usage</th>
-          <th role="columnheader" scope="col">Settings</th>
+          <th role="columnheader" scope="col">{{ t('address') }}</th><th role="columnheader" scope="col">{{ t('account') }}</th>
+          <th role="columnheader" scope="col">{{ t('quota') }}</th><th role="columnheader" scope="col">{{ t('usage') }}</th>
+          <th role="columnheader" scope="col">{{ t('settings') }}</th>
         </tr></thead>
         <tbody role="rowgroup">
           <tr v-for="{ domain, mailbox, address } in displayed" :key="address" role="row">
             <th role="rowheader" scope="row">{{ address }}</th>
-            <td role="cell" data-label="Account">{{ domain.account }}</td>
-            <td role="cell" data-label="Quota">{{ mailbox.quota_mb }} MiB</td>
-            <td role="cell" data-label="Usage">
-              <span v-if="usage[address] !== undefined">{{ usage[address] }} KiB used </span>
+            <td role="cell" :data-label="t('account')">{{ domain.account }}</td>
+            <td role="cell" :data-label="t('quota')">{{ mailbox.quota_mb }} MiB</td>
+            <td role="cell" :data-label="t('usage')">
+              <span v-if="usage[address] !== undefined">{{ t('valueKibUsed', { value: usage[address] }) }} </span>
               <button type="button" :disabled="action.busy.value"
-                @click="checkUsage(domain.site_id, mailbox.local, address)">Check usage</button>
+                @click="checkUsage(domain.site_id, mailbox.local, address)">{{ t('checkUsage') }}</button>
             </td>
-            <td role="cell" data-label="Settings">{{ domain.state }}</td>
+            <td role="cell" :data-label="t('settings')">{{ adminStatus(domain.state) }}</td>
           </tr>
         </tbody>
       </DataTable>
-      <EmptyState v-else :title="data?.enabled ? 'No mailboxes yet.' : 'Mail hosting is disabled on this server.'" />
+      <EmptyState v-else :title="data?.enabled ? t('noMailboxesYet') : t('mailHostingIsDisabledOnThisServer')" />
     </ResourceState>
     <ConfirmDialog
       v-if="confirmation"

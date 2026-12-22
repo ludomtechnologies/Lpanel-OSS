@@ -1,92 +1,94 @@
+import { t } from '../shared/i18n'
+
 import type { SearchSetting } from '../shared/command-search'
 import { notificationKeywords, notificationSettings } from '../shared/settings-search'
 
 export const settingsSections = [
   {
-    id: 'general', label: 'General & branding', description: 'Manage the panel identity and client signups.',
+    id: 'general', get label() { return t('generalBranding') }, get description() { return t('manageThePanelIdentityAndClientSignups') },
     component: () => import('./views/SettingsView.vue'), props: { section: 'general' },
-    settings: [
-      ['Brand name', 'brand-name', 'panel company name'],
-      ['Logo URL', 'logo-url', 'branding image'],
-      ['Webmail accent color', 'webmail-accent-color', 'roundcube theme colour'],
-      ['Client signups', 'client-signups', 'registration register open enable'],
-      ['Default language', 'default-language', 'locale translation localization'],
-    ],
+    get settings() { return [
+      [t('brandName'), 'brand-name', 'panel company name'],
+      [t('logoUrl'), 'logo-url', 'branding image'],
+      [t('webmailAccentColor'), 'webmail-accent-color', 'roundcube theme colour'],
+      [t('clientSignups'), 'client-signups', 'registration register open enable'],
+      [t('defaultLanguage'), 'default-language', 'locale translation localization'],
+    ] as const },
   },
   {
-    id: 'landing', label: 'Landing page', description: 'Edit the public storefront content.',
+    id: 'landing', get label() { return t('landingPage') }, get description() { return t('editThePublicStorefrontContent') },
     component: () => import('./views/SettingsView.vue'), props: { section: 'landing' },
-    settings: [
-      ['Promo bar', 'promo-bar', 'banner promotion'],
-      ['Hero headline', 'hero-headline', 'title'],
-      ['Featured plan', 'featured-plan', 'package pricing'],
-      ['Hero description', 'hero-description', 'subtitle'],
-      ['Public contact email', 'public-contact-email', 'support'],
-      ['Terms URL', 'terms-url', 'legal terms of service'],
-      ['Privacy URL', 'privacy-url', 'legal privacy policy'],
-      ['Hosting features', 'hosting-features'],
-      ['Frequently asked questions', 'landing-faq', 'faq'],
-    ],
+    get settings() { return [
+      [t('promoBar'), 'promo-bar', 'banner promotion'],
+      [t('heroHeadline'), 'hero-headline', 'title'],
+      [t('featuredPlan'), 'featured-plan', 'package pricing'],
+      [t('heroDescription'), 'hero-description', 'subtitle'],
+      [t('publicContactEmail'), 'public-contact-email', 'support'],
+      [t('termsUrl'), 'terms-url', 'legal terms of service'],
+      [t('privacyUrl'), 'privacy-url', 'legal privacy policy'],
+      [t('hostingFeatures'), 'hosting-features'],
+      [t('frequentlyAskedQuestions'), 'landing-faq', 'faq'],
+    ] as const },
   },
   {
-    id: 'webmail', label: 'Webmail', description: 'Install and manage Roundcube for hosted mailboxes.',
+    id: 'webmail', get label() { return t('webmail') }, get description() { return t('installAndManageRoundcubeForHostedMailboxes') },
     component: () => import('./views/WebmailSettings.vue'), keywords: 'roundcube imap',
-    settings: [['Roundcube webmail', 'webmail-heading', 'enable disable install']],
+    get settings() { return [[t('roundcubeWebmail'), 'webmail-heading', 'enable disable install']] as const },
   },
   {
-    id: 'email', label: 'Email & SMTP', description: 'Review the sender and configure outbound mail delivery.',
+    id: 'email', get label() { return t('emailSmtp') }, get description() { return t('reviewTheSenderAndConfigureOutboundMailDelivery') },
     component: () => import('./views/EmailSettingsView.vue'),
-    settings: [
-      ['Panel mail sender', 'smtp', 'from address'],
-      ['Relay host', 'smtp-relay-host', 'outbound server hostname smarthost'],
-      ['Relay port', 'smtp-relay-port', 'outbound port'],
-      ['Relay username', 'smtp-relay-username', 'outbound authentication'],
-      ['Relay password', 'smtp-relay-password', 'outbound authentication'],
-      ['Test recipient', 'smtp-test-recipient', 'send test email'],
-    ],
+    get settings() { return [
+      [t('panelMailSender'), 'smtp', 'from address'],
+      [t('relayHost'), 'smtp-relay-host', 'outbound server hostname smarthost'],
+      [t('relayPort'), 'smtp-relay-port', 'outbound port'],
+      [t('relayUsername'), 'smtp-relay-username', 'outbound authentication'],
+      [t('relayPassword'), 'smtp-relay-password', 'outbound authentication'],
+      [t('testRecipient'), 'smtp-test-recipient', 'send test email'],
+    ] as const },
   },
   {
-    id: 'notifications', label: 'Notifications', description: 'Manage alerts, delivery channels and panel defaults.',
+    id: 'notifications', get label() { return t('notifications') }, get description() { return t('manageAlertsDeliveryChannelsAndPanelDefaults') },
     component: () => import('../shared/views/NotificationSettings.vue'), keywords: notificationKeywords,
-    settings: [...notificationSettings(), ['Default email delivery', 'notification-default-email', 'panel defaults'],
-      ['Default notification events', 'notification-default-events', 'panel defaults']],
+    get settings() { return [...notificationSettings(), [t('defaultEmailDelivery'), 'notification-default-email', 'panel defaults'],
+      [t('defaultNotificationEvents'), 'notification-default-events', 'panel defaults']] as const },
   },
   {
-    id: 'quick-apps', label: 'Quick apps', description: 'Configure the available installers and WordPress sets.',
+    id: 'quick-apps', get label() { return t('quickApps') }, get description() { return t('configureTheAvailableInstallersAndWordpressSets') },
     component: () => import('./views/QuickAppSettings.vue'), keywords: 'wordpress laravel joomla installer',
-    settings: [['WordPress installer', 'wordpress-installer', 'offer enable'],
-      ['WordPress default version', 'wordpress-default-version', 'quick app installer'],
-      ['Laravel installer', 'laravel-installer', 'offer enable default version'], ['Joomla installer', 'joomla-installer', 'offer enable default version']],
+    get settings() { return [[t('wordpressInstaller'), 'wordpress-installer', 'offer enable'],
+      [t('wordpressDefaultVersion'), 'wordpress-default-version', 'quick app installer'],
+      [t('laravelInstaller'), 'laravel-installer', 'offer enable default version'], [t('joomlaInstaller'), 'joomla-installer', 'offer enable default version']] as const },
   },
   {
-    id: 'php', label: 'PHP versions', description: 'Manage available versions and the default for new accounts.',
+    id: 'php', get label() { return t('phpVersions') }, get description() { return t('manageAvailableVersionsAndTheDefaultForNewAccounts') },
     component: () => import('./views/PhpVersions.vue'), keywords: 'php-fpm install packages',
-    settings: [['Default PHP version', 'php-version-list', 'change select'], ['PHP repository', 'php-repository', 'apt source packages']],
+    get settings() { return [[t('defaultPhpVersion'), 'php-version-list', 'change select'], [t('phpRepository'), 'php-repository', 'apt source packages']] as const },
   },
   {
-    id: 'app-runtimes', label: 'App runtimes', description: 'Install runtimes and choose what hosting accounts can use.',
+    id: 'app-runtimes', get label() { return t('appRuntimes') }, get description() { return t('installRuntimesAndChooseWhatHostingAccountsCanUse') },
     component: () => import('./views/AppRuntimes.vue'),
-    settings: [
+    get settings() { return [
       ['Node.js', 'node-runtime-title', 'node npm javascript'], ['Python', 'python-runtime-title', 'pip'],
-      ['Port-mode networking', 'port-network-title', 'egress slirp4netns'], ['Redis', 'redis-runtime-title', 'object cache'],
-      ['Image optimization', 'image-tools-title', 'webp jpegoptim optipng cwebp'],
-    ],
+      [t('portModeNetworking'), 'port-network-title', 'egress slirp4netns'], ['Redis', 'redis-runtime-title', 'object cache'],
+      [t('imageOptimization'), 'image-tools-title', 'webp jpegoptim optipng cwebp'],
+    ] as const },
   },
   {
-    id: 'ftp', label: 'FTP', description: 'Enable and maintain the FTP service.', component: () => import('./views/FtpSettings.vue'),
-    settings: [['FTP service', 'ftp-heading', 'enable disable ftps']],
+    id: 'ftp', label: 'FTP', get description() { return t('enableAndMaintainTheFtpService') }, component: () => import('./views/FtpSettings.vue'),
+    get settings() { return [[t('ftpService'), 'ftp-heading', 'enable disable ftps']] as const },
   },
   {
-    id: 'modsecurity', label: 'ModSecurity', description: 'Manage the web application firewall component.', component: () => import('./views/ModSecurity.vue'),
-    keywords: 'waf web firewall owasp crs', settings: [['ModSecurity component', 'modsecurity-title', 'enable disable install']],
+    id: 'modsecurity', label: 'ModSecurity', get description() { return t('manageTheWebApplicationFirewallComponent') }, component: () => import('./views/ModSecurity.vue'),
+    keywords: 'waf web firewall owasp crs', get settings() { return [[t('modsecurityComponent'), 'modsecurity-title', 'enable disable install']] as const },
   },
   {
-    id: 'ssh', label: 'SSH', description: 'Manage the SSH service for hosting accounts.', component: () => import('./views/SshComponent.vue'),
-    settings: [['Jailed SSH', 'jailed-ssh-heading', 'enable disable terminal shell']],
+    id: 'ssh', label: 'SSH', get description() { return t('manageTheSshServiceForHostingAccounts') }, component: () => import('./views/SshComponent.vue'),
+    get settings() { return [[t('jailedSsh'), 'jailed-ssh-heading', 'enable disable terminal shell']] as const },
   },
   {
-    id: 'phpmyadmin', label: 'phpMyAdmin', description: 'Install and update the database administration tool.', component: () => import('./views/ToolsView.vue'),
-    keywords: 'sql mysql mariadb database', settings: [['phpMyAdmin installation', 'phpmyadmin-heading', 'install update']],
+    id: 'phpmyadmin', label: 'phpMyAdmin', get description() { return t('installAndUpdateTheDatabaseAdministrationTool') }, component: () => import('./views/ToolsView.vue'),
+    keywords: 'sql mysql mariadb database', get settings() { return [[t('phpmyadminInstallation'), 'phpmyadmin-heading', 'install update']] as const },
   },
 ] as const satisfies readonly {
   id: string; label: string; description: string; component: () => Promise<unknown>; props?: { section: string }

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { Translation } from 'vue-i18n'
+import { t } from '../shared/i18n'
+
 import { ArrowDown, ArrowRight, Check, ChevronDown, CodeXml, Database, Grid2x2, LayoutDashboard, LockKeyhole, ShieldCheck } from '@lucide/vue'
 import { computed, onMounted } from 'vue'
 import { RouterLink } from 'vue-router'
@@ -16,7 +19,7 @@ const { data: site } = useLandingSite()
 const api = useLandingApi()
 const { data: plans, pending, error, refresh } = useResource(
   (signal) => site.value?.signups_open ? api.plans(signal) : Promise.resolve([]),
-  'Could not load hosting plans.',
+  () => t('couldNotLoadHostingPlans'),
 )
 const startingPrices = computed(() => {
   const byCurrency = new Map<string, PublicPlan>()
@@ -39,23 +42,24 @@ onMounted(() => {
     <section class="hero" aria-labelledby="hero-heading">
       <div class="landing-width hero-inner">
         <div class="hero-copy">
-          <p class="hero-category">Web hosting</p>
+          <p class="hero-category">{{ t('webHosting') }}</p>
           <h1 id="hero-heading">{{ site.hero_headline }}</h1>
           <p class="hero-description">{{ site.hero_subheadline }}</p>
           <div v-if="startingPrices.length" class="hero-prices">
-            <p v-for="plan in startingPrices" :key="plan.currency" class="hero-price">
-              From <strong>{{ plan.currency }} {{ priceAmount(plan) }}</strong> / {{ pricePeriod(plan) }}
-            </p>
+            <Translation v-for="plan in startingPrices" :key="plan.currency" scope="global" tag="p" keypath="startingPlanPrice" class="hero-price">
+              <template #price><strong>{{ plan.currency }} {{ priceAmount(plan) }}</strong></template>
+              <template #period>{{ pricePeriod(plan) }}</template>
+            </Translation>
           </div>
           <div class="hero-actions">
-            <a v-if="site.signups_open" class="landing-cta primary" href="#pricing">Explore plans <ArrowRight :size="18" aria-hidden="true" /></a>
-            <a v-else class="landing-cta primary" href="#pricing">Signup availability <ArrowRight :size="18" aria-hidden="true" /></a>
-            <a v-if="site.features.length" class="landing-cta secondary" href="#features">See what’s included <ArrowDown :size="16" aria-hidden="true" /></a>
+            <a v-if="site.signups_open" class="landing-cta primary" href="#pricing">{{ t('explorePlans') }} <ArrowRight :size="18" aria-hidden="true" /></a>
+            <a v-else class="landing-cta primary" href="#pricing">{{ t('signupAvailability') }} <ArrowRight :size="18" aria-hidden="true" /></a>
+            <a v-if="site.features.length" class="landing-cta secondary" href="#features">{{ t('seeWhatsIncluded') }} <ArrowDown :size="16" aria-hidden="true" /></a>
           </div>
-          <ul class="hero-trust" aria-label="Hosting benefits">
-            <li><Check :size="16" aria-hidden="true" /> Free SSL</li>
-            <li><Check :size="16" aria-hidden="true" /> One-click apps</li>
-            <li><Check :size="16" aria-hidden="true" /> Isolated accounts</li>
+          <ul class="hero-trust" :aria-label="t('hostingBenefits')">
+            <li><Check :size="16" aria-hidden="true" /> {{ t('freeSsl') }}</li>
+            <li><Check :size="16" aria-hidden="true" /> {{ t('oneClickApps') }}</li>
+            <li><Check :size="16" aria-hidden="true" /> {{ t('isolatedAccounts') }}</li>
           </ul>
         </div>
         <HeroArt />
@@ -65,14 +69,14 @@ onMounted(() => {
     <section id="pricing" class="landing-width storefront-section" aria-labelledby="pricing-heading">
       <div class="storefront-heading pricing-heading">
         <div>
-          <h2 id="pricing-heading">Find your hosting plan</h2>
-          <p v-if="site.signups_open">Compare what’s included and choose the room you need for your sites.</p>
+          <h2 id="pricing-heading">{{ t('findYourHostingPlan') }}</h2>
+          <p v-if="site.signups_open">{{ t('compareWhatsIncludedAndChooseTheRoomYouNeed') }}</p>
         </div>
-        <a v-if="site.signups_open && plans && plans.length > 1" class="storefront-link" href="#compare">Compare limits <ArrowDown :size="16" aria-hidden="true" /></a>
+        <a v-if="site.signups_open && plans && plans.length > 1" class="storefront-link" href="#compare">{{ t('compareLimits') }} <ArrowDown :size="16" aria-hidden="true" /></a>
       </div>
       <div v-if="!site.signups_open" class="landing-card landing-notice">
-        <h3>Coming soon</h3>
-        <p>Signups are currently closed.</p>
+        <h3>{{ t('comingSoon') }}</h3>
+        <p>{{ t('signupsAreCurrentlyClosed') }}</p>
       </div>
       <ResourceState v-else :pending="pending" :error="error" @retry="refresh">
         <div v-if="plans?.length" class="plan-grid">
@@ -80,25 +84,25 @@ onMounted(() => {
             v-for="plan in plans" :key="plan.slug" class="landing-card plan-card"
             :class="{ 'plan-featured': plan.slug === site.featured_plan_slug }"
           >
-            <p v-if="plan.slug === site.featured_plan_slug" class="plan-badge">Most popular</p>
+            <p v-if="plan.slug === site.featured_plan_slug" class="plan-badge">{{ t('mostPopular') }}</p>
             <h3>{{ plan.name }}</h3>
             <PlanSummary :plan="plan">
               <RouterLink
                 class="landing-cta plan-cta"
                 :class="plan.slug === site.featured_plan_slug ? 'primary' : 'secondary'"
                 :to="{ name: 'signup', params: { slug: plan.slug } }"
-              >Choose {{ plan.name }} <ArrowRight :size="16" aria-hidden="true" /></RouterLink>
+              >{{ t('chooseName', { name: plan.name }) }} <ArrowRight :size="16" aria-hidden="true" /></RouterLink>
             </PlanSummary>
           </article>
         </div>
-        <p v-else class="landing-card">No hosting plans are available right now.</p>
+        <p v-else class="landing-card">{{ t('noHostingPlansAreAvailableRightNow') }}</p>
       </ResourceState>
     </section>
 
     <section v-if="site.features.length" id="features" class="feature-section" aria-labelledby="features-heading">
       <div class="landing-width storefront-section">
         <div class="storefront-heading">
-          <h2 id="features-heading">What comes with your hosting</h2>
+          <h2 id="features-heading">{{ t('whatComesWithYourHosting') }}</h2>
         </div>
         <ul class="feature-grid">
           <li v-for="(feature, index) in site.features" :key="index" class="feature-card">
@@ -112,13 +116,13 @@ onMounted(() => {
 
     <section v-if="site.signups_open && plans?.length" id="compare" class="landing-width storefront-section" aria-labelledby="compare-heading">
       <div class="storefront-heading">
-        <h2 id="compare-heading">Compare plan limits</h2>
+        <h2 id="compare-heading">{{ t('comparePlanLimits') }}</h2>
       </div>
       <div class="comparison-scroll" role="region" aria-labelledby="compare-heading" tabindex="0">
         <table class="comparison">
           <thead>
             <tr>
-              <th scope="col">Limits</th>
+              <th scope="col">{{ t('limits') }}</th>
               <th v-for="plan in plans" :key="plan.slug" scope="col">{{ plan.name }}</th>
             </tr>
           </thead>
@@ -134,7 +138,7 @@ onMounted(() => {
 
     <section v-if="site.faq.length" id="faq" class="landing-width storefront-section faq-section" aria-labelledby="faq-heading">
       <div class="storefront-heading">
-        <h2 id="faq-heading">Frequently asked questions</h2>
+        <h2 id="faq-heading">{{ t('frequentlyAskedQuestions') }}</h2>
       </div>
       <div class="faq-list">
         <details v-for="(item, index) in site.faq" :key="index" name="landing-faq">
@@ -147,10 +151,10 @@ onMounted(() => {
     <section v-if="site.signups_open && plans?.length" class="landing-width final-section" aria-labelledby="final-heading">
       <div class="final-cta">
         <div>
-          <h2 id="final-heading">Ready to get your site online?</h2>
-          <p>Choose a plan and request your hosting account.</p>
+          <h2 id="final-heading">{{ t('readyToGetYourSiteOnline') }}</h2>
+          <p>{{ t('chooseAPlanAndRequestYourHostingAccount') }}</p>
         </div>
-        <a class="landing-cta" href="#pricing">Choose a plan <ArrowRight :size="18" aria-hidden="true" /></a>
+        <a class="landing-cta" href="#pricing">{{ t('chooseAPlan') }} <ArrowRight :size="18" aria-hidden="true" /></a>
       </div>
     </section>
   </template>

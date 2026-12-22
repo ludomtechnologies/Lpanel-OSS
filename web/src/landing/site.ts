@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import { inject, type InjectionKey } from 'vue'
 
 import { useResource } from '../shared/resource'
@@ -7,6 +9,6 @@ export const landingSiteKey: InjectionKey<ReturnType<typeof useResource<PublicSi
 
 export function useLandingSite() {
   const site = inject(landingSiteKey)
-  if (!site) throw new Error('The landing site settings are unavailable.')
+  if (!site) throw new Error(t('theLandingSiteSettingsAreUnavailable'))
   return site
 }

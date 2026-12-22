@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import type { AdminSchema } from './api'
 
 export function suggestedUsername(email: string, used: string[]) {
@@ -21,9 +23,9 @@ export function customerDefaults(clients: AdminSchema['ClientView'][], plans: Ad
 
 export function customerSummary(customer: string, plan: string, domain: string, username: string) {
   return [
-    { label: 'Customer', value: customer },
-    { label: 'Hosting plan', value: plan },
-    { label: 'Website address', value: domain },
-    { label: 'Hosting account name', value: username },
+    { label: t('customer'), value: customer },
+    { label: t('hostingPlan'), value: plan },
+    { label: t('websiteAddress'), value: domain },
+    { label: t('hostingAccountName'), value: username },
   ]
 }

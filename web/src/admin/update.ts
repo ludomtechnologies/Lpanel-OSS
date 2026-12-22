@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import type { createAdminApi } from './api'
 
 import type { UpdateLoader } from '../shared/terminal-jobs'
@@ -28,21 +30,21 @@ export function updateProgress(loadUpdates: ReturnType<typeof createAdminApi>['u
       const finishedAt = manual.checked_at
       switch (manual.state) {
         case 'updated':
-          return { status: 'ok', startedAt, finishedAt, reload: true, summary: `Updated to LUDOM PANEL ${manual.current}.` }
+          return { status: 'ok', startedAt, finishedAt, reload: true, summary: t('updatedToLudomPanelCurrent', { current: manual.current }) }
         case 'up_to_date':
-          return { status: 'ok', startedAt, finishedAt, summary: 'You are running the latest release.' }
+          return { status: 'ok', startedAt, finishedAt, summary: t('youAreRunningTheLatestRelease') }
         case 'rolled_back':
-          return { status: 'failed', startedAt, finishedAt, failure: `Update rolled back to LUDOM PANEL ${manual.current}.` }
+          return { status: 'failed', startedAt, finishedAt, failure: t('updateRolledBackToLudomPanelCurrent', { current: manual.current }) }
         case 'rollback_failed':
-          return { status: 'failed', startedAt, finishedAt, failure: 'Rollback failed. The restored release could not be verified.' }
+          return { status: 'failed', startedAt, finishedAt, failure: t('rollbackFailedTheRestoredReleaseCouldNotBeVerified') }
         case 'blocked':
-          return { status: 'failed', startedAt, finishedAt, failure: 'The server could not authorize the update. Check the license and try again.' }
+          return { status: 'failed', startedAt, finishedAt, failure: t('theServerCouldNotAuthorizeTheUpdateCheckThe') }
         default:
-          return { status: 'failed', startedAt, finishedAt, failure: 'The update did not complete. Review the release status before trying again.' }
+          return { status: 'failed', startedAt, finishedAt, failure: t('theUpdateDidNotCompleteReviewTheReleaseStatus') }
       }
     }
     if (running === false) {
-      return { status: 'failed', startedAt: '', failure: 'The update result could not be confirmed yet. Check the release status or reconnect.' }
+      return { status: 'failed', startedAt: '', failure: t('theUpdateResultCouldNotBeConfirmedYetCheck') }
     }
     const phase = status?.state === 'updating'
       ? status.message.toLowerCase().startsWith('activating ') ? 'activate' : status.message.toLowerCase().startsWith('downloading ') ? 'download' : undefined

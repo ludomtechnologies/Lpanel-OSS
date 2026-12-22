@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import { computed, inject, ref, type InjectionKey } from 'vue'
 
 import { useAdminApi } from './api'
@@ -7,11 +9,11 @@ export function useAttentionResources(authenticated: () => boolean = () => true)
   const api = useAdminApi()
   const counts = useResource(
     (signal) => authenticated() ? api.dashboardCounts(signal) : Promise.resolve(null),
-    'Could not load order and job totals.',
+    () => t('couldNotLoadOrderAndJobTotals'),
   )
   const updates = useResource(
     (signal) => authenticated() ? api.updates(signal) : Promise.resolve(null),
-    'Could not load update status.',
+    () => t('couldNotLoadUpdateStatus'),
   )
   const pending = computed(() => counts.data.value?.pending_orders)
   const failed = computed(() => counts.data.value?.failed_jobs)

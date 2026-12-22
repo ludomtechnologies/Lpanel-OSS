@@ -7,7 +7,7 @@ import { useToasts } from './toasts'
 
 export function useResource<T>(
   load: (signal: AbortSignal) => Promise<T>,
-  fallback: string,
+  fallback: string | (() => string),
   { keepDataOnError = false, timeoutMs }: { keepDataOnError?: boolean; timeoutMs?: number } = {},
 ) {
   const data = shallowRef<T | null>(null)
@@ -36,7 +36,7 @@ export function useResource<T>(
       if (!keepDataOnError) data.value = null
       error.value = failure instanceof ApiError && [404, 501].includes(failure.status)
         ? t('thisFeatureIsUnavailableOnThisServer')
-        : apiErrorMessage(failure, fallback)
+        : apiErrorMessage(failure, typeof fallback === 'function' ? fallback() : fallback)
     } finally {
       globalThis.clearTimeout(timer)
       if (request === current) {

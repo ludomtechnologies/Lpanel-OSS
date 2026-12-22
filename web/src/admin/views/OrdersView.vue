@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { adminStatus } from '../status'
+import { t } from '../../shared/i18n'
+
 import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
@@ -19,7 +22,7 @@ const orderTone = {
 const api = useAdminApi()
 const toast = useToasts()
 const pages = ref<(string | undefined)[]>([undefined])
-const { data, pending, error, refresh } = useResource((signal) => api.orders(pages.value.at(-1), signal), 'Could not load orders.')
+const { data, pending, error, refresh } = useResource((signal) => api.orders(pages.value.at(-1), signal), () => t('couldNotLoadOrders'))
 const { busy, run } = useAction()
 const decision = ref<{ order: AdminSchema['OrderView']; approve: boolean } | null>(null)
 const note = ref('')
@@ -27,9 +30,9 @@ const domain = ref('')
 const job = ref<{ id: string; message: string } | null>(null)
 const canEditDomain = computed(() => decision.value?.approve && decision.value.order.retry_mode === 'edit')
 const decisionLabel = computed(() => {
-  if (!decision.value?.approve) return 'Reject order'
-  if (canEditDomain.value) return 'Edit and retry'
-  return decision.value.order.status === 'failed' ? 'Retry provisioning' : 'Approve order'
+  if (!decision.value?.approve) return t('rejectOrder')
+  if (canEditDomain.value) return t('editAndRetry')
+  return decision.value.order.status === 'failed' ? t('retryProvisioning') : t('approveOrder')
 })
 
 function goTo(next: string | null) {
@@ -39,7 +42,7 @@ function goTo(next: string | null) {
 }
 
 function target(order: AdminSchema['OrderView']) {
-  return order.upgrade_account_id ? `Hosting account #${order.upgrade_account_id}` : order.primary_domain
+  return order.upgrade_account_id ? t('hostingAccountNumber', { id: order.upgrade_account_id }) : order.primary_domain
 }
 
 function choose(order: AdminSchema['OrderView'], approve: boolean) {
@@ -51,7 +54,7 @@ function choose(order: AdminSchema['OrderView'], approve: boolean) {
 function submit() {
   const selection = decision.value
   if (!selection) return
-  const approvalMessage = selection.order.upgrade_account_id ? 'Upgrade approved.' : 'Provisioning queued.'
+  const approvalMessage = selection.order.upgrade_account_id ? t('upgradeApproved') : t('provisioningQueued')
   const body: AdminSchema['OrderDecision'] = {
     revision: selection.order.revision,
     admin_note: note.value.trim() || null,
@@ -79,82 +82,82 @@ function submit() {
       throw failure
     }
     decision.value = null
-    toast.show(selection.approve ? approvalMessage : 'Order rejected.')
+    toast.show(selection.approve ? approvalMessage : t('orderRejected'))
     await refresh()
-  }, 'Could not save the order decision.')
+  }, t('couldNotSaveTheOrderDecision'))
 }
 </script>
 
 <template>
   <section>
-    <PageHeader title="Orders" description="Review and process hosting orders and plan upgrades.">
-      <button class="primary" type="button" :disabled="busy || pending || !!decision" @click="refresh">Refresh</button>
+    <PageHeader :title="t('orders')" :description="t('reviewAndProcessHostingOrdersAndPlanUpgrades')">
+      <button class="primary" type="button" :disabled="busy || pending || !!decision" @click="refresh">{{ t('refresh') }}</button>
     </PageHeader>
     <p v-if="job" class="admin-banner" role="status">
-      {{ job.message }} <RouterLink :to="{ name: 'job', params: { id: job.id } }">View job #{{ job.id }}</RouterLink>
+      {{ job.message }} <RouterLink :to="{ name: 'job', params: { id: job.id } }">{{ t('viewJobId', { id: job.id }) }}</RouterLink>
     </p>
     <form v-if="decision" class="admin-surface admin-form" @submit.prevent="submit">
-      <h3>{{ decisionLabel }} for {{ target(decision.order) }}</h3>
-      <p>{{ decision.order.plan_snapshot.name }} (Plan ID {{ decision.order.plan_snapshot.id }})</p>
+      <h3>{{ t('decisionlabelForValue', { decisionLabel, value: target(decision.order) }) }}</h3>
+      <p>{{ t('namePlanIdId', { name: decision.order.plan_snapshot.name, id: decision.order.plan_snapshot.id }) }}</p>
       <label v-if="canEditDomain" class="field">
-        Primary domain
+        {{ t('primaryDomain') }}
         <input v-model.trim="domain" type="text" maxlength="253" required :disabled="busy">
       </label>
       <label class="field">
-        Admin note
+        {{ t('adminNote') }}
         <textarea v-model="note" rows="3" maxlength="4096" :disabled="busy" />
       </label>
       <div class="actions">
         <button class="primary" type="submit" :disabled="busy">
           {{ decisionLabel }}
         </button>
-        <button type="button" :disabled="busy" @click="decision = null">Cancel</button>
+        <button type="button" :disabled="busy" @click="decision = null">{{ t('cancel') }}</button>
       </div>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="data?.items.length" label="Orders" :rows="data.items" :search-text="order => [target(order), order.plan_snapshot.name, order.status].join(' ')" :sort-text="target" server-page v-slot="{ rows: displayed }">
+      <DataTable v-if="data?.items.length" :label="t('orders')" :rows="data.items" :search-text="order => [target(order), order.plan_snapshot.name, order.status].join(' ')" :sort-text="target" server-page v-slot="{ rows: displayed }">
         <thead role="rowgroup">
           <tr role="row">
-            <th role="columnheader" scope="col">Domain or account</th><th role="columnheader" scope="col">Client ID</th><th role="columnheader" scope="col">Plan</th>
-            <th role="columnheader" scope="col">Received</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Admin note</th><th role="columnheader" scope="col">Actions</th>
+            <th role="columnheader" scope="col">{{ t('domainOrAccount') }}</th><th role="columnheader" scope="col">{{ t('clientId') }}</th><th role="columnheader" scope="col">{{ t('plan') }}</th>
+            <th role="columnheader" scope="col">{{ t('received') }}</th><th role="columnheader" scope="col">{{ t('status') }}</th><th role="columnheader" scope="col">{{ t('adminNote') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th>
           </tr>
         </thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="order in displayed" :key="order.id">
-            <th role="rowheader" scope="row"><span class="mono">{{ target(order) }}</span> <span v-if="order.upgrade_account_id">(upgrade)</span></th>
-            <td class="mono" role="cell" data-label="Client ID">{{ order.user_id }}</td>
-            <td role="cell" data-label="Plan">{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
-            <td role="cell" data-label="Received">{{ formatDate(order.created_at) }}</td>
-            <td role="cell" data-label="Status">
-              <Badge :tone="orderTone[order.status]">{{ order.status }}</Badge>
-              <p v-if="order.status === 'pending' && !order.confirmed_at">Awaiting order confirmation</p>
-              <p v-if="order.billing_status === 'unpaid'">Awaiting payment</p>
-              <p v-else-if="order.billing_status === 'paid'">Invoice paid</p>
+            <th role="rowheader" scope="row"><span class="mono">{{ target(order) }}</span> <span v-if="order.upgrade_account_id">{{ t('upgrade2') }}</span></th>
+            <td class="mono" role="cell" :data-label="t('clientId')">{{ order.user_id }}</td>
+            <td role="cell" :data-label="t('plan')">{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">{{ t('deleted') }}</span></td>
+            <td role="cell" :data-label="t('received')">{{ formatDate(order.created_at) }}</td>
+            <td role="cell" :data-label="t('status')">
+              <Badge :tone="orderTone[order.status]">{{ adminStatus(order.status) }}</Badge>
+              <p v-if="order.status === 'pending' && !order.confirmed_at">{{ t('awaitingOrderConfirmation') }}</p>
+              <p v-if="order.billing_status === 'unpaid'">{{ t('awaitingPayment') }}</p>
+              <p v-else-if="order.billing_status === 'paid'">{{ t('invoicePaid') }}</p>
               <p v-if="order.provision_error">{{ order.provision_error }}</p>
             </td>
-            <td role="cell" data-label="Admin note">{{ order.admin_note || '—' }}</td>
-            <td role="cell" data-label="Actions">
-              <RowActions v-if="order.status === 'pending'" :label="`Actions for ${target(order)}`">
-                <button type="button" :disabled="busy || !!decision || !order.confirmed_at || order.billing_status === 'unpaid'" @click="choose(order, true)">Approve</button>
-                <button type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
+            <td role="cell" :data-label="t('adminNote')">{{ order.admin_note || '—' }}</td>
+            <td role="cell" :data-label="t('actions')">
+              <RowActions v-if="order.status === 'pending'" :label="t('actionsForValue', { value: target(order) })">
+                <button type="button" :disabled="busy || !!decision || !order.confirmed_at || order.billing_status === 'unpaid'" @click="choose(order, true)">{{ t('approve') }}</button>
+                <button type="button" :disabled="busy || !!decision" @click="choose(order, false)">{{ t('reject') }}</button>
               </RowActions>
-              <RowActions v-else-if="order.retry_mode" :label="`Actions for ${target(order)}`">
+              <RowActions v-else-if="order.retry_mode" :label="t('actionsForValue', { value: target(order) })">
                 <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">
-                  {{ order.retry_mode === 'edit' ? 'Edit and retry' : 'Retry provisioning' }}
+                  {{ order.retry_mode === 'edit' ? t('editAndRetry') : t('retryProvisioning') }}
                 </button>
-                <button v-if="order.retry_mode === 'edit'" type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
+                <button v-if="order.retry_mode === 'edit'" type="button" :disabled="busy || !!decision" @click="choose(order, false)">{{ t('reject') }}</button>
               </RowActions>
             </td>
           </tr>
         </tbody>
       </DataTable>
-      <EmptyState v-else title="No orders." />
+      <EmptyState v-else :title="t('noOrders')" />
     </ResourceState>
-    <nav v-if="pages.length > 1 || data?.next_before_id != null" class="actions pagination" aria-label="Order pages">
-      <button type="button" :disabled="busy || pending || !!decision || pages.length === 1" @click="goTo(null)">Previous</button>
-      <span>Page {{ pages.length }}</span>
+    <nav v-if="pages.length > 1 || data?.next_before_id != null" class="actions pagination" :aria-label="t('orderPages')">
+      <button type="button" :disabled="busy || pending || !!decision || pages.length === 1" @click="goTo(null)">{{ t('previous') }}</button>
+      <span>{{ t('pageLength', { length: pages.length }) }}</span>
       <button type="button" :disabled="busy || pending || !!decision || data?.next_before_id == null"
-        @click="data?.next_before_id != null && goTo(data.next_before_id)">Next</button>
+        @click="data?.next_before_id != null && goTo(data.next_before_id)">{{ t('next') }}</button>
     </nav>
   </section>
 </template>

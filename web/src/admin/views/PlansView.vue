@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { formatNumber } from '../../shared/format'
+import { t } from '../../shared/i18n'
+
 import PhpPlanFields from '../../shared/components/PhpPlanFields.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -19,13 +22,13 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 type Plan = AdminSchema['AdminPlanView']
 type PlanId = Plan['id']
 const resourceFields = [
-  { key: 'cpu_percent', label: 'CPU (%)', min: 1, max: 6400 },
-  { key: 'memory_max_mb', label: 'Memory max (MiB)', min: 128, max: 1048576 },
-  { key: 'memory_high_mb', label: 'Memory high (MiB)', min: 64, max: 1048576 },
-  { key: 'io_weight', label: 'Relative disk I/O weight', min: 1, max: 10000 },
-  { key: 'io_read_mib_s', label: 'Disk read limit (MiB/s)', min: 1, max: 65536 },
-  { key: 'io_write_mib_s', label: 'Disk write limit (MiB/s)', min: 1, max: 65536 },
-  { key: 'tasks_max', label: 'Maximum tasks', min: 32, max: 1048576 },
+  { key: 'cpu_percent', get label() { return t('cpu') }, min: 1, max: 6400 },
+  { key: 'memory_max_mb', get label() { return t('memoryMaxMib') }, min: 128, max: 1048576 },
+  { key: 'memory_high_mb', get label() { return t('memoryHighMib') }, min: 64, max: 1048576 },
+  { key: 'io_weight', get label() { return t('relativeDiskIOWeight') }, min: 1, max: 10000 },
+  { key: 'io_read_mib_s', get label() { return t('diskReadLimitMibS') }, min: 1, max: 65536 },
+  { key: 'io_write_mib_s', get label() { return t('diskWriteLimitMibS') }, min: 1, max: 65536 },
+  { key: 'tasks_max', get label() { return t('maximumTasks') }, min: 32, max: 1048576 },
 ] as const
 type ResourceField = typeof resourceFields[number]['key']
 type ResourceForm = Partial<Record<ResourceField, number | string | null>>
@@ -36,7 +39,7 @@ const api = useAdminApi()
 const loadPhp = async (signal: globalThis.AbortSignal) => (await api.system(signal)).php_versions ?? []
 const route = useRoute()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.plans, 'Could not load plans.')
+const { data, pending, error, refresh } = useResource(api.plans, () => t('couldNotLoadPlans'))
 const { busy, run } = useAction()
 const plans = ref<Plan[]>([])
 const savedOrder = ref<PlanId[]>([])
@@ -154,17 +157,17 @@ function save() {
     }
     if (signal.aborted) return
     editing.value = null
-    toast.show('Plan saved.')
+    toast.show(t('planSaved'))
     await refresh()
-  }, 'Could not save the plan.')
+  }, t('couldNotSaveThePlan'))
 }
 
 function requestRemove(plan: Plan) {
   if (locked.value || dirty.value) return
   confirmation.value = {
-    title: 'Delete plan',
-    message: `Delete the plan "${plan.name}"?`,
-    action: 'Delete plan',
+    title: t('deletePlan'),
+    message: t('deleteThePlanName', { name: plan.name }),
+    action: t('deletePlan'),
     danger: true,
     run: () => remove(plan),
   }
@@ -175,9 +178,9 @@ function remove(plan: Plan) {
   void run(async (signal) => {
     await api.deletePlan(plan.id)
     if (signal.aborted) return
-    toast.show('Plan deleted.')
+    toast.show(t('planDeleted'))
     await refresh()
-  }, 'Could not delete the plan.')
+  }, t('couldNotDeleteThePlan'))
 }
 
 function move(from: number, to: number) {
@@ -209,7 +212,7 @@ function saveOrder() {
   const revision = data.value?.revision
   const ids = plans.value.map(({ id }) => id)
   if (ids.some((id) => typeof id === 'number' && !Number.isSafeInteger(id))) {
-    toast.show('The catalog contains a plan ID outside the supported range.', 'error')
+    toast.show(t('theCatalogContainsAPlanIdOutsideTheSupported'), 'error')
     return
   }
   void run(async (signal) => {
@@ -223,56 +226,56 @@ function saveOrder() {
         if (signal.aborted) return
         await refresh()
       }
-      if (!signal.aborted) toast.show('Plan order saved.')
+      if (!signal.aborted) toast.show(t('planOrderSaved'))
     } catch (failure) {
       if (!signal.aborted && failure instanceof ApiError && failure.status === 409) await refresh()
       throw failure
     }
-  }, 'Could not save the plan order.')
+  }, t('couldNotSaveThePlanOrder'))
 }
 </script>
 
 <template>
   <section>
-    <PageHeader id="new-plan" tabindex="-1" title="Plans" description="Manage plan limits, pricing, and public availability.">
-      <button class="primary" type="button" :disabled="locked || !data || pending || dirty" @click="edit()">New plan</button>
+    <PageHeader id="new-plan" tabindex="-1" :title="t('plans')" :description="t('managePlanLimitsPricingAndPublicAvailability')">
+      <button class="primary" type="button" :disabled="locked || !data || pending || dirty" @click="edit()">{{ t('newPlan') }}</button>
       <template #secondary>
-        <button type="button" :disabled="locked || pending || dirty" @click="refresh">Refresh</button>
+        <button type="button" :disabled="locked || pending || dirty" @click="refresh">{{ t('refresh') }}</button>
       </template>
     </PageHeader>
 
     <form v-if="editing" class="admin-surface admin-form" @submit.prevent="save">
-      <h3>{{ editing.original ? 'Edit plan' : 'New plan' }}</h3>
+      <h3>{{ editing.original ? t('editPlan') : t('newPlan') }}</h3>
       <fieldset :disabled="busy">
         <div class="form-grid">
-          <label class="field">Name<input v-model="editing.form.name" required pattern=".*\S.*"></label>
-          <label class="field">Slug<input v-model.trim="editing.form.slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*"></label>
-          <label class="field form-wide">Description<textarea v-model.trim="editing.form.description" rows="3" /></label>
-          <label class="field">Price (cents)<input v-model.number="editing.form.price_cents" type="number" min="0" required></label>
-          <label class="field">Currency<input v-model.trim="editing.form.currency" required pattern="[A-Za-z]{3}" maxlength="3"></label>
-          <label class="field">Billing period
+          <label class="field">{{ t('name') }}<input v-model="editing.form.name" required pattern=".*\S.*"></label>
+          <label class="field">{{ t('slug') }}<input v-model.trim="editing.form.slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*"></label>
+          <label class="field form-wide">{{ t('description') }}<textarea v-model.trim="editing.form.description" rows="3" /></label>
+          <label class="field">{{ t('priceCents') }}<input v-model.number="editing.form.price_cents" type="number" min="0" required></label>
+          <label class="field">{{ t('currency') }}<input v-model.trim="editing.form.currency" required pattern="[A-Za-z]{3}" maxlength="3"></label>
+          <label class="field">{{ t('billingPeriod') }}
             <select v-model="editing.form.period">
-              <option value="monthly">Monthly</option><option value="yearly">Yearly</option>
+              <option value="monthly">{{ t('monthly') }}</option><option value="yearly">{{ t('yearly') }}</option>
             </select>
           </label>
-          <label class="field">Disk (MiB)<input v-model.number="editing.form.disk_mb" type="number" min="1" max="4294967295" required></label>
-          <label class="field">Mail quota (MiB)<input v-model.number="editing.form.mail_quota_mb" type="number" min="0" max="1048576" placeholder="Use default"></label>
-          <label class="field">Monthly bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required aria-describedby="bandwidth-cap-help"><span id="bandwidth-cap-help">The cap blocks new requests after the next scan. Long-running responses already in progress can finish.</span></label>
-          <label class="field">Inode limit<input v-model.number="editing.form.inode_limit" type="number" min="1" max="2147483647" placeholder="Unlimited"></label>
-          <label class="field">Dedicated IPs per account<input v-model.number="editing.form.dedicated_ips" type="number" min="0" max="1" required></label>
-          <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
-          <label class="field">Aliases and parked domains per account<input v-model.number="editing.form.max_domain_attachments" type="number" min="0" max="50" required></label>
-          <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
-          <label class="field">Connections per database login<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>
-          <label v-if="editing.form.allow_remote_mysql" class="field">Remote MySQL source rules per account
+          <label class="field">{{ t('diskMib') }}<input v-model.number="editing.form.disk_mb" type="number" min="1" max="4294967295" required></label>
+          <label class="field">{{ t('mailQuotaMib') }}<input v-model.number="editing.form.mail_quota_mb" type="number" min="0" max="1048576" :placeholder="t('useDefault')"></label>
+          <label class="field">{{ t('monthlyBandwidthGb') }}<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required aria-describedby="bandwidth-cap-help"><span id="bandwidth-cap-help">{{ t('theCapBlocksNewRequestsAfterTheNextScan') }}</span></label>
+          <label class="field">{{ t('inodeLimit') }}<input v-model.number="editing.form.inode_limit" type="number" min="1" max="2147483647" :placeholder="t('unlimited')"></label>
+          <label class="field">{{ t('dedicatedIpsPerAccount') }}<input v-model.number="editing.form.dedicated_ips" type="number" min="0" max="1" required></label>
+          <label class="field">{{ t('maximumSites') }}<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
+          <label class="field">{{ t('aliasesAndParkedDomainsPerAccount') }}<input v-model.number="editing.form.max_domain_attachments" type="number" min="0" max="50" required></label>
+          <label class="field">{{ t('maximumDatabases') }}<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
+          <label class="field">{{ t('connectionsPerDatabaseLogin') }}<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>
+          <label v-if="editing.form.allow_remote_mysql" class="field">{{ t('remoteMysqlSourceRulesPerAccount') }}
             <input v-model.number="editing.form.max_remote_mysql_sources" type="number" min="1" max="32" required>
           </label>
-          <label class="field">Cron jobs per account<input v-model.number="editing.form.max_cron_jobs" type="number" min="0" max="20" required></label>
-          <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
+          <label class="field">{{ t('cronJobsPerAccount') }}<input v-model.number="editing.form.max_cron_jobs" type="number" min="0" max="20" required></label>
+          <label class="field form-wide">{{ t('featuresOnePerLine') }}<textarea v-model="editing.form.featureLines" rows="3" /></label>
         </div>
         <fieldset>
-          <legend>Account resource limits</legend>
-          <p>Blank limits are unlimited. A blank I/O weight uses the system default. Disk bandwidth applies to the device backing /home.</p>
+          <legend>{{ t('accountResourceLimits') }}</legend>
+          <p>{{ t('blankLimitsAreUnlimitedABlankIOWeight') }}</p>
           <div class="form-grid">
             <label v-for="{ key, label, min, max } in resourceFields" :key="key" class="field">{{ label }}
               <input v-model.number="editing.form.resourceLimits[key]" type="number" :min="min" :max="max">
@@ -281,94 +284,96 @@ function saveOrder() {
         </fieldset>
         <label class="actions">
           <input v-model="editing.form.allow_remote_mysql" type="checkbox">
-          Allow remote MySQL access
+          {{ t('allowRemoteMysqlAccess') }}
         </label>
         <label class="actions">
           <input type="checkbox" :checked="editing.form.laravel_limits !== null" @change="toggleLaravel">
-          Allow new Laravel installations
+          {{ t('allowNewLaravelInstallations') }}
         </label>
         <div v-if="editing.form.laravel_limits" class="form-grid">
-          <label class="field">Laravel memory (MiB)<input v-model.number="editing.form.laravel_limits.memory_mb" type="number" min="1" max="4294967295" required></label>
-          <label class="field">Laravel CPU (%)<input v-model.number="editing.form.laravel_limits.cpu_percent" type="number" min="1" max="4294967295" required></label>
-          <label class="field">Laravel maximum tasks<input v-model.number="editing.form.laravel_limits.tasks_max" type="number" min="1" max="4294967295" required></label>
+          <label class="field">{{ t('laravelMemoryMib') }}<input v-model.number="editing.form.laravel_limits.memory_mb" type="number" min="1" max="4294967295" required></label>
+          <label class="field">{{ t('laravelCpu') }}<input v-model.number="editing.form.laravel_limits.cpu_percent" type="number" min="1" max="4294967295" required></label>
+          <label class="field">{{ t('laravelMaximumTasks') }}<input v-model.number="editing.form.laravel_limits.tasks_max" type="number" min="1" max="4294967295" required></label>
         </div>
         <div class="form-grid">
-          <label><input v-model="editing.form.allow_node" type="checkbox"> Node.js apps</label>
-          <label><input v-model="editing.form.allow_python" type="checkbox"> Python apps</label>
+          <label><input v-model="editing.form.allow_node" type="checkbox"> {{ t('nodeJsApps') }}</label>
+          <label><input v-model="editing.form.allow_python" type="checkbox"> {{ t('pythonApps') }}</label>
           <label><input v-model="editing.form.allow_redis" type="checkbox"> Redis</label>
         </div>
         <label class="actions">
           <input type="checkbox" :checked="editing.form.runtime_limits !== null" @change="toggleRuntime">
-          Set custom limits for new hosted apps and Redis instances
+          {{ t('setCustomLimitsForNewHostedAppsAndRedis') }}
         </label>
         <div v-if="editing.form.runtime_limits" class="form-grid">
-          <label class="field">Service memory (MiB)<input v-model.number="editing.form.runtime_limits.memory_mb" type="number" min="64" max="65536" required></label>
-          <label class="field">Service CPU (%)<input v-model.number="editing.form.runtime_limits.cpu_percent" type="number" min="1" max="6400" required></label>
-          <label class="field">Build time (minutes)<input v-model.number="editing.form.runtime_limits.build_minutes" type="number" min="1" max="30" required></label>
-          <label class="field">Maximum service tasks<input v-model.number="editing.form.runtime_limits.tasks_max" type="number" min="1" max="4096" required></label>
+          <label class="field">{{ t('serviceMemoryMib') }}<input v-model.number="editing.form.runtime_limits.memory_mb" type="number" min="64" max="65536" required></label>
+          <label class="field">{{ t('serviceCpu') }}<input v-model.number="editing.form.runtime_limits.cpu_percent" type="number" min="1" max="6400" required></label>
+          <label class="field">{{ t('buildTimeMinutes') }}<input v-model.number="editing.form.runtime_limits.build_minutes" type="number" min="1" max="30" required></label>
+          <label class="field">{{ t('maximumServiceTasks') }}<input v-model.number="editing.form.runtime_limits.tasks_max" type="number" min="1" max="4096" required></label>
         </div>
-        <label v-if="editing.original?.reseller_id == null" class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
+        <label v-if="editing.original?.reseller_id == null" class="actions"><input v-model="editing.form.is_public" type="checkbox">{{ t('publishOnTheLandingPage') }}</label>
         <PhpPlanFields v-model:allowed="editing.form.php_allowed_versions"
           v-model:default-version="editing.form.php_default_version" :load="loadPhp" show-default />
-        <label class="actions"><input v-model="editing.form.ssh_enabled" type="checkbox">Allow jailed SSH</label>
+        <label class="actions"><input v-model="editing.form.ssh_enabled" type="checkbox">{{ t('allowJailedSsh') }}</label>
         <div class="actions form-actions">
-          <button class="primary" type="submit">Save plan</button>
-          <button type="button" @click="editing = null">Cancel</button>
+          <button class="primary" type="submit">{{ t('savePlan') }}</button>
+          <button type="button" @click="editing = null">{{ t('cancel') }}</button>
         </div>
       </fieldset>
     </form>
 
     <div v-if="dirty" class="admin-banner">
-      <span role="status">Plan order has unsaved changes.</span>
+      <span role="status">{{ t('planOrderHasUnsavedChanges') }}</span>
       <div class="actions">
-        <button class="primary" type="button" :disabled="locked" @click="saveOrder">Save order</button>
-        <button type="button" :disabled="locked" @click="cancelOrder">Cancel</button>
+        <button class="primary" type="button" :disabled="locked" @click="saveOrder">{{ t('saveOrder') }}</button>
+        <button type="button" :disabled="locked" @click="cancelOrder">{{ t('cancel') }}</button>
       </div>
     </div>
 
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="plans.length" label="Plans">
+      <DataTable v-if="plans.length" :label="t('plans')">
         <thead role="rowgroup">
           <tr role="row">
-            <th role="columnheader" scope="col">Order</th><th role="columnheader" scope="col">Plan</th><th role="columnheader" scope="col">Price</th>
-            <th role="columnheader" scope="col">Visibility</th><th role="columnheader" scope="col">Actions</th>
+            <th role="columnheader" scope="col">{{ t('order') }}</th><th role="columnheader" scope="col">{{ t('plan') }}</th><th role="columnheader" scope="col">{{ t('price') }}</th>
+            <th role="columnheader" scope="col">{{ t('visibility') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th>
           </tr>
         </thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="(plan, index) in plans" :key="plan.id" :class="{ dragging: dragging === plan.id }"
             @dragover="dragging !== null && $event.preventDefault()" @drop.prevent="drop(index)">
-            <td role="cell" data-label="Order">
+            <td role="cell" :data-label="t('order')">
               <div class="actions reorder">
                 <span
                   v-if="plans.length > 1"
                   :draggable="!locked"
                   class="drag-handle"
-                  title="Drag to reorder"
+                  :title="t('dragToReorder')"
                   aria-hidden="true"
                   @dragstart="startDrag($event, plan.id)"
                   @dragend="dragging = null"
                 >⠿</span>
-                <button type="button" :disabled="locked || index === 0" :aria-label="`Move ${plan.name} up`" @click="move(index, index - 1)">↑</button>
-                <button type="button" :disabled="locked || index === plans.length - 1" :aria-label="`Move ${plan.name} down`" @click="move(index, index + 1)">↓</button>
+                <button type="button" :disabled="locked || index === 0" :aria-label="t('moveNameUp', { name: plan.name })" @click="move(index, index - 1)">↑</button>
+                <button type="button" :disabled="locked || index === plans.length - 1" :aria-label="t('moveNameDown', { name: plan.name })" @click="move(index, index + 1)">↓</button>
               </div>
             </td>
             <th role="rowheader" scope="row">
               {{ plan.name }}
-              <small v-if="plan.reseller_id != null">Plan #{{ plan.id }} · Reseller #{{ plan.reseller_id }}</small>
+              <small v-if="plan.reseller_id != null">{{ t('planIdResellerResellerId', { id: plan.id, reseller_id: plan.reseller_id }) }}</small>
               <small v-else>{{ plan.slug }}</small>
             </th>
-            <td role="cell" data-label="Price">{{ plan.currency }} {{ (plan.price_cents / 100).toFixed(2) }} / {{ plan.period === 'monthly' ? 'month' : 'year' }}</td>
-            <td role="cell" data-label="Visibility"><Badge :tone="plan.is_public ? 'success' : undefined">{{ plan.is_public ? 'Published' : 'Private' }}</Badge></td>
-            <td role="cell" data-label="Actions">
-              <RowActions :label="`Actions for ${plan.name}`">
-                <button type="button" :disabled="locked || dirty" @click="edit(plan)">Edit</button>
-                <button class="danger" type="button" :disabled="locked || dirty" @click="requestRemove(plan)">Delete</button>
+            <td role="cell" :data-label="t('price')">{{ t('planPrice', { currency: plan.currency, amount: formatNumber(plan.price_cents / 100, {
+              minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false,
+            }), period: t(plan.period === 'monthly' ? 'month' : 'year') }) }}</td>
+            <td role="cell" :data-label="t('visibility')"><Badge :tone="plan.is_public ? 'success' : undefined">{{ plan.is_public ? t('published') : t('private2') }}</Badge></td>
+            <td role="cell" :data-label="t('actions')">
+              <RowActions :label="t('actionsForName', { name: plan.name })">
+                <button type="button" :disabled="locked || dirty" @click="edit(plan)">{{ t('edit') }}</button>
+                <button class="danger" type="button" :disabled="locked || dirty" @click="requestRemove(plan)">{{ t('delete') }}</button>
               </RowActions>
             </td>
           </tr>
         </tbody>
       </DataTable>
-      <EmptyState v-else title="No plans." />
+      <EmptyState v-else :title="t('noPlans')" />
     </ResourceState>
     <ConfirmDialog
       v-if="confirmation"

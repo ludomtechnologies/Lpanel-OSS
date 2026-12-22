@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { formatNumber } from '../shared/format'
+import { t } from '../shared/i18n'
+
 import { Activity } from '@lucide/vue'
 import { computed, onMounted, onScopeDispose, provide, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
@@ -9,7 +12,7 @@ import { useSessionStore } from '../shared/session'
 import { attentionKey, useAttentionResources } from './attention'
 import { guardFindingsKey } from '../shared/api/guard'
 import { useAdminApi } from './api'
-import { licenseKey, licenseStateLabel } from './license'
+import { licenseKey } from './license'
 import { useResource } from './resource'
 import { actions, groups } from './navigation'
 import { adminSiteErrorLogs } from './routes'
@@ -24,8 +27,8 @@ const route = useRoute()
 const authenticated = computed(() => Boolean(session.user && route.name && route.name !== 'login' && !route.meta.public))
 
 function useCommandSources(): CommandSources {
-  const sites = useResource(api.sites, 'Could not load sites.', { timeoutMs: 5000 })
-  const dns = useResource(api.dnsStatus, 'Could not load authoritative DNS settings.', { timeoutMs: 5000 })
+  const sites = useResource(api.sites, () => t('couldNotLoadSites'), { timeoutMs: 5000 })
+  const dns = useResource(api.dnsStatus, () => t('couldNotLoadAuthoritativeDnsSettings'), { timeoutMs: 5000 })
   return {
     commands: computed(() => sites.data.value?.filter(({ id, pending_action }) => Number.isSafeInteger(id) && id > 0
       && pending_action !== 'create' && pending_action !== 'delete').map(({ id, domain }) => ({
@@ -40,7 +43,7 @@ function useCommandSources(): CommandSources {
 
 const license = useResource(
   (signal) => authenticated.value ? api.license(signal) : Promise.resolve(null),
-  'Could not load the license.',
+  () => t('couldNotLoadTheLicense'),
   { keepDataOnError: true },
 )
 provide(licenseKey, license)
@@ -51,7 +54,7 @@ const navGroups = computed(() => {
   const badges: Record<string, string | undefined> = {
     orders: attention.pending.value ? String(attention.pending.value) : undefined,
     jobs: attention.failed.value ? String(attention.failed.value) : undefined,
-    updates: attention.updateAvailable.value ? 'New' : undefined,
+    updates: attention.updateAvailable.value ? t('new2') : undefined,
     guard: attention.guardFindings.value ? '!' : undefined,
   }
   return groups.map(({ label, items }) => ({ label, items: items.map((item) => ({ ...item, badge: badges[item.name] })) }))
@@ -64,7 +67,7 @@ watch(authenticated, (signedIn) => {
 const { data, error, refresh } = license
 const quota = useResource(
   (signal) => authenticated.value ? api.diskQuotaSummary(signal) : Promise.resolve(null),
-  'Could not load disk quota alerts.',
+  () => t('couldNotLoadDiskQuotaAlerts'),
   { keepDataOnError: true },
 )
 const overQuota = computed(() => quota.data.value?.over_quota_accounts ?? 0)
@@ -85,10 +88,10 @@ onScopeDispose(() => globalThis.clearInterval(poll))
 
 <template>
   <div class="admin">
-    <AppShell title="LUDOM PANEL Admin" :groups="navGroups" :actions="actions" :load-update="loadUpdate"
+    <AppShell :title="t('ludomPanelAdmin')" :groups="navGroups" :actions="actions" :load-update="loadUpdate"
       :use-command-sources="session.user?.role === 'admin' ? useCommandSources : undefined">
       <template #terminal-actions="{ entry }">
-        <button v-if="entry.snapshot?.reload" type="button" @click="reloadPanel">Reload panel</button>
+        <button v-if="entry.snapshot?.reload" type="button" @click="reloadPanel">{{ t('reloadPanel') }}</button>
       </template>
       <template #banner>
         <aside
@@ -96,16 +99,16 @@ onScopeDispose(() => globalThis.clearInterval(poll))
           :class="['admin-banner', 'license-banner', data.state]"
           role="status"
         >
-          <span><strong>License {{ licenseStateLabel[data.state].toLowerCase() }}.</strong> {{ data.message }}</span>
+          <span><strong>{{ data.state === 'grace' ? t('licenseInGrace') : t('licenseRestricted') }}</strong> {{ data.message }}</span>
           <div class="actions">
-            <RouterLink :to="{ name: 'license' }">View license</RouterLink>
-            <a v-if="data.account_url" :href="data.account_url" rel="noreferrer">Manage at the account portal</a>
+            <RouterLink :to="{ name: 'license' }">{{ t('viewLicense') }}</RouterLink>
+            <a v-if="data.account_url" :href="data.account_url" rel="noreferrer">{{ t('manageAtTheAccountPortal') }}</a>
           </div>
         </aside>
-        <p v-if="authenticated && data && error" class="error" role="status">License status refresh failed.</p>
+        <p v-if="authenticated && data && error" class="error" role="status">{{ t('licenseStatusRefreshFailed') }}</p>
         <aside v-if="authenticated && overQuota" class="admin-banner quota-warning" role="status">
-          <strong>{{ overQuota === 1 ? '1 account is over its disk quota.' : `${overQuota} accounts are over their disk quotas.` }}</strong>
-          <RouterLink :to="{ name: 'accounts' }">View accounts</RouterLink>
+          <strong>{{ t('accountsOverDiskQuota', { count: formatNumber(overQuota) }, overQuota) }}</strong>
+          <RouterLink :to="{ name: 'accounts' }">{{ t('viewAccounts') }}</RouterLink>
         </aside>
       </template>
     </AppShell>

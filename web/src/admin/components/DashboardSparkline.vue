@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
+
 import { computed } from 'vue'
 
 import type { AdminSchema } from '../api'
@@ -32,7 +34,7 @@ const runs = computed(() => {
       <line v-for="(run, index) in runs.filter((items) => items.length === 1)" :key="'point' + index"
         class="spark-point" :x1="run[0].x" :x2="run[0].x" :y1="run[0].y" :y2="run[0].y" vector-effect="non-scaling-stroke" />
     </svg>
-    <small v-else class="spark-empty">No recent samples</small>
+    <small v-else class="spark-empty">{{ t('noRecentSamples') }}</small>
   </article>
 </template>
 

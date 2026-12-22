@@ -112,7 +112,12 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
     expect(files).toContain('theme-init.js')
     expect(files.some((file) => file.endsWith('.woff2'))).toBe(true)
     expect(files).toEqual(expect.arrayContaining(['licenses/Inter.txt', 'licenses/Lucide.txt']))
-    if (app === 'landing') expect(html).toMatch(/<!-- landing metadata -->[\s\S]*<!-- \/landing metadata -->/)
+    expect(html).not.toContain('%i18n:')
+    if (app === 'admin') expect(html).toContain('<title>LUDOM PANEL · Administration</title>')
+    if (app === 'landing') {
+      expect(html).toMatch(/<!-- landing metadata -->[\s\S]*<!-- \/landing metadata -->/)
+      expect(html).toContain('<title>A better home for your website | LUDOM PANEL</title>')
+    }
   } finally {
     await rm(output, { recursive: true, force: true })
   }

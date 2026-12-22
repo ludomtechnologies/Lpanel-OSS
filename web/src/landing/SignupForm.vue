@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../shared/i18n'
+
 import { onScopeDispose, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
@@ -26,23 +28,23 @@ onScopeDispose(() => controller.abort())
 function signupError(failure: unknown) {
   if (failure instanceof ApiError) {
     switch (failure.status) {
-      case 402: return 'Signup is currently unavailable.'
-      case 403: return 'Could not verify the signup request. Please try again.'
-      case 404: return 'This plan is no longer available.'
-      case 409: return 'This plan changed. Reload the page and review it before signing up.'
-      case 422: return 'Check your signup details and try again.'
-      case 429: return 'Too many signup attempts. Try again later.'
-      case 503: return failure.message || 'Signup email is currently unavailable.'
+      case 402: return t('signupIsCurrentlyUnavailable')
+      case 403: return t('couldNotVerifyTheSignupRequestPleaseTryAgain')
+      case 404: return t('thisPlanIsNoLongerAvailable')
+      case 409: return t('thisPlanChangedReloadThePageAndReviewIt')
+      case 422: return t('checkYourSignupDetailsAndTryAgain')
+      case 429: return t('tooManySignupAttemptsTryAgainLater')
+      case 503: return failure.message || t('signupEmailIsCurrentlyUnavailable')
     }
   }
-  return 'Could not submit your signup. Please try again.'
+  return t('couldNotSubmitYourSignupPleaseTryAgain')
 }
 
 async function submit() {
   if (pending.value) return
   error.value = ''
   if (!name.value || !email.value || !primaryDomain.value) {
-    error.value = 'Fill in all required fields.'
+    error.value = t('fillInAllRequiredFields')
     return
   }
   pending.value = true
@@ -70,15 +72,15 @@ async function submit() {
 
 <template>
   <form class="landing-card" method="post" @submit.prevent="submit">
-    <h2>Your details</h2>
+    <h2>{{ t('yourDetails') }}</h2>
     <fieldset :disabled="pending" class="landing-fields">
-      <label class="field">Full name
+      <label class="field">{{ t('fullName') }}
         <input v-model.trim="name" autocomplete="name" required>
       </label>
-      <label class="field">Email address
+      <label class="field">{{ t('emailAddress') }}
         <input v-model.trim="email" type="email" autocomplete="email" maxlength="254" required>
       </label>
-      <label class="field">Primary domain
+      <label class="field">{{ t('primaryDomain') }}
         <input
           v-model.trim="primaryDomain"
           inputmode="url"
@@ -89,12 +91,12 @@ async function submit() {
           required
         >
       </label>
-      <label hidden>Leave this field blank
+      <label hidden>{{ t('leaveThisFieldBlank') }}
         <input v-model="honeypot" autocomplete="off" tabindex="-1">
       </label>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <button class="primary" type="submit" :disabled="pending">
-        {{ pending ? 'Submitting…' : 'Sign up' }}
+        {{ pending ? t('submitting') : t('signUp') }}
       </button>
     </fieldset>
   </form>

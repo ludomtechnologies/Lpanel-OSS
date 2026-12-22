@@ -1,3 +1,5 @@
+import { t, type MessageKey } from '../shared/i18n'
+
 import {
   Activity, ArrowUpCircle, ClipboardList, Database, Folder, Globe, KeyRound, LayoutDashboard,
   ListChecks, Mail, Package, Receipt, Server, Settings, Shield, ShieldCheck, Users, Wrench,
@@ -43,13 +45,15 @@ const icons = {
   guard: ShieldCheck,
 }
 
-function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
+function group(label: MessageKey, names: (keyof typeof icons)[]): NavigationGroup {
   return {
-    label,
+    get label() { return t(label) },
     items: names.map((name) => ({
       name,
-      label: name === 'settings' ? 'Settings' : adminSections.find((section) => section.name === name)?.meta.label
-        ?? settingsSections.find(({ id }) => settingsName(id) === name)?.label ?? name,
+      get label() {
+        return name === 'settings' ? t('settings') : adminSections.find((section) => section.name === name)?.meta.label
+          ?? settingsSections.find(({ id }) => settingsName(id) === name)?.label ?? name
+      },
       to: { name: name === 'settings' ? 'settings-general' : name },
       icon: icons[name],
     })),
@@ -57,21 +61,21 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 }
 
 export const groups = [
-  group('Overview', ['home']),
-  group('Customers', ['clients', 'resellers', 'accounts', 'orders', 'billing', 'plans']),
-  group('Hosting', ['sites', 'files', 'dns', 'databases', 'mail', 'app-store', 'backups']),
-  group('Security', ['guard', 'firewall', 'settings-modsecurity', 'settings-ssh', 'two-factor', 'login-logs', 'api-keys']),
-  group('Server', ['servers', 'monitoring', 'services', 'traffic', 'settings-php', 'settings-app-runtimes', 'disk-usage', 'jobs']),
-  group('System', ['settings', 'updates', 'license', 'audit-log']),
+  group('overview', ['home']),
+  group('customers', ['clients', 'resellers', 'accounts', 'orders', 'billing', 'plans']),
+  group('hosting', ['sites', 'files', 'dns', 'databases', 'mail', 'app-store', 'backups']),
+  group('security', ['guard', 'firewall', 'settings-modsecurity', 'settings-ssh', 'two-factor', 'login-logs', 'api-keys']),
+  group('server', ['servers', 'monitoring', 'services', 'traffic', 'settings-php', 'settings-app-runtimes', 'disk-usage', 'jobs']),
+  group('system', ['settings', 'updates', 'license', 'audit-log']),
 ]
 
 export const actions: Command[] = [
-  { label: 'New customer', to: { name: 'new-customer' }, icon: Users, action: true },
-  { label: 'Create website', to: { name: 'admin-new-website' }, icon: Globe, action: true },
-  { label: 'Review hosting orders', to: { name: 'orders' }, icon: ClipboardList, action: true },
-  { label: 'Create a hosting plan', to: { name: 'plans', query: { create: '1' } }, icon: Package, action: true },
-  { label: 'Create a database', to: { name: 'databases', hash: '#new-database' }, icon: Database, action: true },
-  { label: 'Check for panel updates', to: { name: 'updates', hash: '#check-updates' }, icon: ArrowUpCircle, action: true },
-  { label: 'Manage quick app settings', to: { name: 'settings-quick-apps' }, icon: Wrench, action: true },
-  { label: 'Configure SMTP', to: { name: 'settings-email', hash: '#smtp-relay-host' }, icon: Settings, action: true },
+  { get label() { return t('newCustomer') }, to: { name: 'new-customer' }, icon: Users, action: true },
+  { get label() { return t('createWebsite') }, to: { name: 'admin-new-website' }, icon: Globe, action: true },
+  { get label() { return t('reviewHostingOrders') }, to: { name: 'orders' }, icon: ClipboardList, action: true },
+  { get label() { return t('createAHostingPlan') }, to: { name: 'plans', query: { create: '1' } }, icon: Package, action: true },
+  { get label() { return t('createADatabase') }, to: { name: 'databases', hash: '#new-database' }, icon: Database, action: true },
+  { get label() { return t('checkForPanelUpdates') }, to: { name: 'updates', hash: '#check-updates' }, icon: ArrowUpCircle, action: true },
+  { get label() { return t('manageQuickAppSettings') }, to: { name: 'settings-quick-apps' }, icon: Wrench, action: true },
+  { get label() { return t('configureSmtp') }, to: { name: 'settings-email', hash: '#smtp-relay-host' }, icon: Settings, action: true },
 ]

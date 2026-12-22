@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { formatDate, formatNumber } from '../../shared/format'
+import { t } from '../../shared/i18n'
+
 import { computed, ref, useId, watch } from 'vue'
 
 import { chartValue, type ChartUnit, type graphData } from '../dashboard'
@@ -13,12 +16,11 @@ const instructions = useId()
 const origin = ref<number>()
 watch(() => props.data?.start, (start) => { if (origin.value === undefined) origin.value = start }, { immediate: true })
 const x = (at: number) => at - (origin.value ?? 0)
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
-const formatted = (value: number) => number.format(value) + (props.unit === '%' ? '%' : props.unit === 'load' || props.unit === 'findings' ? '' : ' ' + props.unit)
-const exactTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
-const shortTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
-const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: props.timeZone })
-const fullDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
+const formatted = (value: number) => formatNumber(value, { maximumFractionDigits: 3 }) + (props.unit === '%' ? '%' : props.unit === 'load' || props.unit === 'findings' ? '' : ' ' + props.unit)
+const exactTime = (at: number) => formatDate(at * 1000, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
+const shortTime = (at: number) => formatDate(at * 1000, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
+const shortDate = (at: number) => formatDate(at * 1000, { month: 'short', day: 'numeric', timeZone: props.timeZone })
+const fullDate = (at: number) => formatDate(at * 1000, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: props.timeZone })
 
 const scale = computed(() => {
   if (props.unit === '%') return 100
@@ -36,7 +38,7 @@ const times = computed(() => {
   if (!data) return []
   const labels = data.end - data.start >= 86_400 ? shortDate : shortTime
   const middle = data.start + Math.round((data.end - data.start) / (2 * data.step)) * data.step
-  return [data.start, middle, data.end].map((at) => labels.format(at * 1000))
+  return [data.start, middle, data.end].map((at) => labels(at))
 })
 const viewBox = computed(() => props.data ? [x(props.data.start), -3, props.data.end - props.data.start, 106].join(' ') : '')
 const segments = computed(() => {
@@ -67,10 +69,10 @@ const cursor = computed(() => {
   const values = rows.value.find(([at]) => at === active.value)?.[1]
   if (!values) return
   const at = active.value
-  const time = data.end - data.start >= 3600 ? fullDate.format(at * 1000) : exactTime.format(at * 1000)
+  const time = data.end - data.start >= 3600 ? fullDate(at) : exactTime(at)
   const series = data.series.map(({ label }) => {
     const value = values.get(label)
-    return { label, marker: value === undefined ? undefined : y(value), value: value === undefined ? 'Unavailable' : formatted(chartValue(value, props.unit)) }
+    return { label, marker: value === undefined ? undefined : y(value), value: value === undefined ? t('unavailable') : formatted(chartValue(value, props.unit)) }
   })
   return { at, time, series, right: at <= (data.start + data.end) / 2 }
 })
@@ -120,12 +122,12 @@ function keydown(event: globalThis.KeyboardEvent) {
   <figure v-if="data" class="dashboard-trend">
     <figcaption class="trend-legend">
       <span v-for="(line, index) in data.series" :key="line.label" :class="{ secondary: index === 1 }">
-        {{ line.label }} · <strong>{{ line.latest === undefined ? 'Unavailable' : formatted(chartValue(line.latest, unit)) }}</strong>
+        {{ line.label }} · <strong>{{ line.latest === undefined ? t('unavailable') : formatted(chartValue(line.latest, unit)) }}</strong>
       </span>
     </figcaption>
     <div class="trend-frame">
       <div class="trend-axis" aria-hidden="true"><span v-for="tick in ticks" :key="tick">{{ tick }}</span></div>
-      <div ref="plot" class="trend-plot" tabindex="0" role="group" :aria-label="`${title} history, ${unit}`" :aria-describedby="instructions"
+      <div ref="plot" class="trend-plot" tabindex="0" role="group" :aria-label="t('titleHistoryUnit', { title, unit })" :aria-describedby="instructions"
         @pointermove="pointer" @pointerdown="startPointer" @pointerleave="$event.pointerType !== 'touch' && !keyboard && clear()"
         @pointercancel="clear" @focus="focus" @blur="clear" @keydown="keydown">
         <svg :viewBox="viewBox" preserveAspectRatio="none" aria-hidden="true">
@@ -154,10 +156,10 @@ function keydown(event: globalThis.KeyboardEvent) {
       </div>
       <div class="trend-times" aria-hidden="true"><span v-for="(time, index) in times" :key="index">{{ time }}</span></div>
     </div>
-    <span :id="instructions" class="sr-only">From {{ times[0] }} to {{ times[2] }}, {{ timeZone ?? 'local time' }}. Use left and right arrow keys to read each sample.</span>
+    <span :id="instructions" class="sr-only">{{ t('fromValueToValue2', { value: times[0], value2: times[2] }) }} {{ timeZone ?? t('localTime') }}{{ t('useLeftAndRightArrowKeysToReadEach') }}</span>
     <span class="sr-only" aria-live="polite">{{ keyboard && cursor ? [cursor.time, ...cursor.series.map((line) => line.label + ' ' + line.value)].join(', ') : '' }}</span>
   </figure>
-  <p v-else class="trend-empty">No samples yet for this period.</p>
+  <p v-else class="trend-empty">{{ t('noSamplesYetForThisPeriod') }}</p>
 </template>
 
 <style scoped>

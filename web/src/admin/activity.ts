@@ -1,13 +1,15 @@
+import { t } from '../shared/i18n'
+
 import { computed, ref } from 'vue'
 
 export { formatRelativeTime as relativeTime } from '../shared/format'
 
 export const dateRanges = [
-  { value: '', label: 'Any time' },
-  { value: '24h', label: 'Last 24 hours' },
-  { value: '7d', label: 'Last 7 days' },
-  { value: '30d', label: 'Last 30 days' },
-  { value: 'custom', label: 'Custom dates' },
+  { value: '', get label() { return t('anyTime') } },
+  { value: '24h', get label() { return t('last24Hours') } },
+  { value: '7d', get label() { return t('last7Days') } },
+  { value: '30d', get label() { return t('last30Days') } },
+  { value: 'custom', get label() { return t('customDates') } },
 ] as const
 
 export function dateBounds(range: string, first: string, last: string, now = Date.now()) {
@@ -37,7 +39,7 @@ export function browserLabel(agent: string | null | undefined) {
       : /Windows/.test(agent) ? 'Windows'
         : /Macintosh|Mac OS X/.test(agent) ? 'macOS'
           : /Linux/.test(agent) ? 'Linux' : null
-  return [browser, os].filter(Boolean).join(' · ') || 'Unknown agent'
+  return [browser, os].filter(Boolean).join(' · ') || t('unknownAgent')
 }
 
 export function useLogPages() {

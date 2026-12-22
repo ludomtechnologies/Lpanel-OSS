@@ -19,7 +19,7 @@ const props = defineProps<{ section: 'general' | 'landing' }>()
 const api = useAdminApi()
 const branding = inject(panelBrandingKey, null)
 const toast = useToasts()
-const { data: settings, pending, error, refresh } = useSettingsResource(api.settings, 'Could not load settings.')
+const { data: settings, pending, error, refresh } = useSettingsResource(api.settings, () => t('couldNotLoadSettings'))
 const save = useAction()
 const brandName = ref('')
 const logoUrl = ref('')
@@ -70,12 +70,12 @@ function saveSettings() {
       if (signal.aborted) return
       settings.value = current
       if ('brand_name' in changes || 'logo_url' in changes || 'default_locale' in changes) void branding?.refresh()
-      toast.show('Settings saved.')
+      toast.show(t('settingsSaved'))
     } catch (error) {
       if (!signal.aborted && error instanceof ApiError && error.status === 409) stale.value = true
       throw error
     }
-  }, 'Could not save settings.')
+  }, t('couldNotSaveSettings'))
 }
 
 async function reloadSettings() {
@@ -90,18 +90,18 @@ async function reloadSettings() {
       <form v-if="settings && landing" class="admin-form" method="post" @submit.prevent="saveSettings">
         <fieldset class="settings-fields" :disabled="save.busy.value || stale">
           <section v-if="section === 'general'" id="branding" class="admin-surface">
-            <h3>Branding and signups</h3>
-            <SettingsField label="Brand name" help="Shown in the panel and public storefront.">
+            <h3>{{ t('brandingAndSignups') }}</h3>
+            <SettingsField :label="t('brandName')" :help="t('shownInThePanelAndPublicStorefront')">
               <input id="brand-name" v-model.trim="brandName" required maxlength="100">
             </SettingsField>
-            <SettingsField label="Logo URL" help="Use a logo hosted on the same domain as the panel or storefront.">
+            <SettingsField :label="t('logoUrl')" :help="t('useALogoHostedOnTheSameDomainAs')">
               <input id="logo-url" v-model.trim="logoUrl" type="url" maxlength="2083">
             </SettingsField>
-            <SettingsField label="Webmail accent color" help="Used on the Roundcube sign-in page and mail toolbar.">
+            <SettingsField :label="t('webmailAccentColor')" :help="t('usedOnTheRoundcubeSignInPageAndMail')">
               <input id="webmail-accent-color" v-model="brandColor" type="color">
             </SettingsField>
-            <SettingsField label="Client signups" help="Let new clients register from the public landing page.">
-              <input id="client-signups" v-model="signupsOpen" type="checkbox" role="switch" aria-label="Open signups to clients">
+            <SettingsField :label="t('clientSignups')" :help="t('letNewClientsRegisterFromThePublicLandingPage')">
+              <input id="client-signups" v-model="signupsOpen" type="checkbox" role="switch" :aria-label="t('openSignupsToClients')">
             </SettingsField>
             <SettingsField :label="t('defaultLanguage')" :help="t('defaultLanguageHelp')">
               <select id="default-language" v-model="language">
@@ -112,10 +112,10 @@ async function reloadSettings() {
           <LandingContentFields v-else v-model="landing" />
         </fieldset>
         <div v-if="stale" class="actions">
-          <p role="alert">Settings changed in another session. Reload before saving.</p>
-          <button type="button" :disabled="pending" @click="reloadSettings">Reload settings</button>
+          <p role="alert">{{ t('settingsChangedInAnotherSessionReloadBeforeSaving') }}</p>
+          <button type="button" :disabled="pending" @click="reloadSettings">{{ t('reloadSettings') }}</button>
         </div>
-        <SettingsSave v-if="dirty" :busy="save.busy.value" :disabled="stale" label="Save settings" submit @discard="restoreDraft()" />
+        <SettingsSave v-if="dirty" :busy="save.busy.value" :disabled="stale" :label="t('saveSettings')" submit @discard="restoreDraft()" />
       </form>
     </ResourceState>
   </section>

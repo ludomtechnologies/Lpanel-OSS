@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { adminStatus } from '../status'
+import { formatNumber } from '../../shared/format'
+import { t } from '../../shared/i18n'
+
 import AppDialog from '../../shared/components/AppDialog.vue'
 import PhpCliPicker from '../../shared/components/PhpCliPicker.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
@@ -43,37 +47,41 @@ const phpEdit = ref<{ id: string; username: string }>()
 const ipEdit = ref<{ id: number; username: string; address: string }>()
 const usageAccount = ref<{ id: number | string; username: string }>()
 const usage = useResource((signal) => usageAccount.value
-  ? api.resourceUsage(usageAccount.value.id, signal) : Promise.resolve(null), 'Could not load resource usage.')
+  ? api.resourceUsage(usageAccount.value.id, signal) : Promise.resolve(null), () => t('couldNotLoadResourceUsage'))
 watch(usageAccount, usage.refresh)
 const pages = ref<(string | undefined)[]>([undefined])
 const beforeId = computed(() => pages.value.at(-1))
 
-const directories = {
-  clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined', 'Actions'] },
-  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP', 'CLI PHP', 'Resource usage'] },
-  jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
-}
-const directory = computed(() => directories[props.section])
-const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'Reseller ID', 'Job'])
-const counts = new Intl.NumberFormat()
-const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
+const directories = computed(() => ({
+  clients: { title: t('clients'), description: t('reviewClientRegistrationsAndVerificationStatus'), columnKeys: ['name', 'clientId', 'resellerId', 'email', 'verified', 'status', 'joined', 'actions'] },
+  accounts: { title: t('accounts'), description: t('reviewHostingAccountsTheirPlansAndDiskQuotas'), columnKeys: ['username', 'clientId', 'planId', 'status', 'databaseUsage', 'fileUsage', 'diskQuota', 'quotaStatus', 'lastVerified', 'inodes', 'monthlyBandwidth', 'dedicatedIp', 'cliPhp', 'resourceUsage'] },
+  jobs: { title: t('jobs'), description: t('trackTheProgressAndOutcomeOfBackgroundWork'), columnKeys: ['job', 'kind', 'status', 'created', 'finished'] },
+} as const))
+const directory = computed(() => directories.value[props.section])
+const monoColumns = new Set<string>(['username', 'clientId', 'planId', 'resellerId', 'job'])
+const mib = (value: number) => formatNumber(value, { maximumFractionDigits: 2 })
 const quotaResourceLabels: Record<string, string> = {
-  disk: 'Disk quota',
-  bandwidth: 'Bandwidth quota',
-  dedicated_ip: 'Dedicated IP',
-  limits: 'Account resource limits',
+  get disk() { return t('diskQuota') },
+  get bandwidth() { return t('bandwidthQuota') },
+  get dedicated_ip() { return t('dedicatedIp') },
+  get limits() { return t('accountResourceLimits') },
 }
-const databaseStatus = {
-  unknown: 'Awaiting complete check',
-  within_quota: 'Within quota',
-  over_quota: 'Over quota',
+const quotaStatus = {
+  unknown: 'awaitingCompleteCheck', within_quota: 'withinQuota', over_quota: 'overQuota', unchecked: 'awaitingCheck',
+} as const
+
+function displayCell(column: string | undefined, value: string | number | null) {
+  if (column === 'quotaStatus' && typeof value === 'string' && Object.hasOwn(quotaStatus, value)) {
+    return t(quotaStatus[value as keyof typeof quotaStatus])
+  }
+  return column === 'status' && typeof value === 'string' ? adminStatus(value) : value
 }
 
 function statusTone(value: string | number | null) {
   switch (value) {
-    case 'active': case 'ok': case 'Within quota': return 'success'
-    case 'disabled': case 'suspended': case 'failed': case 'Over quota': return 'danger'
-    case 'deleting': case 'queued': case 'Awaiting check': case 'Awaiting complete check': return 'warning'
+    case 'active': case 'ok': case 'within_quota': return 'success'
+    case 'disabled': case 'suspended': case 'failed': case 'over_quota': return 'danger'
+    case 'deleting': case 'queued': case 'unchecked': case 'unknown': return 'warning'
     case 'running': return 'info'
   }
 }
@@ -103,19 +111,19 @@ const { data, pending, error, refresh } = useResource<{ next: string | null; row
           dedicatedIpPending: (item.dedicated_ip ?? null) !== (item.hosting_quota?.dedicated_ip ?? null),
           cells: [
             item.username, item.owner_user_id, item.plan_id, item.status,
-            item.database_quota ? `${mib.format(item.database_quota.database_bytes / 2 ** 20)} MiB${item.database_quota.database_complete ? '' : ' (partial)'}` : null,
-            item.database_quota?.file_bytes == null ? null : `${mib.format(item.database_quota.file_bytes / 2 ** 20)} MiB`,
-            item.database_quota ? `${mib.format(item.database_quota.disk_mb)} MiB` : null,
-            item.database_quota ? databaseStatus[item.database_quota.status] : 'Awaiting check',
+            item.database_quota ? `${mib(item.database_quota.database_bytes / 2 ** 20)} MiB${item.database_quota.database_complete ? '' : t('partial')}` : null,
+            item.database_quota?.file_bytes == null ? null : `${mib(item.database_quota.file_bytes / 2 ** 20)} MiB`,
+            item.database_quota ? `${mib(item.database_quota.disk_mb)} MiB` : null,
+            item.database_quota?.status ?? 'unchecked',
             formatDate(item.database_quota?.last_verified_at ?? null),
             item.hosting_quota
-              ? `${item.hosting_quota.inodes == null ? 'Unavailable' : counts.format(item.hosting_quota.inodes)} / ${item.hosting_quota.inode_limit == null ? 'Unlimited' : counts.format(item.hosting_quota.inode_limit)}`
-              : 'Awaiting check',
+              ? `${item.hosting_quota.inodes == null ? t('unavailable') : formatNumber(item.hosting_quota.inodes)} / ${item.hosting_quota.inode_limit == null ? t('unlimited') : formatNumber(item.hosting_quota.inode_limit)}`
+              : t('awaitingCheck'),
             item.hosting_quota?.resource_errors?.bandwidth
-              ? 'Unavailable'
+              ? t('unavailable')
               : item.hosting_quota
-                ? `${mib.format(item.hosting_quota.bandwidth_bytes / 10 ** 9)} / ${item.hosting_quota.bandwidth_gb} GB · ${item.hosting_quota.bandwidth_month}${item.hosting_quota.bandwidth_blocked ? ' · Paused' : ''}`
-                : 'Awaiting check',
+                ? `${mib(item.hosting_quota.bandwidth_bytes / 10 ** 9)} / ${item.hosting_quota.bandwidth_gb} GB · ${item.hosting_quota.bandwidth_month}${item.hosting_quota.bandwidth_blocked ? t('paused') : ''}`
+                : t('awaitingCheck'),
             item.dedicated_ip ?? null,
           ],
         })),
@@ -132,7 +140,7 @@ const { data, pending, error, refresh } = useResource<{ next: string | null; row
       }
     }
   }
-}, 'Could not load this list.')
+}, () => t('couldNotLoadThisList'))
 const visibleRows = computed(() => data.value?.rows.filter(({ id }) => !selectedAccount.value || selectedAccount.value === String(id)) ?? [])
 
 
@@ -162,22 +170,22 @@ function resetTwoFactor() {
     await api.resetClientTwoFactor(target.id, credentials, signal)
     if (signal.aborted) return
     closeFactorReset()
-    toast.show('Client two-factor sign-in reset.')
+    toast.show(t('clientTwoFactorSignInReset'))
     await refresh()
-  }, 'Could not reset the client’s two-factor sign-in.')
+  }, t('couldNotResetTheClientsTwoFactorSignIn'))
 }
 
 function confirmDeleteUser(id: string, name: string) {
   confirmation.value = {
-    title: 'Delete client?',
-    message: `Permanently delete ${name} (user #${id}) and revoke their panel credentials?`,
-    action: 'Delete client',
+    title: t('deleteClient'),
+    message: t('permanentlyDeleteNameUserIdAndRevokeTheirPanel', { name, id }),
+    action: t('deleteClient2'),
     danger: true,
     verification: 'DELETE',
     run: () => void runDelete(async (signal) => {
       await api.deleteUser(id, signal)
       if (!signal.aborted && props.section === 'clients') await refresh()
-    }, 'Could not delete the client.'),
+    }, t('couldNotDeleteTheClient')),
   }
 }
 
@@ -189,7 +197,7 @@ function saveIp() {
     if (signal.aborted) return
     ipEdit.value = undefined
     await refresh()
-  }, 'Could not save the dedicated IP.')
+  }, t('couldNotSaveTheDedicatedIp'))
 }
 
 function goTo(next: string | null) {
@@ -202,89 +210,89 @@ function goTo(next: string | null) {
 <template>
   <section>
     <PageHeader :title="directory.title" :description="directory.description">
-      <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
+      <button class="primary" type="button" :disabled="pending" @click="refresh">{{ t('refresh') }}</button>
     </PageHeader>
     <form v-if="section === 'accounts' && ipEdit" class="panel-actions" @submit.prevent="saveIp">
-      <label class="field">Dedicated IP for {{ ipEdit.username }}
-        <input v-model="ipEdit.address" maxlength="45" placeholder="Leave blank to release">
+      <label class="field">{{ t('dedicatedIpForUsername', { username: ipEdit.username }) }}
+        <input v-model="ipEdit.address" maxlength="45" :placeholder="t('leaveBlankToRelease')">
       </label>
-      <button class="primary" type="submit" :disabled="savingIp">Save IP</button>
-      <button type="button" :disabled="savingIp" @click="ipEdit = undefined">Cancel</button>
+      <button class="primary" type="submit" :disabled="savingIp">{{ t('saveIp') }}</button>
+      <button type="button" :disabled="savingIp" @click="ipEdit = undefined">{{ t('cancel') }}</button>
     </form>
-    <p v-if="selectedAccount" class="actions">Account #{{ selectedAccount }} <RouterLink :to="{ name: 'accounts' }">Show all accounts</RouterLink></p>
+    <p v-if="selectedAccount" class="actions">{{ t('accountSelectedaccount', { selectedAccount }) }} <RouterLink :to="{ name: 'accounts' }">{{ t('showAllAccounts') }}</RouterLink></p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <DataTable v-if="visibleRows.length" :label="directory.title" :rows="visibleRows" :search-text="row => row.cells.join(' ')" :sort-text="row => String(row.cells[0])" :server-page="section !== 'accounts'" v-slot="{ rows: displayed }">
+      <DataTable v-if="visibleRows.length" :label="directory.title" :rows="visibleRows" :search-text="row => row.cells.map((cell, index) => displayCell(directory.columnKeys[index], cell)).join(' ')" :sort-text="row => String(row.cells[0])" :server-page="section !== 'accounts'" v-slot="{ rows: displayed }">
         <thead role="rowgroup">
-          <tr role="row"><th role="columnheader" v-for="column in directory.columns" :key="column" scope="col">{{ column }}</th></tr>
+          <tr role="row"><th role="columnheader" v-for="column in directory.columnKeys" :key="column" scope="col">{{ t(column) }}</th></tr>
         </thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="row in displayed" :key="row.id">
-            <td role="cell" v-for="(cell, index) in row.cells" :key="index" :data-label="directory.columns[index]" :class="{ mono: monoColumns.has(directory.columns[index]) }">
+            <td role="cell" v-for="(cell, index) in row.cells" :key="index" :data-label="t(directory.columnKeys[index]!)" :class="{ mono: monoColumns.has(directory.columnKeys[index]) }">
               <RouterLink v-if="section === 'jobs' && index === 0" :to="{ name: 'job', params: { id: row.id } }">
                 {{ cell }}
               </RouterLink>
               <Badge
-                v-else-if="directory.columns[index] === 'Status' || directory.columns[index] === 'Quota status'"
+                v-else-if="directory.columnKeys[index] === 'status' || directory.columnKeys[index] === 'quotaStatus'"
                 :tone="statusTone(cell)"
-              >{{ cell ?? '—' }}</Badge>
-              <template v-else-if="section === 'accounts' && typeof row.id === 'number' && 'dedicatedIp' in row && directory.columns[index] === 'Dedicated IP'">
+              >{{ displayCell(directory.columnKeys[index], cell) ?? '—' }}</Badge>
+              <template v-else-if="section === 'accounts' && typeof row.id === 'number' && 'dedicatedIp' in row && directory.columnKeys[index] === 'dedicatedIp'">
                 <span v-if="cell" class="mono">{{ cell }} </span>
-                <small v-if="'dedicatedIpPending' in row && row.dedicatedIpPending">Pending apply </small>
+                <small v-if="'dedicatedIpPending' in row && row.dedicatedIpPending">{{ t('pendingApply') }} </small>
                 <button type="button" :disabled="savingIp || Boolean(ipEdit) || row.cells[3] === 'deleting'" @click="ipEdit = { id: row.id, username: String(row.cells[0]), address: typeof row.dedicatedIp === 'string' ? row.dedicatedIp : '' }">
-                  {{ row.dedicatedIp ? 'Edit IP' : 'Assign IP' }}
+                  {{ row.dedicatedIp ? t('editIp') : t('assignIp') }}
                 </button>
               </template>
               <template v-else>{{ cell ?? '—' }}</template>
             </td>
-            <td v-if="section === 'accounts'" role="cell" data-label="CLI PHP">
+            <td v-if="section === 'accounts'" role="cell" :data-label="t('cliPhp')">
               <button type="button" :disabled="row.cells[3] === 'deleting'"
-                @click="phpEdit = { id: String(row.id), username: String(row.cells[0]) }">CLI PHP</button>
+                @click="phpEdit = { id: String(row.id), username: String(row.cells[0]) }">{{ t('cliPhp') }}</button>
             </td>
-            <td v-if="section === 'accounts'" role="cell" data-label="Resource usage">
+            <td v-if="section === 'accounts'" role="cell" :data-label="t('resourceUsage')">
               <button type="button" :disabled="row.cells[3] === 'deleting'"
-                @click="usageAccount = { id: row.id, username: String(row.cells[0]) }">View usage</button>
+                @click="usageAccount = { id: row.id, username: String(row.cells[0]) }">{{ t('viewUsage') }}</button>
               <ul v-if="row.resourceErrors?.length">
                 <li v-for="message in row.resourceErrors" :key="message">{{ message }}</li>
               </ul>
             </td>
-            <td v-if="section === 'clients' && typeof row.id === 'string'" role="cell" data-label="Actions">
+            <td v-if="section === 'clients' && typeof row.id === 'string'" role="cell" :data-label="t('actions')">
               <button v-if="row.twoFactorEnabled" type="button" :disabled="pending || resettingFactor"
-                @click="factorReset = { id: row.id, name: String(row.cells[0]) }">Reset 2FA</button>
-              <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(row.id, String(row.cells[0]))">Delete</button>
+                @click="factorReset = { id: row.id, name: String(row.cells[0]) }">{{ t('reset2fa') }}</button>
+              <button class="danger" type="button" :disabled="deletingUser || pending" @click="confirmDeleteUser(row.id, String(row.cells[0]))">{{ t('delete') }}</button>
             </td>
           </tr>
         </tbody>
       </DataTable>
-      <EmptyState v-else title="No results." />
+      <EmptyState v-else :title="t('noResults')" />
     </ResourceState>
-    <nav v-if="pages.length > 1 || data?.next != null" class="actions pagination" aria-label="List pages">
-      <button type="button" :disabled="pending || pages.length === 1" @click="goTo(null)">Previous</button>
-      <span>Page {{ pages.length }}</span>
-      <button type="button" :disabled="pending || data?.next == null" @click="data?.next != null && goTo(data.next)">Next</button>
+    <nav v-if="pages.length > 1 || data?.next != null" class="actions pagination" :aria-label="t('listPages')">
+      <button type="button" :disabled="pending || pages.length === 1" @click="goTo(null)">{{ t('previous') }}</button>
+      <span>{{ t('pageLength', { length: pages.length }) }}</span>
+      <button type="button" :disabled="pending || data?.next == null" @click="data?.next != null && goTo(data.next)">{{ t('next') }}</button>
     </nav>
-    <AppDialog v-if="phpEdit" :label="`CLI PHP for ${phpEdit.username}`" close-button @close="phpEdit = undefined">
+    <AppDialog v-if="phpEdit" :label="t('cliPhpForUsername', { username: phpEdit.username })" close-button @close="phpEdit = undefined">
       <p><strong>{{ phpEdit.username }}</strong></p>
       <PhpCliPicker :key="phpEdit.id" :load="signal => api.cliPhp(phpEdit!.id, signal)"
         :save="(version, signal) => api.setCliPhp(phpEdit!.id, version, signal)" />
     </AppDialog>
-    <AppDialog v-if="factorReset" :label="`Reset two-factor sign-in for ${factorReset.name}`" @close="closeFactorReset">
-      <h3>Reset two-factor sign-in for {{ factorReset.name }}?</h3>
-      <p>This revokes the client’s sessions, API keys, recovery codes and remembered browsers.</p>
+    <AppDialog v-if="factorReset" :label="t('resetTwoFactorSignInForName', { name: factorReset.name })" @close="closeFactorReset">
+      <h3>{{ t('resetTwoFactorSignInForName2', { name: factorReset.name }) }}</h3>
+      <p>{{ t('thisRevokesTheClientsSessionsApiKeysRecoveryCodes') }}</p>
       <form method="post" @submit.prevent="resetTwoFactor">
-        <label class="field">Your administrator password
+        <label class="field">{{ t('yourAdministratorPassword') }}
           <input v-model="factorPassword" type="password" autocomplete="current-password" required maxlength="1024">
         </label>
-        <label class="field">Your authenticator code
+        <label class="field">{{ t('yourAuthenticatorCode') }}
           <input v-model="factorCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
         </label>
         <div class="actions">
-          <Button variant="danger" type="submit" :loading="resettingFactor">Reset two-factor sign-in</Button>
-          <Button type="button" :disabled="resettingFactor" @click="closeFactorReset">Cancel</Button>
+          <Button variant="danger" type="submit" :loading="resettingFactor">{{ t('resetTwoFactorSignIn') }}</Button>
+          <Button type="button" :disabled="resettingFactor" @click="closeFactorReset">{{ t('cancel') }}</Button>
         </div>
       </form>
     </AppDialog>
-    <AppDialog v-if="usageAccount" :label="`Resource usage for ${usageAccount.username}`" close-button @close="usageAccount = undefined">
-      <button type="button" :disabled="usage.pending.value" @click="usage.refresh">Refresh</button>
+    <AppDialog v-if="usageAccount" :label="t('resourceUsageForUsername', { username: usageAccount.username })" close-button @close="usageAccount = undefined">
+      <button type="button" :disabled="usage.pending.value" @click="usage.refresh">{{ t('refresh') }}</button>
       <ResourceState :pending="usage.pending.value" :error="usage.error.value" @retry="usage.refresh">
         <ResourceUsageTable v-if="usage.data.value" :usage="usage.data.value" />
       </ResourceState>

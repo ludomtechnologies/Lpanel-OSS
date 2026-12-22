@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import createClient from 'openapi-fetch'
 import { inject, type InjectionKey } from 'vue'
 
@@ -67,6 +69,6 @@ export const landingApiKey: InjectionKey<ReturnType<typeof createLandingApi>> = 
 
 export function useLandingApi() {
   const api = inject(landingApiKey)
-  if (!api) throw new Error('The landing API client is unavailable.')
+  if (!api) throw new Error(t('theLandingApiClientIsUnavailable'))
   return api
 }

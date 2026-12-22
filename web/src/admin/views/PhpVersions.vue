@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../../shared/i18n'
+
 import { computed, ref } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -13,13 +15,13 @@ import { useAction, useSettingsResource } from '../resource'
 const api = useAdminApi()
 const { data, pending, error, refresh } = useSettingsResource(
   api.phpVersions,
-  'Could not load PHP versions. Retry or check the LUDOM PANEL agent log for details.',
+  () => t('couldNotLoadPhpVersionsRetryOrCheckThe'),
 )
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const libraries = ref<{ name: string; architecture: string; installed: string | null; next: string }[]>([])
 const { track, tracking, failure, dismiss } = useManagedTerminalJob(
-  () => data.value?.pending_job_id, 'Managing PHP versions', '/settings/php', (completed) => {
+  () => data.value?.pending_job_id, t('managingPhpVersions'), '/settings/php', (completed) => {
     if (completed?.status === 'ok' && completed.result?.status === 'needs_confirmation') {
       askAboutLibraries(completed.result)
     } else {
@@ -31,18 +33,20 @@ const disabled = computed(() => busy.value || pending.value || tracking.value)
 const canCheckRepository = computed(() => data.value?.os?.startsWith('Ubuntu')
   && data.value.third_party_name === 'packages.sury.org')
 const repositoryAction = computed(() => data.value?.third_party_needs_update
-  ? 'Update third-party repository' : data.value?.third_party_enabled
-    ? 'Check for PPA builds' : 'Enable third-party repository')
+  ? t('updateThirdPartyRepository') : data.value?.third_party_enabled
+    ? t('checkForPpaBuilds') : t('enableThirdPartyRepository'))
 
 function apply(change: AdminSchema['PhpChangeRequest']['change']) {
   if (disabled.value) return
   const title = change.action === 'enable_source'
-    ? (data.value?.third_party_enabled ? 'Checking the PHP package repository' : 'Enabling the PHP package repository')
-    : `${{ install: 'Installing', remove: 'Removing', set_default: 'Setting default' }[change.action]} PHP ${change.version}`
+    ? (data.value?.third_party_enabled ? t('checkingThePhpPackageRepository') : t('enablingThePhpPackageRepository'))
+    : t(({
+      install: 'installingPhpVersion', remove: 'removingPhpVersion', set_default: 'settingDefaultPhpVersion',
+    } as const)[change.action], { version: change.version })
   void run(async (signal) => {
     const result = await api.managePhpVersion({ change }, signal)
     if (!signal.aborted) track(result.job_id, title)
-  }, 'Could not queue the PHP version change.')
+  }, t('couldNotQueueThePhpVersionChange'))
 }
 
 function askAboutLibraries(result: NonNullable<AdminSchema['JobView']['result']>) {
@@ -59,11 +63,11 @@ function askAboutLibraries(result: NonNullable<AdminSchema['JobView']['result']>
   dismiss()
   libraries.value = changes
   confirmation.value = {
-    title: `Install PHP ${version}`,
+    title: t('installPhpVersion', { version }),
     message: changes.length
-      ? `Installing PHP ${version} also changes these system packages from the PHP repository.`
-      : `The package plan changed. It now requires no system library changes. Install PHP ${version}?`,
-    action: changes.length ? 'Upgrade and install' : 'Install',
+      ? t('installingPhpVersionAlsoChangesTheseSystemPackagesFrom', { version })
+      : t('thePackagePlanChangedItNowRequiresNoSystem', { version }),
+    action: changes.length ? t('upgradeAndInstall') : t('install'),
     run: () => apply({ action: 'install', version, confirmation_digest: digest }),
   }
 }
@@ -71,9 +75,9 @@ function askAboutLibraries(result: NonNullable<AdminSchema['JobView']['result']>
 function remove(version: string) {
   libraries.value = []
   confirmation.value = {
-    title: 'Remove PHP ' + version,
-    message: `Remove the PHP ${version} FPM service from this server?`,
-    action: 'Remove',
+    title: t('removePhp') + version,
+    message: t('removeThePhpVersionFpmServiceFromThisServer', { version }),
+    action: t('remove'),
     danger: true,
     run: () => apply({ action: 'remove', version }),
   }
@@ -82,56 +86,56 @@ function remove(version: string) {
 
 <template>
   <section class="admin-surface" aria-labelledby="php-versions-heading">
-    <h3 id="php-versions-heading">PHP versions</h3>
+    <h3 id="php-versions-heading">{{ t('phpVersions') }}</h3>
     <p v-if="failure" class="error" role="alert">{{ failure }}</p>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="data">
         <p v-if="data.os">{{ data.os }}</p>
-        <p v-if="data.third_party_enabled && data.third_party_name">Active PHP repository · {{ data.third_party_name }}</p>
+        <p v-if="data.third_party_enabled && data.third_party_name">{{ t('activePhpRepositoryThirdPartyName', { third_party_name: data.third_party_name }) }}</p>
         <p v-if="data.third_party_needs_update">
-          Update the managed PHP repository before installing another version.
+          {{ t('updateTheManagedPhpRepositoryBeforeInstallingAnotherVersion') }}
         </p>
         <p v-else-if="data.third_party_name && !data.third_party_enabled">
-          Enable {{ data.third_party_name }} to see additional PHP versions.
+          {{ t('enableThirdPartyNameToSeeAdditionalPhpVersions', { third_party_name: data.third_party_name }) }}
         </p>
         <p v-else-if="data.third_party_name && !data.versions.some(version => version.third_party)">
-          The local APT indexes list no PHP-FPM packages from {{ data.third_party_name }} for this distribution.
+          {{ t('theLocalAptIndexesListNoPhpFpmPackages', { third_party_name: data.third_party_name }) }}
         </p>
         <div id="php-repository" class="actions">
           <button v-if="data.os && (!data.third_party_enabled || data.third_party_needs_update || canCheckRepository)" type="button" :disabled="disabled" @click="apply({ action: 'enable_source' })">
             {{ repositoryAction }}
           </button>
-          <button type="button" :disabled="disabled" @click="refresh">Refresh PHP versions</button>
+          <button type="button" :disabled="disabled" @click="refresh">{{ t('refreshPhpVersions') }}</button>
         </div>
-        <DataTable v-if="data.versions.length" id="php-version-list" label="PHP versions">
+        <DataTable v-if="data.versions.length" id="php-version-list" :label="t('phpVersions')">
           <thead role="rowgroup">
             <tr role="row">
               <th scope="col" role="columnheader">PHP</th>
-              <th scope="col" role="columnheader">Status</th>
-              <th scope="col" role="columnheader">Distribution</th>
-              <th scope="col" role="columnheader">Third-party repository</th>
-              <th scope="col" role="columnheader">Actions</th>
+              <th scope="col" role="columnheader">{{ t('status') }}</th>
+              <th scope="col" role="columnheader">{{ t('distribution') }}</th>
+              <th scope="col" role="columnheader">{{ t('thirdPartyRepository') }}</th>
+              <th scope="col" role="columnheader">{{ t('actions') }}</th>
             </tr>
           </thead>
           <tbody role="rowgroup">
             <tr v-for="entry in data.versions" :key="entry.version" role="row">
               <th scope="row" role="rowheader">{{ entry.version }}</th>
-              <td role="cell" data-label="Status">
-                <StatusPill :tone="entry.installed ? 'success' : undefined">{{ entry.version === data.default_version ? 'Default' : entry.installed ? 'Installed' : 'Available' }}</StatusPill>
+              <td role="cell" :data-label="t('status')">
+                <StatusPill :tone="entry.installed ? 'success' : undefined">{{ entry.version === data.default_version ? t('default2') : entry.installed ? t('installed') : t('available') }}</StatusPill>
               </td>
-              <td role="cell" data-label="Distribution">{{ entry.distribution ? 'Offered' : '—' }}</td>
-              <td role="cell" data-label="Third-party repository">{{ entry.third_party ? 'Offered' : '—' }}</td>
-              <td role="cell" data-label="Actions">
+              <td role="cell" :data-label="t('distribution')">{{ entry.distribution ? t('offered') : '—' }}</td>
+              <td role="cell" :data-label="t('thirdPartyRepository')">{{ entry.third_party ? t('offered') : '—' }}</td>
+              <td role="cell" :data-label="t('actions')">
                 <div class="actions">
-                  <button v-if="!entry.installed && !data.third_party_needs_update" type="button" :disabled="disabled" :aria-label="`Install PHP ${entry.version}`" @click="apply({ action: 'install', version: entry.version })">
-                    Install
+                  <button v-if="!entry.installed && !data.third_party_needs_update" type="button" :disabled="disabled" :aria-label="t('installPhpVersion', { version: entry.version })" @click="apply({ action: 'install', version: entry.version })">
+                    {{ t('install') }}
                   </button>
                   <template v-else-if="entry.installed && entry.version !== data.default_version">
-                    <button type="button" :disabled="disabled" :aria-label="`Set PHP ${entry.version} as default`" @click="apply({ action: 'set_default', version: entry.version })">
-                      Set default
+                    <button type="button" :disabled="disabled" :aria-label="t('setPhpVersionAsDefault', { version: entry.version })" @click="apply({ action: 'set_default', version: entry.version })">
+                      {{ t('setDefault') }}
                     </button>
-                    <button class="danger" v-if="data.os" type="button" :disabled="disabled" :aria-label="`Remove PHP ${entry.version}`" @click="remove(entry.version)">
-                      Remove
+                    <button class="danger" v-if="data.os" type="button" :disabled="disabled" :aria-label="t('removePhpVersion', { version: entry.version })" @click="remove(entry.version)">
+                      {{ t('remove') }}
                     </button>
                   </template>
                 </div>
@@ -139,31 +143,31 @@ function remove(version: string) {
             </tr>
           </tbody>
         </DataTable>
-        <p v-else>No installed PHP versions or package offers were found.</p>
+        <p v-else>{{ t('noInstalledPhpVersionsOrPackageOffersWereFound') }}</p>
       </template>
     </ResourceState>
     <ConfirmDialog v-if="confirmation" v-bind="confirmation" :class="{ 'php-upgrade-dialog': libraries.length }"
       @close="closeConfirmation" @confirm="confirmAction">
       <template v-if="libraries.length">
-        <div class="php-upgrade-table-scroll" role="region" aria-label="System package changes" tabindex="0">
-          <table class="php-upgrade-table" aria-label="System package changes">
+        <div class="php-upgrade-table-scroll" role="region" :aria-label="t('systemPackageChanges')" tabindex="0">
+          <table class="php-upgrade-table" :aria-label="t('systemPackageChanges')">
             <thead>
               <tr>
-                <th scope="col">Package</th>
-                <th scope="col" class="php-upgrade-version">Installed</th>
-                <th scope="col" class="php-upgrade-version">New</th>
+                <th scope="col">{{ t('package') }}</th>
+                <th scope="col" class="php-upgrade-version">{{ t('installed') }}</th>
+                <th scope="col" class="php-upgrade-version">{{ t('new2') }}</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="entry in libraries" :key="`${entry.name}:${entry.architecture}`">
                 <th scope="row">{{ entry.name }}</th>
-                <td class="php-upgrade-version">{{ entry.installed ?? 'Not installed' }}</td>
+                <td class="php-upgrade-version">{{ entry.installed ?? t('notInstalled') }}</td>
                 <td class="php-upgrade-version">{{ entry.next }}</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p class="php-upgrade-warning"><strong>System-wide change.</strong> Other programs such as nginx use these packages.</p>
+        <p class="php-upgrade-warning"><strong>{{ t('systemWideChange') }}</strong> {{ t('otherProgramsSuchAsNginxUseThesePackages') }}</p>
       </template>
     </ConfirmDialog>
   </section>

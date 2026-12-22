@@ -5,7 +5,7 @@ import { RouterLink, RouterView, useRoute } from 'vue-router'
 
 import BrandMark from '../shared/components/BrandMark.vue'
 import { DEFAULT_BRAND_NAME } from '../shared/branding'
-import { followLocale } from '../shared/i18n'
+import { followLocale, t } from '../shared/i18n'
 import { useTheme } from '../shared/preferences'
 import { useResource } from '../shared/resource'
 import { useLandingApi } from './api'
@@ -13,7 +13,7 @@ import { updateLandingHead } from './seo'
 import { landingSiteKey } from './site'
 
 const route = useRoute()
-const settings = useResource(useLandingApi().site, 'Could not load site settings.')
+const settings = useResource(useLandingApi().site, () => t('couldNotLoadSiteSettings'))
 provide(landingSiteKey, settings)
 
 const { data: site, pending, error, refresh } = settings
@@ -37,42 +37,42 @@ function toggleTheme() {
 onMounted(() => {
   watchEffect(() => {
     if (!site.value) return
-    const title = home.value ? site.value.hero_headline : closed.value ? 'Coming soon' : route.meta.title
-    updateLandingHead(site.value, `${title} | ${brand.value}`, home.value)
+    const title = home.value ? site.value.hero_headline : closed.value ? t('comingSoon') : t(route.meta.titleKey ?? 'hostingPlans')
+    updateLandingHead(site.value, t('landingDocumentTitle', { title, brand: brand.value }), home.value)
   })
 })
 </script>
 
 <template>
-  <a class="landing-skip" href="#main-content">Skip to content</a>
+  <a class="landing-skip" href="#main-content">{{ t('skipToContent') }}</a>
   <div v-if="site?.promo_text" class="promo-bar">{{ site.promo_text }}</div>
   <header class="landing-header">
-    <nav class="landing-width landing-nav" aria-label="Main">
+    <nav class="landing-width landing-nav" :aria-label="t('main')">
       <RouterLink class="landing-brand" :to="{ name: 'home' }" :aria-label="customBrandName">
         <BrandMark :logo="site?.logo_url" :name="brand" />
         <span v-if="customBrandName">{{ customBrandName }}</span>
       </RouterLink>
       <div v-if="home && site" class="landing-nav-links">
-        <a href="#pricing">Pricing</a>
-        <a v-if="site.features.length" href="#features">Features</a>
-        <a v-if="site.faq.length" href="#faq">FAQ</a>
+        <a href="#pricing">{{ t('pricing') }}</a>
+        <a v-if="site.features.length" href="#features">{{ t('features') }}</a>
+        <a v-if="site.faq.length" href="#faq">{{ t('faq') }}</a>
       </div>
       <div class="landing-nav-actions">
-        <a v-if="site?.panel_url" :href="site.panel_url">Log in</a>
-        <a v-if="home && site?.signups_open" class="landing-cta primary nav-cta" href="#pricing">See plans <ArrowUpRight :size="15" aria-hidden="true" /></a>
+        <a v-if="site?.panel_url" :href="site.panel_url">{{ t('logIn') }}</a>
+        <a v-if="home && site?.signups_open" class="landing-cta primary nav-cta" href="#pricing">{{ t('seePlans') }} <ArrowUpRight :size="15" aria-hidden="true" /></a>
       </div>
     </nav>
   </header>
   <main id="main-content" :class="{ 'landing-width landing-main': !home || !site }" tabindex="-1">
     <div v-if="error" class="landing-site-error">
       <p class="error" role="alert">{{ error }}</p>
-      <button type="button" @click="refresh">Retry site settings</button>
+      <button type="button" @click="refresh">{{ t('retrySiteSettings') }}</button>
     </div>
-    <p v-else-if="pending && !site" role="status">Loading…</p>
+    <p v-else-if="pending && !site" role="status">{{ t('loading') }}</p>
     <section v-else-if="closed" class="landing-card landing-notice">
-      <h1>Coming soon</h1>
-      <p>Signups are currently closed.</p>
-      <RouterLink :to="{ name: 'home' }">Back to home</RouterLink>
+      <h1>{{ t('comingSoon') }}</h1>
+      <p>{{ t('signupsAreCurrentlyClosed') }}</p>
+      <RouterLink :to="{ name: 'home' }">{{ t('backToHome') }}</RouterLink>
     </section>
     <RouterView v-else-if="site" :key="route.path" />
   </main>
@@ -84,12 +84,12 @@ onMounted(() => {
       </RouterLink>
       <div class="footer-links">
         <a v-if="site.contact_email" :href="contactHref">{{ site.contact_email }}</a>
-        <a v-if="site.terms_url" :href="site.terms_url">Terms</a>
-        <a v-if="site.privacy_url" :href="site.privacy_url">Privacy</a>
+        <a v-if="site.terms_url" :href="site.terms_url">{{ t('terms') }}</a>
+        <a v-if="site.privacy_url" :href="site.privacy_url">{{ t('privacy') }}</a>
       </div>
       <button
         class="landing-theme" type="button"
-        aria-label="Toggle color theme" @click="toggleTheme"
+        :aria-label="t('toggleColorTheme')" @click="toggleTheme"
       >
         <Sun class="theme-sun" :size="17" aria-hidden="true" />
         <Moon class="theme-moon" :size="17" aria-hidden="true" />

@@ -1,8 +1,9 @@
 // @vitest-environment vue-renderer
 
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 
 import AppStore from '../src/admin/views/AppStore.vue'
+import { i18n, loadLocale } from '../src/shared/i18n'
 import { mountAdminTerminal } from './terminal-fixture'
 
 const image = `docker.io/library/ghost@sha256:${'a'.repeat(64)}`
@@ -10,8 +11,60 @@ const entry = { app: 'ghost', name: 'Ghost', version: '6.85.0', image, backup: f
 const deployment = { domain: 'blog.example.test', image, running: true, active: true, expires_at: 2_000_000_000, setup_required: true, volume_mib: 1536 }
 
 afterEach(() => {
+  i18n.global.locale.value = 'en'
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test.each([
+  ['install', 'Install', 'installNamedApp'],
+  ['stop', 'Stop', 'stopNamedApp'],
+  ['start', 'Start', 'startNamedApp'],
+  ['update', 'Update', 'updateNamedApp'],
+  ['backup', 'Back up', 'backUpApp'],
+  ['publish', 'Make public', 'makeNamedAppPublic'],
+  ['remove', 'Remove', 'removeNamedApp'],
+] as const)('localizes the terminal title for %s', async (action, button, titleKey) => {
+  await loadLocale('en-GB')
+  const original = i18n.global.getLocaleMessage('en-GB')
+  const english = i18n.global.getLocaleMessage('en')!
+  i18n.global.setLocaleMessage('en-GB', { ...original, [titleKey]: english.nameSetupCredentials })
+  onTestFinished(() => i18n.global.setLocaleMessage('en-GB', original))
+  i18n.global.locale.value = 'en-GB'
+
+  const installed = action === 'install' ? null : {
+    ...deployment, active: action !== 'start', image: action === 'update' ? 'older-image' : image,
+  }
+  const state = { enabled: true, entries: [{ ...entry, installed }] }
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(state))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'store-token' }))
+    .mockResolvedValueOnce(Response.json({ job_id: '48' }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json({ id: '48', kind: 'app_store.change', status: 'ok', result: null }))
+    .mockResolvedValueOnce(Response.json(state))
+  const root = await mountAdminTerminal(AppStore, '/app-store')
+  await vi.waitFor(() => expect(root.content).toContain(button))
+
+  if (action === 'install') {
+    const input = root.findAll('input').find(node => node.props['aria-label'] === 'Domain for Ghost')!
+    input.value = 'blog.example.test'
+    input.dispatchEvent(new Event('input'))
+    const form = root.findAll('form').find(node => node.content.includes(button))!
+    ;(form.props.onSubmit as (event: Event) => void)(new Event('submit', { cancelable: true }))
+  } else {
+    root.button(button).click()
+    if (action === 'publish' || action === 'remove') {
+      await vi.waitFor(() => expect(root.content).toContain('Ghost setup credentials'))
+      const confirmForm = root.findAll('form').find(node => node.content.includes(button))!
+      ;(confirmForm.props.onSubmit as (event: Event) => void)(new Event('submit', { cancelable: true }))
+    }
+  }
+
+  await vi.waitFor(() => {
+    const heading = root.findAll('h2').find(node => node.parent?.props.class === 'terminal-titlebar')
+    expect(heading?.content).toBe('Ghost setup credentials')
+  })
+  expect(await (fetchMock.mock.calls[2][0] as Request).json()).toMatchObject({ action, app: 'ghost' })
 })
 
 test('enables the optional component and tracks the job', async () => {

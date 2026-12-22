@@ -1,3 +1,5 @@
+import { t } from '../shared/i18n'
+
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import { useAdminApi } from './api'
@@ -25,10 +27,10 @@ export function useDashboardMonitoring({ breakdown = false } = {}) {
   const period = ref<Window>('live')
   const trafficDevice = ref('')
   const diskDevice = ref('')
-  const servers = useResource(api.monitoringServers, 'Could not load monitoring servers.', { keepDataOnError: true })
-  const nodes = useResource(api.servers, 'Could not load joined servers.')
+  const servers = useResource(api.monitoringServers, () => t('couldNotLoadMonitoringServers'), { keepDataOnError: true })
+  const nodes = useResource(api.servers, () => t('couldNotLoadJoinedServers'))
   const serverOptions = computed(() => {
-    const reported = servers.data.value ?? [{ key: 'panel', label: 'Panel server' }]
+    const reported = servers.data.value ?? [{ key: 'panel', label: t('panelServer') }]
     return [...reported, ...(nodes.data.value?.items ?? []).filter(({ id }) =>
       !reported.some(({ key }) => key === 'node:' + id),
     ).map(({ id, name }) => ({ key: 'node:' + id, label: name }))]
@@ -73,13 +75,13 @@ export function useDashboardMonitoring({ breakdown = false } = {}) {
     const samples = chartSamples.value
     if (!samples) return
     return {
-      cpu: graphData(samples, [['CPU usage', 'cpu.total']]),
-      memory: graphData(samples, [['Memory usage', 'memory.percent']]),
+      cpu: graphData(samples, [[t('cpuUsage'), 'cpu.total']]),
+      memory: graphData(samples, [[t('memoryUsage'), 'memory.percent']]),
       traffic: samples.network ? graphData(samples, [
-        ['In', 'network.' + samples.network + '.rx_bytes_per_s'], ['Out', 'network.' + samples.network + '.tx_bytes_per_s'],
+        [t('in2'), 'network.' + samples.network + '.rx_bytes_per_s'], [t('out'), 'network.' + samples.network + '.tx_bytes_per_s'],
       ]) : undefined,
       disk: samples.disk ? graphData(samples, [
-        ['Read', 'disk.io.' + samples.disk + '.read_bytes_per_s'], ['Write', 'disk.io.' + samples.disk + '.write_bytes_per_s'],
+        [t('read'), 'disk.io.' + samples.disk + '.read_bytes_per_s'], [t('write'), 'disk.io.' + samples.disk + '.write_bytes_per_s'],
       ]) : undefined,
     }
   })
@@ -123,7 +125,7 @@ export function useDashboardMonitoring({ breakdown = false } = {}) {
       recent.value = { server: source, window: 'live', samples }
     } catch {
       if (signal.aborted) return
-      liveError.value = 'Could not refresh live readings.'
+      liveError.value = t('couldNotRefreshLiveReadings')
     }
 
     if (window !== 'live') {
@@ -134,7 +136,7 @@ export function useDashboardMonitoring({ breakdown = false } = {}) {
         history.value = { server: source, window, samples }
       } catch {
         if (signal.aborted) return
-        historyError.value = 'Could not refresh resource history.'
+        historyError.value = t('couldNotRefreshResourceHistory')
       }
     }
     pending.value = false

@@ -7,6 +7,7 @@ import { createMemoryHistory } from 'vue-router'
 import Landing from '../src/landing/App.vue'
 import { createLandingApi, landingApiKey, type PublicPlan, type PublicSite } from '../src/landing/api'
 import { createLandingRouter } from '../src/landing/routes'
+import { i18n, loadLocale } from '../src/shared/i18n'
 import { renderer, TestNode } from './renderer'
 
 const origin = 'https://hosting.example.test'
@@ -43,10 +44,26 @@ const signup = {
   name: 'Alice Example', email: 'alice@example.test',
   primary_domain: 'ab--cd.example.test', honeypot: '',
 }
+let unmountLanding: (() => void) | undefined
 
 afterEach(() => {
+  unmountLanding?.()
+  unmountLanding = undefined
+  i18n.global.locale.value = 'en'
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test('the landing default locale reaches route notices and the document title', async () => {
+  await loadLocale('en-GB')
+  const original = i18n.global.getLocaleMessage('en-GB')
+  const english = i18n.global.getLocaleMessage('en')!
+  i18n.global.setLocaleMessage('en-GB', { ...original, checkYourEmail: english.requestAVerificationEmail })
+  onTestFinished(() => i18n.global.setLocaleMessage('en-GB', original))
+  const { root } = await mountLanding('/check-email', () => Response.json([]), { ...site, default_locale: 'en-GB' })
+  await vi.waitFor(() => expect(root.findAll('h1')[0]?.content).toBe('Request a verification email'))
+  expect(document.documentElement.lang).toBe('en-GB')
+  expect(document.title).toBe('Request a verification email | Example Hosting')
 })
 
 async function mountLanding(
@@ -73,11 +90,11 @@ async function mountLanding(
   })
   const router = createLandingRouter(createMemoryHistory())
   const app = renderer.createApp(Landing)
-  app.provide(landingApiKey, createLandingApi(origin)).use(router)
+  app.provide(landingApiKey, createLandingApi(origin)).use(i18n).use(router)
   await router.push(path)
   const root = new TestNode('root')
   app.mount(root)
-  onTestFinished(() => app.unmount())
+  unmountLanding = () => app.unmount()
   return { root, router, requests }
 }
 

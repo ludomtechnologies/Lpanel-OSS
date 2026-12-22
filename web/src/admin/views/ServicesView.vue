@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { adminStatus } from '../status'
+import { t } from '../../shared/i18n'
+
 import { onMounted, onScopeDispose, reactive, ref } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
@@ -12,10 +15,10 @@ import { useAction, useResource } from '../../shared/resource'
 import { useAdminApi, type AdminSchema } from '../api'
 
 type Service = AdminSchema['ManagedService']
-const labels = { start: 'Start', stop: 'Stop', restart: 'Restart' }
+const labels = { get start() { return t('start') }, get stop() { return t('stop') }, get restart() { return t('restart') } }
 type Action = keyof typeof labels
 const api = useAdminApi()
-const { data, pending, error, refresh } = useResource(api.managedServices, 'Could not load managed services.', { keepDataOnError: true })
+const { data, pending, error, refresh } = useResource(api.managedServices, () => t('couldNotLoadManagedServices'), { keepDataOnError: true })
 const { busy, run } = useAction()
 const selection = ref<{ service: string; action: Action }>()
 const operations = reactive(new Map<string, string>())
@@ -65,15 +68,15 @@ async function pollOperation(service: string, id: string) {
         const result = await api.serviceOperation(id, globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(5_000)]))
         if (signal.aborted) return
         if (result.status === 'running') {
-          results.set(service, { text: `${labels[result.action]} running for ${service} (operation ${id}).` })
+          results.set(service, { text: t('valueRunningForServiceOperationId', { value: labels[result.action], service, id }) })
         } else {
           rememberOperation(service)
           const label = labels[result.action]
           if (result.status === 'succeeded') {
-            results.set(service, { text: `${label} completed for ${service}.` })
+            results.set(service, { text: t('labelCompletedForService', { label, service }) })
           } else {
-            const state = result.status === 'timed_out' ? 'timed out' : 'failed'
-            results.set(service, { text: `${label} ${state} for ${service}.${result.error ? ` ${result.error}` : ''}`, error: true })
+            const state = result.status === 'timed_out' ? t('timedOut') : t('serviceFailedLowercase')
+            results.set(service, { text: t('labelStateForServiceValue', { label, state, service, value: result.error ? ` ${result.error}` : '' }), error: true })
           }
           await refresh()
           return
@@ -82,14 +85,14 @@ async function pollOperation(service: string, id: string) {
         if (signal.aborted) return
         if (error instanceof ApiError && error.status < 500) {
           if (error.status === 404) rememberOperation(service)
-          results.set(service, { text: error.message || `Could not check operation ${id}.`, error: true })
+          results.set(service, { text: error.message || t('couldNotCheckOperationId', { id }), error: true })
           return
         }
-        results.set(service, { text: `Waiting for the panel to reconnect (operation ${id}).` })
+        results.set(service, { text: t('waitingForThePanelToReconnectOperationId', { id }) })
       }
       await new Promise((resolve) => globalThis.setTimeout(resolve, 1_000))
     }
-    if (!signal.aborted) results.set(service, { text: `The result for operation ${id} is still unavailable.`, error: true })
+    if (!signal.aborted) results.set(service, { text: t('theResultForOperationIdIsStillUnavailable', { id }), error: true })
   } finally {
     polls.delete(id)
   }
@@ -131,42 +134,42 @@ function control(service: string, action: Action, confirmed: boolean) {
     } else {
       void pollOperation(service, job_id)
     }
-  }, `Could not submit the ${service} operation.`)
+  }, t('couldNotSubmitTheServiceOperation', { service }))
 }
 
 function impact(service: string, action: Action) {
   if (service === 'nginx' && action === 'stop') {
-    return 'Stopping nginx disconnects the panel and hosted sites. You will need server access to start nginx again.'
+    return t('stoppingNginxDisconnectsThePanelAndHostedSitesYou')
   }
-  if (action === 'start') return `Start the panel-critical service ${service}?`
-  return `${labels[action]} may interrupt panel tools or hosted sites that depend on ${service}.`
+  if (action === 'start') return t('startThePanelCriticalServiceService', { service })
+  return t('valueMayInterruptPanelToolsOrHostedSitesThat', { value: labels[action], service })
 }
 </script>
 
 <template>
   <section>
-    <PageHeader title="Services" description="Check and control managed services on the panel server.">
-      <button type="button" :disabled="pending || busy" @click="refreshServices">Refresh</button>
+    <PageHeader :title="t('services')" :description="t('checkAndControlManagedServicesOnThePanelServer')">
+      <button type="button" :disabled="pending || busy" @click="refreshServices">{{ t('refresh') }}</button>
     </PageHeader>
     <p v-for="[service, result] in results" :key="service" :role="result.error ? 'alert' : 'status'">{{ result.text }}</p>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
-      <DataTable v-if="data?.services.length" label="Managed services">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Service</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+      <DataTable v-if="data?.services.length" :label="t('managedServices')">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{{ t('service') }}</th><th role="columnheader" scope="col">{{ t('status') }}</th><th role="columnheader" scope="col">{{ t('actions') }}</th></tr></thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="service in data.services" :key="service.service">
             <th role="rowheader" scope="row">{{ service.service }}</th>
-            <td role="cell" data-label="Status"><StatusPill :tone="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : undefined">
-              {{ service.status ?? 'Unavailable' }}
+            <td role="cell" :data-label="t('status')"><StatusPill :tone="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : undefined">
+              {{ adminStatus(service.status) }}
             </StatusPill></td>
-            <td role="cell" data-label="Actions"><div class="actions">
+            <td role="cell" :data-label="t('actions')"><div class="actions">
               <button v-for="action in (['start', 'stop', 'restart'] as const)" :key="action" type="button"
-                :aria-label="`${labels[action]} ${service.service}`" :disabled="busy || pending || !!selection || !service.status || operations.has(service.service)"
+                :aria-label="t('serviceActionLabel', { action: labels[action], service: service.service })" :disabled="busy || pending || !!selection || !service.status || operations.has(service.service)"
                 @click="request(service, action)">{{ labels[action] }}</button>
             </div></td>
           </tr>
         </tbody>
       </DataTable>
-      <EmptyState v-else title="No managed services found." />
+      <EmptyState v-else :title="t('noManagedServicesFound')" />
     </ResourceState>
     <ConfirmDialog v-if="selection" :title="`${labels[selection.action]} ${selection.service}`"
       :message="impact(selection.service, selection.action)" :action="labels[selection.action]"

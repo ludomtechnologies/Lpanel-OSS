@@ -29,6 +29,20 @@ export default defineConfig(({ mode }) => ({
       },
     }),
     {
+      name: 'lpanel-html-messages',
+      transformIndexHtml(html) {
+        const messages: Record<string, string> = JSON.parse(readFileSync(
+          new URL('./src/shared/locales/en.json', import.meta.url), 'utf8',
+        ))
+        return html.replace(/%i18n:(\w+)%/g, (_, key: string) => {
+          if (!Object.hasOwn(messages, key)) throw new Error(`Unknown HTML message: ${key}`)
+          return messages[key].replace(/[&<>"']/g, character =>
+            ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!,
+          )
+        })
+      },
+    },
+    {
       name: 'lpanel-public-assets',
       apply({ root }) {
         const app = root && basename(root)
