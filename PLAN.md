@@ -149,6 +149,9 @@ Added in M12–M17:
 - [x] **T0.2a Release test timing and retries**
   Give agent operation tests 30 seconds for progress and retain the virtual-time timeout checks. Retry failed Cargo and pytest cases once in CI and release jobs, annotate recovered failures, and keep build failures and persistent test failures fatal.
 
+- [x] **T0.2b Beta.26 SQLite contention in API tests**
+  Isolate invitation and terminal requests from background workers, await concurrent requests before fixture writes, and use the app's write transactions for read-then-write test setup.
+
 ## M1 — Agent foundation
 
 - [x] **T1.1 Socket server and protocol**

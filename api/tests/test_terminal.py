@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 from test_client_api import ORIGIN, headers
 from test_client_api import app as app  # noqa: PLC0414 - pytest fixture re-export
 
+from lpanel.db import write_transaction
 from lpanel.models import (
     Account,
     AuditLog,
@@ -181,6 +182,8 @@ def transport(
         server.close()
         await server.wait_closed()
 
+    # The client portal hosts the fake terminal worker and the WebSocket requests.
+    enabled.router.lifespan_context = lambda _app: nullcontext()
     with TestClient(enabled, base_url=ORIGIN) as client:
         assert client.portal is not None
         server = client.portal.call(start)
@@ -353,7 +356,7 @@ def test_revocation_during_admission_prevents_shell_launch(
 
     def revoke() -> None:
         nonlocal revoked
-        with Session(enabled.state.db) as db, db.begin():
+        with Session(enabled.state.db) as db, write_transaction(db):
             if revocation == "logout":
                 session = db.scalars(
                     select(LoginSession).where(LoginSession.csrf_token == "alice-csrf")
@@ -428,7 +431,7 @@ def test_relay_audit_limits_and_session_revocation(
             assert closed.value.code == 1000
         assert worker.requests == [b"alice", b"bob"]
         assert worker.input == [b"\x00input", b"\x00exit\n"]
-        with Session(enabled.state.db) as db, db.begin():
+        with Session(enabled.state.db) as db, write_transaction(db):
             entries = db.scalars(
                 select(AuditLog)
                 .where(AuditLog.action == "terminal.open")

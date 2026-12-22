@@ -1,6 +1,6 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -77,10 +77,7 @@ PASSWORD = "invited example password"
 
 
 @pytest.fixture
-def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
-    monkeypatch.setattr(
-        mailer, "supervise_worker", lambda _db, _path, _settings, stop: stop.wait()
-    )
+def app(tmp_path: Path) -> FastAPI:
     settings = Settings(
         db_url=f"sqlite:///{tmp_path / 'panel.db'}",
         admin_domain="admin.example.test",
@@ -95,6 +92,8 @@ def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     )
     migrate(settings.db_url)
     app = create_app(settings)
+    # Requests use the real database; tests that need the mail worker run it directly.
+    app.router.lifespan_context = lambda _app: nullcontext()
     with Session(app.state.db) as db, db.begin():
         for id, role, email in (
             (1, "admin", "admin@example.test"),
@@ -281,8 +280,10 @@ def invitation_token(app: FastAPI, email: str) -> str:
         )
 
 
-def accept(web: TestClient, token: str) -> Response:
+def accept(web: TestClient, token: str, *, barrier: Barrier | None = None) -> Response:
     csrf = web.get("/api/auth/csrf").json()["csrf_token"]
+    if barrier is not None:
+        barrier.wait(timeout=5)
     return web.post(
         "/api/auth/verify-email",
         json={"token": token, "password": PASSWORD},
@@ -312,8 +313,7 @@ def test_invitation_attempt_limit_is_atomic_per_ip(
 
     def redeem(token: str) -> int:
         with browser(app) as visitor:
-            barrier.wait(timeout=5)
-            return accept(visitor, token).status_code
+            return accept(visitor, token, barrier=barrier).status_code
 
     with monkeypatch.context() as patch:
         patch.setattr(app.state.license, "dev", False)
@@ -321,7 +321,8 @@ def test_invitation_attempt_limit_is_atomic_per_ip(
             for _ in range(auth.ATTEMPT_LIMIT - 1):
                 assert accept(visitor, tokens[0]).status_code == 402
         with ThreadPoolExecutor(max_workers=2) as pool:
-            assert sorted(pool.map(redeem, tokens)) == [402, 429]
+            statuses = list(pool.map(redeem, tokens))
+        assert sorted(statuses) == [402, 429]
 
     with browser(app) as visitor:
         response = accept(visitor, tokens[1])
@@ -331,7 +332,7 @@ def test_invitation_attempt_limit_is_atomic_per_ip(
         )
         # Existing accounts can still verify their email with a regular token.
         with Session(app.state.db) as db:
-            with db.begin():
+            with write_transaction(db):
                 client = db.get(User, 4)
                 assert client is not None and client.email is not None
                 client.email_verified_at = None
@@ -696,8 +697,7 @@ def test_client_allocation_is_checked_atomically_when_accepting(app: FastAPI) ->
 
     def redeem(token: str) -> int:
         with browser(app) as visitor:
-            barrier.wait(timeout=5)
-            return accept(visitor, token).status_code
+            return accept(visitor, token, barrier=barrier).status_code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(redeem, tokens)) == [204, 400]
