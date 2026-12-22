@@ -93,9 +93,37 @@ jobs:
           uv sync --locked --no-cache --no-install-project --no-build
           UV_NO_SYNC=1 bash ../.github/run-api-tests.sh
       - name: Build release tarball and verify panel migration
+        shell: bash
         env:
+          RELEASE_ARCH: ${{ matrix.arch }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
           WEB_DIST: ${{ github.workspace }}/web/dist
-        run: scripts/build-release.sh "${{ needs.meta.outputs.version }}" "${{ matrix.arch }}" --check-activation
+        run: |
+          log=$(mktemp)
+          trap 'rm -f -- "$log"' EXIT
+          if scripts/build-release.sh "$RELEASE_VERSION" "$RELEASE_ARCH" --check-activation 2>&1 | tee "$log"; then
+            exit 0
+          else
+            status=("${PIPESTATUS[@]}")
+          fi
+          rc=${status[0]}
+          if ((rc == 0)); then rc=${status[1]}; fi
+
+          prefix="::error title=Release build ($RELEASE_ARCH) exited $rc::"
+          message=$(tail -n 60 "$log")
+          message=${message:-Release build failed without captured output.}
+          message=${message//%/%25}
+          message=${message//$'\r'/%0D}
+          message=${message//$'\n'/%0A}
+          # Keep the annotation below the runner's line limit.
+          export LC_ALL=C
+          budget=$((3998 - ${#prefix}))
+          if ((${#message} > budget)); then
+            message=${message: -budget}
+            while [[ $message == [$'\x80'-$'\xbf']* ]]; do message=${message:1}; done
+          fi
+          printf '\n%s%s\n' "$prefix" "$message"
+          exit "$rc"
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.arch }}

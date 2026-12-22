@@ -410,6 +410,9 @@ Added in M12–M17:
 - [x] **T9.7 Restore musl release compatibility**
   Publish hosted Node.js runtimes using the Linux rename syscall with atomic no-replace semantics. Check all Rust workspace targets on x86_64 musl in CI and verify a locked release build.
 
+- [x] **T9.8 Restore the beta.25 release build**
+  Include the webmail HTTP client in the production API dependencies. Check the CLI entry point with production dependencies in CI and annotate release build failures with command output on both architectures.
+
 ## M10 — Additional servers: app / web / lb (v1.1) *(read `docs/NODES.md` first)*
 
 - [ ] **T10.1 `lpanel-node` agent: mTLS server and heartbeat**
