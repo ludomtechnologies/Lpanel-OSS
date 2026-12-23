@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lpanel.routers.dependencies import has_host
-from lpanel.services import site_settings, webdav
+from lpanel.services import maya, site_settings, webdav
 
 API_BODY_LIMIT = 64 * 1024
 # JSON may escape each byte of the configured maximum-length vacation text.
@@ -209,6 +209,10 @@ class PanelIngress:
             )
             return
         route_path = path.removesuffix("/")
+        if method == "POST" and route_path == maya.WEBHOOK_PATH:
+            # The webhook authenticates the source and caps its stream itself.
+            await self.app(scope, receive, send)
+            return
         file_route = FILE_ROUTE.fullmatch(route_path)
         if (
             method == "PUT"

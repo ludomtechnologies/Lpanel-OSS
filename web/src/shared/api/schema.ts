@@ -469,6 +469,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/billing/maya/register-webhooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register Maya Webhooks */
+        post: operations["register_maya_webhooks_api_admin_billing_maya_register_webhooks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/billing/maya/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Save Maya Settings */
+        put: operations["save_maya_settings_api_admin_billing_maya_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/billing/settings": {
         parameters: {
             query?: never;
@@ -3239,6 +3273,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/billing/invoices/{invoice_id}/maya": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Maya Checkout */
+        post: operations["maya_checkout_api_client_billing_invoices__invoice_id__maya_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/billing/invoices/{invoice_id}/paypal": {
         parameters: {
             query?: never;
@@ -5266,6 +5317,8 @@ export interface components {
             kind: "refund" | "credit_note";
             /** Note */
             note: string;
+            /** Payment Reference */
+            payment_reference?: string | null;
             /** Reference */
             reference: string;
         };
@@ -5273,6 +5326,9 @@ export interface components {
         AdminBilling: {
             /** Bank Transfer Ready */
             bank_transfer_ready: boolean;
+            maya: components["schemas"]["MayaView"];
+            /** Maya Ready */
+            maya_ready: boolean;
             /** Paypal Ready */
             paypal_ready: boolean;
             /** Paypal Review Count */
@@ -5339,6 +5395,8 @@ export interface components {
             entries: components["schemas"]["EntryView"][];
             /** Id */
             id: string;
+            /** Maya Manager Url */
+            maya_manager_url: string | null;
             /** Number */
             number: string;
             /** Order Id */
@@ -6252,6 +6310,8 @@ export interface components {
         ClientInvoiceView: {
             /** Can Pay Bank */
             can_pay_bank: boolean;
+            /** Can Pay Maya */
+            can_pay_maya: boolean;
             /** Can Pay Paypal */
             can_pay_paypal: boolean;
             /** Can Resume Paypal */
@@ -6278,6 +6338,8 @@ export interface components {
             id: string;
             /** Manual Domain Review */
             manual_domain_review: boolean;
+            /** Maya Checkout Pending */
+            maya_checkout_pending: boolean;
             /** Number */
             number: string;
             /** Order Id */
@@ -8591,6 +8653,30 @@ export interface components {
              */
             state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed" | "needs_attention";
         };
+        /** MayaInput */
+        MayaInput: {
+            /** Enabled */
+            enabled: boolean;
+            mode: components["schemas"]["Mode"];
+            /** Public Key */
+            public_key?: string | null;
+            /** Secret Key */
+            secret_key?: string | null;
+        };
+        /** MayaView */
+        MayaView: {
+            /** Billing Mode Matches */
+            billing_mode_matches: boolean;
+            /** Enabled */
+            enabled: boolean;
+            mode: components["schemas"]["Mode"];
+            /** Public Key Last4 */
+            public_key_last4: string | null;
+            /** Secret Key Last4 */
+            secret_key_last4: string | null;
+            /** Webhook Url */
+            webhook_url: string | null;
+        };
         /** MemberEdit */
         MemberEdit: {
             /** Address */
@@ -8627,6 +8713,8 @@ export interface components {
             /** Value */
             value: number;
         };
+        /** @enum {string} */
+        Mode: "sandbox" | "live";
         /** ModeratePost */
         ModeratePost: {
             /**
@@ -12284,6 +12372,57 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_maya_webhooks_api_admin_billing_maya_register_webhooks_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    save_maya_settings_api_admin_billing_maya_settings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MayaInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MayaView"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -17949,6 +18088,37 @@ export interface operations {
         };
     };
     checkout_api_client_billing_invoices__invoice_id__checkout_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invoice_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    maya_checkout_api_client_billing_invoices__invoice_id__maya_post: {
         parameters: {
             query?: never;
             header?: never;

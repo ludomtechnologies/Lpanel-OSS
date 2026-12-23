@@ -11,7 +11,7 @@ type Invoice = components['schemas']['AdminInvoiceView'] | components['schemas']
 
 const { invoices, role } = defineProps<{ invoices: Invoice[]; role: 'admin' | 'client' }>()
 const entryLabels: Record<string, string> = { get payment() { return t('payment') }, get credit_note() { return t('creditNote') }, get refund() { return t('refund') } }
-const methods: Record<string, string> = { paypal: 'PayPal', get bank_transfer() { return t('bankTransfer') }, get manual() { return t('manual') } }
+const methods: Record<string, string> = { paypal: 'PayPal', maya: 'Maya', get bank_transfer() { return t('bankTransfer') }, get manual() { return t('manual') } }
 const subscriptions: Record<string, string> = {
   get open() { return t('paypalSetupPending') }, get awaiting_approval() { return t('paypalSetupPending') }, get activating() { return t('paypalActivationPending') },
   get active() { return t('automaticPaypalRenewals') }, get suspended() { return t('paypalSubscriptionSuspended') },

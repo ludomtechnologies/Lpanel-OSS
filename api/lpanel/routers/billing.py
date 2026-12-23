@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date
@@ -7,7 +8,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Path, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import Engine, func, select
+from sqlalchemy.exc import OperationalError
 from starlette.concurrency import run_in_threadpool
 
 from lpanel.config import Settings
@@ -27,11 +29,14 @@ from lpanel.services import (
     billing,
     billing_domains,
     billing_ledger,
+    billing_maya,
     billing_payments,
     billing_paypal,
     checkout_attempts,
     client_budgets,
     invoice_documents,
+    maya,
+    maya_settings,
     paypal,
     stripe,
 )
@@ -42,6 +47,7 @@ webhook_router = APIRouter(prefix="/api/billing", include_in_schema=False)
 InvoiceId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 DocumentFormat = Literal["html", "pdf"]
 _paypal_verifications = BoundedSemaphore(8)
+_maya_verifications = BoundedSemaphore(8)
 
 
 class InvoiceView(BaseModel):
@@ -67,6 +73,8 @@ class InvoiceView(BaseModel):
 class AdminBilling(BaseModel):
     settings: billing.BillingPolicy
     stripe_ready: bool
+    maya_ready: bool
+    maya: maya_settings.MayaView
     paypal_ready: bool
     paypal_webhook_url: str | None
     bank_transfer_ready: bool
@@ -83,12 +91,15 @@ class AdminInvoiceView(InvoiceView):
     correctable: bool
     abandonable: bool
     can_mark_paid: bool
+    maya_manager_url: str | None
 
 
 class ClientInvoiceView(InvoiceView):
     domain_proof: billing_domains.DomainProof | None
     manual_domain_review: bool
     can_pay_bank: bool
+    can_pay_maya: bool
+    maya_checkout_pending: bool
     can_pay_paypal: bool
     can_subscribe_paypal: bool
     can_resume_paypal: bool
@@ -144,6 +155,12 @@ def _payment_errors() -> Iterator[None]:
         raise HTTPException(404, "Invoice not found.") from None
     except billing_payments.PaymentConflict as exc:
         raise HTTPException(409, str(exc)) from None
+    except maya.InvalidKeys as exc:
+        raise HTTPException(422, str(exc)) from None
+    except maya.InvalidEvent:
+        raise HTTPException(503, "Maya returned an unexpected response.") from None
+    except maya.Unavailable as exc:
+        raise HTTPException(503, str(exc)) from None
     except paypal.InvalidEvent:
         raise HTTPException(
             503, "PayPal returned an unexpected payment response."
@@ -176,6 +193,8 @@ def billing_summary(request: Request, db: Db) -> AdminBilling:
         return AdminBilling(
             settings=billing.policy(db),
             stripe_ready=stripe.configured(settings),
+            maya_ready=maya_settings.configured(db, settings),
+            maya=maya_settings.view(db, settings),
             paypal_ready=paypal.configured(settings),
             paypal_webhook_url=(
                 f"https://{settings.panel_domain}/api/billing/paypal/webhook"
@@ -219,15 +238,37 @@ def billing_settings(
     current: Authenticated,
 ) -> billing.BillingPolicy:
     settings = get_settings(request)
-    if data.enabled and not (
-        stripe.configured(settings)
-        or paypal.configured(settings)
-        or settings.billing_bank_instructions.strip()
-    ):
+    with db.begin():
+        ready = (
+            stripe.configured(settings)
+            or paypal.configured(settings)
+            or settings.billing_bank_instructions.strip()
+            or maya_settings.configured(db, settings)
+        )
+    if data.enabled and not ready:
         raise HTTPException(
             409, "Configure a payment method on the server before enabling billing."
         )
     return billing.save_policy(db, data, current[1].id, client_ip(request))
+
+
+@admin_router.put("/maya/settings")
+def save_maya_settings(
+    data: maya_settings.MayaInput,
+    request: Request,
+    db: Db,
+    current: Authenticated,
+) -> maya_settings.MayaView:
+    settings = get_settings(request)
+    with _payment_errors(), billing_payments.serialize_checkout(settings, 0):
+        return maya_settings.save(db, settings, data, current[1].id, client_ip(request))
+
+
+@admin_router.post("/maya/register-webhooks", status_code=204)
+def register_maya_webhooks(request: Request, db: Db, current: Authenticated) -> None:
+    settings = get_settings(request)
+    with _payment_errors(), billing_payments.serialize_checkout(settings, 0):
+        maya_settings.register(db, settings, current[1].id, client_ip(request))
 
 
 @admin_router.get("/invoices")
@@ -238,14 +279,24 @@ def admin_invoices(
 
     def admin_view(invoice: BillingInvoice) -> AdminInvoiceView:
         attempt = checkout_attempts.active(db, invoice.id)
+        view = _view(
+            db,
+            invoice,
+            closing=not billing.payment_source_available(db, invoice),
+            admin=True,
+        )
         return AdminInvoiceView(
-            **_view(
-                db,
-                invoice,
-                closing=not billing.payment_source_available(db, invoice),
-                admin=True,
-            ).model_dump(),
+            **view.model_dump(),
+            maya_manager_url=(
+                maya.MANAGER_URLS[invoice.test_mode]
+                if any(
+                    entry.method == "maya" and entry.kind == "payment"
+                    for entry in view.entries
+                )
+                else None
+            ),
             abandonable=attempt is not None
+            and attempt.provider == "stripe"
             and not stripe.api_key(settings, attempt.test_mode),
             subtotal_cents=invoice.subtotal_cents,
             correctable=billing_payments.correctable(db, invoice),
@@ -310,6 +361,7 @@ def client_billing(
         def client_view(invoice: BillingInvoice) -> ClientInvoiceView:
             can_pay = billing_paypal.can_pay(db, invoice, settings)
             enrollment = billing.subscription_for_invoice(db, invoice)
+            attempt = checkout_attempts.active(db, invoice.id)
             return ClientInvoiceView(
                 **_view(
                     db,
@@ -321,6 +373,9 @@ def client_billing(
                 manual_domain_review=billing_domains.long_domain_review(db, invoice),
                 can_pay_bank=bool(settings.billing_bank_instructions.strip())
                 and billing_ledger.bank_payable(db, invoice),
+                can_pay_maya=billing_maya.can_pay(db, invoice, settings),
+                maya_checkout_pending=attempt is not None
+                and attempt.provider == "maya",
                 can_pay_paypal=can_pay,
                 can_subscribe_paypal=can_pay
                 and billing_paypal.can_subscribe(db, invoice, settings),
@@ -415,6 +470,27 @@ def checkout(
         _reserve_billing(request, current[1].id)
         return HostedPage(
             url=billing_payments.open_checkout(
+                db,
+                get_settings(request),
+                current[1].id,
+                invoice_id,
+                client_ip(request),
+                get_license(request).require_active,
+            )
+        )
+
+
+@client_router.post("/invoices/{invoice_id}/maya")
+def maya_checkout(
+    invoice_id: InvoiceId,
+    request: Request,
+    db: Db,
+    current: Authenticated,
+) -> HostedPage:
+    with _payment_errors():
+        _reserve_billing(request, current[1].id)
+        return HostedPage(
+            url=billing_maya.start(
                 db,
                 get_settings(request),
                 current[1].id,
@@ -595,3 +671,80 @@ async def paypal_webhook(request: Request, db: Db) -> None:
         ) from None
     finally:
         _paypal_verifications.release()
+
+
+def _process_maya_webhook(
+    engine: Engine,
+    settings: Settings,
+    test_mode: bool,
+    raw: bytes,
+    signature: str,
+    timestamp: str,
+    ip: str,
+) -> None:
+    if not _maya_verifications.acquire(blocking=False):
+        raise maya.Unavailable("Maya webhook verification is busy.")
+    try:
+        now = auth.utcnow()
+        payload = maya.verified_payload(raw, signature, timestamp, now, test_mode)
+        billing_maya.receive(engine, settings, test_mode, payload, now, ip)
+    finally:
+        _maya_verifications.release()
+
+
+@webhook_router.post("/maya/webhook", status_code=204)
+async def maya_webhook(request: Request) -> None:
+    settings = get_settings(request)
+    if not has_host(request, settings.panel_domain):
+        raise HTTPException(404, "Maya webhook endpoint unavailable.")
+    engine: Engine = request.app.state.db
+    ip = client_ip(request)
+    test_mode = next(
+        (mode for mode, ips in maya.WEBHOOK_IPS.items() if ip in ips), None
+    )
+    if test_mode is None:
+        await run_in_threadpool(billing_maya.rejected, engine, "source_ip")
+        raise HTTPException(403, "Invalid Maya webhook source.")
+    signatures = request.headers.getlist("x-maya-webhook-signature")
+    timestamps = request.headers.getlist("x-maya-webhook-timestamp")
+    types = request.headers.getlist("content-type")
+    if (
+        len(signatures) != 1
+        or len(signatures[0]) > 2048
+        or len(timestamps) != 1
+        or len(types) != 1
+        or types[0].partition(";")[0].strip().lower() != "application/json"
+    ):
+        await run_in_threadpool(billing_maya.rejected, engine, "headers")
+        raise HTTPException(400, "Invalid Maya webhook headers.")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > maya.MAX_WEBHOOK_BYTES:
+            await run_in_threadpool(billing_maya.rejected, engine, "body_size")
+            raise HTTPException(413, "Maya webhook exceeds the payload limit.")
+        raw.extend(chunk)
+    try:
+        # Leave time for the HTTP response even if Maya's read API stalls.
+        async with asyncio.timeout(4):
+            await asyncio.to_thread(
+                _process_maya_webhook,
+                engine,
+                settings,
+                test_mode,
+                bytes(raw),
+                signatures[0],
+                timestamps[0],
+                ip,
+            )
+    except maya.InvalidEvent as exc:
+        await run_in_threadpool(billing_maya.rejected, engine, str(exc))
+        raise HTTPException(400, "Invalid Maya webhook.") from None
+    except (
+        maya.Unavailable,
+        checkout_attempts.DispatchBusy,
+        OperationalError,
+        TimeoutError,
+    ):
+        raise HTTPException(
+            503, "Maya webhook processing is temporarily unavailable."
+        ) from None

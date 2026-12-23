@@ -132,6 +132,7 @@ def signup(
         if rules.enabled and snapshot.price_cents > 0:
             try:
                 billing.payable_invoice_tax(
+                    db,
                     settings,
                     snapshot.price_cents,
                     snapshot.currency,

@@ -60,7 +60,7 @@ def _payable_renewals(
         invoice
         for invoice in invoices
         if billing.payment_method_available(
-            settings, invoice.total_cents, invoice.currency
+            db, settings, invoice.total_cents, invoice.currency
         )
     ]
 

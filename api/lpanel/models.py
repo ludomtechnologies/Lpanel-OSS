@@ -656,9 +656,30 @@ class CheckoutAttempt(Base):
     test_mode: Mapped[bool]
     started_at: Mapped[datetime]
     return_url: Mapped[str | None]
+    provider: Mapped[str] = mapped_column(server_default="stripe")
+    checkout_url: Mapped[str | None]
     session_id: Mapped[str | None] = mapped_column(unique=True)
     outcome: Mapped[str | None]
     late_paid_at: Mapped[datetime | None]
+
+
+class MayaSettings(Base):
+    __tablename__ = "maya_settings"
+    __table_args__ = (
+        Index(
+            "uq_maya_selected",
+            "selected",
+            unique=True,
+            sqlite_where=text("selected = 1"),
+        ),
+    )
+
+    test_mode: Mapped[bool] = mapped_column(primary_key=True)
+    selected: Mapped[bool]
+    enabled: Mapped[bool]
+    public_key: Mapped[str | None]
+    secret_key_ciphertext: Mapped[str | None]
+    secret_key_last4: Mapped[str | None]
 
 
 class BillingSchedule(Base):

@@ -1,4 +1,5 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from secrets import token_hex
 
@@ -25,6 +26,15 @@ class InvoiceNotFound(Exception):
 
 class PaymentConflict(Exception):
     pass
+
+
+@contextmanager
+def serialize_checkout(settings: Settings, invoice_id: int) -> Iterator[None]:
+    try:
+        with checkout_attempts.dispatch_lock(settings, invoice_id):
+            yield
+    except checkout_attempts.DispatchBusy:
+        raise PaymentConflict("A checkout request is already in progress.") from None
 
 
 class InvoiceCorrection(BaseModel):
@@ -76,7 +86,7 @@ def correct_invoice(
                 "This invoice changed. Refresh billing and try again."
             )
         tax = billing.payable_invoice_tax(
-            settings, data.subtotal_cents, data.currency, invoice.tax_basis_points
+            db, settings, data.subtotal_cents, data.currency, invoice.tax_basis_points
         )
         waiting = checkout_attempts.active(db, invoice.id) is not None
         if invoice.cancel_requested_at is None:
@@ -151,7 +161,11 @@ def abandon_attempt(
         ):
             invoice = owned_invoice(db, invoice_id, None)
             attempt = checkout_attempts.active(db, invoice.id)
-            if attempt is None or stripe.api_key(settings, attempt.test_mode):
+            if (
+                attempt is None
+                or attempt.provider != "stripe"
+                or stripe.api_key(settings, attempt.test_mode)
+            ):
                 raise PaymentConflict(
                     "An unresolved Checkout can only be abandoned when its Stripe API key is unavailable."
                 )
@@ -265,7 +279,10 @@ def require_payable(
 def payable(db: Session, invoice: BillingInvoice, settings: Settings) -> bool:
     try:
         require_payable(db, invoice, settings)
-        if billing.paypal_blocks_payment(db, invoice):
+        attempt = checkout_attempts.active(db, invoice.id)
+        if billing.paypal_blocks_payment(db, invoice) or (
+            attempt is not None and attempt.provider != "stripe"
+        ):
             return False
     except (PaymentConflict, stripe.StripeError):
         return False
@@ -316,6 +333,8 @@ def _open_checkout(
             attempt = checkout_attempts.reserve(
                 db, invoice, now, gateway.return_url, owner_id, ip
             )
+        elif attempt.provider != "stripe":
+            raise PaymentConflict("Another checkout is already open for this invoice.")
         elif attempt.session_id is None:
             if now >= attempt.started_at + stripe.CREATE_WINDOW:
                 raise stripe.StripeUnavailable(

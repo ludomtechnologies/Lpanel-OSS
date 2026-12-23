@@ -77,6 +77,7 @@ def _audit(
     details: dict[str, object] = {
         "attempt": attempt.token,
         "session_id": attempt.session_id,
+        "provider": attempt.provider,
         "test_mode": attempt.test_mode,
         "outcome": attempt.outcome,
     }
@@ -99,6 +100,8 @@ def reserve(
     return_url: str,
     user_id: int,
     ip: str,
+    *,
+    provider: str = "stripe",
 ) -> CheckoutAttempt:
     attempt = CheckoutAttempt(
         token=token_hex(16),
@@ -106,6 +109,7 @@ def reserve(
         started_at=now,
         test_mode=invoice.test_mode,
         return_url=return_url,
+        provider=provider,
     )
     db.add(attempt)
     _audit(db, attempt, "billing.checkout_reserved", user_id, ip)
@@ -142,7 +146,8 @@ def apply_session(
 ) -> None:
     customer = db.get(StripeCustomer, (invoice.owner_id, attempt.test_mode))
     if (
-        session.metadata.get("lpanel_attempt") != attempt.token
+        attempt.provider != "stripe"
+        or session.metadata.get("lpanel_attempt") != attempt.token
         or session.client_reference_id != str(invoice.id)
         or customer is None
         or session.customer != customer.customer_id
@@ -155,31 +160,65 @@ def apply_session(
     ):
         raise stripe.InvalidWebhook
 
-    paid = session.status == "complete" and session.payment_status == "paid"
+    apply_result(
+        db,
+        invoice,
+        attempt,
+        session.id,
+        now,
+        paid=session.status == "complete" and session.payment_status == "paid",
+        terminal="expired"
+        if session.status == "expired" and session.payment_status == "unpaid"
+        else None,
+        ip=ip,
+        user_id=user_id,
+    )
+
+
+def open_session(
+    db: Session,
+    attempt: CheckoutAttempt,
+    session_id: str,
+    user_id: int | None,
+    ip: str | None,
+) -> None:
+    if attempt.session_id is None:
+        attempt.session_id = session_id
+        _audit(db, attempt, "billing.checkout_opened", user_id, ip)
+
+
+def apply_result(
+    db: Session,
+    invoice: BillingInvoice,
+    attempt: CheckoutAttempt,
+    session_id: str,
+    now: datetime,
+    *,
+    paid: bool,
+    terminal: Outcome | None = None,
+    ip: str | None = None,
+    user_id: int | None = None,
+) -> bool | None:
+    """Apply a provider-verified result and report whether a new charge needs a refund."""
     if attempt.outcome is not None:
         if paid and attempt.outcome != "paid" and attempt.late_paid_at is None:
-            # A payment can be reported after an administrator abandons an
-            # attempt. Preserve its original outcome and flag the actual charge.
-            attempt.session_id = session.id
+            # Preserve the prior outcome when a charge arrives after closing.
+            attempt.session_id = session_id
             attempt.late_paid_at = now
             _record_payment(db, invoice, attempt, now, ip, needs_refund=True)
-        return
-    if attempt.session_id is None:
-        attempt.session_id = session.id
-        _audit(db, attempt, "billing.checkout_opened", user_id, ip)
+            return True
+        return None
+    open_session(db, attempt, session_id, user_id, ip)
     if paid:
         settle(db, attempt, "paid", user_id=user_id, ip=ip)
-        _record_payment(
-            db,
-            invoice,
-            attempt,
-            now,
-            ip,
-            needs_refund=billing.status(invoice) != "unpaid"
-            or not billing.payment_source_available(db, invoice),
-        )
-    elif session.status == "expired" and session.payment_status == "unpaid":
-        settle(db, attempt, "expired", user_id=user_id, ip=ip)
+        needs_refund = billing.status(
+            invoice
+        ) != "unpaid" or not billing.payment_source_available(db, invoice)
+        _record_payment(db, invoice, attempt, now, ip, needs_refund=needs_refund)
+        return needs_refund
+    if terminal is not None:
+        settle(db, attempt, terminal, user_id=user_id, ip=ip)
+    return None
 
 
 def _record_payment(
@@ -204,7 +243,11 @@ def _record_payment(
 def reconcile(engine: Engine, settings: Settings, token: str, now: datetime) -> None:
     with Session(engine, expire_on_commit=False) as db, db.begin():
         attempt = db.get(CheckoutAttempt, token)
-        if attempt is None or attempt.outcome is not None:
+        if (
+            attempt is None
+            or attempt.provider != "stripe"
+            or attempt.outcome is not None
+        ):
             return
         invoice = db.get_one(BillingInvoice, attempt.invoice_id)
         customer = db.get(StripeCustomer, (invoice.owner_id, attempt.test_mode))

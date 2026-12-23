@@ -26,10 +26,11 @@ const { data: invoices, pending, error, refresh } = useResource(async signal => 
 ), () => t('couldNotLoadInvoices'))
 const { busy, run } = useAction()
 const form = reactive({ enabled: false, tax: 0, requireApproval: true, reminders: false, suspend: false, grace: 14 })
+const mayaForm = reactive({ enabled: false, mode: 'sandbox' as 'sandbox' | 'live', publicKey: '', secretKey: '' })
 type Invoice = components['schemas']['AdminInvoiceView']
 type EntryKind = 'payment' | 'credit_note' | 'refund'
 const entry = ref<{ invoice: Invoice; kind: EntryKind } | null>(null)
-const entryForm = reactive({ reference: '', amount: '', note: '' })
+const entryForm = reactive({ reference: '', amount: '', note: '', paymentReference: '' })
 const entryLabels = { get payment() { return t('recordBankTransfer') }, get credit_note() { return t('recordCreditNote') }, get refund() { return t('recordRefund') } }
 const correction = ref<components['schemas']['AdminInvoiceView'] | null>(null)
 const corrected = reactive({ currency: '', subtotal: 0 })
@@ -42,6 +43,10 @@ watch(summary, (data) => {
   form.reminders = data.settings.reminders_enabled ?? false
   form.suspend = data.settings.suspend_overdue ?? false
   form.grace = data.settings.grace_days ?? 14
+  if (data.maya) {
+    mayaForm.enabled = data.maya.enabled
+    mayaForm.mode = data.maya.mode
+  }
 })
 
 function goTo(next: string | null) {
@@ -68,6 +73,43 @@ function save() {
       await refreshSummary()
     }
   }, t('couldNotSaveBillingSettings'))
+}
+
+function saveMaya() {
+  void run(async signal => {
+    responseData(await api.PUT('/api/admin/billing/maya/settings', {
+      body: {
+        enabled: mayaForm.enabled,
+        mode: mayaForm.mode,
+        public_key: mayaForm.publicKey.trim() || undefined,
+        secret_key: mayaForm.secretKey.trim() || undefined,
+      },
+      signal,
+    }))
+    mayaForm.publicKey = ''
+    mayaForm.secretKey = ''
+    if (!signal.aborted) {
+      toast.show(t('billingSettingsSaved'))
+      await refreshSummary()
+    }
+  }, t('couldNotSaveBillingSettings'))
+}
+
+function registerMayaWebhooks() {
+  void run(async signal => {
+    checkResponse(await api.POST('/api/admin/billing/maya/register-webhooks', { signal }))
+    if (!signal.aborted) toast.show(t('mayaWebhooksRegistered'))
+  }, t('couldNotRegisterMayaWebhooks'))
+}
+
+function mayaPayments(invoice: Invoice) {
+  return invoice.entries?.filter(item => item.method === 'maya' && item.kind === 'payment' && (item.applied || item.needs_review)) ?? []
+}
+
+function hasOtherRefundablePayment(invoice: Invoice) {
+  return invoice.status === 'paid' && (!invoice.paid_needs_refund || !invoice.entries?.some(item => item.method === 'maya')
+    || invoice.entries?.some(item => item.kind === 'payment' && item.applied && item.method === 'bank_transfer'))
+    && !invoice.entries?.some(item => item.kind === 'payment' && item.applied && (item.method === 'paypal' || item.method === 'maya'))
 }
 
 function editInvoice(invoice: components['schemas']['AdminInvoiceView']) {
@@ -125,6 +167,7 @@ function editEntry(invoice: Invoice, kind: EntryKind) {
   entry.value = { invoice, kind }
   entryForm.reference = ''
   entryForm.amount = kind === 'payment' ? invoice.total_cents : ''
+  entryForm.paymentReference = kind === 'refund' ? mayaPayments(invoice)[0]?.reference ?? '' : ''
   entryForm.note = ''
 }
 
@@ -138,7 +181,7 @@ function recordEntry() {
     const result = kind === 'payment'
       ? await api.POST('/api/admin/billing/invoices/{invoice_id}/bank-payment', { params, body, signal })
       : await api.POST('/api/admin/billing/invoices/{invoice_id}/adjustments', {
-        params, body: { ...body, kind, note: entryForm.note }, signal,
+        params, body: { ...body, kind, note: entryForm.note, payment_reference: entryForm.paymentReference || undefined }, signal,
       })
     checkResponse(result)
     if (!signal.aborted) {
@@ -168,7 +211,7 @@ function cancelSubscription(invoice: Invoice) {
     <ResourceState :pending="loadingSummary" :error="summaryError" @retry="refreshSummary">
       <template v-if="summary">
         <p v-if="summary.refund_alerts" class="admin-banner" role="alert">
-          {{ t('invoicesRequiringAStripeRefundRefundAlerts', { refund_alerts: summary.refund_alerts }) }}
+          {{ t('invoicesRequiringARefund', { refund_alerts: summary.refund_alerts }) }}
         </p>
         <p v-if="summary.paypal_review_count" class="admin-banner" role="alert">
           {{ t('paypalPaymentsRecordedForReviewPaypalReviewCount', { paypal_review_count: summary.paypal_review_count }) }}
@@ -202,11 +245,11 @@ function cancelSubscription(invoice: Invoice) {
         <PanelCard>
           <form class="admin-form" @submit.prevent="save">
             <h3>{{ t('billingSettings') }}</h3>
-            <p v-if="!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready">{{ t('configureStripePaypalOrBankTransferInstructionsOnThe') }}</p>
+            <p v-if="!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready && !summary.maya_ready">{{ t('configurePaymentProviderToEnableBilling') }}</p>
             <p v-if="summary.test_mode">{{ t('billingTestModeIsActive') }}</p>
             <p v-if="summary.webhook_url">{{ t('stripeWebhookEndpoint') }} <code>{{ summary.webhook_url }}</code></p>
             <p v-if="summary.paypal_webhook_url">{{ t('paypalWebhookEndpoint') }} <code>{{ summary.paypal_webhook_url }}</code></p>
-            <label><input id="issue-invoices" v-model="form.enabled" type="checkbox" :disabled="busy || (!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready && !form.enabled)"> {{ t('issueInvoices') }}</label>
+            <label><input id="issue-invoices" v-model="form.enabled" type="checkbox" :disabled="busy || (!summary.stripe_ready && !summary.paypal_ready && !summary.bank_transfer_ready && !summary.maya_ready && !form.enabled)"> {{ t('issueInvoices') }}</label>
             <label class="field">{{ t('taxRate') }}
               <input id="billing-tax-rate" v-model.number="form.tax" type="number" min="0" max="100" step="0.01" required :disabled="busy">
             </label>
@@ -217,6 +260,33 @@ function cancelSubscription(invoice: Invoice) {
               <input id="payment-grace-period" v-model.number="form.grace" type="number" min="1" max="90" step="1" required :disabled="busy">
             </label>
             <div class="actions"><button class="primary" type="submit" :disabled="busy">{{ t('saveBillingSettings') }}</button></div>
+          </form>
+        </PanelCard>
+        <PanelCard v-if="summary.maya">
+          <form class="admin-form" @submit.prevent="saveMaya">
+            <h3>{{ t('mayaPaymentProvider') }}</h3>
+            <label><input id="maya-enabled" v-model="mayaForm.enabled" type="checkbox" :disabled="busy"> {{ t('enableMaya') }}</label>
+            <label class="field">{{ t('mayaMode') }}
+              <select id="maya-mode" v-model="mayaForm.mode" :disabled="busy" @change="mayaForm.publicKey = ''; mayaForm.secretKey = ''">
+                <option value="sandbox">{{ t('mayaSandbox') }}</option>
+                <option value="live">{{ t('mayaLive') }}</option>
+              </select>
+            </label>
+            <p v-if="summary.maya.enabled && !summary.maya.billing_mode_matches" role="status">{{ t('mayaModeMismatch') }}</p>
+            <label class="field">{{ t('mayaPublicKey') }}
+              <input id="maya-public-key" v-model="mayaForm.publicKey" type="password" autocomplete="new-password" maxlength="128" :disabled="busy"
+                :placeholder="mayaForm.mode === summary.maya.mode && summary.maya.public_key_last4 ? `••••${summary.maya.public_key_last4}` : undefined">
+            </label>
+            <label class="field">{{ t('mayaSecretKey') }}
+              <input id="maya-secret-key" v-model="mayaForm.secretKey" type="password" autocomplete="new-password" maxlength="128" :disabled="busy"
+                :placeholder="mayaForm.mode === summary.maya.mode && summary.maya.secret_key_last4 ? `••••${summary.maya.secret_key_last4}` : undefined">
+            </label>
+            <p v-if="summary.maya.webhook_url"><code>{{ summary.maya.webhook_url }}</code></p>
+            <div class="actions">
+              <button class="primary" type="submit" :disabled="busy">{{ t('saveMayaSettings') }}</button>
+              <button type="button" :disabled="busy || !summary.maya.webhook_url || !summary.maya.secret_key_last4 || mayaForm.mode !== summary.maya.mode"
+                @click="registerMayaWebhooks">{{ t('registerMayaWebhooks') }}</button>
+            </div>
           </form>
         </PanelCard>
       </template>
@@ -241,7 +311,17 @@ function cancelSubscription(invoice: Invoice) {
         <form class="admin-form" @submit.prevent="recordEntry">
           <h3>{{ entryLabels[entry.kind] }} · {{ entry.invoice.number }}</h3>
           <p v-if="entry.kind === 'payment'">{{ t('confirmThatTheBankReceivedValue', { value: formatBillingAmount(entry.invoice.total_cents, entry.invoice.currency) }) }}</p>
-          <p v-else-if="entry.kind === 'refund'">{{ t('recordARefundAlreadyCompletedThroughTheOriginalPayment') }}</p>
+          <template v-else-if="entry.kind === 'refund'">
+            <p>{{ t('recordARefundAlreadyCompletedThroughTheOriginalPayment') }}</p>
+            <label v-if="mayaPayments(entry.invoice).length" class="field">{{ t('refundPaymentReference') }}
+              <select v-model="entryForm.paymentReference" :disabled="busy">
+                <option v-if="hasOtherRefundablePayment(entry.invoice)" value="">{{ t('originalPayment') }}</option>
+                <option v-for="payment in mayaPayments(entry.invoice)" :key="payment.reference" :value="payment.reference">{{ t('mayaRefundReference', { reference: payment.reference }) }}</option>
+              </select>
+            </label>
+            <a v-if="entryForm.paymentReference && entry.invoice.maya_manager_url" :href="entry.invoice.maya_manager_url"
+              target="_blank" rel="noopener">{{ t('openMayaManager') }}</a>
+          </template>
           <label class="field">{{ t('reference') }}
             <input v-model.trim="entryForm.reference" maxlength="128" required :disabled="busy">
           </label>
@@ -266,7 +346,7 @@ function cancelSubscription(invoice: Invoice) {
           <template v-if="'can_mark_paid' in invoice">
             <button v-if="invoice.can_mark_paid" type="button" :disabled="busy" @click="editEntry(invoice, 'payment')">{{ t('recordBankTransfer') }}</button>
             <button v-if="invoice.status === 'paid'" type="button" :disabled="busy" @click="editEntry(invoice, 'credit_note')">{{ t('recordCreditNote') }}</button>
-            <button v-if="invoice.status === 'paid' && !invoice.entries?.some(item => item.method === 'paypal' && item.kind === 'payment' && item.applied)" type="button" :disabled="busy" @click="editEntry(invoice, 'refund')">{{ t('recordRefund') }}</button>
+            <button v-if="hasOtherRefundablePayment(invoice) || mayaPayments(invoice).length" type="button" :disabled="busy" @click="editEntry(invoice, 'refund')">{{ t('recordRefund') }}</button>
             <button v-if="invoice.subscription_status" type="button" :disabled="busy" @click="cancelSubscription(invoice)">{{ t('cancelPaypalSubscription') }}</button>
           </template>
           <button v-if="'correctable' in invoice && invoice.correctable" type="button" :disabled="busy" @click="editInvoice(invoice)">{{ t('correctInvoice') }}</button>

@@ -94,7 +94,7 @@ test('admin dashboard renders test revenue and saves the tax and order approval 
   })
   await vi.waitFor(() => expect(root.content).toContain('USD 123.45'))
   expect(root.content).toContain('Due in the next 30 days')
-  expect(root.content).toContain('Invoices requiring a Stripe refund: 1')
+  expect(root.content).toContain('Invoices requiring a refund: 1')
   expect(root.content).toContain('The USD invoice total is outside Stripe’s payment limits.')
   expect(root.content).toContain('alice@example.test')
   expect(root.findAll('a').find(node => node.content === 'PDF')?.props.href)
@@ -260,4 +260,127 @@ test('admin records a bank transfer and sees the invoice payment history', async
   await vi.waitFor(() => expect(recorded).toHaveBeenCalledWith({ reference: 'WIRE-8', amount_cents: '1101', currency: 'USD' }))
   await vi.waitFor(() => expect(root.content).toContain('WIRE-8'))
   expect(root.content).toContain('Payment history')
+})
+
+test('admin saves masked Maya credentials and registers webhooks with CSRF', async () => {
+  const saved = vi.fn()
+  const registered = vi.fn()
+  const summary = {
+    settings: { enabled: false, tax_basis_points: 1000, require_approval: true },
+    stripe_ready: false, test_mode: true, totals: [], plan_warnings: [], refund_alerts: 0,
+    maya: {
+      enabled: false, mode: 'sandbox', public_key_last4: 'publ', secret_key_last4: 'secr',
+      webhook_url: 'https://panel.example.test/api/billing/maya/webhook', billing_mode_matches: true,
+    },
+  }
+  const { root } = await mount(AdminBilling, 'admin', async request => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'admin-csrf' })
+    if (path.endsWith('/invoices')) return Response.json(invoices)
+    if (path.endsWith('/maya/settings')) {
+      expect(request.method).toBe('PUT')
+      expect(request.headers.get('X-CSRF-Token')).toBe('admin-csrf')
+      saved(await request.json())
+      return Response.json(summary.maya)
+    }
+    if (path.endsWith('/maya/register-webhooks')) {
+      expect(request.method).toBe('POST')
+      expect(request.headers.get('X-CSRF-Token')).toBe('admin-csrf')
+      registered()
+      return new Response(null, { status: 204 })
+    }
+    return Response.json(summary)
+  })
+  await vi.waitFor(() => expect(root.content).toContain(summary.maya.webhook_url))
+  const form = root.findAll('form').find(node => node.content.includes('Save Maya settings'))!
+  const secret = form.findAll('input').find(node => node.props.id === 'maya-secret-key')!
+  const publicKey = form.findAll('input').find(node => node.props.id === 'maya-public-key')!
+  expect(secret.props.placeholder).toBe('••••secr')
+  expect(secret.value).toBe('')
+  secret.value = 'sk-test-placeholder'
+  secret.dispatchEvent(new Event('input'))
+  publicKey.value = 'pk-test-placeholder'
+  publicKey.dispatchEvent(new Event('input'))
+  ;(form.props.onSubmit as (event: Event) => void)(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(saved).toHaveBeenCalledWith({
+    enabled: false, mode: 'sandbox', public_key: 'pk-test-placeholder', secret_key: 'sk-test-placeholder',
+  }))
+  await vi.waitFor(() => expect(root.button('Register webhooks').props.disabled).toBe(false))
+  expect(root.findAll('input').find(node => node.props.id === 'maya-secret-key')?.value).toBe('')
+  root.button('Register webhooks').click()
+  await vi.waitFor(() => expect(registered).toHaveBeenCalledOnce())
+})
+
+test('client starts Maya only for PHP and the return page reads the pending invoice', async () => {
+  const calls = vi.fn()
+  let paid = false
+  const { root, assign } = await mount(ClientBilling, 'client', request => {
+    const url = new URL(request.url)
+    if (url.pathname === '/api/auth/csrf') return Response.json({ csrf_token: 'billing-csrf' })
+    if (url.pathname === '/api/client/billing') {
+      expect(url.searchParams.get('before_id')).toBe('8')
+      return Response.json({
+        invoices: { ...invoices, items: [
+          { ...invoice, id: '6', payable: false, can_pay_maya: true },
+          { ...invoice, currency: 'PHP', payable: false, can_pay_maya: !paid, maya_checkout_pending: !paid, status: paid ? 'paid' : 'unpaid' },
+        ] },
+      })
+    }
+    expect(request.headers.get('X-CSRF-Token')).toBe('billing-csrf')
+    calls(request.method, url.pathname)
+    return Response.json({ url: 'https://payments-web-sandbox.paymaya.com/v2/checkout?id=sandbox-test' })
+  }, '/billing?payment=maya-return&invoice=7')
+  await vi.waitFor(() => expect(root.content).toContain('Maya payment is processing.'))
+  expect(calls).not.toHaveBeenCalled()
+  expect(root.findAll('button').filter(button => button.content === 'Pay with Maya')).toHaveLength(1)
+  root.button('Pay with Maya').click()
+  await vi.waitFor(() => expect(assign).toHaveBeenCalledWith('https://payments-web-sandbox.paymaya.com/v2/checkout?id=sandbox-test'))
+  expect(calls).toHaveBeenCalledExactlyOnceWith('POST', '/api/client/billing/invoices/7/maya')
+  await vi.waitFor(() => expect(root.button('Refresh').props.disabled).toBe(false))
+  paid = true
+  root.button('Refresh').click()
+  await vi.waitFor(() => expect(root.content).not.toContain('Maya payment is processing.'))
+})
+
+test('admin records a completed Maya refund against the original payment', async () => {
+  const recorded = vi.fn()
+  const { root } = await mount(AdminBilling, 'admin', async request => {
+    const { pathname } = new URL(request.url)
+    if (pathname === '/api/auth/csrf') return Response.json({ csrf_token: 'admin-csrf' })
+    if (pathname.endsWith('/invoices')) return Response.json({
+      ...invoices, items: [{
+        ...invoice, status: 'paid', currency: 'PHP', paid_needs_refund: true, can_mark_paid: false,
+        maya_manager_url: 'https://manager-sandbox.paymaya.com',
+        entries: [{ kind: 'payment', method: 'maya', reference: 'maya-receipt', currency: 'PHP',
+          amount_cents: '1101', needs_review: true, applied: false }],
+      }],
+    })
+    if (pathname.endsWith('/adjustments')) {
+      recorded(await request.json())
+      return new Response(null, { status: 204 })
+    }
+    return Response.json({
+      settings: { enabled: true, tax_basis_points: 0, require_approval: true },
+      totals: [], plan_warnings: [],
+    })
+  })
+  await vi.waitFor(() => expect(root.content).toContain('Record refund'))
+  root.button('Record refund').click()
+  await vi.waitFor(() => expect(root.content).toContain('Open Maya Manager'))
+  expect(root.findAll('a').find(node => node.content === 'Open Maya Manager')?.props.href)
+    .toBe('https://manager-sandbox.paymaya.com')
+  const form = root.findAll('form').find(node => node.content.includes('Save entry'))!
+  const [reference, amount] = form.findAll('input')
+  reference.value = 'maya-refund'
+  reference.dispatchEvent(new Event('input'))
+  amount.value = '1101'
+  amount.dispatchEvent(new Event('input'))
+  const note = form.findAll('textarea')[0]
+  note.value = 'Refunded in Maya Manager'
+  note.dispatchEvent(new Event('input'))
+  ;(form.props.onSubmit as (event: Event) => void)(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(recorded).toHaveBeenCalledWith({
+    kind: 'refund', currency: 'PHP', amount_cents: '1101', reference: 'maya-refund',
+    note: 'Refunded in Maya Manager', payment_reference: 'maya-receipt',
+  }))
 })

@@ -33,7 +33,7 @@ from lpanel.models import AuditLog, DnsZone, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0089"
+HEAD_REVISION = "0090"
 runner = CliRunner()
 
 
@@ -160,6 +160,7 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "billing_reminders",
             "paypal_checkouts",
             "paypal_events",
+            "maya_settings",
             "stripe_customers",
             "stripe_events",
             "dedicated_ip_reservations",

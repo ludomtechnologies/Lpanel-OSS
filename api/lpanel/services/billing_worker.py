@@ -16,6 +16,7 @@ from lpanel.services import (
     auth,
     billing,
     billing_dunning,
+    billing_maya,
     billing_paypal,
     checkout_attempts,
     orders,
@@ -112,6 +113,7 @@ def _recover_checkout(engine: Engine, settings: Settings, after_id: int) -> int:
             )
             .where(
                 CheckoutAttempt.invoice_id > after_id,
+                CheckoutAttempt.provider == "stripe",
                 CheckoutAttempt.outcome.is_(None),
                 CheckoutAttempt.started_at
                 <= now - stripe.CHECKOUT_DURATION - stripe.SIGNATURE_WINDOW,
@@ -160,7 +162,7 @@ async def _run_invoice_worker(
     licensing: LicenseService,
     stop: asyncio.Event,
 ) -> None:
-    after_id = after_account_id = after_paypal = 0
+    after_id = after_account_id = after_paypal = after_maya = 0
     while not stop.is_set():
         try:
             after_account_id = await asyncio.to_thread(
@@ -177,6 +179,9 @@ async def _run_invoice_worker(
             )
             after_id = await asyncio.to_thread(
                 _recover_checkout, engine, settings, after_id
+            )
+            after_maya = await asyncio.to_thread(
+                billing_maya.recover, engine, settings, after_maya
             )
         except SQLAlchemyError:
             logger.warning("Could not process billing work")

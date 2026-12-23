@@ -21,7 +21,7 @@ from lpanel.models import (
     Setting,
     User,
 )
-from lpanel.services import auth, paypal, site_settings, stripe
+from lpanel.services import auth, maya_settings, paypal, site_settings, stripe
 from lpanel.services.audit import audit
 
 POLICY_KEY = "billing_policy"
@@ -229,16 +229,18 @@ def invoice_tax(subtotal_cents: int, currency: str, tax_basis_points: int) -> in
 
 
 def payment_method_available(
-    settings: Settings, total_cents: int, currency: str
+    db: Session, settings: Settings, total_cents: int, currency: str
 ) -> bool:
     if settings.billing_bank_instructions.strip():
         return True
-    # Both online checkout paths enforce the panel's invoice bounds.
+    # Online checkout paths enforce the panel's invoice bounds.
     try:
         stripe.checkout_amount(total_cents, currency)
     except stripe.StripeError:
         return False
     if stripe.configured(settings):
+        return True
+    if currency == "PHP" and maya_settings.configured(db, settings):
         return True
     if not paypal.configured(settings):
         return False
@@ -250,10 +252,14 @@ def payment_method_available(
 
 
 def payable_invoice_tax(
-    settings: Settings, subtotal_cents: int, currency: str, tax_basis_points: int
+    db: Session,
+    settings: Settings,
+    subtotal_cents: int,
+    currency: str,
+    tax_basis_points: int,
 ) -> int:
     tax = invoice_tax(subtotal_cents, currency, tax_basis_points)
-    if not payment_method_available(settings, subtotal_cents + tax, currency):
+    if not payment_method_available(db, settings, subtotal_cents + tax, currency):
         raise InvoicePaymentUnavailable(
             f"No configured payment method accepts this {currency} invoice total."
         )
@@ -280,7 +286,7 @@ def _issue(
     renewal = isinstance(source, BillingSchedule)
     if subscription_invoice is None:
         rate = rules.tax_basis_points
-        tax_cents = payable_invoice_tax(settings, subtotal_cents, currency, rate)
+        tax_cents = payable_invoice_tax(db, settings, subtotal_cents, currency, rate)
         test_mode = settings.stripe_test_mode
     else:
         # Existing subscriptions keep issuing invoices to match incoming sales.
@@ -535,7 +541,7 @@ def plan_warnings(db: Session, settings: Settings) -> list[PlanWarning]:
     ):
         try:
             payable_invoice_tax(
-                settings, plan.price_cents, plan.currency, rules.tax_basis_points
+                db, settings, plan.price_cents, plan.currency, rules.tax_basis_points
             )
         except (stripe.StripeError, InvoicePaymentUnavailable) as exc:
             warnings.append(PlanWarning(plan_name=plan.name, message=str(exc)))

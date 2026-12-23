@@ -13,6 +13,11 @@ import { useAction, useResource } from '../../shared/resource'
 const api = usePanelApi().client
 const route = useRoute()
 const pages = ref<(string | undefined)[]>([undefined])
+const returnInvoice = route.query.invoice
+if (route.query.payment === 'maya-return' && typeof returnInvoice === 'string' && /^[1-9][0-9]{0,18}$/.test(returnInvoice)) {
+  const upper = BigInt(returnInvoice) + 1n
+  if (upper <= 9223372036854775807n) pages.value.push(upper.toString())
+}
 const { data, pending, error, refresh } = useResource(async signal => responseData(
   await api.GET('/api/client/billing', { params: { query: { before_id: pages.value.at(-1) } }, signal }),
 ), t('couldNotLoadBilling'))
@@ -46,6 +51,18 @@ const paypalSubscriptionReturn = computed(() => {
     && invoice.status === 'unpaid'
     && (invoice.subscription_status === 'awaiting_approval' || invoice.subscription_status === 'activating'))
 })
+
+const mayaReturn = computed(() => route.query.payment === 'maya-return'
+  && data.value?.invoices.items.some(invoice => invoice.id === route.query.invoice && invoice.status === 'unpaid' && invoice.maya_checkout_pending))
+
+function openMaya(invoiceId: string) {
+  void run(async signal => {
+    const { url } = responseData(await api.POST('/api/client/billing/invoices/{invoice_id}/maya', {
+      params: { path: { invoice_id: invoiceId } }, signal,
+    }))
+    if (!signal.aborted) globalThis.location.assign(url)
+  }, t('couldNotOpenMayaCheckout'))
+}
 
 function openPayPal(invoiceId: string, recurring = false) {
   void run(async signal => {
@@ -97,6 +114,7 @@ function verifyDomain(invoiceId: string) {
     <p v-if="paymentPending" role="status">
       {{ t('stripeIsConfirmingYourPaymentRefreshTo') }}
     </p>
+    <p v-if="mayaReturn" role="status">{{ t('mayaPaymentProcessing') }}</p>
     <p v-if="paypalReturn" role="status">
       {{ t('paypalIsConfirmingYourPayment') }}
       <button type="button" :disabled="busy || pending" @click="capturePayPal(paypalReturn.id)">{{ t('confirmPaypalPayment') }}</button>
@@ -112,10 +130,11 @@ function verifyDomain(invoiceId: string) {
       </PanelCard>
       <InvoiceTable :invoices="data?.invoices.items ?? []" role="client">
         <template #actions="{ invoice }">
-          <p v-if="'manual_domain_review' in invoice && invoice.manual_domain_review && (invoice.payable || invoice.can_pay_paypal)">
+          <p v-if="'manual_domain_review' in invoice && invoice.manual_domain_review && (invoice.payable || invoice.can_pay_paypal || invoice.can_pay_maya)">
             {{ t('yourDomainIsTooLongForAutomatic') }}
           </p>
           <button v-if="invoice.payable" class="primary" type="button" :disabled="busy" @click="openStripe(invoice.id)">{{ t('payNow') }}</button>
+          <button v-if="'can_pay_maya' in invoice && invoice.can_pay_maya && invoice.currency === 'PHP'" type="button" :disabled="busy" @click="openMaya(invoice.id)">{{ t('payWithMaya') }}</button>
           <template v-if="'can_pay_paypal' in invoice">
             <span v-if="invoice.can_pay_bank">{{ t('bankTransferAvailable') }}</span>
             <button v-if="invoice.can_pay_paypal" type="button" :disabled="busy" @click="openPayPal(invoice.id)">{{ t('payWithPaypal') }}</button>

@@ -1,7 +1,6 @@
 """Reserve PayPal activity before making remote calls and reconcile verified receipts."""
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from secrets import token_hex
@@ -35,15 +34,6 @@ Conflict = billing_payments.PaymentConflict
 CREATE_WINDOW = timedelta(hours=5)
 ORDER_CAPTURE_WINDOW = timedelta(hours=72)
 REPORTING_DELAY = timedelta(hours=3)
-
-
-@contextmanager
-def dispatch(settings: Settings, invoice_id: int) -> Iterator[None]:
-    try:
-        with checkout_attempts.dispatch_lock(settings, invoice_id):
-            yield
-    except checkout_attempts.DispatchBusy:
-        raise Conflict("A checkout request is already in progress.") from None
 
 
 def _attempt(db: Session, invoice_id: int) -> PayPalCheckout | None:
@@ -115,7 +105,7 @@ def _require_checkout(
     if owner is None or owner.status != "active" or owner.reseller_id is not None:
         raise Conflict("Billing for this invoice is unavailable.")
     if checkout_attempts.active(db, invoice.id) is not None:
-        raise Conflict("Wait for Stripe checkout to settle or expire.")
+        raise Conflict("Wait for the open checkout to settle or expire.")
     try:
         return paypal.amount(invoice.total_cents, invoice.currency)
     except ValueError as exc:
@@ -142,7 +132,10 @@ def start(
     recurring: bool,
     require_license: Callable[[], None],
 ) -> str:
-    with dispatch(settings, invoice_id), paypal.PayPal(settings) as gateway:
+    with (
+        billing_payments.serialize_checkout(settings, invoice_id),
+        paypal.PayPal(settings) as gateway,
+    ):
         with write_transaction(db):
             invoice = billing_payments.owned_invoice(db, invoice_id, owner_id)
             money = _require_checkout(db, invoice, settings)
@@ -282,7 +275,7 @@ def cancel_subscription(
         if enrollment is None:
             return
         anchor_id = enrollment.invoice_id
-    with dispatch(settings, anchor_id):
+    with billing_payments.serialize_checkout(settings, anchor_id):
         with write_transaction(db):
             invoice = billing_payments.owned_invoice(db, invoice_id, owner_id)
             enrollment = billing.subscription(db, invoice.account_id)
@@ -471,7 +464,10 @@ def capture(
     *,
     expected_order: str | None = None,
 ) -> None:
-    with dispatch(settings, invoice_id), paypal.PayPal(settings) as gateway:
+    with (
+        billing_payments.serialize_checkout(settings, invoice_id),
+        paypal.PayPal(settings) as gateway,
+    ):
         with write_transaction(db):
             invoice = billing_payments.owned_invoice(db, invoice_id, owner_id)
             attempt = _attempt(db, invoice_id)
@@ -671,7 +667,10 @@ def _reported_captures(
 def recover_capture(
     db: Session, settings: Settings, invoice_id: int, actor: int, ip: str
 ) -> None:
-    with dispatch(settings, invoice_id), paypal.PayPal(settings) as gateway:
+    with (
+        billing_payments.serialize_checkout(settings, invoice_id),
+        paypal.PayPal(settings) as gateway,
+    ):
         with write_transaction(db):
             billing_payments.owned_invoice(db, invoice_id, None)
             attempt = _attempt(db, invoice_id)

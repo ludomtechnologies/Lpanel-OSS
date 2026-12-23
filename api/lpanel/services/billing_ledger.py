@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lpanel.db import write_transaction
-from lpanel.models import BillingEntry, BillingInvoice, User
+from lpanel.models import BillingEntry, BillingInvoice, CheckoutAttempt, User
 from lpanel.services import auth, billing, billing_payments, checkout_attempts
 from lpanel.services.audit import audit
 
@@ -25,6 +25,7 @@ class BankPayment(BaseModel):
 class Adjustment(BankPayment):
     kind: Literal["refund", "credit_note"]
     note: str = Field(min_length=1, max_length=500)
+    payment_reference: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class EntryView(BaseModel):
@@ -85,22 +86,21 @@ def add(
     review: bool = False,
     note: str | None = None,
     related_reference: str | None = None,
-) -> None:
-    db.add(
-        BillingEntry(
-            invoice_id=invoice.id,
-            kind=kind,
-            method=method,
-            reference=data.reference,
-            test_mode=invoice.test_mode,
-            amount_cents=int(data.amount_cents),
-            currency=data.currency,
-            created_at=auth.utcnow(),
-            needs_review=review,
-            note=note,
-            related_reference=related_reference,
-        )
+) -> BillingEntry:
+    entry = BillingEntry(
+        invoice_id=invoice.id,
+        kind=kind,
+        method=method,
+        reference=data.reference,
+        test_mode=invoice.test_mode,
+        amount_cents=int(data.amount_cents),
+        currency=data.currency,
+        created_at=auth.utcnow(),
+        needs_review=review,
+        note=note,
+        related_reference=related_reference,
     )
+    db.add(entry)
     audit(
         db,
         f"billing.{kind}_recorded",
@@ -115,6 +115,8 @@ def add(
             "needs_review": review,
         },
     )
+
+    return entry
 
 
 def bank_payable(db: Session, invoice: BillingInvoice) -> bool:
@@ -162,9 +164,85 @@ def mark_paid(
         add(db, invoice, "payment", "bank_transfer", data, actor=actor, ip=ip)
 
 
+def _maya_refund(
+    db: Session, invoice: BillingInvoice, data: Adjustment, actor: int, ip: str
+) -> None:
+    assert data.payment_reference is not None
+    payment = find(db, "maya", "payment", data.payment_reference, invoice.test_mode)
+    if (
+        payment is None
+        or payment.invoice_id != invoice.id
+        or payment.currency != data.currency
+    ):
+        raise billing_payments.PaymentConflict(
+            "Select a Maya payment on this invoice in its original currency."
+        )
+    existing = find(db, "maya", "refund", data.reference, invoice.test_mode)
+    if existing is not None:
+        if (
+            existing.invoice_id,
+            existing.related_reference,
+            existing.currency,
+            existing.amount_cents,
+            existing.note,
+        ) == (
+            invoice.id,
+            payment.reference,
+            data.currency,
+            int(data.amount_cents),
+            data.note,
+        ):
+            return
+        raise billing_payments.PaymentConflict(
+            "This Maya refund reference has already been recorded."
+        )
+    refunded = sum(
+        db.scalars(
+            select(BillingEntry.amount_cents).where(
+                BillingEntry.invoice_id == invoice.id,
+                BillingEntry.kind == "refund",
+                BillingEntry.method == "maya",
+                BillingEntry.related_reference == payment.reference,
+                BillingEntry.currency == payment.currency,
+            )
+        )
+    ) + int(data.amount_cents)
+    if refunded > payment.amount_cents:
+        raise billing_payments.PaymentConflict(
+            "This refund would exceed the payment total."
+        )
+    refund = add(
+        db,
+        invoice,
+        "refund",
+        "maya",
+        data,
+        actor=actor,
+        ip=ip,
+        note=data.note,
+        review=payment.needs_review,
+        related_reference=payment.reference,
+    )
+    if payment.needs_review:
+        refund.resolved_at = auth.utcnow()
+    if refunded == payment.amount_cents:
+        if payment.needs_review:
+            # Keep the invoice's late-payment flag so it cannot provision service.
+            payment.resolved_at = auth.utcnow()
+        else:
+            invoice.auto_approve = False
+
+
 def adjust(db: Session, invoice_id: int, data: Adjustment, actor: int, ip: str) -> None:
     with write_transaction(db):
         invoice = billing_payments.owned_invoice(db, invoice_id, None)
+        if data.payment_reference is not None:
+            if data.kind != "refund":
+                raise billing_payments.PaymentConflict(
+                    "Only refunds can specify a Maya payment."
+                )
+            _maya_refund(db, invoice, data, actor, ip)
+            return
         existing = find(db, "manual", data.kind, data.reference, invoice.test_mode)
         if existing is not None:
             if (
@@ -201,12 +279,34 @@ def adjust(db: Session, invoice_id: int, data: Adjustment, actor: int, ip: str) 
                 None,
             )
             if payment is not None:
+                if payment.method == "maya":
+                    raise billing_payments.PaymentConflict(
+                        "Select the original Maya payment to record its refund."
+                    )
                 if payment.method == "paypal":
                     raise billing_payments.PaymentConflict(
                         "Record PayPal refunds in PayPal so the webhook can reconcile them."
                     )
                 related_reference = payment.reference
                 limit = payment.amount_cents
+            elif any(
+                item.kind == "payment" and item.method == "maya"
+                for item in paid_entries
+            ):
+                stripe_payment = db.scalar(
+                    select(CheckoutAttempt.token)
+                    .where(
+                        CheckoutAttempt.invoice_id == invoice.id,
+                        CheckoutAttempt.provider == "stripe",
+                        (CheckoutAttempt.outcome == "paid")
+                        | CheckoutAttempt.late_paid_at.is_not(None),
+                    )
+                    .limit(1)
+                )
+                if stripe_payment is None:
+                    raise billing_payments.PaymentConflict(
+                        "Select the original Maya payment to record its refund."
+                    )
             prior = sum(
                 item.amount_cents
                 for item in paid_entries

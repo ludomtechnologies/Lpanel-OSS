@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Manual sandbox checkout. Set MAYA_PUBLIC_KEY and MAYA_SECRET_KEY in the environment.
+set -euo pipefail
+
+exec python3 - <<'PY'
+import base64
+import json
+import os
+import re
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+SANDBOX = "https://pg-sandbox.paymaya.com"
+if os.environ.get("MAYA_BASE_URL", SANDBOX) != SANDBOX:
+    raise SystemExit("This smoke script only accepts the Maya sandbox API URL.")
+
+public = os.environ.get("MAYA_PUBLIC_KEY", "")
+secret = os.environ.get("MAYA_SECRET_KEY", "")
+if not public.startswith("pk-") or not secret.startswith("sk-"):
+    raise SystemExit("Set sandbox MAYA_PUBLIC_KEY and MAYA_SECRET_KEY.")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+opener = build_opener(ProxyHandler({}), NoRedirect())
+
+
+def request(path, key, payload=None):
+    auth = base64.b64encode((key + ":").encode()).decode("ascii")
+    body = json.dumps(payload).encode() if payload else None
+    req = Request(
+        SANDBOX + path,
+        data=body,
+        headers={"Authorization": "Basic " + auth, "Content-Type": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=10) as response:
+            return json.loads(response.read(256 * 1024))
+    except HTTPError as error:
+        raise SystemExit(f"Maya sandbox returned HTTP {error.code}.") from None
+    except (URLError, TimeoutError, ValueError):
+        raise SystemExit("Could not read a valid Maya sandbox response.") from None
+
+
+return_url = "https://example.com/"
+checkout = request(
+    "/checkout/v1/checkouts",
+    public,
+    {
+        "totalAmount": {"value": "10.00", "currency": "PHP", "details": {"subtotal": "10.00"}},
+        "requestReferenceNumber": uuid4().hex,
+        "buyer": {"contact": {"email": "maya-smoke@example.com"}},
+        "items": [{"name": "Sandbox smoke test", "quantity": "1", "totalAmount": {"value": "10.00"}}],
+        "redirectUrl": dict.fromkeys(("success", "failure", "cancel"), return_url),
+    },
+)
+parsed = urlsplit(checkout["redirectUrl"])
+payment_id = checkout["checkoutId"]
+if (
+    parsed.scheme != "https"
+    or parsed.netloc != "payments-web-sandbox.paymaya.com"
+    or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", payment_id)
+):
+    raise SystemExit("Unexpected Maya sandbox checkout response.")
+print(checkout["redirectUrl"], flush=True)
+try:
+    with open("/dev/tty") as terminal:
+        print("Complete the sandbox checkout, then press Enter to retrieve its status.", flush=True)
+        terminal.readline()
+except OSError:
+    pass
+payment = request("/payments/v1/payments/" + payment_id, secret)
+status = payment.get("status", payment.get("paymentStatus"))
+if not isinstance(status, str) or not re.fullmatch(r"[A-Z_]{1,40}", status):
+    raise SystemExit("Unexpected Maya sandbox payment status.")
+print("Payment status:", status)
+PY
